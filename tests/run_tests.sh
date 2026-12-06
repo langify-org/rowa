@@ -43,6 +43,7 @@ OUT2D="$($ROWA run tests/local_mut_loops.rowa)"
 echo "$OUT2D"
 grep -q 'testWhileBreakContinue() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
+grep -q 'testRunStRegions() => 35:230' <<<"$OUT2D"
 
 echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
 OUT2E="$($ROWA run tests/traits_and_methods.rowa)"
@@ -201,12 +202,14 @@ echo "✓ Caught escaping 'let mut' closure: $(cat "$TMPDIR_TEST/err13.txt")"
 # 4n. Leaking `let mut` closure via outer `Ref` rejected!
 cat > "$TMPDIR_TEST/bad_mut_ref_leak.rowa" <<'EOF'
 pub fn main() -> Int {
-  let slot = refNew(fn() => 0)
-  let _ = {
-    let mut secret = 10
-    refSet(slot, fn() => { secret = secret + 1; secret })
-  }
-  refGet(slot)()
+  runSt(fn() => {
+    let slot = refNew(fn() => 0)
+    let _ = {
+      let mut secret = 10
+      refSet(slot, fn() => { secret = secret + 1; secret })
+    }
+    refGet(slot)()
+  })
 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_mut_ref_leak.rowa" 2>"$TMPDIR_TEST/err14.txt"; then exit 1; fi
@@ -274,6 +277,43 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_impl_bound.rowa" 2>"$TMPDIR_TEST/err19.txt"; then exit 1; fi
 grep -q "impl of 'Show' for 'Wrap' requires bound 'Show' in impl header" "$TMPDIR_TEST/err19.txt"
 echo "✓ Caught missing bound on generic impl header: $(cat "$TMPDIR_TEST/err19.txt")"
+
+# 4t. Unhandled heap `St` effect on exported `pub fn` without `runSt` rejected!
+cat > "$TMPDIR_TEST/bad_unhandled_st.rowa" <<'EOF'
+pub fn main() -> Int {
+  let r = refNew(41)
+  refSet(r, refGet(r) + 1)
+  refGet(r)
+}
+EOF
+if $ROWA build "$TMPDIR_TEST/bad_unhandled_st.rowa" 2>"$TMPDIR_TEST/err20.txt"; then exit 1; fi
+grep -q "unhandled state effect 'St'" "$TMPDIR_TEST/err20.txt"
+echo "✓ Caught unhandled 'St' state effect on pub fn: $(cat "$TMPDIR_TEST/err20.txt")"
+
+# 4u. Escaping `Ref<h, T>` out of `runSt` rejected by Rank-2 region skolem check!
+cat > "$TMPDIR_TEST/bad_ref_escape.rowa" <<'EOF'
+pub fn main() -> Int {
+  let leaked = runSt(fn() => refNew(42))
+  runSt(fn() => refGet(leaked))
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_ref_escape.rowa" 2>"$TMPDIR_TEST/err21.txt"; then exit 1; fi
+grep -q "stateful 'Ref' or 'St' closure cannot escape 'runSt' scope" "$TMPDIR_TEST/err21.txt"
+echo "✓ Caught escaping Ref<h, T> from runSt: $(cat "$TMPDIR_TEST/err21.txt")"
+
+# 4v. Escaping stateful closure capturing `Ref<h, T>` out of `runSt` rejected!
+cat > "$TMPDIR_TEST/bad_st_clos_escape.rowa" <<'EOF'
+pub fn main() -> Int {
+  let bump = runSt(fn() => {
+    let r = refNew(0)
+    fn() => { refSet(r, refGet(r) + 1); refGet(r) }
+  })
+  runSt(fn() => bump())
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_st_clos_escape.rowa" 2>"$TMPDIR_TEST/err22.txt"; then exit 1; fi
+grep -q "stateful 'Ref' or 'St' closure cannot escape 'runSt' scope" "$TMPDIR_TEST/err22.txt"
+echo "✓ Caught escaping St<h> closure from runSt: $(cat "$TMPDIR_TEST/err22.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"

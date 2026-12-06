@@ -19,8 +19,9 @@ pub fn closeTy(t: Ty) -> Ty {
     TBytes       => TBytes,
     TUnit        => TUnit,
     TExtern(tag) => TExtern(tag),
+    TRegion(_)   => TUnit,
     TArray(el)   => TArray(closeTy(el)),
-    TRef(inn)    => TRef(closeTy(inn)),
+    TRef(h, inn) => TRef(closeTy(h), closeTy(inn)),
     TEnum(n, as) => TEnum(n, arrMap(as, closeTy)),
     TVar(_)      => TUnit,
     TArrow(ps, ret, eff) => TArrow(arrMap(ps, closeTy), closeTy(ret), closeRow(eff)),
@@ -210,7 +211,7 @@ pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
 }
 
 fn isPhantomLocalEff(name: String) -> Bool {
-  strStartsWith(name, "Local(")
+  name == "St" || strStartsWith(name, "Local(")
 }
 
 pub fn canonEffNames(r: Row) -> Array<String> {
@@ -225,8 +226,9 @@ fn tyKey(t: Ty) -> String {
     TBytes       => "bs",
     TUnit        => "u",
     TExtern(tag) => "ext<" ++ tag ++ ">",
+    TRegion(id)  => "rgn" ++ intToStr(id),
     TArray(el)   => "arr<" ++ tyKey(el) ++ ">",
-    TRef(inn)    => "ref<" ++ tyKey(inn) ++ ">",
+    TRef(_, inn) => "ref<" ++ tyKey(inn) ++ ">",
     TEnum(n, as) => "enum:" ++ n ++ "<" ++ strJoin(arrMap(as, tyKey), ",") ++ ">",
     TVar(id)     => "?" ++ intToStr(id),
     TArrow(ps, ret, eff) => {
@@ -510,7 +512,7 @@ fn getArrayLayout(cg: CGState, elemTy: Ty) -> Int {
 
 fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
   let closedInner = closeTy(innerTy)
-  let key = tyKey(TRef(closedInner))
+  let key = "ref<" ++ tyKey(closedInner) ++ ">"
   match smapGet(refGet(cg.refCache), key) {
     SomeVal(idx) => idx,
     NoneVal => {
@@ -674,8 +676,9 @@ fn toValType(cg: CGState, t: Ty) -> ValType {
     TStr                => VTRefNull(byteArrTypeIdx()),
     TBytes              => VTRefNull(byteArrTypeIdx()),
     TExtern(_)          => VTExternRef,
+    TRegion(_)          => VTI32,
     TArray(elem)        => VTRefNull(getArrayLayout(cg, elem)),
-    TRef(inn)           => VTRefNull(getRefLayout(cg, inn)),
+    TRef(_, inn)        => VTRefNull(getRefLayout(cg, inn)),
     TEnum(n, as)        => VTRefNull(getEnumBaseIdx(cg, n, as)),
     TVar(_)             => VTAnyRef,
     TRecord(r)          => VTRefNull(getRecordLayout(cg, r).structIdx),
@@ -1492,10 +1495,10 @@ fn matchTargetTyVars(patTy: Ty, concTy: Ty, tm: Array<{ k: Int, v: Ty }>) -> Arr
         _          => tm
       }
     },
-    TRef(pi) => {
+    TRef(ph, pi) => {
       match concTy {
-        TRef(ci) => matchTargetTyVars(pi, ci, tm),
-        _        => tm
+        TRef(ch, ci) => matchTargetTyVars(pi, ci, matchTargetTyVars(ph, ch, tm)),
+        _            => tm
       }
     },
     TEnum(_, pas) => {
@@ -1785,10 +1788,15 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         bcatAll([init, insBlock(BTEmpty, insLoop(BTEmpty, loopBody)), insLocalGet(dstLocal)])
       } else if bName == "strToBytes" {
         emitExprAt(cg, fnSt, inTail, args[0])
+      } else if bName == "runSt" {
+        match args[0] {
+          TELam(_, body, _, _) => emitExprAt(cg, fnSt, inTail, body),
+          thunkExpr            => emitExprAt(cg, fnSt, inTail, TEApp(thunkExpr, [], REmpty, resTy))
+        }
       } else if bName == "refNew" {
         let innerTy = match resTy {
-          TRef(it) => it,
-          other    => fail("codegen error: refNew expected Ref, got " ++ ppTy(other))
+          TRef(_, it) => it,
+          other       => fail("codegen error: refNew expected Ref, got " ++ ppTy(other))
         }
         let refIdx = getRefLayout(cg, innerTy)
         bcat(emitExpr(cg, fnSt, args[0]), insStructNew(refIdx))
@@ -1797,8 +1805,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         bcat(emitExpr(cg, fnSt, args[0]), insStructGet(refIdx, 0))
       } else if bName == "refSet" {
         let innerTy = match texprTy(args[0]) {
-          TRef(it) => it,
-          other    => fail("codegen error: refSet expected Ref, got " ++ ppTy(other))
+          TRef(_, it) => it,
+          other       => fail("codegen error: refSet expected Ref, got " ++ ppTy(other))
         }
         let refIdx = getRefLayout(cg, innerTy)
         bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insStructSet(refIdx, 0), insI32Const(0)])
@@ -2407,13 +2415,10 @@ fn buildHostEvOpsLoop(
   }
 }
 
-fn drainWorklistLoop(cg: CGState) -> Unit {
-  let head = refGet(cg.workHead)
-  let wl = refGet(cg.worklist)
-  if head >= arrLen(wl) {
-    ()
-  } else {
-    let item = wl[head]
+fn drainWorklist(cg: CGState) -> Unit {
+  while refGet(cg.workHead) < arrLen(refGet(cg.worklist)) {
+    let head = refGet(cg.workHead)
+    let item = refGet(cg.worklist)[head]
     refSet(cg.workHead, head + 1)
 
     let tm = zipSubstTyLoop(item.decl.tyVars, item.tyArgs, 0, [])
@@ -2444,25 +2449,20 @@ fn drainWorklistLoop(cg: CGState) -> Unit {
       locals: refGet(fnSt.extraLocals),
       code: bodyCode
     })
-
-    drainWorklistLoop(cg)
   }
 }
 
-fn collectOrderedFuncsLoop(
-  compiled: IntMap<FuncBody>,
-  fIdx: Int,
-  endIdx: Int,
-  acc: Array<FuncBody>
-) -> Array<FuncBody> {
-  if fIdx >= endIdx {
-    acc
-  } else {
+fn collectOrderedFuncs(compiled: IntMap<FuncBody>, startIdx: Int, endIdx: Int) -> Array<FuncBody> {
+  let mut fIdx = startIdx
+  let mut acc = []
+  while fIdx < endIdx {
     match imapGet(compiled, fIdx) {
-      SomeVal(fb) => collectOrderedFuncsLoop(compiled, fIdx + 1, endIdx, arrPush(acc, fb)),
+      SomeVal(fb) => { acc = arrPush(acc, fb) },
       NoneVal     => fail("codegen internal error: missing compiled body for funcIdx " ++ intToStr(fIdx))
     }
+    fIdx = fIdx + 1
   }
+  acc
 }
 
 pub fn isExportablePubFn(f: TFnDecl) -> Bool {
@@ -2473,14 +2473,19 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
   let pubFns = arrFilter(tprog.fns, isExportablePubFn)
   if arrLen(pubFns) == 0 {
     fail("no 'pub fn' found to export — mark at least one entry function with 'pub fn'")
-  } else {
+  }
+  runSt(fn() => {
     let cg = mkCGState(tprog)
 
     // 1. Register host `extern effect` imports BEFORE starting `recDefs`!
     let neededExternEffs = arrFold(pubFns, [], fn(acc, pf) => {
       let defaultRowArgs = arrMap(pf.rowVars, fn(_) => REmpty)
       let rm0 = zipSubstRowLoop(pf.rowVars, defaultRowArgs, 0, [])
-      let effNames = canonEffNames(closeRow(substVarsRow([], rm0, pf.effRow)))
+      let closedEffRow = closeRow(substVarsRow([], rm0, pf.effRow))
+      if arrAny(flattenRow(closedEffRow).items, fn(it) => it.label == "St") {
+        fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled state effect 'St' (wrap in 'runSt(fn() => ...)')"))
+      }
+      let effNames = canonEffNames(closedEffRow)
       arrFold(effNames, acc, fn(eAcc, en) => {
         let effInfo = match arrFind(tprog.effects, fn(e) => e.name == en) {
           SomeVal(info) => info,
@@ -2542,7 +2547,7 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
     })
 
     // 4. Enqueue `pub fn` exports
-    let _ = arrFold(pubFns, (), fn(_, pf) => {
+    arrEach(pubFns, fn(pf) => {
       let defaultTyArgs = arrMap(pf.tyVars, fn(_) => TUnit)
       let defaultRowArgs = arrMap(pf.rowVars, fn(_) => REmpty)
       let mono = ensureMonoFn(cg, pf.name, defaultTyArgs, defaultRowArgs)
@@ -2572,7 +2577,7 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
     })
 
     // 5. Drain monomorphization worklist
-    drainWorklistLoop(cg)
+    drainWorklist(cg)
 
     // 6. Assemble pure Core Wasm 3.0 `WasmModule`
     let preGroups = arrMap(refGet(cg.preSingleTypes), fn(sd) => TGSingle(sd))
@@ -2582,11 +2587,10 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
     } else {
       [TGRecGroup(arrMap(recSlots, fn(r) => refGet(r)))]
     }
-    let orderedFuncs = collectOrderedFuncsLoop(
+    let orderedFuncs = collectOrderedFuncs(
       refGet(cg.compiledFuncs),
       refGet(cg.rtBaseFuncIdx),
-      refGet(cg.nextFuncIdx),
-      []
+      refGet(cg.nextFuncIdx)
     )
     encodeModule({
       typeGroups: arrConcat(preGroups, recGroupList),
@@ -2597,5 +2601,5 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
       funcs: orderedFuncs,
       dataSegments: refGet(cg.dataSegments)
     })
-  }
+  })
 }

@@ -27,71 +27,6 @@ fn isKeyword(s: String) -> Bool {
   }
 }
 
-fn skipLineComment(src: String, n: Int, j: Int, col: Int) -> { idx: Int, col: Int } {
-  if j >= n || strByteAt(src, j) == 10 {
-    { idx: j, col: col }
-  } else {
-    skipLineComment(src, n, j + 1, col + 1)
-  }
-}
-
-fn skipBlockComment(src: String, n: Int, startLine: Int, startCol: Int, j: Int, line: Int, col: Int) {
-  if j + 1 >= n {
-    fail(intToStr(startLine) ++ ":" ++ intToStr(startCol) ++ ": unterminated block comment")
-  } else if strByteAt(src, j) == 42 && strByteAt(src, j + 1) == 47 {
-    { idx: j + 2, line: line, col: col + 2 }
-  } else if strByteAt(src, j) == 10 {
-    skipBlockComment(src, n, startLine, startCol, j + 1, line + 1, 1)
-  } else {
-    skipBlockComment(src, n, startLine, startCol, j + 1, line, col + 1)
-  }
-}
-
-fn readStringLit(src: String, n: Int, sLine: Int, sCol: Int, j: Int, line: Int, col: Int, acc: String) {
-  if j >= n {
-    fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated string literal")
-  } else {
-    let b = strByteAt(src, j)
-    if b == 34 {
-      { text: acc, idx: j + 1, line: line, col: col + 1 }
-    } else if b == 92 {
-      if j + 1 >= n {
-        fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unfinished escape sequence")
-      } else {
-        let nb = strByteAt(src, j + 1)
-        let esc =
-          if nb == 110 { 10 }
-          else if nb == 116 { 9 }
-          else if nb == 114 { 13 }
-          else if nb == 34 { 34 }
-          else if nb == 92 { 92 }
-          else { nb }
-        readStringLit(src, n, sLine, sCol, j + 2, line, col + 2, acc ++ strFromByte(esc))
-      }
-    } else if b == 10 {
-      readStringLit(src, n, sLine, sCol, j + 1, line + 1, 1, acc ++ strFromByte(10))
-    } else {
-      readStringLit(src, n, sLine, sCol, j + 1, line, col + 1, acc ++ strFromByte(b))
-    }
-  }
-}
-
-fn scanDigitsEnd(src: String, n: Int, j: Int) -> Int {
-  if j < n && isDigit(strByteAt(src, j)) {
-    scanDigitsEnd(src, n, j + 1)
-  } else {
-    j
-  }
-}
-
-fn scanIdentEnd(src: String, n: Int, j: Int) -> Int {
-  if j < n && isIdentCont(strByteAt(src, j)) {
-    scanIdentEnd(src, n, j + 1)
-  } else {
-    j
-  }
-}
-
 fn matchTwoCharSym(b0: Int, b1: Int) -> String {
   if b0 == 43 && b1 == 43 { "++" }
   else if b0 == 61 && b1 == 61 { "==" }
@@ -115,55 +50,138 @@ fn isSingleSymByte(b: Int) -> Bool {
   b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93
 }
 
-fn tokenizeLoop(src: String, n: Int, i: Int, line: Int, col: Int, acc: Array<Token>) {
-  if i >= n {
-    arrPush(acc, mkTok("eof", "", 0, line, col))
-  } else {
+pub fn tokenize(src: String) -> Array<Token> {
+  let n = strLen(src)
+  let mut i = 0
+  let mut line = 1
+  let mut col = 1
+  let mut acc = []
+  while i < n {
     let b = strByteAt(src, i)
     if b == 10 {
-      tokenizeLoop(src, n, i + 1, line + 1, 1, acc)
+      i = i + 1
+      line = line + 1
+      col = 1
     } else if b == 32 || b == 9 || b == 13 {
-      tokenizeLoop(src, n, i + 1, line, col + 1, acc)
+      i = i + 1
+      col = col + 1
     } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
-      let r = skipLineComment(src, n, i + 2, col + 2)
-      tokenizeLoop(src, n, r.idx, line, r.col, acc)
+      i = i + 2
+      col = col + 2
+      while i < n && strByteAt(src, i) != 10 {
+        i = i + 1
+        col = col + 1
+      }
     } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
-      let r = skipBlockComment(src, n, line, col, i + 2, line, col + 2)
-      tokenizeLoop(src, n, r.idx, r.line, r.col, acc)
+      let sLine = line
+      let sCol = col
+      i = i + 2
+      col = col + 2
+      let mut closed = false
+      while i + 1 < n && !closed {
+        if strByteAt(src, i) == 42 && strByteAt(src, i + 1) == 47 {
+          i = i + 2
+          col = col + 2
+          closed = true
+        } else if strByteAt(src, i) == 10 {
+          i = i + 1
+          line = line + 1
+          col = 1
+        } else {
+          i = i + 1
+          col = col + 1
+        }
+      }
+      if !closed {
+        fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated block comment")
+      }
     } else if b == 34 {
-      let r = readStringLit(src, n, line, col, i + 1, line, col + 1, "")
-      tokenizeLoop(src, n, r.idx, r.line, r.col, arrPush(acc, mkTok("str", r.text, 0, line, col)))
+      let sLine = line
+      let sCol = col
+      i = i + 1
+      col = col + 1
+      let mut text = ""
+      let mut closed = false
+      while i < n && !closed {
+        let cb = strByteAt(src, i)
+        if cb == 34 {
+          i = i + 1
+          col = col + 1
+          closed = true
+        } else if cb == 92 {
+          if i + 1 >= n {
+            fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unfinished escape sequence")
+          }
+          let nb = strByteAt(src, i + 1)
+          let esc =
+            if nb == 110 { 10 }
+            else if nb == 116 { 9 }
+            else if nb == 114 { 13 }
+            else if nb == 34 { 34 }
+            else if nb == 92 { 92 }
+            else { nb }
+          text = text ++ strFromByte(esc)
+          i = i + 2
+          col = col + 2
+        } else if cb == 10 {
+          text = text ++ strFromByte(10)
+          i = i + 1
+          line = line + 1
+          col = 1
+        } else {
+          text = text ++ strFromByte(cb)
+          i = i + 1
+          col = col + 1
+        }
+      }
+      if !closed {
+        fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated string literal")
+      }
+      acc = arrPush(acc, mkTok("str", text, 0, sLine, sCol))
     } else if isDigit(b) {
-      let j = scanDigitsEnd(src, n, i)
+      let mut j = i + 1
+      while j < n && isDigit(strByteAt(src, j)) {
+        j = j + 1
+      }
       let numStr = strSlice(src, i, j)
       let numVal = parseDecimalInt(numStr)
-      tokenizeLoop(src, n, j, line, col + (j - i), arrPush(acc, mkTok("int", numStr, numVal, line, col)))
+      acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
+      col = col + (j - i)
+      i = j
     } else if isIdentStart(b) {
-      let j = scanIdentEnd(src, n, i)
+      let mut j = i + 1
+      while j < n && isIdentCont(strByteAt(src, j)) {
+        j = j + 1
+      }
       let idStr = strSlice(src, i, j)
       let kindTag =
         if isKeyword(idStr) { idStr }
         else if isUpper(b) { "upper" }
         else { "lower" }
-      tokenizeLoop(src, n, j, line, col + (j - i), arrPush(acc, mkTok(kindTag, idStr, 0, line, col)))
+      acc = arrPush(acc, mkTok(kindTag, idStr, 0, line, col))
+      col = col + (j - i)
+      i = j
     } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
-      tokenizeLoop(src, n, i + 3, line, col + 3, arrPush(acc, mkTok("...", "...", 0, line, col)))
+      acc = arrPush(acc, mkTok("...", "...", 0, line, col))
+      i = i + 3
+      col = col + 3
     } else {
       let twoSym = if i + 1 < n { matchTwoCharSym(b, strByteAt(src, i + 1)) } else { "" }
       if twoSym != "" {
-        tokenizeLoop(src, n, i + 2, line, col + 2, arrPush(acc, mkTok(twoSym, twoSym, 0, line, col)))
+        acc = arrPush(acc, mkTok(twoSym, twoSym, 0, line, col))
+        i = i + 2
+        col = col + 2
       } else if isSingleSymByte(b) {
         let sym = strFromByte(b)
-        tokenizeLoop(src, n, i + 1, line, col + 1, arrPush(acc, mkTok(sym, sym, 0, line, col)))
+        acc = arrPush(acc, mkTok(sym, sym, 0, line, col))
+        i = i + 1
+        col = col + 1
       } else {
         fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unexpected character byte " ++ intToStr(b))
       }
     }
   }
-}
-
-pub fn tokenize(src: String) {
-  tokenizeLoop(src, strLen(src), 0, 1, 1, [])
+  arrPush(acc, mkTok("eof", "", 0, line, col))
 }
 
 // --- Direct-Style Parser Effect ---
@@ -1446,41 +1464,32 @@ pub fn parseProgramAt(filePath: String, src: String) -> Program {
       fail(pfx ++ lexMsg)
     }
   }
-  let toksRef = refNew(toks)
-  let posRef = refNew(0)
+  let mut curToks = toks
+  let mut pos = 0
   handle {
     let imports = parseImportsLoop([])
     parseDeclsLoop(imports, [], [], [], [], [], [])
   } with {
     Parse.peek(off) => {
-      let ts = refGet(toksRef)
-      let idx = refGet(posRef) + off
-      let n = arrLen(ts)
-      resume(if idx < n { ts[idx] } else { ts[n - 1] })
+      let idx = pos + off
+      let n = arrLen(curToks)
+      resume(if idx < n { curToks[idx] } else { curToks[n - 1] })
     },
     Parse.prevLine() => {
-      let ts = refGet(toksRef)
-      let p = refGet(posRef)
-      resume(if p > 0 { ts[p - 1].line } else { 0 })
+      resume(if pos > 0 { curToks[pos - 1].line } else { 0 })
     },
     Parse.prevTok() => {
-      let ts = refGet(toksRef)
-      let p = refGet(posRef)
-      resume(if p > 0 { ts[p - 1] } else { ts[0] })
+      resume(if pos > 0 { curToks[pos - 1] } else { curToks[0] })
     },
     Parse.bump() => {
-      let ts = refGet(toksRef)
-      let p = refGet(posRef)
-      let n = arrLen(ts)
-      let tok = if p < n { ts[p] } else { ts[n - 1] }
-      refSet(posRef, p + 1)
+      let n = arrLen(curToks)
+      let tok = if pos < n { curToks[pos] } else { curToks[n - 1] }
+      pos = pos + 1
       resume(tok)
     },
     Parse.splitShr() => {
-      let ts = refGet(toksRef)
-      let p = refGet(posRef)
-      let tok = ts[p]
-      refSet(toksRef, arrSet(ts, p, mkTok(">", ">", 0, tok.line, tok.col + 1)))
+      let tok = curToks[pos]
+      curToks = arrSet(curToks, pos, mkTok(">", ">", 0, tok.line, tok.col + 1))
       resume(())
     },
     Parse.failAtTok(tok, msg) => {
