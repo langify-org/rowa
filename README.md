@@ -16,16 +16,20 @@ Instead of piling on ad-hoc features, **rowa** unifies three orthogonal axes und
 
 1. **Zero JS-Specific Builtin Dependencies**: Strings (`String`) and binary buffers (`Bytes`) are represented natively in Pure Core WebAssembly 3.0 as WasmGC UTF-8 byte arrays `(array (mut i8))` initialized via passive Data segments (`array.new_data`) and bulk `array.copy`, instantiating with plain `new WebAssembly.Module(wasmBytes)` (zero flags).
 2. **Recursive `enum` ADTs, Tarjan SCC Mutual Recursion & Tail Calls**: Arbitrary mutually recursive algebraic data types and top-level function groups, compiled with Wasm 3.0 `return_call` / `return_call_ref` tail-call elimination.
-3. **Effect-Tracked Host FFI (`extern effect` + `Extern<Tag>`)**: `extern fn` is forbidden by design. All host capabilities (`Fs`, `Cli`, `Http`, `Dom`, `Console`) cross explicit `extern effect` boundaries restricted to FFI-safe primitives (`Int`, `Bool`, `String`, `Bytes`, `Unit`) and nominal opaque `Extern<Tag>` handles (`externref`).
-4. **Scoped-Effect `let mut` & Structured `while` Loops**: Koka/`ST s`-inspired local mutable bindings (`let mut x = ...`, `x = ...`) and `while` / `break` / `continue` loops. Uncaptured variables compile directly to Wasm locals; non-escaping inner closures (`xs.each(fn(v) => { sum = sum + v })`) thread a scoped `Local(x)$h` effect discharged at scope exit with skolem escape checking so enclosing functions remain 100% externally pure (`/ {}`).
-5. **Rust-Style `trait` / `impl` & Dot Method Chaining**: Single-parameter `trait` declarations (`Eq`, `Ord`, `Show`), constrained generic `impl<a: Show> Show for Array<a>`, inherent `impl` blocks, and `.method(...)` dot chaining (`items.filter(...).sort().map(...)`) that coexists cleanly with row-polymorphic records and compiles via zero-cost monomorphized static dispatch (zero runtime dictionary allocation).
-6. **Rich Pattern Matching & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), literal patterns (`Int`, `-Int`, `Bool`, `String`, `()`), and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas — backed by Maranget's exhaustiveness matrix algorithm and multi-line `file:line:col` + `^^^` caret diagnostics.
-7. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/traits`, `std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, and deterministic $O(\log N)$ persistent AVL `Map<k, v>` & `Set<k>`), dogfooded inside the compiler itself.
-8. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
-9. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
-   - The compiler is developed directly in Rowa (`selfhost/*.rowa`) and built via a checked-in Pure Core Wasm 3.0 seed (`bootstrap/rowac.wasm`).
-   - `bootstrap/rowac.wasm` compiles `selfhost/main.rowa` → `stage1.wasm` → `stage2.wasm` → `stage3.wasm`.
-   - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 15 Rowa modules!).
+3. **Effect-Tracked Host FFI (`extern effect` + `Extern<Tag>`)**: `extern fn` is forbidden by design. All host capabilities (`Fs`, `Cli`, `Http`, `Dom`, `Console`) cross explicit `extern effect` boundaries restricted to FFI-safe primitives (`Int`, `Int64`, `Float`, `Bool`, `String`, `Bytes`, `Unit`) and nominal opaque `Extern<Tag>` handles (`externref`).
+4. **Effect-Sound Mutability (`let mut` + Region-Scoped `Ref<h, T>` / `runSt`)**: Two complementary, 100% effect-tracked mutability tiers inspired by Koka & Haskell's `ST s`:
+   - `let mut` & `while` / `break` / `continue` loops compile uncaptured variables directly to Wasm locals and thread a scoped `Local(x)$h` effect across non-escaping inner closures.
+   - Heap `Ref<h, T>` (`refNew`, `refGet`, `refSet`) performs a region-indexed `St<h>` effect discharged cleanly to `/ {}` via Rank-2 `runSt(fn() => ...)` with skolem escape verification (rejecting leaked `Ref`s, stateful closures, and unhandled `St` on exported `pub fn`s).
+5. **64-Bit Primitives (`Int64`, IEEE-754 `Float`)**: Native unboxed Wasm `i64` (`42L`) and `f64` (`3.14`, `2.5e-3`) primitives with exact 128-bit compile-time decimal-to-IEEE-754 encoding, conversions, Rank-2 polymorphic handler boxing, and `Eq` / `Ord` / `Show` implementations.
+6. **Rust-Style `trait` / `impl` & Dot Method Chaining**: Single-parameter `trait` declarations (`Eq`, `Ord`, `Show`), constrained generic `impl<a: Show> Show for Array<a>`, inherent `impl` blocks, and `.method(...)` dot chaining (`items.filter(...).sort().map(...)`) that coexists cleanly with row-polymorphic records and compiles via zero-cost monomorphized static dispatch (zero runtime dictionary allocation).
+7. **Rich Pattern Matching & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), literal patterns (`Int`, `-Int`, `Bool`, `String`, `()`), and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas — backed by Maranget's exhaustiveness matrix algorithm and multi-line `file:line:col` + `^^^` caret diagnostics.
+8. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/traits`, `std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, RFC 8259 `std/json`, and deterministic $O(\log N)$ persistent AVL `Map<k, v>` & `Set<k>`), dogfooded inside the compiler itself.
+9. **Verified Non-JS Standalone Wasm Execution (Wasmtime)**: Pure Core WebAssembly 3.0 binaries produced by `rowac` execute natively on standalone Rust/Cranelift **Wasmtime** (`wasmtime run -W gc=y,function-references=y,tail-call=y,exceptions=y`) with zero JavaScript or V8 dependency.
+10. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
+11. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
+    - The compiler is developed directly in Rowa (`selfhost/*.rowa`) and built via a checked-in Pure Core Wasm 3.0 seed (`bootstrap/rowac.wasm`).
+    - `bootstrap/rowac.wasm` compiles `selfhost/main.rowa` → `stage1.wasm` → `stage2.wasm` → `stage3.wasm`.
+    - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 15 Rowa modules!).
 
 ## Quick Start
 
@@ -35,7 +39,11 @@ nix develop
 # Use the standalone Pure Core Wasm 3.0 compiler directly (zero Lean build required!)
 ./bin/rowac check examples/showcase.rowa
 ./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
-./bin/rowac run examples/webapp/app.rowa --host examples/webapp/host.mjs --fn renderLive
+./bin/rowac run examples/webapp/app.rowa --host examples/webapp/host.mjs renderLive
+./bin/rowac test tests
+
+# Execute Pure Core Wasm 3.0 binaries natively on Wasmtime (zero JS runtime!)
+wasmtime run -W gc=y,function-references=y,tail-call=y,exceptions=y --invoke demoClosuresAndRec build/showcase.wasm
 
 # After editing `selfhost/*.rowa` or `std/*.rowa`, verify Stage 1 -> 2 -> 3 fixed point & promote seed
 node bootstrap/bump_seed.mjs
@@ -71,6 +79,7 @@ lake build Rowa.Soundness
 - `std/bytes.rowa` — Binary `Bytes` helpers & $O(1)$-concat `ByteSeq` builder tree
 - `std/map.rowa` — Deterministic $O(\log N)$ persistent AVL `Map<k, v>` (over `k: Ord`), `StrMap<v>` & `IntMap<v>`
 - `std/set.rowa` — Deterministic $O(\log N)$ persistent AVL `Set<k>` (over `k: Ord`), `StrSet` & `IntSet`
+- `std/json.rowa` — RFC 8259 JSON parser, serializer, pretty-printer & fluent query methods (`jsonParse`, `.get()`, `.stringify()`)
 
 ### Formal Soundness Proof & Original Stage 0 Seed (`Rowa/` — Lean 4)
 - `Rowa/Soundness.lean` — Mechanized `sorry`-free Lean 4 proof of Progress, Preservation & Pure Effect Safety (`effect_soundness`)

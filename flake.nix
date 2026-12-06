@@ -25,6 +25,7 @@
             packages = [
               pkgs.lean4
               pkgs.nodejs_26
+              pkgs.wasmtime
             ];
           };
         }

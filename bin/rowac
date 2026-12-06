@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // bin/rowac — Standalone CLI for the self-hosted Pure Core Wasm 3.0 Rowa compiler (`bootstrap/rowac.wasm`).
-// Supports `check`, `build`, and `run` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
+// Supports `check`, `build`, `run`, and `test` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,7 @@ const defaultSeedPath = path.join(repoRoot, 'bootstrap', 'rowac.wasm');
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 
-async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' }) {
+async function instantiateCompiledWasm(wasmBytes, abi, { hostPath = '' } = {}) {
   const mod = new WebAssembly.Module(wasmBytes);
   const userHandlers = hostPath
     ? (await import(pathToFileURL(path.resolve(hostPath)).href)).default || {}
@@ -62,6 +62,17 @@ async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' })
     return val;
   };
 
+  const formatResult = (raw, kind) => {
+    if (kind === 'str') return fromWasm(raw, 'str');
+    if (kind === 'bytes') return `<Bytes ${readBytes(raw).length}B>`;
+    if (kind === 'bool') return raw !== 0 ? 'true' : 'false';
+    if (kind === 'unit') return '()';
+    if (kind === 'int') return String(raw);
+    if (kind === 'int64') return `${String(raw)}L`;
+    if (kind === 'float') return Number.isInteger(raw) ? `${raw}.0` : String(raw);
+    return '<wasm-gc-value>';
+  };
+
   const imports = {};
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (imp.module.startsWith('effect:')) {
@@ -82,6 +93,11 @@ async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' })
   }
 
   inst = new WebAssembly.Instance(mod, imports);
+  return { inst, fromWasm, formatResult };
+}
+
+async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' }) {
+  const { inst, formatResult } = await instantiateCompiledWasm(wasmBytes, abi, { hostPath });
   const selected = targetFn
     ? abi.exports.filter(([name]) => name === targetFn)
     : abi.exports;
@@ -93,16 +109,106 @@ async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' })
       ? WebAssembly.promising(inst.exports[fnName])
       : inst.exports[fnName];
     const raw = await callable();
-    let fmt;
-    if (kind === 'str') fmt = fromWasm(raw, 'str');
-    else if (kind === 'bytes') fmt = `<Bytes ${readBytes(raw).length}B>`;
-    else if (kind === 'bool') fmt = raw !== 0 ? 'true' : 'false';
-    else if (kind === 'unit') fmt = '()';
-    else if (kind === 'int') fmt = String(raw);
-    else if (kind === 'int64') fmt = `${String(raw)}L`;
-    else if (kind === 'float') fmt = Number.isInteger(raw) ? `${raw}.0` : String(raw);
-    else fmt = '<wasm-gc-value>';
-    console.log(`${fnName}() => ${fmt}`);
+    console.log(`${fnName}() => ${formatResult(raw, kind)}`);
+  }
+}
+
+function collectRowaFiles(targets) {
+  const out = [];
+  const visit = (p) => {
+    const st = fs.statSync(p);
+    if (st.isDirectory()) {
+      const entries = fs.readdirSync(p).sort();
+      for (const e of entries) {
+        const full = path.join(p, e);
+        const est = fs.statSync(full);
+        if (est.isDirectory() && !e.startsWith('.')) {
+          visit(full);
+        } else if (est.isFile() && e.endsWith('.rowa')) {
+          out.push(full);
+        }
+      }
+    } else if (st.isFile() && p.endsWith('.rowa')) {
+      out.push(p);
+    }
+  };
+  for (const t of targets) visit(t);
+  return out;
+}
+
+async function runTestSuite(compilerBytes, targets, { hostPath = '', filter = '' }) {
+  const files = collectRowaFiles(targets);
+  if (files.length === 0) {
+    console.error('✗ No .rowa test files found');
+    return 1;
+  }
+  const t0 = Date.now();
+  let passed = 0;
+  let failed = 0;
+  let testedFiles = 0;
+
+  for (const file of files) {
+    const rel = path.relative(process.cwd(), file) || file;
+    const tmpOut = path.join(os.tmpdir(), `rowac-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.wasm`);
+    try {
+      const { code, logs, errors } = runRowacWasm(compilerBytes, {
+        mode: 'build-abi',
+        inputPath: file,
+        outputPath: tmpOut,
+        silent: true,
+      });
+      if (code !== 0) {
+        console.error(`✗ ${rel} (compile error)`);
+        for (const e of errors) console.error(`  ${e}`);
+        failed++;
+        continue;
+      }
+      const abi = JSON.parse(logs[logs.length - 1]);
+      const testExports = abi.exports.filter(([name]) => {
+        if (!name.startsWith('test')) return false;
+        if (filter && !name.includes(filter) && !rel.includes(filter)) return false;
+        return true;
+      });
+      if (testExports.length === 0) continue;
+      testedFiles++;
+
+      const wasmBytes = fs.readFileSync(tmpOut);
+      const { inst, formatResult } = await instantiateCompiledWasm(wasmBytes, abi, { hostPath });
+
+      for (const [fnName, kind, isAsync] of testExports) {
+        try {
+          const callable = isAsync
+            ? WebAssembly.promising(inst.exports[fnName])
+            : inst.exports[fnName];
+          const raw = await callable();
+          const fmt = formatResult(raw, kind);
+          if (kind === 'bool' && raw === 0) {
+            console.error(`  ✗ ${rel}::${fnName} — returned false`);
+            failed++;
+          } else if (kind === 'str' && (fmt.startsWith('FAIL:') || fmt.startsWith('ERR:'))) {
+            console.error(`  ✗ ${rel}::${fnName} — ${fmt}`);
+            failed++;
+          } else {
+            console.log(`  ✓ ${rel}::${fnName} => ${fmt}`);
+            passed++;
+          }
+        } catch (err) {
+          console.error(`  ✗ ${rel}::${fnName} — trapped: ${err.message || err}`);
+          failed++;
+        }
+      }
+    } finally {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    }
+  }
+
+  const elapsed = Date.now() - t0;
+  if (failed === 0) {
+    console.log(`\n✓ ${passed} passed, 0 failed across ${testedFiles} file(s) (${elapsed} ms)`);
+    return 0;
+  } else {
+    console.error(`\n✗ ${passed} passed, ${failed} failed across ${testedFiles} file(s) (${elapsed} ms)`);
+    return 1;
   }
 }
 
@@ -116,13 +222,14 @@ async function main() {
   }
   const cmd = args[i];
   const inputPath = args[i + 1];
-  if (!cmd || !inputPath) {
+  if (!cmd || (cmd !== 'test' && !inputPath)) {
     console.log(
       'rowac — Self-Hosted Pure Core Wasm 3.0 Compiler\n\n' +
       'Usage:\n' +
       '  rowac check <file.rowa>\n' +
       '  rowac build <file.rowa> [-o out.wasm]\n' +
-      '  rowac run   <file.rowa> [--host h.mjs] [fnName]'
+      '  rowac run   <file.rowa> [--host h.mjs] [fnName]\n' +
+      '  rowac test  [files_or_dirs...] [--filter substr] [--host h.mjs]'
     );
     process.exit(1);
   }
@@ -135,6 +242,28 @@ async function main() {
     const outputPath = args[i + 2] === '-o' ? args[i + 3] : inputPath.replace(/\.rowa$/, '.wasm');
     const { code } = runRowacWasm(compilerBytes, { mode: 'build', inputPath, outputPath });
     process.exit(code);
+  } else if (cmd === 'test') {
+    let hostPath = '';
+    let filter = '';
+    const targets = [];
+    let j = i + 1;
+    while (j < args.length) {
+      if (args[j] === '--host') {
+        hostPath = args[j + 1] || '';
+        j += 2;
+      } else if (args[j] === '--filter' || args[j] === '-k') {
+        filter = args[j + 1] || '';
+        j += 2;
+      } else {
+        targets.push(args[j]);
+        j += 1;
+      }
+    }
+    if (targets.length === 0) {
+      targets.push(fs.existsSync('tests') ? 'tests' : '.');
+    }
+    const exitCode = await runTestSuite(compilerBytes, targets, { hostPath, filter });
+    process.exit(exitCode);
   } else if (cmd === 'run') {
     let hostPath = '';
     let targetFn = '';

@@ -358,4 +358,42 @@ if node selfhost/rowac.mjs --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST
 grep -q "not FFI-safe" "$TMPDIR_TEST/sh_err2.txt"
 echo "✓ Self-hosted compiler caught non-FFI-safe extern effect: $(cat "$TMPDIR_TEST/sh_err2.txt")"
 
-echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP & E2E TESTS PASSED ==="
+echo "=== 6. Standalone Non-JS Native Wasmtime Execution (Zero V8 / Zero JS Runtime!) ==="
+if command -v wasmtime >/dev/null 2>&1; then
+  $ROWA build examples/showcase.rowa -o "$TMPDIR_TEST/wt_showcase.wasm"
+  $ROWA build tests/edge_cases.rowa -o "$TMPDIR_TEST/wt_edge.wasm"
+  $ROWA build tests/primitives_num.rowa -o "$TMPDIR_TEST/wt_num.wasm"
+  $ROWA build tests/json_test.rowa -o "$TMPDIR_TEST/wt_json.wasm"
+
+  WT_FLAGS="-W gc=y,function-references=y,tail-call=y,exceptions=y"
+  WT1="$(wasmtime run $WT_FLAGS --invoke demoClosuresAndRec "$TMPDIR_TEST/wt_showcase.wasm" 2>/dev/null)"
+  WT2="$(wasmtime run $WT_FLAGS --invoke testHigherOrderEffect "$TMPDIR_TEST/wt_edge.wasm" 2>/dev/null)"
+  WT3="$(wasmtime run $WT_FLAGS --invoke testDirectInt64 "$TMPDIR_TEST/wt_num.wasm" 2>/dev/null)"
+  WT4="$(wasmtime run $WT_FLAGS --invoke testDirectFloat "$TMPDIR_TEST/wt_num.wasm" 2>/dev/null)"
+  WT5="$(wasmtime run $WT_FLAGS --invoke testWasmtimeNativeChecksum "$TMPDIR_TEST/wt_json.wasm" 2>/dev/null)"
+
+  [ "$WT1" = "140" ] || { echo "FAIL: wasmtime demoClosuresAndRec => $WT1"; exit 1; }
+  [ "$WT2" = "45" ] || { echo "FAIL: wasmtime testHigherOrderEffect => $WT2"; exit 1; }
+  [ "$WT3" = "7000000000042" ] || { echo "FAIL: wasmtime testDirectInt64 => $WT3"; exit 1; }
+  [ "$WT4" = "6.25" ] || { echo "FAIL: wasmtime testDirectFloat => $WT4"; exit 1; }
+  [ "$WT5" = "164" ] || { echo "FAIL: wasmtime testWasmtimeNativeChecksum => $WT5"; exit 1; }
+  echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5"
+else
+  echo "SKIP: wasmtime not in PATH (run inside 'nix develop')"
+fi
+
+echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
+TEST_OUT="$($ROWA test tests)"
+echo "$TEST_OUT"
+grep -q "0 failed across 7 file(s)" <<<"$TEST_OUT"
+
+cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
+pub fn testPass() -> Bool { 2 + 2 == 4 }
+pub fn testBroken() -> Bool { 1 == 2 }
+EOF
+if $ROWA test "$TMPDIR_TEST/failing_spec.rowa" >"$TMPDIR_TEST/fail_test.txt" 2>&1; then exit 1; fi
+grep -q "testBroken — returned false" "$TMPDIR_TEST/fail_test.txt"
+grep -q "1 passed, 1 failed" "$TMPDIR_TEST/fail_test.txt"
+echo "✓ './bin/rowac test' accurately detected failing Bool assertion"
+
+echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME & E2E TESTS PASSED ==="

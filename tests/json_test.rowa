@@ -58,3 +58,36 @@ pub fn testJsonStrictErrors() -> String / {} {
   })
   results.show()
 }
+
+// Standalone Pure Core Wasm 3.0 entrypoint returning `Int` so non-JS runtimes (`wasmtime`)
+// can execute the full Rowa stack (UTF-8 strings, `std/json`, `Float`, `Int64`, `Map`, `let mut`, `runSt`, traits) natively!
+pub fn testWasmtimeNativeChecksum() -> Int / {} {
+  let payload = "{\"items\":[10,20,30],\"scale\":2.5,\"ok\":true,\"title\":\"rowa\\u2605\"}"
+  match jsonParse(payload) {
+    ErrVal(_) => -1,
+    OkVal(doc) => {
+      let scale = doc.get("scale").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
+      let ok = doc.get("ok").andThen(fn(v) => v.asBool()).unwrapOr(false)
+      let xs = doc.get("items").andThen(fn(v) => v.asArr()).unwrapOr([])
+      let mut sum = 0
+      xs.each(fn(it) => {
+        sum = sum + it.asInt().unwrapOr(0)
+      })
+      let bonus = runSt(fn() => {
+        let r = refNew(7)
+        refSet(r, refGet(r) * 2)
+        refGet(r)
+      })
+      let roundtripOk = match jsonParse(doc.stringify()) {
+        OkVal(d2) => d2.eq(doc),
+        ErrVal(_) => false
+      }
+      if ok && roundtripOk {
+        // (60 * 2.5 = 150) + 14 = 164
+        (sum.toFloat() * scale).toInt() + bonus
+      } else {
+        -2
+      }
+    }
+  }
+}
