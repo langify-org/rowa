@@ -1,0 +1,116 @@
+import "./std.rowa"
+import "./syntax.rowa"
+import "./parser.rowa"
+import "./infer.rowa"
+import "./loader.rowa"
+import "./wasm.rowa"
+import "./codegen.rowa"
+
+// selfhost/main.rowa — Self-Hosted Rowa Compiler Entrypoint (`rowac` targeting Pure Core Wasm 3.0)!
+
+pub extern effect Cli {
+  fn mode() -> String,
+  fn inputPath() -> String,
+  fn outputPath() -> String
+}
+
+pub extern effect Console {
+  fn log(msg: String) -> Unit,
+  fn error(msg: String) -> Unit
+}
+
+fn occursRowVarInTy(rv: Int, t: Ty) -> Bool {
+  let vars = collectVarsTy(t, { tvs: [], rvs: [] })
+  arrContainsInt(vars.rvs, rv)
+}
+
+fn formatFnSig(f: TFnDecl) -> String {
+  let paramTys = arrMap(f.params, fn(p) => p.ty)
+  let displayEff = match f.effRow {
+    RVar(rv) => {
+      let used = arrAny(paramTys, fn(pt) => occursRowVarInTy(rv, pt)) || occursRowVarInTy(rv, f.retTy)
+      if used { f.effRow } else { REmpty }
+    },
+    other => other
+  }
+  let psStr = strJoin(arrMap(f.params, fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
+  let pubPfx = if f.isPub { "pub " } else { "" }
+  let effSuffix = match displayEff {
+    REmpty => " / {}",
+    r      => ppEffRow(r)
+  }
+  pubPfx ++ "fn " ++ f.name ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
+}
+
+fn formatRootDecls(root: TProgram) -> String {
+  let enumLines = arrMap(root.enums, fn(en) => {
+    let pfx = if en.isPub { "pub " } else { "" }
+    let cs = arrMap(en.ctors, fn(c) => {
+      if arrLen(c.fields) == 0 {
+        "  " ++ c.name
+      } else {
+        "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
+      }
+    })
+    pfx ++ "enum " ++ en.name ++ " {\n" ++ strJoin(cs, "\n") ++ "\n}"
+  })
+  let effLines = arrMap(root.effects, fn(ef) => {
+    let pfx = (if ef.isPub { "pub " } else { "" }) ++ (if ef.isExtern { "extern " } else { "" })
+    let ops = arrMap(ef.ops, fn(op) => {
+      "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+    })
+    pfx ++ "effect " ++ ef.name ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
+  })
+  let fnLines = arrMap(root.fns, formatFnSig)
+  strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
+}
+
+pub fn compileFile(inPath: String, outPath: String) -> Int {
+  let outcome = handle {
+    let res = loadAndInferEntry(inPath)
+    let wasmBytes = compileProgramToWasm(res.linked)
+    Fs.writeBytes(outPath, wasmBytes)
+    let pubNames = arrMap(arrFilter(res.linked.fns, fn(f) => f.isPub), fn(f) => f.name)
+    Ok({ size: bytesLen(wasmBytes), exports: strJoin(pubNames, ", ") })
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+  match outcome {
+    Ok(info) => {
+      Console.log("✓ Built " ++ outPath ++ " (" ++ intToStr(info.size) ++ " bytes) — exports: " ++ info.exports)
+      0
+    },
+    Err(err) => {
+      Console.error("✗ " ++ err)
+      1
+    }
+  }
+}
+
+pub fn main() -> Int {
+  let mode = Cli.mode()
+  let inPath = Cli.inputPath()
+  if mode == "check" {
+    let outcome = handle {
+      let res = loadAndInferEntry(inPath)
+      Ok(formatRootDecls(res.root))
+    } with {
+      Diag.raise(msg) => Err(msg)
+    }
+    match outcome {
+      Ok(summary) => {
+        Console.log(summary)
+        0
+      },
+      Err(err) => {
+        Console.error("✗ " ++ err)
+        1
+      }
+    }
+  } else if mode == "build" {
+    compileFile(inPath, Cli.outputPath())
+  } else {
+    Console.error("✗ unknown mode '" ++ mode ++ "' (expected 'check' or 'build')")
+    1
+  }
+}

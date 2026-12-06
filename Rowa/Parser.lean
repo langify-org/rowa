@@ -9,14 +9,15 @@ inductive TokKind where
   | strLit     (s : String)
   -- Keywords
   | kwPub | kwFn | kwLet | kwIf | kwElse | kwMatch
-  | kwEffect | kwExtern | kwImport | kwHandle | kwWith | kwResume | kwType
+  | kwEffect | kwExtern | kwImport | kwEnum | kwHandle | kwWith | kwResume | kwType
   | kwTrue | kwFalse
   -- Multi-char symbols
-  | plusPlus | eqEq | bangEq | le | ge | andAnd | orOr
+  | plusPlus | eqEq | bangEq | le | ge | shl | shrU | andAnd | orOr
   | thinArrow | fatArrow | dotDotDot
   -- Single-char symbols
   | plus | minus | star | slash | percent
-  | lt | gt | eq | bang | pipe | colon | comma | semi | dot
+  | amp | pipe | caret
+  | lt | gt | eq | bang | colon | comma | semi | dot
   | lParen | rParen | lBrace | rBrace | lBracket | rBracket
   | eof
   deriving Repr, BEq, Inhabited
@@ -44,6 +45,7 @@ private def classifyIdent (s : String) : TokKind :=
   | "effect" => .kwEffect
   | "extern" => .kwExtern
   | "import" => .kwImport
+  | "enum"   => .kwEnum
   | "handle" => .kwHandle
   | "with"   => .kwWith
   | "resume" => .kwResume
@@ -69,14 +71,12 @@ partial def tokenize (src : String) : Except String (Array Token) := do
       else if c == ' ' || c == '\t' || c == '\r' then
         loop (i + 1) line (col + 1) acc
       else if c == '/' && i + 1 < n && chars[i + 1]! == '/' then
-        -- Line comment
         let rec skipLine (j : Nat) (cCol : Nat) : Nat × Nat :=
           if j >= n || chars[j]! == '\n' then (j, cCol)
           else skipLine (j + 1) (cCol + 1)
         let (j, cCol) := skipLine (i + 2) (col + 2)
         loop j line cCol acc
       else if c == '/' && i + 1 < n && chars[i + 1]! == '*' then
-        -- Block comment
         let rec skipBlock (j : Nat) (ln cl : Nat) : Except String (Nat × Nat × Nat) :=
           if j + 1 >= n then
             throw s!"{line}:{col}: unterminated block comment"
@@ -145,6 +145,8 @@ partial def tokenize (src : String) : Except String (Array Token) := do
             | '!', '=' => some .bangEq
             | '<', '=' => some .le
             | '>', '=' => some .ge
+            | '<', '<' => some .shl
+            | '>', '>' => some .shrU
             | '&', '&' => some .andAnd
             | '|', '|' => some .orOr
             | '-', '>' => some .thinArrow
@@ -161,11 +163,13 @@ partial def tokenize (src : String) : Except String (Array Token) := do
             | '*' => some .star
             | '/' => some .slash
             | '%' => some .percent
+            | '&' => some .amp
+            | '|' => some .pipe
+            | '^' => some .caret
             | '<' => some .lt
             | '>' => some .gt
             | '=' => some .eq
             | '!' => some .bang
-            | '|' => some .pipe
             | ':' => some .colon
             | ',' => some .comma
             | ';' => some .semi
@@ -240,6 +244,18 @@ private def expectUpperIdent (desc : String := "UpperCase identifier") : ParserM
   | .upperIdent s => let _ ← bump; return s
   | _             => failAt tok s!"expected {desc}"
 
+private def expectTypeGt : ParserM Unit := do
+  let tok ← peek 0
+  match tok.kind with
+  | .gt =>
+    let _ ← bump
+  | .shrU =>
+    modify fun st =>
+      let updated := { tok with kind := .gt, col := tok.col + 1 }
+      { st with toks := st.toks.set! st.pos updated }
+  | _ =>
+    failAt tok "expected '>' after type arguments"
+
 /-! ### Type Annotations -/
 
 mutual
@@ -287,7 +303,7 @@ partial def parseTyAtom : ParserM TyExpr := do
       let mut args := [← parseTyExpr]
       while ← eat .comma do
         args := args ++ [← parseTyExpr]
-      let _ ← expect .gt "'>' after type arguments"
+      let _ ← expectTypeGt
       return .app s args
     else
       return .con s
@@ -377,18 +393,23 @@ private def binOpInfo (k : TokKind) : Option (Nat × BinOp) :=
   match k with
   | .orOr     => some (1, .or)
   | .andAnd   => some (2, .and)
-  | .eqEq     => some (3, .eq)
-  | .bangEq   => some (3, .neq)
-  | .lt       => some (4, .lt)
-  | .le       => some (4, .le)
-  | .gt       => some (4, .gt)
-  | .ge       => some (4, .ge)
-  | .plus     => some (5, .add)
-  | .minus    => some (5, .sub)
-  | .plusPlus => some (5, .strConcat)
-  | .star     => some (6, .mul)
-  | .slash    => some (6, .div)
-  | .percent  => some (6, .mod)
+  | .pipe     => some (3, .bitOr)
+  | .caret    => some (4, .bitXor)
+  | .amp      => some (5, .bitAnd)
+  | .eqEq     => some (6, .eq)
+  | .bangEq   => some (6, .neq)
+  | .lt       => some (7, .lt)
+  | .le       => some (7, .le)
+  | .gt       => some (7, .gt)
+  | .ge       => some (7, .ge)
+  | .shl      => some (8, .shl)
+  | .shrU     => some (8, .shrU)
+  | .plus     => some (9, .add)
+  | .minus    => some (9, .sub)
+  | .plusPlus => some (9, .strConcat)
+  | .star     => some (10, .mul)
+  | .slash    => some (10, .div)
+  | .percent  => some (10, .mod)
   | _         => none
 
 mutual
@@ -397,7 +418,6 @@ partial def parseExpr (minPrec : Nat := 1) : ParserM Expr := do
   while true do
     let tok ← peek 0
     let pLine ← prevLine
-    -- Avoid stealing unary `-x` on a new line as binary subtraction
     if tok.kind == .minus && tok.line > pLine then
       break
     match binOpInfo tok.kind with
@@ -434,13 +454,11 @@ partial def parsePostfix : ParserM Expr := do
       let lbl ← expectLowerIdent "field name"
       e := .field e lbl
     | .lParen =>
-      -- Only attach call arguments on the same line to avoid newline ambiguity
       if tok.line > pLine then
         break
       let args ← parseArgList
       e := .app e args
     | .lBracket =>
-      -- Only attach array indexing `e[i]` on the same line so `[a, b]` on next line is an array literal
       if tok.line > pLine then
         break
       let _ ← bump
@@ -486,18 +504,25 @@ partial def parseAtom : ParserM Expr := do
   | .upperIdent s =>
     let _ ← bump
     if ← eat .dot then
-      let opName ← expectLowerIdent "effect operation name"
-      let args ← parseArgList
-      return .perform s opName args
+      let nextTok ← peek 0
+      match nextTok.kind with
+      | .lowerIdent opName =>
+        let _ ← bump
+        let args ← parseArgList
+        return .perform s opName args
+      | .upperIdent ctorName =>
+        let ctorTok ← bump
+        if (← peek 0).kind == .lParen && (← peek 0).line == ctorTok.line then
+          let args ← parseArgList
+          return .ctor (some s) ctorName args
+        else
+          return .ctor (some s) ctorName []
+      | _ => failAt nextTok "expected effect operation or enum constructor after '.'"
     else if (← peek 0).kind == .lParen && (← peek 0).line == tok.line then
-      let _ ← bump
-      if ← eat .rParen then
-        return .tag s .litUnit
-      let payload ← parseExpr
-      let _ ← expect .rParen "')'"
-      return .tag s payload
+      let args ← parseArgList
+      return .ctor none s args
     else
-      return .tag s .litUnit
+      return .ctor none s []
   | .lParen =>
     let _ ← bump
     if ← eat .rParen then
@@ -516,7 +541,6 @@ partial def parseAtom : ParserM Expr := do
     let _ ← expect .rBracket "']' after array literal"
     return .arrLit elems
   | .lBrace =>
-    -- 2-token lookahead disambiguates record literal/update from block
     let t1 ← peek 1
     let t2 ← peek 2
     if t1.kind == .rBrace then
@@ -579,7 +603,7 @@ partial def parseBlockItems : ParserM Expr := do
   if ← eat .kwLet then
     let name ← expectLowerIdent "variable name"
     if ← eat .colon then
-      let _ ← parseTyExpr -- optional local type annotation
+      let _ ← parseTyExpr
     let _ ← expect .eq "'='"
     let val ← parseExpr
     let _ ← eat .semi
@@ -652,16 +676,26 @@ partial def parseMatch : ParserM Expr := do
 partial def parsePattern : ParserM Pattern := do
   let tok ← peek 0
   match tok.kind with
-  | .upperIdent tag =>
+  | .upperIdent s =>
     let _ ← bump
-    if ← eat .lParen then
-      if ← eat .rParen then
-        return .tag tag none
-      let v ← expectLowerIdent "pattern variable"
-      let _ ← expect .rParen "')'"
-      return .tag tag (if v == "_" then none else some v)
+    let (enumOpt, ctorName) ← if ← eat .dot then
+      let c ← expectUpperIdent "enum constructor name"
+      pure (some s, c)
     else
-      return .tag tag none
+      pure (none, s)
+    if ← eat .lParen then
+      let mut binds : List (Option String) := []
+      if !(← eat .rParen) then
+        let v0 ← expectLowerIdent "pattern variable"
+        binds := [if v0 == "_" then none else some v0]
+        while ← eat .comma do
+          if (← peek 0).kind == .rParen then break
+          let v ← expectLowerIdent "pattern variable"
+          binds := binds ++ [if v == "_" then none else some v]
+        let _ ← expect .rParen "')'"
+      return .ctor enumOpt ctorName binds
+    else
+      return .ctor enumOpt ctorName []
   | .lowerIdent v =>
     let _ ← bump
     return .wildcard (if v == "_" then none else some v)
@@ -711,6 +745,33 @@ private partial def parseTypedParams : ParserM (List (String × Option TyExpr)) 
   let _ ← expect .rParen "')'"
   return ps
 
+private partial def parseEnumDecl (isPub : Bool) : ParserM EnumDecl := do
+  let _ ← expect .kwEnum "'enum'"
+  let name ← expectUpperIdent "enum name"
+  let mut params : List String := []
+  if ← eat .lt then
+    params := [← expectLowerIdent "type parameter"]
+    while ← eat .comma do
+      params := params ++ [← expectLowerIdent "type parameter"]
+    let _ ← expect .gt "'>'"
+  let _ ← expect .lBrace "'{'"
+  let mut ctors : List (String × List TyExpr) := []
+  while (← peek 0).kind != .rBrace && (← peek 0).kind != .eof do
+    let cName ← expectUpperIdent "enum constructor name"
+    let mut fields : List TyExpr := []
+    if ← eat .lParen then
+      if !(← eat .rParen) then
+        fields := [← parseTyExpr]
+        while ← eat .comma do
+          if (← peek 0).kind == .rParen then break
+          fields := fields ++ [← parseTyExpr]
+        let _ ← expect .rParen "')'"
+    let _ ← eat .comma
+    let _ ← eat .semi
+    ctors := ctors ++ [(cName, fields)]
+  let _ ← expect .rBrace "'}'"
+  return { isPub, name, params, ctors }
+
 private partial def parseEffectDecl (isPub isExtern : Bool) : ParserM EffectDecl := do
   let _ ← expect .kwEffect "'effect'"
   let name ← expectUpperIdent "effect name"
@@ -751,7 +812,7 @@ private partial def parseFnDecl (isPub : Bool) : ParserM FnDecl := do
   let params ← parseTypedParams
   let retTy ← if ← eat .thinArrow then
     let t ← parseTyExpr
-    let _ ← parseOptEffRow -- allow optional `/ { ... }` annotation on fn return
+    let _ ← parseOptEffRow
     pure (some t)
   else
     pure none
@@ -763,8 +824,9 @@ partial def parseProgram (src : String) : Except String Program := do
   let run : ParserM Program := do
     let mut imports : List String := []
     let mut aliases : List TypeAliasDecl := []
+    let mut enums   : List EnumDecl := []
     let mut effects : List EffectDecl := []
-    let mut fns : List FnDecl := []
+    let mut fns     : List FnDecl := []
     while (← peek 0).kind == .kwImport do
       let _ ← bump
       let pTok ← peek 0
@@ -781,6 +843,8 @@ partial def parseProgram (src : String) : Except String Program := do
         failAt tok "'import' declarations must appear at the top of the module"
       | .kwType =>
         aliases := aliases ++ [← parseTypeAliasDecl false]
+      | .kwEnum =>
+        enums := enums ++ [← parseEnumDecl false]
       | .kwEffect =>
         effects := effects ++ [← parseEffectDecl false false]
       | .kwExtern =>
@@ -795,6 +859,7 @@ partial def parseProgram (src : String) : Except String Program := do
         match next.kind with
         | .kwFn     => fns := fns ++ [← parseFnDecl true]
         | .kwType   => aliases := aliases ++ [← parseTypeAliasDecl true]
+        | .kwEnum   => enums := enums ++ [← parseEnumDecl true]
         | .kwEffect => effects := effects ++ [← parseEffectDecl true false]
         | .kwExtern =>
           let _ ← bump
@@ -802,11 +867,11 @@ partial def parseProgram (src : String) : Except String Program := do
           if afterExt.kind == .kwFn then
             failAt afterExt "'extern fn' is forbidden to preserve effect soundness; use 'pub extern effect Name { ... }' instead"
           effects := effects ++ [← parseEffectDecl true true]
-        | _ => failAt next "expected 'fn', 'type', 'effect', or 'extern effect' after 'pub'"
+        | _ => failAt next "expected 'fn', 'enum', 'type', 'effect', or 'extern effect' after 'pub'"
       | .kwFn =>
         fns := fns ++ [← parseFnDecl false]
-      | _ => failAt tok "expected top-level declaration ('pub', 'fn', 'effect', 'extern effect', or 'type')"
-    return { imports, typeAliases := aliases, effects, fns }
+      | _ => failAt tok "expected top-level declaration ('pub', 'fn', 'enum', 'effect', 'extern effect', or 'type')"
+    return { imports, typeAliases := aliases, enums, effects, fns }
   let (prog, _) ← run.run { toks }
   return prog
 

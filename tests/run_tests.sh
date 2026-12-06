@@ -137,4 +137,17 @@ if $ROWA check "$TMPDIR_TEST/priv_leak.rowa" 2>"$TMPDIR_TEST/err10.txt"; then ex
 grep -q "unbound variable 'mapLoop'" "$TMPDIR_TEST/err10.txt"
 echo "✓ Caught private module symbol access: $(cat "$TMPDIR_TEST/err10.txt")"
 
-echo "=== ALL SOUNDNESS & E2E TESTS PASSED ==="
+echo "=== 5. Self-Hosting Bootstrap Fixed Point (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3) ==="
+$ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
+node selfhost/bootstrap_verify.mjs "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
+
+# Verify self-hosted compiler rejects unsound programs identically
+if node selfhost/rowac.mjs --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/sh_err1.txt"; then exit 1; fi
+grep -q "record field 'age'" "$TMPDIR_TEST/sh_err1.txt"
+echo "✓ Self-hosted compiler caught covariant array unsoundness: $(cat "$TMPDIR_TEST/sh_err1.txt")"
+
+if node selfhost/rowac.mjs --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_ffi_ty.rowa" 2>"$TMPDIR_TEST/sh_err2.txt"; then exit 1; fi
+grep -q "not FFI-safe" "$TMPDIR_TEST/sh_err2.txt"
+echo "✓ Self-hosted compiler caught non-FFI-safe extern effect: $(cat "$TMPDIR_TEST/sh_err2.txt")"
+
+echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP & E2E TESTS PASSED ==="

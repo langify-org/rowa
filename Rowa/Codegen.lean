@@ -13,13 +13,16 @@ partial def closeTy : Ty → Ty
   | .int        => .int
   | .bool       => .bool
   | .str        => .str
+  | .bytes      => .bytes
   | .unit       => .unit
   | .extern tag => .extern tag
   | .array elem => .array (closeTy elem)
+  | .refTy inn  => .refTy (closeTy inn)
+  | .enumTy n as => .enumTy n (as.map closeTy)
   | .var _      => .unit
   | .arrow ps ret eff => .arrow (ps.map closeTy) (closeTy ret) (closeRow eff)
-  | .record r  => .record (closeRow r)
-  | .variant r => .variant (closeRow r)
+  | .record r   => .record (closeRow r)
+  | .variant r  => .variant (closeRow r)
 
 partial def closeRow : Row → Row
   | .empty         => .empty
@@ -34,7 +37,7 @@ partial def substAndCloseTExpr (tm : Std.HashMap Nat Ty) (rm : Std.HashMap Nat R
   | .litStr s        => .litStr s
   | .litUnit         => .litUnit
   | .localVar x t    => .localVar x (closeTy (substVarsTy tm rm t))
-  | .selfRef f t     => .selfRef f (closeTy (substVarsTy tm rm t))
+  | .sccFnRef f t    => .sccFnRef f (closeTy (substVarsTy tm rm t))
   | .topFnRef f ts rs t =>
     .topFnRef f
       (ts.map fun x => closeTy (substVarsTy tm rm x))
@@ -84,6 +87,15 @@ partial def substAndCloseTExpr (tm : Std.HashMap Nat Ty) (rm : Std.HashMap Nat R
         | .wildcard bv st => TPattern.wildcard bv (closeTy (substVarsTy tm rm st))
       (pat', substAndCloseTExpr tm rm body)
     .matchExpr (substAndCloseTExpr tm rm scr) arms' (closeTy (substVarsTy tm rm t))
+  | .enumCtor en ctor args t =>
+    .enumCtor en ctor (args.map (substAndCloseTExpr tm rm)) (closeTy (substVarsTy tm rm t))
+  | .enumMatch en scr arms t =>
+    let arms' := arms.map fun (pat, body) =>
+      let pat' := match pat with
+        | .ctor c bs      => TEnumPattern.ctor c (bs.map fun (bv, bt) => (bv, closeTy (substVarsTy tm rm bt)))
+        | .wildcard bv st => TEnumPattern.wildcard bv (closeTy (substVarsTy tm rm st))
+      (pat', substAndCloseTExpr tm rm body)
+    .enumMatch en (substAndCloseTExpr tm rm scr) arms' (closeTy (substVarsTy tm rm t))
   | .perform eff op args t =>
     .perform eff op (args.map (substAndCloseTExpr tm rm)) (closeTy (substVarsTy tm rm t))
   | .handleWith effs body cs outEff t =>
@@ -102,7 +114,6 @@ partial def substAndCloseClause (tm : Std.HashMap Nat Ty) (rm : Std.HashMap Nat 
       (substAndCloseTExpr tm rm b)
 end
 
-/-- Extract deduplicated (first-wins scoped) fields sorted alphabetically by label. -/
 partial def canonRowFields (r : Row) : List (String × Ty) := Id.run do
   let (raw, _) := flattenRow r
   let mut dedup : List (String × Ty) := []
@@ -122,13 +133,16 @@ private def withIdx {α : Type} (xs : List α) : List (Nat × α) :=
 
 mutual
 partial def tyKey : Ty → String
-  | .int        => "i"
-  | .bool       => "b"
-  | .str        => "s"
-  | .unit       => "u"
-  | .extern tag => s!"ext<{tag}>"
-  | .array elem => s!"arr<{tyKey elem}>"
-  | .var id     => s!"?{id}"
+  | .int         => "i"
+  | .bool        => "b"
+  | .str         => "s"
+  | .bytes       => "bs"
+  | .unit        => "u"
+  | .extern tag  => s!"ext<{tag}>"
+  | .array elem  => s!"arr<{tyKey elem}>"
+  | .refTy inn   => s!"ref<{tyKey inn}>"
+  | .enumTy n as => s!"enum:{n}<" ++ String.intercalate "," (as.map tyKey) ++ ">"
+  | .var id      => s!"?{id}"
   | .arrow ps ret eff =>
     let pStr := String.intercalate "," (ps.map tyKey)
     let eStr := String.intercalate "," (canonEffNames eff)
@@ -145,11 +159,24 @@ def rowKey (r : Row) : String :=
   let fs := (canonRowFields r).map fun (k, t) => s!"{k}:{tyKey t}"
   "{" ++ String.intercalate "," fs ++ "}"
 
-/-! ## Codegen State & Type Registration -/
+/-! ## Codegen State & Type Registration
+
+Type index layout in Section 1:
+- `typeIdx = 0`: standalone `(array (mut i8))` (`byteArrTypeIdx = 0`, used for both `String` and `Bytes`)
+- `typeIdx = 1 .. H`: standalone `func` signatures for host `extern effect` imports
+- `typeIdx = H+1 ..`: ONE `TypeGroup.recGroup` holding all structs, variants, recursive enums, typed arrays, closures, and internal/exported `func` signatures!
+-/
+
+def byteArrTypeIdx : Nat := 0
 
 structure VariantLayout where
   baseTypeIdx : Nat
   cases       : List (String × Ty × Nat)
+  deriving Inhabited
+
+structure EnumLayout where
+  baseTypeIdx : Nat
+  ctors       : List (String × List Ty × Nat) -- `(ctorName, fieldTys, subStructIdx)`
   deriving Inhabited
 
 structure ClosureLayout where
@@ -180,57 +207,96 @@ structure PendingMonoFn where
   deriving Inhabited
 
 structure CGState where
-  prog           : TProgram
-  typeGroups     : List TypeGroup := []
-  nextTypeIdx    : Nat := 0
-  intToStrFuncIdx : Nat := 4
-  nextFuncIdx    : Nat := 5
-  strGlobals     : List String := []
-  strGlobalMap   : Std.HashMap String Nat := {}
-  tags           : List Nat := []
-  exports        : List ExportEntry := []
-  declaredFuncs  : List Nat := []
-  compiledFuncs  : Std.HashMap Nat FuncBody := {}
+  prog             : TProgram
+  preSingleTypes   : List SubTypeDef := [.arrayStorage (.packedI8, true)] -- index 0 = `$ByteArr`
+  recDefs          : Array SubTypeDef := #[]
+  nextTypeIdx      : Nat := 1
+  -- Pure Wasm runtime function indices (set after counting host `extern effect` imports)
+  rtBaseFuncIdx    : Nat := 0
+  rtConcatIdx      : Nat := 0
+  rtEqIdx          : Nat := 1
+  rtSliceIdx       : Nat := 2
+  rtFromByteIdx    : Nat := 3
+  rtIntToStrIdx    : Nat := 4
+  nextFuncIdx      : Nat := 9
+  -- Passive UTF-8 data segments for string literals
+  dataSegments     : List ByteArray := []
+  strDataMap       : Std.HashMap String (Nat × Nat) := {} -- `str -> (segIdx, byteLen)`
+  tags             : List Nat := []
+  exports          : List ExportEntry := []
+  declaredFuncs    : List Nat := []
+  compiledFuncs    : Std.HashMap Nat FuncBody := {}
   -- Type caches
-  funcSigCache   : Std.HashMap String Nat := {}
-  arrCache       : Std.HashMap String Nat := {}
-  recCache       : Std.HashMap String (Nat × List (String × Ty)) := {}
-  varCache       : Std.HashMap String VariantLayout := {}
-  closCache      : Std.HashMap String ClosureLayout := {}
-  evCache        : Std.HashMap String EvStructLayout := {}
+  hostSigCache     : Std.HashMap String Nat := {}
+  funcSigCache     : Std.HashMap String Nat := {}
+  arrCache         : Std.HashMap String Nat := {}
+  refCache         : Std.HashMap String Nat := {}
+  recCache         : Std.HashMap String (Nat × List (String × Ty)) := {}
+  varCache         : Std.HashMap String VariantLayout := {}
+  enumBaseCache    : Std.HashMap String Nat := {}
+  enumFullCache    : Std.HashMap String EnumLayout := {}
+  closCache        : Std.HashMap String ClosureLayout := {}
+  evCache          : Std.HashMap String EvStructLayout := {}
   -- Monomorphization cache & worklist
-  monoCache      : Std.HashMap String Nat := {}
-  worklist       : List PendingMonoFn := []
+  monoCache        : Std.HashMap String Nat := {}
+  worklist         : List PendingMonoFn := []
 
 abbrev CGM (α : Type) := StateT CGState (Except String) α
 
-private def addSingleType (st : SubTypeDef) : CGM Nat := do
+/-- Add a standalone pre-recGroup `func` type (MUST only be called during upfront host import setup!). -/
+private def addPreSingleType (stDef : SubTypeDef) : CGM Nat := do
+  let s ← get
+  if !s.recDefs.isEmpty then
+    throw "codegen internal error: addPreSingleType called after recGroup started"
+  let idx := s.nextTypeIdx
+  modify fun st => { st with
+    preSingleTypes := st.preSingleTypes ++ [stDef]
+    nextTypeIdx    := idx + 1
+  }
+  return idx
+
+/-- Add a type definition inside the unified `rec` group (supports forward & mutual recursion!). -/
+private def addRecDef (stDef : SubTypeDef) : CGM Nat := do
   let s ← get
   let idx := s.nextTypeIdx
-  modify fun st0 => { st0 with
-    typeGroups  := st0.typeGroups ++ [.single st]
+  modify fun st => { st with
+    recDefs     := st.recDefs.push stDef
     nextTypeIdx := idx + 1
   }
   return idx
 
-private def addRecGroup2 (st1 st2 : SubTypeDef) : CGM (Nat × Nat) := do
+/-- Reserve a slot inside `recDefs` and fill it later (used for mutually recursive `enum`s & closures!). -/
+private def reserveRecSlot : CGM (Nat × Nat) := do
   let s ← get
-  let idx1 := s.nextTypeIdx
-  let idx2 := idx1 + 1
-  modify fun st0 => { st0 with
-    typeGroups  := st0.typeGroups ++ [.recGroup [st1, st2]]
-    nextTypeIdx := idx1 + 2
+  let typeIdx := s.nextTypeIdx
+  let slotPos := s.recDefs.size
+  modify fun st => { st with
+    recDefs     := st.recDefs.push (.structFinal [])
+    nextTypeIdx := typeIdx + 1
   }
-  return (idx1, idx2)
+  return (typeIdx, slotPos)
+
+private def fillRecSlot (slotPos : Nat) (stDef : SubTypeDef) : CGM Unit := do
+  modify fun st => { st with recDefs := st.recDefs.set! slotPos stDef }
 
 private def valTypeKey : ValType → String
   | .i32            => "i32"
   | .externref      => "ext"
-  | .refExtern      => "rext"
   | .anyref         => "any"
   | .i31ref         => "i31"
   | .refNull idx    => s!"rn{idx}"
   | .refNonNull idx => s!"r{idx}"
+
+private def internHostFuncSig (params : List ValType) (results : List ValType) : CGM Nat := do
+  let key := "host:(" ++ String.intercalate "," (params.map valTypeKey) ++ ")->(" ++
+             String.intercalate "," (results.map valTypeKey) ++ ")"
+  let s ← get
+  match s.hostSigCache.get? key with
+  | some idx => return idx
+  | none =>
+    let idx ← addPreSingleType (.func params results)
+    modify fun st => { st with hostSigCache := st.hostSigCache.insert key idx }
+    return idx
 
 private def internFuncSig (params : List ValType) (results : List ValType) : CGM Nat := do
   let key := "(" ++ String.intercalate "," (params.map valTypeKey) ++ ")->(" ++
@@ -239,21 +305,24 @@ private def internFuncSig (params : List ValType) (results : List ValType) : CGM
   match s.funcSigCache.get? key with
   | some idx => return idx
   | none =>
-    let idx ← addSingleType (.func params results)
+    let idx ← addRecDef (.func params results)
     modify fun st => { st with funcSigCache := st.funcSigCache.insert key idx }
     return idx
 
-private def internString (str : String) : CGM Nat := do
+private def internStringData (str : String) : CGM (Option Nat × Nat) := do
+  let utf8 := str.toUTF8
+  if utf8.size == 0 then
+    return (none, 0)
   let s ← get
-  match s.strGlobalMap.get? str with
-  | some gIdx => return gIdx
+  match s.strDataMap.get? str with
+  | some (segIdx, len) => return (some segIdx, len)
   | none =>
-    let gIdx := s.strGlobals.length
+    let segIdx := s.dataSegments.length
     modify fun st => { st with
-      strGlobals   := st.strGlobals ++ [str]
-      strGlobalMap := st.strGlobalMap.insert str gIdx
+      dataSegments := st.dataSegments ++ [utf8]
+      strDataMap   := st.strDataMap.insert str (segIdx, utf8.size)
     }
-    return gIdx
+    return (some segIdx, utf8.size)
 
 private def declareRefFunc (fIdx : Nat) : CGM Unit := do
   modify fun st =>
@@ -281,12 +350,25 @@ partial def getArrayLayout (elemTy : Ty) : CGM Nat := do
   match s.arrCache.get? key with
   | some idx => return idx
   | none =>
+    -- Reserve slot BEFORE `toValType` so recursive `Array<Expr>` inside `enum Expr` never loops!
+    let (arrIdx, slotPos) ← reserveRecSlot
+    modify fun st => { st with arrCache := st.arrCache.insert key arrIdx }
     let elemVt ← toValType closedElem
-    -- Underlying WasmGC array uses `mut` storage only for internal initialization in `arrPush`/`arrSet`;
-    -- Rowa exposes `Array<T>` purely as an immutable value!
-    let idx ← addSingleType (.arrayFinal (elemVt, true))
-    modify fun st => { st with arrCache := st.arrCache.insert key idx }
-    return idx
+    fillRecSlot slotPos (.arrayStorage (.val elemVt, true))
+    return arrIdx
+
+partial def getRefLayout (innerTy : Ty) : CGM Nat := do
+  let closedInner := closeTy innerTy
+  let key := tyKey (.refTy closedInner)
+  let s ← get
+  match s.refCache.get? key with
+  | some idx => return idx
+  | none =>
+    let (refIdx, slotPos) ← reserveRecSlot
+    modify fun st => { st with refCache := st.refCache.insert key refIdx }
+    let innerVt ← toValType closedInner
+    fillRecSlot slotPos (.structFinal [(innerVt, true)])
+    return refIdx
 
 partial def getRecordLayout (r : Row) : CGM (Nat × List (String × Ty)) := do
   let fields := canonRowFields r
@@ -295,12 +377,13 @@ partial def getRecordLayout (r : Row) : CGM (Nat × List (String × Ty)) := do
   match s.recCache.get? key with
   | some info => return info
   | none =>
+    let (structIdx, slotPos) ← reserveRecSlot
+    let info := (structIdx, fields)
+    modify fun st => { st with recCache := st.recCache.insert key info }
     let mut wasmFields : List (ValType × Bool) := []
     for (_, ft) in fields do
       wasmFields := wasmFields ++ [(← toValType ft, false)]
-    let idx ← addSingleType (.structFinal wasmFields)
-    let info := (idx, fields)
-    modify fun st => { st with recCache := st.recCache.insert key info }
+    fillRecSlot slotPos (.structFinal wasmFields)
     return info
 
 partial def getVariantLayout (r : Row) : CGM VariantLayout := do
@@ -310,14 +393,58 @@ partial def getVariantLayout (r : Row) : CGM VariantLayout := do
   match s.varCache.get? key with
   | some layout => return layout
   | none =>
-    let baseIdx ← addSingleType (.structOpen [] [(.i32, false)])
+    let baseIdx ← addRecDef (.structOpen [] [(.i32, false)])
     let mut caseLayouts : List (String × Ty × Nat) := []
     for (ctor, pTy) in cases do
       let pVt ← toValType pTy
-      let subIdx ← addSingleType (.structSubFinal [baseIdx] [(.i32, false), (pVt, false)])
+      let subIdx ← addRecDef (.structSubFinal [baseIdx] [(.i32, false), (pVt, false)])
       caseLayouts := caseLayouts ++ [(ctor, pTy, subIdx)]
     let layout : VariantLayout := { baseTypeIdx := baseIdx, cases := caseLayouts }
     modify fun st => { st with varCache := st.varCache.insert key layout }
+    return layout
+
+partial def getEnumBaseIdx (enumName : String) (tyArgs : List Ty) : CGM Nat := do
+  let closedArgs := tyArgs.map closeTy
+  let key := tyKey (.enumTy enumName closedArgs)
+  let s ← get
+  match s.enumBaseCache.get? key with
+  | some bIdx => return bIdx
+  | none =>
+    let lay ← getEnumLayout enumName closedArgs
+    return lay.baseTypeIdx
+
+partial def getEnumLayout (enumName : String) (tyArgs : List Ty) : CGM EnumLayout := do
+  let closedArgs := tyArgs.map closeTy
+  let key := tyKey (.enumTy enumName closedArgs)
+  let s ← get
+  match s.enumFullCache.get? key with
+  | some lay => return lay
+  | none =>
+    let eInfo ← match s.prog.enums.find? (fun e => e.name == enumName) with
+      | some info => pure info
+      | none      => throw s!"codegen error: unknown enum '{enumName}'"
+    -- 1. Register `baseIdx` in `enumBaseCache` FIRST to break cycles in recursive / mutually recursive enums!
+    let baseIdx ← match s.enumBaseCache.get? key with
+      | some bIdx => pure bIdx
+      | none =>
+        let bIdx ← addRecDef (.structOpen [] [(.i32, false)])
+        modify fun st => { st with enumBaseCache := st.enumBaseCache.insert key bIdx }
+        pure bIdx
+    -- 2. Substitute enum type parameters and allocate constructor sub-structs
+    let mut tm : Std.HashMap Nat Ty := {}
+    for (tv, ta) in eInfo.tyVars.zip closedArgs do
+      tm := tm.insert tv ta
+    let mut ctorLayouts : List (String × List Ty × Nat) := []
+    for (cName, rawFields) in eInfo.ctors do
+      let instFields := rawFields.map fun ft => closeTy (substVarsTy tm {} ft)
+      let (subIdx, subSlot) ← reserveRecSlot
+      ctorLayouts := ctorLayouts ++ [(cName, instFields, subIdx)]
+      let mut wasmFields : List (ValType × Bool) := [(.i32, false)]
+      for ft in instFields do
+        wasmFields := wasmFields ++ [(← toValType ft, false)]
+      fillRecSlot subSlot (.structSubFinal [baseIdx] wasmFields)
+    let layout : EnumLayout := { baseTypeIdx := baseIdx, ctors := ctorLayouts }
+    modify fun st => { st with enumFullCache := st.enumFullCache.insert key layout }
     return layout
 
 partial def getClosureLayout (params : List Ty) (ret : Ty) (eff : Row) : CGM ClosureLayout := do
@@ -326,6 +453,10 @@ partial def getClosureLayout (params : List Ty) (ret : Ty) (eff : Row) : CGM Clo
   match s.closCache.get? key with
   | some layout => return layout
   | none =>
+    let (closBaseIdx, closSlot) ← reserveRecSlot
+    let (codeSigIdx, codeSlot)  ← reserveRecSlot
+    let layout : ClosureLayout := { closBaseIdx, codeSigIdx }
+    modify fun st => { st with closCache := st.closCache.insert key layout }
     let effNames := canonEffNames eff
     let mut evVts : List ValType := []
     for en in effNames do
@@ -333,14 +464,8 @@ partial def getClosureLayout (params : List Ty) (ret : Ty) (eff : Row) : CGM Clo
       evVts := evVts ++ [.refNull evLay.structTypeIdx]
     let paramVts ← params.mapM toValType
     let retVt ← toValType ret
-    let curNext := (← get).nextTypeIdx
-    let closBaseIdx := curNext
-    let codeSigIdx  := curNext + 1
-    let closBaseDef := SubTypeDef.structOpen [] [(.refNonNull codeSigIdx, false)]
-    let codeSigDef  := SubTypeDef.func (.refNull closBaseIdx :: (evVts ++ paramVts)) [retVt]
-    let _ ← addRecGroup2 closBaseDef codeSigDef
-    let layout : ClosureLayout := { closBaseIdx, codeSigIdx }
-    modify fun st => { st with closCache := st.closCache.insert key layout }
+    fillRecSlot closSlot (.structOpen [] [(.refNonNull codeSigIdx, false)])
+    fillRecSlot codeSlot (.func (.refNull closBaseIdx :: (evVts ++ paramVts)) [retVt])
     return layout
 
 partial def getEvStructLayout (effName : String) : CGM EvStructLayout := do
@@ -370,25 +495,32 @@ partial def getEvStructLayout (effName : String) : CGM EvStructLayout := do
         closLayout   := closLay
       }]
       structFields := structFields ++ [(.refNull closLay.closBaseIdx, false)]
-    let structIdx ← addSingleType (.structFinal structFields)
+    let structIdx ← addRecDef (.structFinal structFields)
     let layout : EvStructLayout := { structTypeIdx := structIdx, ops := opLayouts }
     modify fun st => { st with evCache := st.evCache.insert effName layout }
     return layout
 
 partial def toValType : Ty → CGM ValType
-  | .int        => return .i32
-  | .bool       => return .i32
-  | .unit       => return .i32
-  | .str        => return .externref
-  | .extern _   => return .externref
-  | .array elem => do
+  | .int         => return .i32
+  | .bool        => return .i32
+  | .unit        => return .i32
+  | .str         => return .refNull byteArrTypeIdx
+  | .bytes       => return .refNull byteArrTypeIdx
+  | .extern _    => return .externref
+  | .array elem  => do
     let idx ← getArrayLayout elem
     return .refNull idx
-  | .var _      => return .anyref
-  | .record r   => do
+  | .refTy inn   => do
+    let idx ← getRefLayout inn
+    return .refNull idx
+  | .enumTy n as => do
+    let bIdx ← getEnumBaseIdx n as
+    return .refNull bIdx
+  | .var _       => return .anyref
+  | .record r    => do
     let (idx, _) ← getRecordLayout r
     return .refNull idx
-  | .variant r  => do
+  | .variant r   => do
     let lay ← getVariantLayout r
     return .refNull lay.baseTypeIdx
   | .arrow ps ret eff => do
@@ -396,18 +528,25 @@ partial def toValType : Ty → CGM ValType
     return .refNull lay.closBaseIdx
 end
 
+/-- Convert an FFI-safe `Ty` to `ValType` without allocating inside `recDefs` (for upfront host import sigs!). -/
+private def ffiValType : Ty → Except String ValType
+  | .int | .bool | .unit => .ok .i32
+  | .str | .bytes        => .ok (.refNull byteArrTypeIdx)
+  | .extern _            => .ok .externref
+  | other                => .error s!"codegen error: non-FFI type {ppTy other}"
+
 /-! ## Boxing / Unboxing for Polymorphic Effect Operations (`anyref`) -/
 
 private def boxToAnyRef (actualTy : Ty) : CGM ByteArray := do
   match actualTy with
   | .int | .bool | .unit => return Instr.refI31
-  | .str | .extern _     => return Instr.anyConvertExtern
-  | _                    => return ByteArray.empty
+  | .extern _            => return Instr.anyConvertExtern
+  | _                    => return ByteArray.empty -- all WasmGC refs (including `$ByteArr`!) subtype `anyref`!
 
 private def unboxFromAnyRef (targetTy : Ty) : CGM ByteArray := do
   match targetTy with
   | .int | .bool | .unit => return Instr.refCastI31 ++ Instr.i31GetS
-  | .str | .extern _     => return Instr.externConvertAny
+  | .extern _            => return Instr.externConvertAny
   | .var _               => return ByteArray.empty
   | _ =>
     let vt ← toValType targetTy
@@ -461,13 +600,13 @@ partial def collectFreeLocals (bound : List String) (e : TExpr) (acc : List (Str
   let addVar (x : String) (t : Ty) (a : List (String × Ty)) :=
     if bound.contains x || a.any (fun (k, _) => k == x) then a else a ++ [(x, t)]
   match e with
-  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .topFnRef _ _ _ _ => acc
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .sccFnRef _ _ | .topFnRef _ _ _ _ => acc
   | .localVar x t => addVar x t acc
-  | .selfRef _ _  => acc
   | .builtin _ args _ => args.foldl (fun a x => collectFreeLocals bound x a) acc
   | .unaryNeg x | .unaryNot x | .field x _ _ | .tag _ x _ | .resume x _ =>
     collectFreeLocals bound x acc
-  | .binOp _ l r _ => collectFreeLocals bound r (collectFreeLocals bound l acc)
+  | .binOp _ l r _ | .arrIndex l r _ =>
+    collectFreeLocals bound r (collectFreeLocals bound l acc)
   | .letIn x v _ b _ =>
     let acc1 := collectFreeLocals bound v acc
     collectFreeLocals (x :: bound) b acc1
@@ -477,10 +616,8 @@ partial def collectFreeLocals (bound : List String) (e : TExpr) (acc : List (Str
     collectFreeLocals (ps.map Prod.fst ++ bound) b acc
   | .app f args _ _ =>
     args.foldl (fun a x => collectFreeLocals bound x a) (collectFreeLocals bound f acc)
-  | .arrLit es _ _ =>
+  | .arrLit es _ _ | .enumCtor _ _ es _ | .perform _ _ es _ =>
     es.foldl (fun a x => collectFreeLocals bound x a) acc
-  | .arrIndex tgt idx _ =>
-    collectFreeLocals bound idx (collectFreeLocals bound tgt acc)
   | .recLit fs _ =>
     fs.foldl (fun a (_, x) => collectFreeLocals bound x a) acc
   | .recUpdate base fs _ =>
@@ -493,8 +630,14 @@ partial def collectFreeLocals (bound : List String) (e : TExpr) (acc : List (Str
         | .wildcard (some v) _ => v :: bound
         | _                    => bound
       collectFreeLocals bVars body a) acc1
-  | .perform _ _ args _ =>
-    args.foldl (fun a x => collectFreeLocals bound x a) acc
+  | .enumMatch _ scr arms _ =>
+    let acc1 := collectFreeLocals bound scr acc
+    arms.foldl (fun a (pat, body) =>
+      let bVars := match pat with
+        | .ctor _ bs           => bs.filterMap Prod.fst ++ bound
+        | .wildcard (some v) _ => v :: bound
+        | .wildcard none _     => bound
+      collectFreeLocals bVars body a) acc1
   | .handleWith _ body cs _ _ =>
     let acc1 := collectFreeLocals bound body acc
     cs.foldl (fun a (.mk _ _ ps _ b) =>
@@ -506,6 +649,7 @@ partial def clauseCanAbort : TExpr → Bool
   | .letIn _ _ _ b _      => clauseCanAbort b
   | .ifThenElse _ tb eb _ => clauseCanAbort tb || clauseCanAbort eb
   | .matchExpr _ arms _   => arms.any (fun (_, b) => clauseCanAbort b)
+  | .enumMatch _ _ arms _ => arms.any (fun (_, b) => clauseCanAbort b)
   | _                     => true
 
 /-! ## Function Body Compiler -/
@@ -520,7 +664,6 @@ structure FnCG where
   extraLocals : List ValType := []
   localMap    : Std.HashMap String Nat := {}
   evMap       : Std.HashMap String Nat := {}
-  selfFuncIdx : Option (Nat × List String) := none
   handlerTgt  : Option HandlerTarget := none
 
 abbrev FnCGM (α : Type) := StateT FnCG CGM α
@@ -531,12 +674,16 @@ private def allocTempLocal (vt : ValType) : FnCGM Nat := do
   modify fun s => { s with extraLocals := s.extraLocals ++ [vt] }
   return idx
 
-private def withLocalBinding (name : String) (localIdx : Nat) (act : FnCGM α) : FnCGM α := do
+private def withLocalBindings (bindings : List (String × Nat)) (act : FnCGM α) : FnCGM α := do
   let oldMap := (← get).localMap
-  modify fun s => { s with localMap := s.localMap.insert name localIdx }
+  let newMap := bindings.foldl (fun m (k, v) => m.insert k v) oldMap
+  modify fun s => { s with localMap := newMap }
   let res ← act
   modify fun s => { s with localMap := oldMap }
   return res
+
+private def withLocalBinding (name : String) (localIdx : Nat) (act : FnCGM α) : FnCGM α :=
+  withLocalBindings [(name, localIdx)] act
 
 private def withEvBindings (bindings : List (String × Nat)) (act : FnCGM α) : FnCGM α := do
   let oldEv := (← get).evMap
@@ -555,23 +702,6 @@ private def emitPushEvArgs (effNames : List String) : FnCGM ByteArray := do
     | none      => throw s!"codegen internal error: missing active evidence for effect '{en}'"
   return code
 
-/-- Emit loop copying `lenLocal` elements `[0..len-1]` from `srcLocal` into `dstLocal` of WasmGC array `arrIdx`. -/
-private def emitArrayCopyLoop (arrIdx srcLocal dstLocal lenLocal : Nat) : FnCGM ByteArray := do
-  let iLocal ← allocTempLocal .i32
-  let init := Instr.i32Const 0 ++ Instr.localSet iLocal
-  let body :=
-    -- if i >= len: break out of block
-    Instr.localGet iLocal ++ Instr.localGet lenLocal ++ Instr.i32GeS ++ Instr.brIf 1 ++
-    -- dst[i] = src[i]
-    Instr.localGet dstLocal ++
-    Instr.localGet iLocal ++
-    Instr.localGet srcLocal ++ Instr.localGet iLocal ++ Instr.arrayGet arrIdx ++
-    Instr.arraySet arrIdx ++
-    -- i = i + 1; continue loop
-    Instr.localGet iLocal ++ Instr.i32Const 1 ++ Instr.i32Add ++ Instr.localSet iLocal ++
-    Instr.br 0
-  return init ++ Instr.block .empty (Instr.loop .empty body)
-
 mutual
 partial def emitLambdaClosure
     (params : List (String × Ty)) (body : TExpr) (eff : Row) (arrowTy : Ty) : FnCGM ByteArray := do
@@ -587,7 +717,7 @@ partial def emitLambdaClosure
   let mut capFieldTypes : List (ValType × Bool) := [(.refNonNull closLay.codeSigIdx, false)]
   for (_, capTy) in captures do
     capFieldTypes := capFieldTypes ++ [(← liftM (toValType capTy), false)]
-  let closSubIdx ← liftM (addSingleType (.structSubFinal [closLay.closBaseIdx] capFieldTypes))
+  let closSubIdx ← liftM (addRecDef (.structSubFinal [closLay.closBaseIdx] capFieldTypes))
 
   let lamFuncIdx ← liftM allocFuncIdx
   liftM (declareRefFunc lamFuncIdx)
@@ -614,7 +744,7 @@ partial def emitLambdaClosure
           Instr.structGet closSubIdx (ci + 1) ++
           Instr.localSet capLocal
         modify fun s => { s with localMap := s.localMap.insert capName capLocal }
-    let bodyCode ← emitExpr body
+    let bodyCode ← emitExprAt true body
     return unpackCode ++ bodyCode
 
   let (lamCode, lamFnSt) ← liftM (buildLamBody.run {
@@ -661,9 +791,7 @@ partial def emitHandlerClauseBody (e : TExpr) : FnCGM ByteArray := do
     let valCode ← emitExpr val
     let bodyCode ← withLocalBinding x xLocal (emitHandlerClauseBody body)
     return valCode ++ Instr.localSet xLocal ++ bodyCode
-  | .ifThenElse _ _ _ _ =>
-    emitHandlerClauseReturning e
-  | .matchExpr _ _ _ =>
+  | .ifThenElse _ _ _ _ | .matchExpr _ _ _ | .enumMatch _ _ _ _ =>
     emitHandlerClauseReturning e
   | abortExpr =>
     match tgt.abortTagIdx with
@@ -693,6 +821,8 @@ partial def emitHandlerClauseReturning (e : TExpr) : FnCGM ByteArray := do
     return condCode ++ Instr.ifElse .empty tbCode (some ebCode) ++ Instr.unreachable
   | .matchExpr scr arms _ =>
     emitMatchGen scr arms none emitHandlerClauseReturning
+  | .enumMatch en scr arms _ =>
+    emitEnumMatchGen en scr arms none emitHandlerClauseReturning
   | abortExpr =>
     match tgt.abortTagIdx with
     | some tagIdx =>
@@ -772,14 +902,94 @@ partial def emitMatchGen
   let tailUnreach := if resVtOpt.isNone then Instr.unreachable else ByteArray.empty
   return setupCode ++ armsCode ++ tailUnreach
 
-partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
+partial def emitEnumMatchGen
+    (enumName : String) (scr : TExpr) (arms : List (TEnumPattern × TExpr))
+    (resVtOpt : Option ValType)
+    (compileArm : TExpr → FnCGM ByteArray) : FnCGM ByteArray := do
+  let tyArgs ← match scr.ty with
+    | .enumTy _ as => pure as
+    | other        => throw s!"codegen error: enum match scrutinee must be enum, got {ppTy other}"
+  let enumLay ← liftM (getEnumLayout enumName tyArgs)
+  let scrLocal ← allocTempLocal (.refNull enumLay.baseTypeIdx)
+  let tagLocal ← allocTempLocal .i32
+  let scrCode ← emitExpr scr
+  let setupCode :=
+    scrCode ++ Instr.localTee scrLocal ++
+    Instr.structGet enumLay.baseTypeIdx 0 ++ Instr.localSet tagLocal
+
+  let bt : BlockType := match resVtOpt with
+    | some vt => .val vt
+    | none    => .empty
+
+  let unpackEnumArm (subIdx : Nat) (binds : List (Option String × Ty)) (body : TExpr) : FnCGM ByteArray := do
+    if binds.all (fun (bv, _) => bv.isNone) then
+      compileArm body
+    else
+      let castedLocal ← allocTempLocal (.refNull subIdx)
+      let mut unpack := Instr.localGet scrLocal ++ Instr.refCastNull subIdx ++ Instr.localSet castedLocal
+      let mut locPairs : List (String × Nat) := []
+      for (fi, (bvOpt, fTy)) in withIdx binds do
+        if let some vName := bvOpt then
+          let fVt ← liftM (toValType fTy)
+          let fl ← allocTempLocal fVt
+          unpack := unpack ++ Instr.localGet castedLocal ++ Instr.structGet subIdx (1 + fi) ++ Instr.localSet fl
+          locPairs := locPairs ++ [(vName, fl)]
+      let bCode ← withLocalBindings locPairs (compileArm body)
+      return unpack ++ bCode
+
+  let rec buildArms : List (TEnumPattern × TExpr) → FnCGM ByteArray
+    | [] => return Instr.unreachable
+    | [(pat, body)] => do
+      match pat with
+      | .wildcard bindOpt _ =>
+        match bindOpt with
+        | some v =>
+          let vLocal ← allocTempLocal (.refNull enumLay.baseTypeIdx)
+          let bCode ← withLocalBinding v vLocal (compileArm body)
+          return Instr.localGet scrLocal ++ Instr.localSet vLocal ++ bCode
+        | none => compileArm body
+      | .ctor cName binds =>
+        let (_, _, subIdx) ← match enumLay.ctors.find? (fun (c, _, _) => c == cName) with
+          | some info => pure info
+          | none      => throw s!"codegen error: unknown constructor '{enumName}.{cName}'"
+        unpackEnumArm subIdx binds body
+    | (pat, body) :: rest => do
+      match pat with
+      | .wildcard bindOpt _ =>
+        match bindOpt with
+        | some v =>
+          let vLocal ← allocTempLocal (.refNull enumLay.baseTypeIdx)
+          let bCode ← withLocalBinding v vLocal (compileArm body)
+          return Instr.localGet scrLocal ++ Instr.localSet vLocal ++ bCode
+        | none => compileArm body
+      | .ctor cName binds =>
+        let ctorIdx ← match enumLay.ctors.findIdx? (fun (c, _, _) => c == cName) with
+          | some i => pure i
+          | none   => throw s!"codegen error: unknown constructor '{enumName}.{cName}'"
+        let (_, _, subIdx) := enumLay.ctors[ctorIdx]!
+        let thenCode ← unpackEnumArm subIdx binds body
+        let elseCode ← buildArms rest
+        let cond := Instr.localGet tagLocal ++ Instr.i32Const (Int.ofNat ctorIdx) ++ Instr.i32Eq
+        return cond ++ Instr.ifElse bt thenCode (some elseCode)
+
+  let armsCode ← buildArms arms
+  let tailUnreach := if resVtOpt.isNone then Instr.unreachable else ByteArray.empty
+  return setupCode ++ armsCode ++ tailUnreach
+
+partial def emitExpr (e : TExpr) : FnCGM ByteArray :=
+  emitExprAt false e
+
+partial def emitExprAt (inTail : Bool) (e : TExpr) : FnCGM ByteArray := do
   match e with
   | .litInt n  => return Instr.i32Const n
   | .litBool b => return Instr.i32Const (if b then 1 else 0)
   | .litUnit   => return Instr.i32Const 0
   | .litStr s  =>
-    let gIdx ← liftM (internString s)
-    return Instr.globalGet gIdx
+    let (segOpt, byteLen) ← liftM (internStringData s)
+    match segOpt with
+    | none        => return Instr.i32Const 0 ++ Instr.arrayNewDefault byteArrTypeIdx
+    | some segIdx =>
+      return Instr.i32Const 0 ++ Instr.i32Const (Int.ofNat byteLen) ++ Instr.arrayNewData byteArrTypeIdx segIdx
 
   | .localVar name _ =>
     let st ← get
@@ -787,25 +997,32 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
     | some idx => return Instr.localGet idx
     | none     => throw s!"codegen error: unbound local '{name}'"
 
-  | .selfRef name arrowTy =>
-    match arrowTy with
-    | .arrow ps ret eff =>
-      let paramPairs ← (withIdx ps).mapM fun (i, pt) => pure (s!"_sp{i}", pt)
-      let argRefs := paramPairs.map fun (pn, pt) => TExpr.localVar pn pt
-      emitLambdaClosure paramPairs (.app (.selfRef name arrowTy) argRefs eff ret) eff arrowTy
-    | _ => throw "codegen error: invalid selfRef type"
+  | .sccFnRef name _ =>
+    throw s!"codegen internal error: unfinalized sccFnRef '{name}'"
 
   | .topFnRef name tyArgs rowArgs arrowTy =>
     emitTopFnAsClosure name tyArgs rowArgs arrowTy
 
-  | .builtin "strLen" [a] _ =>
-    return (← emitExpr a) ++ Instr.call 2
+  | .builtin "strLen" [a] _ | .builtin "bytesLen" [a] _ =>
+    return (← emitExpr a) ++ Instr.arrayLen
 
   | .builtin "strEq" [a, b] _ =>
-    return (← emitExpr a) ++ (← emitExpr b) ++ Instr.call 1
+    let eqIdx := (← getThe CGState).rtEqIdx
+    return (← emitExpr a) ++ (← emitExpr b) ++ Instr.call eqIdx
+
+  | .builtin "strByteAt" [a, idx] _ | .builtin "bytesGet" [a, idx] _ =>
+    return (← emitExpr a) ++ (← emitExpr idx) ++ Instr.arrayGetU byteArrTypeIdx
+
+  | .builtin "strSlice" [a, stIdx, endIdx] _ =>
+    let slIdx := (← getThe CGState).rtSliceIdx
+    return (← emitExpr a) ++ (← emitExpr stIdx) ++ (← emitExpr endIdx) ++ Instr.call slIdx
+
+  | .builtin "strFromByte" [b] _ =>
+    let fbIdx := (← getThe CGState).rtFromByteIdx
+    return (← emitExpr b) ++ Instr.call fbIdx
 
   | .builtin "intToStr" [a] _ =>
-    let i2sIdx := (← getThe CGState).intToStrFuncIdx
+    let i2sIdx := (← getThe CGState).rtIntToStrIdx
     return (← emitExpr a) ++ Instr.call i2sIdx
 
   | .builtin "arrLen" [xs] _ =>
@@ -826,11 +1043,14 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
       (← emitExpr x) ++ Instr.localSet valLocal ++
       Instr.localGet lenLocal ++ Instr.i32Const 1 ++ Instr.i32Add ++
       Instr.arrayNewDefault arrIdx ++ Instr.localSet dstLocal
-    let copyCode ← emitArrayCopyLoop arrIdx srcLocal dstLocal lenLocal
+    let copyBulk :=
+      Instr.localGet dstLocal ++ Instr.i32Const 0 ++
+      Instr.localGet srcLocal ++ Instr.i32Const 0 ++
+      Instr.localGet lenLocal ++ Instr.arrayCopy arrIdx arrIdx
     let setLast :=
       Instr.localGet dstLocal ++ Instr.localGet lenLocal ++ Instr.localGet valLocal ++
       Instr.arraySet arrIdx ++ Instr.localGet dstLocal
-    return setup ++ copyCode ++ setLast
+    return setup ++ copyBulk ++ setLast
 
   | .builtin "arrSet" [xs, idx, x] resTy =>
     let elemTy ← match resTy with
@@ -848,11 +1068,73 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
       (← emitExpr idx) ++ Instr.localSet idxLocal ++
       (← emitExpr x) ++ Instr.localSet valLocal ++
       Instr.localGet lenLocal ++ Instr.arrayNewDefault arrIdx ++ Instr.localSet dstLocal
-    let copyCode ← emitArrayCopyLoop arrIdx srcLocal dstLocal lenLocal
+    let copyBulk :=
+      Instr.localGet dstLocal ++ Instr.i32Const 0 ++
+      Instr.localGet srcLocal ++ Instr.i32Const 0 ++
+      Instr.localGet lenLocal ++ Instr.arrayCopy arrIdx arrIdx
     let setAt :=
       Instr.localGet dstLocal ++ Instr.localGet idxLocal ++ Instr.localGet valLocal ++
       Instr.arraySet arrIdx ++ Instr.localGet dstLocal
-    return setup ++ copyCode ++ setAt
+    return setup ++ copyBulk ++ setAt
+
+  | .builtin "bytesFromArray" [xs] _ =>
+    let intArrIdx ← liftM (getArrayLayout .int)
+    let srcLocal ← allocTempLocal (.refNull intArrIdx)
+    let lenLocal ← allocTempLocal .i32
+    let dstLocal ← allocTempLocal (.refNull byteArrTypeIdx)
+    let iLocal   ← allocTempLocal .i32
+    let init :=
+      (← emitExpr xs) ++ Instr.localTee srcLocal ++ Instr.arrayLen ++ Instr.localTee lenLocal ++
+      Instr.arrayNewDefault byteArrTypeIdx ++ Instr.localSet dstLocal ++
+      Instr.i32Const 0 ++ Instr.localSet iLocal
+    let loopBody :=
+      Instr.localGet iLocal ++ Instr.localGet lenLocal ++ Instr.i32GeS ++ Instr.brIf 1 ++
+      Instr.localGet dstLocal ++ Instr.localGet iLocal ++
+      Instr.localGet srcLocal ++ Instr.localGet iLocal ++ Instr.arrayGet intArrIdx ++
+      Instr.arraySet byteArrTypeIdx ++
+      Instr.localGet iLocal ++ Instr.i32Const 1 ++ Instr.i32Add ++ Instr.localSet iLocal ++
+      Instr.br 0
+    return init ++ Instr.block .empty (Instr.loop .empty loopBody) ++ Instr.localGet dstLocal
+
+  | .builtin "bytesToArray" [bs] _ =>
+    let intArrIdx ← liftM (getArrayLayout .int)
+    let srcLocal ← allocTempLocal (.refNull byteArrTypeIdx)
+    let lenLocal ← allocTempLocal .i32
+    let dstLocal ← allocTempLocal (.refNull intArrIdx)
+    let iLocal   ← allocTempLocal .i32
+    let init :=
+      (← emitExpr bs) ++ Instr.localTee srcLocal ++ Instr.arrayLen ++ Instr.localTee lenLocal ++
+      Instr.arrayNewDefault intArrIdx ++ Instr.localSet dstLocal ++
+      Instr.i32Const 0 ++ Instr.localSet iLocal
+    let loopBody :=
+      Instr.localGet iLocal ++ Instr.localGet lenLocal ++ Instr.i32GeS ++ Instr.brIf 1 ++
+      Instr.localGet dstLocal ++ Instr.localGet iLocal ++
+      Instr.localGet srcLocal ++ Instr.localGet iLocal ++ Instr.arrayGetU byteArrTypeIdx ++
+      Instr.arraySet intArrIdx ++
+      Instr.localGet iLocal ++ Instr.i32Const 1 ++ Instr.i32Add ++ Instr.localSet iLocal ++
+      Instr.br 0
+    return init ++ Instr.block .empty (Instr.loop .empty loopBody) ++ Instr.localGet dstLocal
+
+  | .builtin "strToBytes" [s] _ =>
+    emitExprAt inTail s
+
+  | .builtin "refNew" [v] resTy =>
+    let innerTy ← match resTy with
+      | .refTy it => pure it
+      | other     => throw s!"codegen error: refNew expected Ref, got {ppTy other}"
+    let refIdx ← liftM (getRefLayout innerTy)
+    return (← emitExpr v) ++ Instr.structNew refIdx
+
+  | .builtin "refGet" [r] resTy =>
+    let refIdx ← liftM (getRefLayout resTy)
+    return (← emitExpr r) ++ Instr.structGet refIdx 0
+
+  | .builtin "refSet" [r, v] _ =>
+    let innerTy ← match r.ty with
+      | .refTy it => pure it
+      | other     => throw s!"codegen error: refSet expected Ref, got {ppTy other}"
+    let refIdx ← liftM (getRefLayout innerTy)
+    return (← emitExpr r) ++ (← emitExpr v) ++ Instr.structSet refIdx 0 ++ Instr.i32Const 0
 
   | .builtin b _ _ =>
     throw s!"codegen error: unsupported builtin '{b}'"
@@ -874,50 +1156,62 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
     return lCode ++ Instr.ifElse (.val .i32) (Instr.i32Const 1) (some rCode)
 
   | .binOp .strConcat lhs rhs _ =>
-    return (← emitExpr lhs) ++ (← emitExpr rhs) ++ Instr.call 0
+    let catIdx := (← getThe CGState).rtConcatIdx
+    return (← emitExpr lhs) ++ (← emitExpr rhs) ++ Instr.call catIdx
 
   | .binOp .eq lhs rhs _ =>
     let lCode ← emitExpr lhs
     let rCode ← emitExpr rhs
     match lhs.ty with
-    | .str => return lCode ++ rCode ++ Instr.call 1
-    | _    => return lCode ++ rCode ++ Instr.i32Eq
+    | .str | .bytes =>
+      let eqIdx := (← getThe CGState).rtEqIdx
+      return lCode ++ rCode ++ Instr.call eqIdx
+    | _ =>
+      return lCode ++ rCode ++ Instr.i32Eq
 
   | .binOp .neq lhs rhs _ =>
     let lCode ← emitExpr lhs
     let rCode ← emitExpr rhs
     match lhs.ty with
-    | .str => return lCode ++ rCode ++ Instr.call 1 ++ Instr.i32Eqz
-    | _    => return lCode ++ rCode ++ Instr.i32Ne
+    | .str | .bytes =>
+      let eqIdx := (← getThe CGState).rtEqIdx
+      return lCode ++ rCode ++ Instr.call eqIdx ++ Instr.i32Eqz
+    | _ =>
+      return lCode ++ rCode ++ Instr.i32Ne
 
   | .binOp op lhs rhs _ =>
     let lCode ← emitExpr lhs
     let rCode ← emitExpr rhs
     let opInstr := match op with
-      | .add => Instr.i32Add
-      | .sub => Instr.i32Sub
-      | .mul => Instr.i32Mul
-      | .div => Instr.i32DivS
-      | .mod => Instr.i32RemS
-      | .lt  => Instr.i32LtS
-      | .le  => Instr.i32LeS
-      | .gt  => Instr.i32GtS
-      | .ge  => Instr.i32GeS
-      | _    => ByteArray.empty
+      | .add    => Instr.i32Add
+      | .sub    => Instr.i32Sub
+      | .mul    => Instr.i32Mul
+      | .div    => Instr.i32DivS
+      | .mod    => Instr.i32RemS
+      | .bitAnd => Instr.i32And
+      | .bitOr  => Instr.i32Or
+      | .bitXor => Instr.i32Xor
+      | .shl    => Instr.i32Shl
+      | .shrU   => Instr.i32ShrU
+      | .lt     => Instr.i32LtS
+      | .le     => Instr.i32LeS
+      | .gt     => Instr.i32GtS
+      | .ge     => Instr.i32GeS
+      | _       => ByteArray.empty
     return lCode ++ rCode ++ opInstr
 
   | .letIn x val valTy body _ =>
     let valVt ← liftM (toValType valTy)
     let xLocal ← allocTempLocal valVt
     let valCode ← emitExpr val
-    let bodyCode ← withLocalBinding x xLocal (emitExpr body)
+    let bodyCode ← withLocalBinding x xLocal (emitExprAt inTail body)
     return valCode ++ Instr.localSet xLocal ++ bodyCode
 
   | .ifThenElse cond tb eb ty =>
     let vt ← liftM (toValType ty)
     let cCode ← emitExpr cond
-    let tCode ← emitExpr tb
-    let eCode ← emitExpr eb
+    let tCode ← emitExprAt inTail tb
+    let eCode ← emitExprAt inTail eb
     return cCode ++ Instr.ifElse (.val vt) tCode (some eCode)
 
   | .lam params body eff arrowTy =>
@@ -929,17 +1223,8 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
     let mut argsCode := ByteArray.empty
     for a in args do
       argsCode := argsCode ++ (← emitExpr a)
-    return evCode ++ argsCode ++ Instr.call targetFuncIdx
-
-  | .app (.selfRef _ _) args _ _ =>
-    match (← get).selfFuncIdx with
-    | some (selfIdx, selfEffs) =>
-      let evCode ← emitPushEvArgs selfEffs
-      let mut argsCode := ByteArray.empty
-      for a in args do
-        argsCode := argsCode ++ (← emitExpr a)
-      return evCode ++ argsCode ++ Instr.call selfIdx
-    | none => throw "codegen internal error: selfRef outside top-level function"
+    let callInstr := if inTail then Instr.returnCall targetFuncIdx else Instr.call targetFuncIdx
+    return evCode ++ argsCode ++ callInstr
 
   | .app fnExpr args _ _ =>
     let closLay ← match fnExpr.ty with
@@ -954,10 +1239,11 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
     let mut argsCode := ByteArray.empty
     for a in args do
       argsCode := argsCode ++ (← emitExpr a)
+    let callRefInstr := if inTail then Instr.returnCallRef closLay.codeSigIdx else Instr.callRef closLay.codeSigIdx
     return fnCode ++ Instr.localTee fnLocal ++
            evCode ++ argsCode ++
            Instr.localGet fnLocal ++ Instr.structGet closLay.closBaseIdx 0 ++
-           Instr.callRef closLay.codeSigIdx
+           callRefInstr
 
   | .arrLit elems elemTy _ =>
     let arrIdx ← liftM (getArrayLayout elemTy)
@@ -1041,7 +1327,25 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
 
   | .matchExpr scr arms resTy =>
     let resVt ← liftM (toValType resTy)
-    emitMatchGen scr arms (some resVt) emitExpr
+    emitMatchGen scr arms (some resVt) (emitExprAt inTail)
+
+  | .enumCtor enumName ctor args resTy =>
+    let tyArgs ← match resTy with
+      | .enumTy _ as => pure as
+      | other        => throw s!"codegen error: enumCtor expects enum type, got {ppTy other}"
+    let enumLay ← liftM (getEnumLayout enumName tyArgs)
+    let ctorIdx ← match enumLay.ctors.findIdx? (fun (c, _, _) => c == ctor) with
+      | some i => pure i
+      | none   => throw s!"codegen error: missing constructor '{enumName}.{ctor}'"
+    let (_, _, subIdx) := enumLay.ctors[ctorIdx]!
+    let mut code := Instr.i32Const (Int.ofNat ctorIdx)
+    for a in args do
+      code := code ++ (← emitExpr a)
+    return code ++ Instr.structNew subIdx
+
+  | .enumMatch enumName scr arms resTy =>
+    let resVt ← liftM (toValType resTy)
+    emitEnumMatchGen enumName scr arms (some resVt) (emitExprAt inTail)
 
   | .perform effName opName args resTy =>
     let evLay ← liftM (getEvStructLayout effName)
@@ -1105,7 +1409,7 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
         for (_, _, evVt) in capEvs do
           closFields := closFields ++ [(evVt, false)]
 
-        let closSubIdx ← liftM (addSingleType (.structSubFinal [opLay.closLayout.closBaseIdx] closFields))
+        let closSubIdx ← liftM (addRecDef (.structSubFinal [opLay.closLayout.closBaseIdx] closFields))
         let hFuncIdx ← liftM allocFuncIdx
         liftM (declareRefFunc hFuncIdx)
 
@@ -1179,61 +1483,131 @@ partial def emitExpr (e : TExpr) : FnCGM ByteArray := do
     throw "codegen error: misplaced resume(...) outside handler clause"
 end
 
-/-! ## Runtime Helper `$rt_int_to_str` -/
+/-! ## Pure Core Wasm 3.0 UTF-8 / Byte-Array Runtime Helpers (`0` External Imports!) -/
 
-private def buildIntToStrBody : CGM FuncBody := do
-  let sigIdx ← internFuncSig [.i32] [.externref]
-  let gZero ← internString "0"
-  let gEmpty ← internString ""
-  let gMinus ← internString "-"
+private def emitRuntimeHelpers : CGM Unit := do
+  let st0 ← get
+  let byteVt := ValType.refNull byteArrTypeIdx
+
+  -- 1. `$rt_bytes_concat(a: bytes, b: bytes) -> bytes`
+  let sigConcat ← internFuncSig [byteVt, byteVt] [byteVt]
+  -- locals: 2 = lenA (i32), 3 = lenB (i32), 4 = dst (bytes)
+  let codeConcat :=
+    Instr.localGet 0 ++ Instr.arrayLen ++ Instr.localTee 2 ++
+    Instr.localGet 1 ++ Instr.arrayLen ++ Instr.localTee 3 ++
+    Instr.i32Add ++ Instr.arrayNewDefault byteArrTypeIdx ++ Instr.localTee 4 ++
+    Instr.i32Const 0 ++ Instr.localGet 0 ++ Instr.i32Const 0 ++ Instr.localGet 2 ++
+    Instr.arrayCopy byteArrTypeIdx byteArrTypeIdx ++
+    Instr.localGet 4 ++ Instr.localGet 2 ++ Instr.localGet 1 ++ Instr.i32Const 0 ++ Instr.localGet 3 ++
+    Instr.arrayCopy byteArrTypeIdx byteArrTypeIdx ++
+    Instr.localGet 4
+
+  -- 2. `$rt_bytes_eq(a: bytes, b: bytes) -> i32`
+  let sigEq ← internFuncSig [byteVt, byteVt] [.i32]
+  -- locals: 2 = len (i32), 3 = i (i32)
+  let eqLoop :=
+    Instr.localGet 3 ++ Instr.localGet 2 ++ Instr.i32GeS ++ Instr.brIf 1 ++
+    Instr.localGet 0 ++ Instr.localGet 3 ++ Instr.arrayGetU byteArrTypeIdx ++
+    Instr.localGet 1 ++ Instr.localGet 3 ++ Instr.arrayGetU byteArrTypeIdx ++
+    Instr.i32Ne ++
+    Instr.ifElse .empty (Instr.i32Const 0 ++ Instr.ret) none ++
+    Instr.localGet 3 ++ Instr.i32Const 1 ++ Instr.i32Add ++ Instr.localSet 3 ++
+    Instr.br 0
+  let codeEq :=
+    Instr.localGet 0 ++ Instr.arrayLen ++ Instr.localTee 2 ++
+    Instr.localGet 1 ++ Instr.arrayLen ++ Instr.i32Ne ++
+    Instr.ifElse .empty (Instr.i32Const 0 ++ Instr.ret) none ++
+    Instr.i32Const 0 ++ Instr.localSet 3 ++
+    Instr.block .empty (Instr.loop .empty eqLoop) ++
+    Instr.i32Const 1
+
+  -- 3. `$rt_bytes_slice(s: bytes, start: i32, endIdx: i32) -> bytes`
+  let sigSlice ← internFuncSig [byteVt, .i32, .i32] [byteVt]
+  -- locals: 3 = len (i32), 4 = dst (bytes)
+  let codeSlice :=
+    Instr.localGet 2 ++ Instr.localGet 1 ++ Instr.i32GtS ++
+    Instr.ifElse (.val .i32)
+      (Instr.localGet 2 ++ Instr.localGet 1 ++ Instr.i32Sub)
+      (some (Instr.i32Const 0)) ++
+    Instr.localTee 3 ++
+    Instr.arrayNewDefault byteArrTypeIdx ++ Instr.localTee 4 ++
+    Instr.i32Const 0 ++ Instr.localGet 0 ++ Instr.localGet 1 ++ Instr.localGet 3 ++
+    Instr.arrayCopy byteArrTypeIdx byteArrTypeIdx ++
+    Instr.localGet 4
+
+  -- 4. `$rt_byte_singleton(b: i32) -> bytes`
+  let sigFromByte ← internFuncSig [.i32] [byteVt]
+  -- locals: 1 = dst (bytes)
+  let codeFromByte :=
+    Instr.i32Const 1 ++ Instr.arrayNewDefault byteArrTypeIdx ++ Instr.localTee 1 ++
+    Instr.i32Const 0 ++ Instr.localGet 0 ++ Instr.arraySet byteArrTypeIdx ++
+    Instr.localGet 1
+
+  -- 5. `$rt_int_to_str(n: i32) -> bytes`
+  let sigIntToStr ← internFuncSig [.i32] [byteVt]
+  -- locals: 1 = isNeg (i32), 2 = abs (i32), 3 = acc (bytes), 4 = digit (i32)
   let zeroCheck :=
     Instr.localGet 0 ++ Instr.i32Eqz ++
-    Instr.ifElse .empty (Instr.globalGet gZero ++ Instr.ret) none
+    Instr.ifElse .empty (Instr.i32Const 48 ++ Instr.call st0.rtFromByteIdx ++ Instr.ret) none
   let initVars :=
     Instr.localGet 0 ++ Instr.i32Const 0 ++ Instr.i32LtS ++ Instr.localTee 1 ++
     Instr.ifElse (.val .i32)
       (Instr.i32Const 0 ++ Instr.localGet 0 ++ Instr.i32Sub)
       (some (Instr.localGet 0)) ++
     Instr.localSet 2 ++
-    Instr.globalGet gEmpty ++ Instr.localSet 3
-  let loopBody :=
+    Instr.i32Const 0 ++ Instr.arrayNewDefault byteArrTypeIdx ++ Instr.localSet 3
+  let i2sLoop :=
     Instr.localGet 2 ++ Instr.i32Const 10 ++ Instr.i32RemS ++ Instr.localSet 4 ++
     Instr.localGet 2 ++ Instr.i32Const 10 ++ Instr.i32DivS ++ Instr.localSet 2 ++
-    Instr.i32Const 48 ++ Instr.localGet 4 ++ Instr.i32Add ++ Instr.call 3 ++
+    Instr.i32Const 48 ++ Instr.localGet 4 ++ Instr.i32Add ++ Instr.call st0.rtFromByteIdx ++
     Instr.localGet 3 ++
-    Instr.call 0 ++
+    Instr.call st0.rtConcatIdx ++
     Instr.localSet 3 ++
     Instr.localGet 2 ++ Instr.i32Const 0 ++ Instr.i32GtS ++ Instr.brIf 0
   let signFix :=
     Instr.localGet 1 ++
     Instr.ifElse .empty
-      (Instr.globalGet gMinus ++ Instr.localGet 3 ++ Instr.call 0 ++ Instr.localSet 3)
+      (Instr.i32Const 45 ++ Instr.call st0.rtFromByteIdx ++ Instr.localGet 3 ++
+       Instr.call st0.rtConcatIdx ++ Instr.localSet 3)
       none
-  let code :=
-    zeroCheck ++ initVars ++ Instr.loop .empty loopBody ++ signFix ++ Instr.localGet 3
-  return {
-    typeIdx := sigIdx
-    locals  := [.i32, .i32, .externref, .i32]
-    code    := code
+  let codeIntToStr :=
+    zeroCheck ++ initVars ++ Instr.loop .empty i2sLoop ++ signFix ++ Instr.localGet 3
+
+  -- 6..9. Standard pure-Wasm ABI exports for UTF-8 `String` / `Bytes` host marshaling
+  let abiBase := st0.rtBaseFuncIdx + 5
+  let sigAbiLen ← internFuncSig [byteVt] [.i32]
+  let sigAbiGet ← internFuncSig [byteVt, .i32] [.i32]
+  let sigAbiNew ← internFuncSig [.i32] [byteVt]
+  let sigAbiSet ← internFuncSig [byteVt, .i32, .i32] [.i32]
+
+  modify fun st => { st with
+    compiledFuncs := st.compiledFuncs
+      |>.insert st0.rtConcatIdx   { typeIdx := sigConcat,   locals := [.i32, .i32, byteVt], code := codeConcat }
+      |>.insert st0.rtEqIdx       { typeIdx := sigEq,       locals := [.i32, .i32],         code := codeEq }
+      |>.insert st0.rtSliceIdx    { typeIdx := sigSlice,    locals := [.i32, byteVt],       code := codeSlice }
+      |>.insert st0.rtFromByteIdx { typeIdx := sigFromByte, locals := [byteVt],             code := codeFromByte }
+      |>.insert st0.rtIntToStrIdx { typeIdx := sigIntToStr, locals := [.i32, .i32, byteVt, .i32], code := codeIntToStr }
+      |>.insert (abiBase + 0)     { typeIdx := sigAbiLen,   locals := [], code := Instr.localGet 0 ++ Instr.arrayLen }
+      |>.insert (abiBase + 1)     { typeIdx := sigAbiGet,   locals := [], code := Instr.localGet 0 ++ Instr.localGet 1 ++ Instr.arrayGetU byteArrTypeIdx }
+      |>.insert (abiBase + 2)     { typeIdx := sigAbiNew,   locals := [], code := Instr.localGet 0 ++ Instr.arrayNewDefault byteArrTypeIdx }
+      |>.insert (abiBase + 3)     { typeIdx := sigAbiSet,   locals := [], code := Instr.localGet 0 ++ Instr.localGet 1 ++ Instr.localGet 2 ++ Instr.arraySet byteArrTypeIdx ++ Instr.i32Const 0 }
+    exports := st.exports ++ [
+      { name := "__rowa_bytes_len", funcIdx := abiBase + 0 },
+      { name := "__rowa_bytes_get", funcIdx := abiBase + 1 },
+      { name := "__rowa_bytes_new", funcIdx := abiBase + 2 },
+      { name := "__rowa_bytes_set", funcIdx := abiBase + 3 }
+    ]
   }
 
-/-! ## Top-Level Compilation Entry Point (with `extern effect` Host Imports) -/
+/-! ## Top-Level Compilation Entry Point -/
 
 partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray := do
   let run : CGM ByteArray := do
-    -- 1. Register the 4 `wasm:js-string` builtin import function signatures (`funcIdx 0..3`)
-    let sigConcat ← internFuncSig [.externref, .externref] [.refExtern]
-    let sigEquals ← internFuncSig [.externref, .externref] [.i32]
-    let sigLength ← internFuncSig [.externref] [.i32]
-    let sigFromCC ← internFuncSig [.i32] [.refExtern]
-
     let pubFns := tprog.fns.filter (·.isPub)
     if pubFns.isEmpty then
       throw "no 'pub fn' found to export — mark at least one entry function with 'pub fn'"
 
-    -- 2. Inspect root `pub fn` effect rows upfront:
-    --    - Internal effects MUST be handled (`!effInfo.isExtern` => compile error!)
-    --    - `extern effect`s register Wasm host imports `("effect:<Eff>", "<op>")` BEFORE defined functions!
+    -- 1. Register host `extern effect` imports BEFORE starting `recDefs`!
     let mut neededExternEffs : List String := []
     for pf in pubFns do
       let defaultRowArgs := pf.rowVars.map fun _ => Row.empty
@@ -1252,14 +1626,18 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
 
     let mut hostImports : List ImportEntry := []
     let mut hostOpFuncIdxMap : Std.HashMap String Nat := {}
-    let mut curImportFuncIdx : Nat := 4
+    let mut curImportFuncIdx : Nat := 0
 
     for en in neededExternEffs do
       let effInfo := tprog.effects.find? (fun e => e.name == en) |>.get!
       for op in effInfo.ops do
-        let pVts ← op.paramTys.mapM toValType
-        let rVt ← toValType op.retTy
-        let hostSigIdx ← internFuncSig pVts [rVt]
+        let pVts ← match op.paramTys.mapM ffiValType with
+          | .ok vts  => pure vts
+          | .error e => throw e
+        let rVt ← match ffiValType op.retTy with
+          | .ok vt   => pure vt
+          | .error e => throw e
+        let hostSigIdx ← internHostFuncSig pVts [rVt]
         hostImports := hostImports ++ [{
           modName  := s!"effect:{en}"
           itemName := op.name
@@ -1268,16 +1646,20 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
         hostOpFuncIdxMap := hostOpFuncIdxMap.insert s!"{en}.{op.name}" curImportFuncIdx
         curImportFuncIdx := curImportFuncIdx + 1
 
-    -- 3. Reserve `$rt_int_to_str` right after all function imports
-    let i2sIdx := curImportFuncIdx
+    -- 2. Reserve the 9 pure-Wasm runtime + ABI helper functions (`rtBaseFuncIdx .. rtBaseFuncIdx + 8`)
+    let rtBase := curImportFuncIdx
     modify fun st => { st with
-      intToStrFuncIdx := i2sIdx
-      nextFuncIdx     := i2sIdx + 1
+      rtBaseFuncIdx := rtBase
+      rtConcatIdx   := rtBase + 0
+      rtEqIdx       := rtBase + 1
+      rtSliceIdx    := rtBase + 2
+      rtFromByteIdx := rtBase + 3
+      rtIntToStrIdx := rtBase + 4
+      nextFuncIdx   := rtBase + 9
     }
-    let rtIntToStr ← buildIntToStrBody
-    modify fun st => { st with compiledFuncs := st.compiledFuncs.insert i2sIdx rtIntToStr }
+    emitRuntimeHelpers
 
-    -- 4. Synthesize host evidence builder `$mkHostEv_<Eff>` for each needed `extern effect`
+    -- 3. Synthesize `$mkHostEv_<Eff>` builders for needed `extern effect`s
     let mut hostEvBuilderMap : Std.HashMap String Nat := {}
     for en in neededExternEffs do
       let effInfo := tprog.effects.find? (fun e => e.name == en) |>.get!
@@ -1286,10 +1668,9 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
 
       for (opInfo, opLay) in effInfo.ops.zip evLay.ops do
         let hostIdx := hostOpFuncIdxMap.get? s!"{en}.{opInfo.name}" |>.get!
-        let closSubIdx ← addSingleType (.structSubFinal [opLay.closLayout.closBaseIdx] [(.refNonNull opLay.closLayout.codeSigIdx, false)])
+        let closSubIdx ← addRecDef (.structSubFinal [opLay.closLayout.closBaseIdx] [(.refNonNull opLay.closLayout.codeSigIdx, false)])
         let wrapFuncIdx ← allocFuncIdx
         declareRefFunc wrapFuncIdx
-        -- Adapter `(env, p1..pn) -> ret`: forward `p1..pn` (`local.get 1..n`) to imported `hostIdx`
         let mut forwardCode := ByteArray.empty
         for (pi, _) in withIdx opInfo.paramTys do
           forwardCode := forwardCode ++ Instr.localGet (1 + pi)
@@ -1314,7 +1695,7 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
       }
       hostEvBuilderMap := hostEvBuilderMap.insert en builderFuncIdx
 
-    -- 5. Enqueue `pub fn`s (wrapping any `extern effect`-using `pub fn` in a clean entry wrapper!)
+    -- 4. Enqueue `pub fn` exports
     for pf in pubFns do
       let defaultTyArgs := pf.tyVars.map fun _ => Ty.unit
       let defaultRowArgs := pf.rowVars.map fun _ => Row.empty
@@ -1350,7 +1731,7 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
           exports := st.exports ++ [{ name := pf.name, funcIdx := exportWrapperIdx }]
         }
 
-    -- 6. Drain monomorphization worklist
+    -- 5. Drain monomorphization worklist
     while !(← get).worklist.isEmpty do
       let st0 ← get
       let item := st0.worklist.head!
@@ -1381,11 +1762,10 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
       for (j, (pName, _)) in withIdx item.decl.params do
         initLocals := initLocals.insert pName (pBase + j)
 
-      let (bodyCode, fnSt) ← (emitExpr specBody).run {
-        numParams   := item.effNames.length + item.decl.params.length
-        localMap    := initLocals
-        evMap       := initEv
-        selfFuncIdx := some (item.funcIdx, item.effNames)
+      let (bodyCode, fnSt) ← (emitExprAt true specBody).run {
+        numParams := item.effNames.length + item.decl.params.length
+        localMap  := initLocals
+        evMap     := initEv
       }
       modify fun s => { s with
         compiledFuncs := s.compiledFuncs.insert item.funcIdx {
@@ -1395,30 +1775,27 @@ partial def compileProgramToWasm (tprog : TProgram) : Except String ByteArray :=
         }
       }
 
-    -- 7. Assemble WasmModule in exact function index order `i2sIdx .. nextFuncIdx - 1`
+    -- 6. Assemble pure Core Wasm 3.0 `WasmModule`
     let finalSt ← get
-    let builtinImports : List ImportEntry := [
-      { modName := "wasm:js-string", itemName := "concat",       desc := .func sigConcat },
-      { modName := "wasm:js-string", itemName := "equals",       desc := .func sigEquals },
-      { modName := "wasm:js-string", itemName := "length",       desc := .func sigLength },
-      { modName := "wasm:js-string", itemName := "fromCharCode", desc := .func sigFromCC }
-    ]
-    let strImports : List ImportEntry := finalSt.strGlobals.map fun s =>
-      { modName := "str", itemName := s, desc := .globalConst .refExtern }
+    let preGroups := finalSt.preSingleTypes.map TypeGroup.single
+    let recGroupList :=
+      if finalSt.recDefs.isEmpty then []
+      else [TypeGroup.recGroup finalSt.recDefs.toList]
 
     let mut orderedFuncs : List FuncBody := []
-    for fIdx in [finalSt.intToStrFuncIdx : finalSt.nextFuncIdx] do
+    for fIdx in [finalSt.rtBaseFuncIdx : finalSt.nextFuncIdx] do
       match finalSt.compiledFuncs.get? fIdx with
       | some fb => orderedFuncs := orderedFuncs ++ [fb]
       | none    => throw s!"codegen internal error: missing compiled body for funcIdx {fIdx}"
 
     let wasmMod : WasmModule := {
-      typeGroups    := finalSt.typeGroups
-      imports       := builtinImports ++ hostImports ++ strImports
+      typeGroups    := preGroups ++ recGroupList
+      imports       := hostImports
       tags          := finalSt.tags
       exports       := finalSt.exports
       declaredFuncs := finalSt.declaredFuncs
       funcs         := orderedFuncs
+      dataSegments  := finalSt.dataSegments
     }
     return encodeModule wasmMod
 

@@ -1,0 +1,1096 @@
+import "./std.rowa"
+import "./syntax.rowa"
+
+// selfhost/parser.rowa — Complete Rowa Lexer & Recursive-Descent Parser written in Rowa!
+
+pub type Token = {
+  tag: String,
+  text: String,
+  intVal: Int,
+  line: Int,
+  col: Int
+}
+
+fn mkTok(tag: String, text: String, intVal: Int, line: Int, col: Int) -> Token {
+  { tag: tag, text: text, intVal: intVal, line: line, col: col }
+}
+
+fn isKeyword(s: String) -> Bool {
+  s == "pub" || s == "fn" || s == "let" || s == "if" || s == "else" ||
+  s == "match" || s == "effect" || s == "extern" || s == "import" || s == "enum" ||
+  s == "handle" || s == "with" || s == "resume" || s == "type" ||
+  s == "true" || s == "false"
+}
+
+fn skipLineComment(src: String, n: Int, j: Int, col: Int) -> { idx: Int, col: Int } {
+  if j >= n || strByteAt(src, j) == 10 {
+    { idx: j, col: col }
+  } else {
+    skipLineComment(src, n, j + 1, col + 1)
+  }
+}
+
+fn skipBlockComment(src: String, n: Int, startLine: Int, startCol: Int, j: Int, line: Int, col: Int) {
+  if j + 1 >= n {
+    fail(intToStr(startLine) ++ ":" ++ intToStr(startCol) ++ ": unterminated block comment")
+  } else if strByteAt(src, j) == 42 && strByteAt(src, j + 1) == 47 {
+    { idx: j + 2, line: line, col: col + 2 }
+  } else if strByteAt(src, j) == 10 {
+    skipBlockComment(src, n, startLine, startCol, j + 1, line + 1, 1)
+  } else {
+    skipBlockComment(src, n, startLine, startCol, j + 1, line, col + 1)
+  }
+}
+
+fn readStringLit(src: String, n: Int, sLine: Int, sCol: Int, j: Int, line: Int, col: Int, acc: String) {
+  if j >= n {
+    fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated string literal")
+  } else {
+    let b = strByteAt(src, j)
+    if b == 34 {
+      { text: acc, idx: j + 1, line: line, col: col + 1 }
+    } else if b == 92 {
+      if j + 1 >= n {
+        fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unfinished escape sequence")
+      } else {
+        let nb = strByteAt(src, j + 1)
+        let esc =
+          if nb == 110 { 10 }
+          else if nb == 116 { 9 }
+          else if nb == 114 { 13 }
+          else if nb == 34 { 34 }
+          else if nb == 92 { 92 }
+          else { nb }
+        readStringLit(src, n, sLine, sCol, j + 2, line, col + 2, acc ++ strFromByte(esc))
+      }
+    } else if b == 10 {
+      readStringLit(src, n, sLine, sCol, j + 1, line + 1, 1, acc ++ strFromByte(10))
+    } else {
+      readStringLit(src, n, sLine, sCol, j + 1, line, col + 1, acc ++ strFromByte(b))
+    }
+  }
+}
+
+fn scanDigitsEnd(src: String, n: Int, j: Int) -> Int {
+  if j < n && isDigit(strByteAt(src, j)) {
+    scanDigitsEnd(src, n, j + 1)
+  } else {
+    j
+  }
+}
+
+fn scanIdentEnd(src: String, n: Int, j: Int) -> Int {
+  if j < n && isIdentCont(strByteAt(src, j)) {
+    scanIdentEnd(src, n, j + 1)
+  } else {
+    j
+  }
+}
+
+fn matchTwoCharSym(b0: Int, b1: Int) -> String {
+  if b0 == 43 && b1 == 43 { "++" }
+  else if b0 == 61 && b1 == 61 { "==" }
+  else if b0 == 33 && b1 == 61 { "!=" }
+  else if b0 == 60 && b1 == 61 { "<=" }
+  else if b0 == 62 && b1 == 61 { ">=" }
+  else if b0 == 60 && b1 == 60 { "<<" }
+  else if b0 == 62 && b1 == 62 { ">>" }
+  else if b0 == 38 && b1 == 38 { "&&" }
+  else if b0 == 124 && b1 == 124 { "||" }
+  else if b0 == 45 && b1 == 62 { "->" }
+  else if b0 == 61 && b1 == 62 { "=>" }
+  else { "" }
+}
+
+fn isSingleSymByte(b: Int) -> Bool {
+  b == 43 || b == 45 || b == 42 || b == 47 || b == 37 ||
+  b == 38 || b == 124 || b == 94 ||
+  b == 60 || b == 62 || b == 61 || b == 33 ||
+  b == 58 || b == 44 || b == 59 || b == 46 ||
+  b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93
+}
+
+fn tokenizeLoop(src: String, n: Int, i: Int, line: Int, col: Int, acc: Array<Token>) {
+  if i >= n {
+    arrPush(acc, mkTok("eof", "", 0, line, col))
+  } else {
+    let b = strByteAt(src, i)
+    if b == 10 {
+      tokenizeLoop(src, n, i + 1, line + 1, 1, acc)
+    } else if b == 32 || b == 9 || b == 13 {
+      tokenizeLoop(src, n, i + 1, line, col + 1, acc)
+    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+      let r = skipLineComment(src, n, i + 2, col + 2)
+      tokenizeLoop(src, n, r.idx, line, r.col, acc)
+    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+      let r = skipBlockComment(src, n, line, col, i + 2, line, col + 2)
+      tokenizeLoop(src, n, r.idx, r.line, r.col, acc)
+    } else if b == 34 {
+      let r = readStringLit(src, n, line, col, i + 1, line, col + 1, "")
+      tokenizeLoop(src, n, r.idx, r.line, r.col, arrPush(acc, mkTok("str", r.text, 0, line, col)))
+    } else if isDigit(b) {
+      let j = scanDigitsEnd(src, n, i)
+      let numStr = strSlice(src, i, j)
+      let numVal = parseDecimalInt(numStr)
+      tokenizeLoop(src, n, j, line, col + (j - i), arrPush(acc, mkTok("int", numStr, numVal, line, col)))
+    } else if isIdentStart(b) {
+      let j = scanIdentEnd(src, n, i)
+      let idStr = strSlice(src, i, j)
+      let kindTag =
+        if isKeyword(idStr) { idStr }
+        else if isUpper(b) { "upper" }
+        else { "lower" }
+      tokenizeLoop(src, n, j, line, col + (j - i), arrPush(acc, mkTok(kindTag, idStr, 0, line, col)))
+    } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
+      tokenizeLoop(src, n, i + 3, line, col + 3, arrPush(acc, mkTok("...", "...", 0, line, col)))
+    } else {
+      let twoSym = if i + 1 < n { matchTwoCharSym(b, strByteAt(src, i + 1)) } else { "" }
+      if twoSym != "" {
+        tokenizeLoop(src, n, i + 2, line, col + 2, arrPush(acc, mkTok(twoSym, twoSym, 0, line, col)))
+      } else if isSingleSymByte(b) {
+        let sym = strFromByte(b)
+        tokenizeLoop(src, n, i + 1, line, col + 1, arrPush(acc, mkTok(sym, sym, 0, line, col)))
+      } else {
+        fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unexpected character byte " ++ intToStr(b))
+      }
+    }
+  }
+}
+
+pub fn tokenize(src: String) {
+  tokenizeLoop(src, strLen(src), 0, 1, 1, [])
+}
+
+// --- Direct-Style Parser Effect ---
+
+effect Parse {
+  fn peek(offset: Int) -> Token
+  fn prevLine() -> Int
+  fn bump() -> Token
+  fn splitShr() -> Unit
+}
+
+fn failAt(tok: Token, msg: String) {
+  fail(intToStr(tok.line) ++ ":" ++ intToStr(tok.col) ++ ": " ++ msg ++ " (got '" ++ tok.tag ++ "')")
+}
+
+fn expect(tag: String, desc: String) {
+  let tok = Parse.peek(0)
+  if tok.tag == tag {
+    Parse.bump()
+  } else {
+    failAt(tok, "expected " ++ desc)
+  }
+}
+
+fn eat(tag: String) {
+  if Parse.peek(0).tag == tag {
+    let _ = Parse.bump()
+    true
+  } else {
+    false
+  }
+}
+
+fn expectLower(desc: String) {
+  let tok = Parse.peek(0)
+  if tok.tag == "lower" {
+    let _ = Parse.bump()
+    tok.text
+  } else {
+    failAt(tok, "expected " ++ desc)
+  }
+}
+
+fn expectUpper(desc: String) {
+  let tok = Parse.peek(0)
+  if tok.tag == "upper" {
+    let _ = Parse.bump()
+    tok.text
+  } else {
+    failAt(tok, "expected " ++ desc)
+  }
+}
+
+fn expectTypeGt() -> Unit {
+  let tok = Parse.peek(0)
+  if tok.tag == ">" {
+    let _ = Parse.bump()
+    ()
+  } else if tok.tag == ">>" {
+    Parse.splitShr()
+  } else {
+    failAt(tok, "expected '>' after type arguments")
+  }
+}
+
+// --- Type Expression Parsing ---
+
+fn parseTyExpr() -> TyExpr {
+  let lhs = parseTyAtom()
+  if eat("->") {
+    let ret = parseTyExpr()
+    let eff = parseOptEffRow()
+    TyArrow([lhs], ret, eff)
+  } else {
+    lhs
+  }
+}
+
+fn parseEffNamesRest(acc: Array<String>) {
+  if eat(",") {
+    let e = expectUpper("effect name")
+    parseEffNamesRest(arrPush(acc, e))
+  } else {
+    acc
+  }
+}
+
+fn parseOptEffRow() -> Opt<{ effs: Array<String>, rest: Opt<String> }> {
+  if eat("/") {
+    let _ = expect("{", "'{' for effect row")
+    if eat("}") {
+      SomeVal({ effs: [], rest: NoneVal })
+    } else {
+      let first = Parse.peek(0)
+      if first.tag == "lower" {
+        let _ = Parse.bump()
+        let _ = expect("}", "'}'")
+        SomeVal({ effs: [], rest: SomeVal(first.text) })
+      } else {
+        let e0 = expectUpper("effect name")
+        let effs = parseEffNamesRest([e0])
+        let rest = if eat("|") { SomeVal(expectLower("effect row variable")) } else { NoneVal }
+        let _ = expect("}", "'}'")
+        SomeVal({ effs: effs, rest: rest })
+      }
+    }
+  } else {
+    NoneVal
+  }
+}
+
+fn parseTyArgsRest(acc: Array<TyExpr>) -> Array<TyExpr> {
+  if eat(",") {
+    parseTyArgsRest(arrPush(acc, parseTyExpr()))
+  } else {
+    acc
+  }
+}
+
+fn parseRecTyFieldsRest(acc: Array<{ label: String, ty: TyExpr }>) -> Array<{ label: String, ty: TyExpr }> {
+  if eat(",") {
+    if Parse.peek(0).tag == "}" {
+      acc
+    } else {
+      let l = expectLower("field name")
+      let _ = expect(":", "':'")
+      let t = parseTyExpr()
+      parseRecTyFieldsRest(arrPush(acc, { label: l, ty: t }))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseVariantTyCase() -> { tag: String, payload: Opt<TyExpr> } {
+  let tag = expectUpper("variant tag")
+  if eat("(") {
+    let p = parseTyExpr()
+    let _ = expect(")", "')'")
+    { tag: tag, payload: SomeVal(p) }
+  } else {
+    { tag: tag, payload: NoneVal }
+  }
+}
+
+fn parseVariantTyRest(acc: Array<{ tag: String, payload: Opt<TyExpr> }>) -> { cases: Array<{ tag: String, payload: Opt<TyExpr> }>, rest: Opt<String> } {
+  if eat("|") {
+    let nxt = Parse.peek(0)
+    if nxt.tag == "lower" {
+      let _ = Parse.bump()
+      { cases: acc, rest: SomeVal(nxt.text) }
+    } else {
+      let c = parseVariantTyCase()
+      parseVariantTyRest(arrPush(acc, c))
+    }
+  } else {
+    { cases: acc, rest: NoneVal }
+  }
+}
+
+fn parseTyAtom() -> TyExpr {
+  let tok = Parse.peek(0)
+  if tok.tag == "upper" {
+    let _ = Parse.bump()
+    if eat("<") {
+      let args = parseTyArgsRest([parseTyExpr()])
+      expectTypeGt()
+      TyApp(tok.text, args)
+    } else {
+      TyCon(tok.text)
+    }
+  } else if tok.tag == "lower" {
+    let _ = Parse.bump()
+    TyVar(tok.text)
+  } else if tok.tag == "(" {
+    let _ = Parse.bump()
+    if eat(")") {
+      if eat("->") {
+        let ret = parseTyExpr()
+        let eff = parseOptEffRow()
+        TyArrow([], ret, eff)
+      } else {
+        TyCon("Unit")
+      }
+    } else {
+      let first = parseTyExpr()
+      if eat(",") {
+        let params = parseTyArgsRest([first, parseTyExpr()])
+        let _ = expect(")", "')'")
+        let _ = expect("->", "'->'")
+        let ret = parseTyExpr()
+        let eff = parseOptEffRow()
+        TyArrow(params, ret, eff)
+      } else {
+        let _ = expect(")", "')'")
+        if eat("->") {
+          let ret = parseTyExpr()
+          let eff = parseOptEffRow()
+          TyArrow([first], ret, eff)
+        } else {
+          first
+        }
+      }
+    }
+  } else if tok.tag == "{" {
+    let _ = Parse.bump()
+    if eat("}") {
+      TyRecord([], NoneVal)
+    } else {
+      let l0 = expectLower("field name")
+      let _ = expect(":", "':'")
+      let t0 = parseTyExpr()
+      let fields = parseRecTyFieldsRest([{ label: l0, ty: t0 }])
+      let rest = if eat("|") { SomeVal(expectLower("row variable")) } else { NoneVal }
+      let _ = expect("}", "'}'")
+      TyRecord(fields, rest)
+    }
+  } else if tok.tag == "[" {
+    let _ = Parse.bump()
+    if eat("]") {
+      TyVariant([], NoneVal)
+    } else {
+      let c0 = parseVariantTyCase()
+      let res = parseVariantTyRest([c0])
+      let _ = expect("]", "']'")
+      TyVariant(res.cases, res.rest)
+    }
+  } else {
+    failAt(tok, "expected type expression")
+  }
+}
+
+// --- Expression Parsing ---
+
+fn binOpPrec(tag: String) -> Int {
+  if tag == "||" { 1 }
+  else if tag == "&&" { 2 }
+  else if tag == "|" { 3 }
+  else if tag == "^" { 4 }
+  else if tag == "&" { 5 }
+  else if tag == "==" || tag == "!=" { 6 }
+  else if tag == "<" || tag == "<=" || tag == ">" || tag == ">=" { 7 }
+  else if tag == "<<" || tag == ">>" { 8 }
+  else if tag == "+" || tag == "-" || tag == "++" { 9 }
+  else if tag == "*" || tag == "/" || tag == "%" { 10 }
+  else { 0 }
+}
+
+fn tagToBinOp(tag: String) -> BinOp {
+  if tag == "+" { OpAdd }
+  else if tag == "-" { OpSub }
+  else if tag == "*" { OpMul }
+  else if tag == "/" { OpDiv }
+  else if tag == "%" { OpMod }
+  else if tag == "&" { OpBitAnd }
+  else if tag == "|" { OpBitOr }
+  else if tag == "^" { OpBitXor }
+  else if tag == "<<" { OpShl }
+  else if tag == ">>" { OpShrU }
+  else if tag == "==" { OpEq }
+  else if tag == "!=" { OpNeq }
+  else if tag == "<" { OpLt }
+  else if tag == "<=" { OpLe }
+  else if tag == ">" { OpGt }
+  else if tag == ">=" { OpGe }
+  else if tag == "&&" { OpAnd }
+  else if tag == "||" { OpOr }
+  else { OpStrConcat }
+}
+
+fn parseExprPrec(minPrec: Int) -> Expr {
+  let lhs = parseUnary()
+  parseBinTail(lhs, minPrec)
+}
+
+fn parseBinTail(lhs: Expr, minPrec: Int) -> Expr {
+  let tok = Parse.peek(0)
+  let pLine = Parse.prevLine()
+  if tok.tag == "-" && tok.line > pLine {
+    lhs
+  } else {
+    let prec = binOpPrec(tok.tag)
+    if prec == 0 || prec < minPrec {
+      lhs
+    } else {
+      let _ = Parse.bump()
+      let rhs = parseExprPrec(prec + 1)
+      parseBinTail(EBinOp(tagToBinOp(tok.tag), lhs, rhs), minPrec)
+    }
+  }
+}
+
+fn parseExpr() -> Expr {
+  parseExprPrec(1)
+}
+
+fn parseUnary() -> Expr {
+  let tok = Parse.peek(0)
+  if tok.tag == "-" {
+    let _ = Parse.bump()
+    EUnaryNeg(parseUnary())
+  } else if tok.tag == "!" {
+    let _ = Parse.bump()
+    EUnaryNot(parseUnary())
+  } else {
+    parsePostfix()
+  }
+}
+
+fn parsePostfix() -> Expr {
+  let atom = parseAtom()
+  parsePostfixTail(atom)
+}
+
+fn parsePostfixTail(e: Expr) -> Expr {
+  let tok = Parse.peek(0)
+  let pLine = Parse.prevLine()
+  if tok.tag == "." {
+    let _ = Parse.bump()
+    let lbl = expectLower("field name")
+    parsePostfixTail(EField(e, lbl))
+  } else if tok.tag == "(" && tok.line <= pLine {
+    let args = parseArgList()
+    parsePostfixTail(EApp(e, args))
+  } else if tok.tag == "[" && tok.line <= pLine {
+    let _ = Parse.bump()
+    let idx = parseExpr()
+    let _ = expect("]", "']' after array index")
+    parsePostfixTail(EArrIndex(e, idx))
+  } else {
+    e
+  }
+}
+
+fn parseArgsRest(acc: Array<Expr>) -> Array<Expr> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" {
+      acc
+    } else {
+      parseArgsRest(arrPush(acc, parseExpr()))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseArgList() -> Array<Expr> {
+  let _ = expect("(", "'('")
+  if eat(")") {
+    []
+  } else {
+    let args = parseArgsRest([parseExpr()])
+    let _ = expect(")", "')'")
+    args
+  }
+}
+
+fn parseArrElemsRest(acc: Array<Expr>) -> Array<Expr> {
+  if eat(",") {
+    if Parse.peek(0).tag == "]" {
+      acc
+    } else {
+      parseArrElemsRest(arrPush(acc, parseExpr()))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseAtom() -> Expr {
+  let tok = Parse.peek(0)
+  if tok.tag == "int" {
+    let _ = Parse.bump()
+    ELitInt(tok.intVal)
+  } else if tok.tag == "str" {
+    let _ = Parse.bump()
+    ELitStr(tok.text)
+  } else if tok.tag == "true" {
+    let _ = Parse.bump()
+    ELitBool(true)
+  } else if tok.tag == "false" {
+    let _ = Parse.bump()
+    ELitBool(false)
+  } else if tok.tag == "resume" {
+    let _ = Parse.bump()
+    let _ = expect("(", "'(' after resume")
+    if eat(")") {
+      EResume(ELitUnit)
+    } else {
+      let arg = parseExpr()
+      let _ = expect(")", "')'")
+      EResume(arg)
+    }
+  } else if tok.tag == "if" {
+    parseIf()
+  } else if tok.tag == "match" {
+    parseMatch()
+  } else if tok.tag == "handle" {
+    parseHandle()
+  } else if tok.tag == "fn" {
+    parseLambda()
+  } else if tok.tag == "lower" {
+    let _ = Parse.bump()
+    EVar(tok.text)
+  } else if tok.tag == "upper" {
+    let _ = Parse.bump()
+    if eat(".") {
+      let nxt = Parse.peek(0)
+      if nxt.tag == "lower" {
+        let _ = Parse.bump()
+        let args = parseArgList()
+        EPerform(tok.text, nxt.text, args)
+      } else if nxt.tag == "upper" {
+        let cTok = Parse.bump()
+        if Parse.peek(0).tag == "(" && Parse.peek(0).line == cTok.line {
+          let args = parseArgList()
+          ECtor(SomeVal(tok.text), cTok.text, args)
+        } else {
+          ECtor(SomeVal(tok.text), cTok.text, [])
+        }
+      } else {
+        failAt(nxt, "expected effect operation or enum constructor after '.'")
+      }
+    } else if Parse.peek(0).tag == "(" && Parse.peek(0).line == tok.line {
+      let args = parseArgList()
+      ECtor(NoneVal, tok.text, args)
+    } else {
+      ECtor(NoneVal, tok.text, [])
+    }
+  } else if tok.tag == "(" {
+    let _ = Parse.bump()
+    if eat(")") {
+      ELitUnit
+    } else {
+      let inner = parseExpr()
+      let _ = expect(")", "')'")
+      inner
+    }
+  } else if tok.tag == "[" {
+    let _ = Parse.bump()
+    if eat("]") {
+      EArrLit([])
+    } else {
+      let elems = parseArrElemsRest([parseExpr()])
+      let _ = expect("]", "']' after array literal")
+      EArrLit(elems)
+    }
+  } else if tok.tag == "{" {
+    let t1 = Parse.peek(1)
+    let t2 = Parse.peek(2)
+    if t1.tag == "}" {
+      let _ = Parse.bump()
+      let _ = Parse.bump()
+      ERecLit([])
+    } else if t1.tag == "..." {
+      parseRecordUpdate()
+    } else if t1.tag == "lower" && t2.tag == ":" {
+      parseRecordLit()
+    } else {
+      parseBlock()
+    }
+  } else {
+    failAt(tok, "expected expression")
+  }
+}
+
+fn parseRecFieldsRest(acc: Array<{ label: String, expr: Expr }>) -> Array<{ label: String, expr: Expr }> {
+  if eat(",") {
+    if Parse.peek(0).tag == "}" {
+      acc
+    } else {
+      let l = expectLower("field name")
+      let _ = expect(":", "':'")
+      let e = parseExpr()
+      parseRecFieldsRest(arrPush(acc, { label: l, expr: e }))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseRecordLit() -> Expr {
+  let _ = expect("{", "'{'")
+  if eat("}") {
+    ERecLit([])
+  } else {
+    let l0 = expectLower("field name")
+    let _ = expect(":", "':'")
+    let e0 = parseExpr()
+    let fields = parseRecFieldsRest([{ label: l0, expr: e0 }])
+    let _ = expect("}", "'}'")
+    ERecLit(fields)
+  }
+}
+
+fn parseRecordUpdate() -> Expr {
+  let _ = expect("{", "'{'")
+  let _ = expect("...", "'...'")
+  let base = parseExpr()
+  let _ = expect(",", "','")
+  let l0 = expectLower("field name")
+  let _ = expect(":", "':'")
+  let e0 = parseExpr()
+  let fields = parseRecFieldsRest([{ label: l0, expr: e0 }])
+  let _ = expect("}", "'}'")
+  ERecUpdate(base, fields)
+}
+
+fn parseBlock() -> Expr {
+  let _ = expect("{", "'{'")
+  if eat("}") {
+    ELitUnit
+  } else {
+    let res = parseBlockItems()
+    let _ = expect("}", "'}'")
+    res
+  }
+}
+
+fn parseBlockItems() -> Expr {
+  if eat("let") {
+    let name = expectLower("variable name")
+    if eat(":") {
+      let _ = parseTyExpr()
+      ()
+    } else { () }
+    let _ = expect("=", "'='")
+    let val = parseExpr()
+    let _ = eat(";")
+    if Parse.peek(0).tag == "}" {
+      ELetIn(name, val, ELitUnit)
+    } else {
+      ELetIn(name, val, parseBlockItems())
+    }
+  } else {
+    let e = parseExpr()
+    let _ = eat(";")
+    if Parse.peek(0).tag == "}" {
+      e
+    } else {
+      ELetIn("_seq", e, parseBlockItems())
+    }
+  }
+}
+
+fn parseIf() -> Expr {
+  let _ = expect("if", "'if'")
+  let cond = parseExpr()
+  let thenBr = parseBlock()
+  if eat("else") {
+    if Parse.peek(0).tag == "if" {
+      EIf(cond, thenBr, parseIf())
+    } else {
+      EIf(cond, thenBr, parseBlock())
+    }
+  } else {
+    EIf(cond, thenBr, ELitUnit)
+  }
+}
+
+fn parseLamParamsRest(acc: Array<String>) -> Array<String> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" {
+      acc
+    } else {
+      let p = expectLower("parameter name")
+      if eat(":") { let _ = parseTyExpr(); () } else { () }
+      parseLamParamsRest(arrPush(acc, p))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseLambda() -> Expr {
+  let _ = expect("fn", "'fn'")
+  let _ = expect("(", "'('")
+  let params = if eat(")") {
+    []
+  } else {
+    let p0 = expectLower("parameter name")
+    if eat(":") { let _ = parseTyExpr(); () } else { () }
+    let ps = parseLamParamsRest([p0])
+    let _ = expect(")", "')'")
+    ps
+  }
+  if eat("=>") {
+    ELam(params, parseExpr())
+  } else {
+    ELam(params, parseBlock())
+  }
+}
+
+fn parsePatBindsRest(acc: Array<Opt<String>>) -> Array<Opt<String>> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" {
+      acc
+    } else {
+      let v = expectLower("pattern variable")
+      let bv = if v == "_" { NoneVal } else { SomeVal(v) }
+      parsePatBindsRest(arrPush(acc, bv))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parsePattern() -> Pattern {
+  let tok = Parse.peek(0)
+  if tok.tag == "upper" {
+    let _ = Parse.bump()
+    let qc = if eat(".") {
+      { enumOpt: SomeVal(tok.text), cName: expectUpper("constructor name") }
+    } else {
+      { enumOpt: NoneVal, cName: tok.text }
+    }
+    if eat("(") {
+      if eat(")") {
+        PatCtor(qc.enumOpt, qc.cName, [])
+      } else {
+        let v0 = expectLower("pattern variable")
+        let bv0 = if v0 == "_" { NoneVal } else { SomeVal(v0) }
+        let binds = parsePatBindsRest([bv0])
+        let _ = expect(")", "')'")
+        PatCtor(qc.enumOpt, qc.cName, binds)
+      }
+    } else {
+      PatCtor(qc.enumOpt, qc.cName, [])
+    }
+  } else if tok.tag == "lower" {
+    let _ = Parse.bump()
+    let bv = if tok.text == "_" { NoneVal } else { SomeVal(tok.text) }
+    PatWild(bv)
+  } else {
+    failAt(tok, "expected pattern")
+  }
+}
+
+fn parseMatchArmsLoop(acc: Array<{ pat: Pattern, body: Expr }>) -> Array<{ pat: Pattern, body: Expr }> {
+  let nxt = Parse.peek(0).tag
+  if nxt == "}" || nxt == "eof" {
+    acc
+  } else {
+    let pat = parsePattern()
+    let _ = expect("=>", "'=>'")
+    let body = parseExpr()
+    let _ = eat(",")
+    let _ = eat(";")
+    parseMatchArmsLoop(arrPush(acc, { pat: pat, body: body }))
+  }
+}
+
+fn parseMatch() -> Expr {
+  let _ = expect("match", "'match'")
+  let scr = parseExpr()
+  let _ = expect("{", "'{'")
+  let arms = parseMatchArmsLoop([])
+  let _ = expect("}", "'}'")
+  EMatch(scr, arms)
+}
+
+fn parseIdentListRest(acc: Array<String>, desc: String) -> Array<String> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" || Parse.peek(0).tag == ">" {
+      acc
+    } else {
+      parseIdentListRest(arrPush(acc, expectLower(desc)), desc)
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseHandleClausesLoop(acc: Array<HandlerClause>) -> Array<HandlerClause> {
+  let nxt = Parse.peek(0).tag
+  if nxt == "}" || nxt == "eof" {
+    acc
+  } else {
+    let effName = expectUpper("effect name")
+    let _ = expect(".", "'.'")
+    let opName = expectLower("effect operation name")
+    let _ = expect("(", "'('")
+    let params = if eat(")") {
+      []
+    } else {
+      let ps = parseIdentListRest([expectLower("handler parameter")], "handler parameter")
+      let _ = expect(")", "')'")
+      ps
+    }
+    let _ = expect("=>", "'=>'")
+    let hBody = parseExpr()
+    let _ = eat(",")
+    let _ = eat(";")
+    parseHandleClausesLoop(arrPush(acc, HClause(effName, opName, params, hBody)))
+  }
+}
+
+fn parseHandle() -> Expr {
+  let _ = expect("handle", "'handle'")
+  let body = parseExpr()
+  let _ = expect("with", "'with'")
+  let _ = expect("{", "'{'")
+  let clauses = parseHandleClausesLoop([])
+  let _ = expect("}", "'}'")
+  EHandle(body, clauses)
+}
+
+// --- Top-Level Declarations ---
+
+fn parseOneTypedParam() -> ParamAnn {
+  let p = expectLower("parameter name")
+  let ty = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+  { name: p, ty: ty }
+}
+
+fn parseTypedParamsRest(acc: Array<ParamAnn>) -> Array<ParamAnn> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" {
+      acc
+    } else {
+      parseTypedParamsRest(arrPush(acc, parseOneTypedParam()))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseTypedParams() -> Array<ParamAnn> {
+  let _ = expect("(", "'('")
+  if eat(")") {
+    []
+  } else {
+    let ps = parseTypedParamsRest([parseOneTypedParam()])
+    let _ = expect(")", "')'")
+    ps
+  }
+}
+
+fn parseOptTypeParams() -> Array<String> {
+  if eat("<") {
+    let ps = parseIdentListRest([expectLower("type parameter")], "type parameter")
+    let _ = expect(">", "'>'")
+    ps
+  } else {
+    []
+  }
+}
+
+fn parseEnumCtorsLoop(acc: Array<EnumCtorDecl>) -> Array<EnumCtorDecl> {
+  let nxt = Parse.peek(0).tag
+  if nxt == "}" || nxt == "eof" {
+    acc
+  } else {
+    let cName = expectUpper("enum constructor name")
+    let fields = if eat("(") {
+      if eat(")") {
+        []
+      } else {
+        let fs = parseTyArgsRest([parseTyExpr()])
+        let _ = expect(")", "')'")
+        fs
+      }
+    } else {
+      []
+    }
+    let _ = eat(",")
+    let _ = eat(";")
+    parseEnumCtorsLoop(arrPush(acc, { name: cName, fields: fields }))
+  }
+}
+
+fn parseEnumDecl(isPub: Bool) -> EnumDecl {
+  let _ = expect("enum", "'enum'")
+  let name = expectUpper("enum name")
+  let params = parseOptTypeParams()
+  let _ = expect("{", "'{'")
+  let ctors = parseEnumCtorsLoop([])
+  let _ = expect("}", "'}'")
+  { isPub: isPub, name: name, params: params, ctors: ctors }
+}
+
+fn parseEffectOpsLoop(acc: Array<EffectOpDecl>) -> Array<EffectOpDecl> {
+  let nxt = Parse.peek(0).tag
+  if nxt == "}" || nxt == "eof" {
+    acc
+  } else {
+    let _ = expect("fn", "'fn' in effect declaration")
+    let opName = expectLower("operation name")
+    let params = parseTypedParams()
+    let retTy = if eat("->") { SomeVal(parseTyExpr()) } else { NoneVal }
+    let _ = eat(",")
+    let _ = eat(";")
+    parseEffectOpsLoop(arrPush(acc, { name: opName, params: params, retTy: retTy }))
+  }
+}
+
+fn parseEffectDecl(isPub: Bool, isExtern: Bool) -> EffectDecl {
+  let _ = expect("effect", "'effect'")
+  let name = expectUpper("effect name")
+  let _ = expect("{", "'{'")
+  let ops = parseEffectOpsLoop([])
+  let _ = expect("}", "'}'")
+  { isPub: isPub, isExtern: isExtern, name: name, ops: ops }
+}
+
+fn parseTypeAliasDecl(isPub: Bool) -> TypeAliasDecl {
+  let _ = expect("type", "'type'")
+  let name = expectUpper("type alias name")
+  let params = parseOptTypeParams()
+  let _ = expect("=", "'='")
+  let body = parseTyExpr()
+  let _ = eat(";")
+  { isPub: isPub, name: name, params: params, body: body }
+}
+
+fn parseFnDecl(isPub: Bool) -> FnDecl {
+  let _ = expect("fn", "'fn'")
+  let name = expectLower("function name")
+  let params = parseTypedParams()
+  let retTy = if eat("->") {
+    let t = parseTyExpr()
+    let _ = parseOptEffRow()
+    SomeVal(t)
+  } else {
+    NoneVal
+  }
+  let body = parseBlock()
+  { isPub: isPub, name: name, params: params, retTy: retTy, body: body }
+}
+
+fn parseImportsLoop(acc: Array<String>) -> Array<String> {
+  if eat("import") {
+    let tok = Parse.peek(0)
+    if tok.tag == "str" {
+      let _ = Parse.bump()
+      let _ = eat(";")
+      parseImportsLoop(arrPush(acc, tok.text))
+    } else {
+      failAt(tok, "expected module path string after 'import'")
+    }
+  } else {
+    acc
+  }
+}
+
+fn parseDeclsLoop(
+  imports: Array<String>,
+  aliases: Array<TypeAliasDecl>,
+  enums: Array<EnumDecl>,
+  effects: Array<EffectDecl>,
+  fns: Array<FnDecl>
+) -> Program {
+  let tok = Parse.peek(0)
+  if tok.tag == "eof" {
+    { imports: imports, typeAliases: aliases, enums: enums, effects: effects, fns: fns }
+  } else if tok.tag == "import" {
+    failAt(tok, "'import' declarations must appear at the top of the module")
+  } else if tok.tag == "type" {
+    parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(false)), enums, effects, fns)
+  } else if tok.tag == "enum" {
+    parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(false)), effects, fns)
+  } else if tok.tag == "effect" {
+    parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, false)), fns)
+  } else if tok.tag == "extern" {
+    let _ = Parse.bump()
+    let nxt = Parse.peek(0)
+    if nxt.tag == "fn" {
+      failAt(nxt, "'extern fn' is forbidden to preserve effect soundness; use 'extern effect Name { ... }' instead")
+    } else {
+      parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, true)), fns)
+    }
+  } else if tok.tag == "pub" {
+    let _ = Parse.bump()
+    let nxt = Parse.peek(0)
+    if nxt.tag == "fn" {
+      parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(true)))
+    } else if nxt.tag == "type" {
+      parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(true)), enums, effects, fns)
+    } else if nxt.tag == "enum" {
+      parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(true)), effects, fns)
+    } else if nxt.tag == "effect" {
+      parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, false)), fns)
+    } else if nxt.tag == "extern" {
+      let _ = Parse.bump()
+      let afterExt = Parse.peek(0)
+      if afterExt.tag == "fn" {
+        failAt(afterExt, "'extern fn' is forbidden to preserve effect soundness; use 'pub extern effect Name { ... }' instead")
+      } else {
+        parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, true)), fns)
+      }
+    } else {
+      failAt(nxt, "expected 'fn', 'enum', 'type', 'effect', or 'extern effect' after 'pub'")
+    }
+  } else if tok.tag == "fn" {
+    parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(false)))
+  } else {
+    failAt(tok, "expected top-level declaration")
+  }
+}
+
+pub fn parseProgram(src: String) -> Program {
+  let toksRef = refNew(tokenize(src))
+  let posRef = refNew(0)
+  handle {
+    let imports = parseImportsLoop([])
+    parseDeclsLoop(imports, [], [], [], [])
+  } with {
+    Parse.peek(off) => {
+      let toks = refGet(toksRef)
+      let idx = refGet(posRef) + off
+      let n = arrLen(toks)
+      resume(if idx < n { toks[idx] } else { toks[n - 1] })
+    },
+    Parse.prevLine() => {
+      let toks = refGet(toksRef)
+      let p = refGet(posRef)
+      resume(if p > 0 { toks[p - 1].line } else { 0 })
+    },
+    Parse.bump() => {
+      let toks = refGet(toksRef)
+      let p = refGet(posRef)
+      let n = arrLen(toks)
+      let tok = if p < n { toks[p] } else { toks[n - 1] }
+      refSet(posRef, p + 1)
+      resume(tok)
+    },
+    Parse.splitShr() => {
+      let toks = refGet(toksRef)
+      let p = refGet(posRef)
+      let tok = toks[p]
+      refSet(toksRef, arrSet(toks, p, mkTok(">", ">", 0, tok.line, tok.col + 1)))
+      resume(())
+    }
+  }
+}

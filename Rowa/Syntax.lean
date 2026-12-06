@@ -3,6 +3,7 @@ namespace Rowa
 /-- Binary operators in Rowa. -/
 inductive BinOp where
   | add | sub | mul | div | mod
+  | bitAnd | bitOr | bitXor | shl | shrU
   | eq | neq | lt | le | gt | ge
   | and | or
   | strConcat -- `++`
@@ -10,17 +11,17 @@ inductive BinOp where
 
 /-- Surface type annotations. -/
 inductive TyExpr where
-  | con     (name : String) -- `Int`, `Bool`, `String`, `Unit`, or alias
-  | app     (name : String) (args : List TyExpr) -- `Array<Int>`, `Extern<DomNode>`
+  | con     (name : String) -- `Int`, `Bool`, `String`, `Bytes`, `Unit`, enum, or alias
+  | app     (name : String) (args : List TyExpr) -- `Array<Int>`, `Extern<DomNode>`, `List<a >`
   | var     (name : String) -- `a`, `b`
   | record  (fields : List (String × TyExpr)) (rest : Option String)
   | variant (cases : List (String × Option TyExpr)) (rest : Option String)
   | arrow   (params : List TyExpr) (ret : TyExpr) (eff : Option (List String × Option String))
   deriving Repr, BEq, Inhabited
 
-/-- Match arm pattern on structural variants. -/
+/-- Match arm pattern on nominal `enum`s or structural variants. -/
 inductive Pattern where
-  | tag      (ctor : String) (bindVar : Option String)
+  | ctor     (enumOpt : Option String) (ctorName : String) (bindVars : List (Option String))
   | wildcard (bindVar : Option String)
   deriving Repr, BEq, Inhabited
 
@@ -44,7 +45,7 @@ inductive Expr where
   | recLit     (fields : List (String × Expr))
   | recUpdate  (base : Expr) (fields : List (String × Expr))
   | field      (target : Expr) (label : String)
-  | tag        (ctor : String) (payload : Expr)
+  | ctor       (enumOpt : Option String) (ctorName : String) (args : List Expr)
   | matchExpr  (scrutinee : Expr) (arms : List (Pattern × Expr))
   | perform    (effName : String) (opName : String) (args : List Expr)
   | handleWith (body : Expr) (clauses : List HandlerClause)
@@ -80,6 +81,14 @@ structure EffectDecl where
   ops      : List EffectOpDecl
   deriving Repr, BEq, Inhabited
 
+/-- Top-level `[pub] enum Name<a, ...> { Ctor1(T1, T2), Ctor2, ... }` recursive ADT declaration. -/
+structure EnumDecl where
+  isPub  : Bool := false
+  name   : String
+  params : List String := []
+  ctors  : List (String × List TyExpr)
+  deriving Repr, BEq, Inhabited
+
 /-- Top-level `[pub] fn name(params) { body }` declaration. -/
 structure FnDecl where
   isPub  : Bool
@@ -101,6 +110,7 @@ structure TypeAliasDecl where
 structure Program where
   imports     : List String := []
   typeAliases : List TypeAliasDecl := []
+  enums       : List EnumDecl := []
   effects     : List EffectDecl := []
   fns         : List FnDecl := []
   deriving Repr, Inhabited

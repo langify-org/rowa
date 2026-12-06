@@ -1,0 +1,307 @@
+import "./std.rowa"
+
+// selfhost/wasm.rowa — Pure Core WebAssembly 3.0 (WasmGC + Exception Handling + Tail Calls) Binary Encoder!
+
+fn ulebLoop(cur: Int, acc: ByteSeq) -> ByteSeq {
+  let b = cur & 127
+  let q = cur >> 7
+  if q == 0 {
+    bcat(acc, bone(b))
+  } else {
+    ulebLoop(q, bcat(acc, bone(b | 128)))
+  }
+}
+
+pub fn uleb128(n: Int) -> ByteSeq {
+  ulebLoop(n, BEmpty)
+}
+
+fn slebLoop(cur: Int, acc: ByteSeq) -> ByteSeq {
+  let r = cur & 127
+  let q = (cur - r) / 128
+  let signBit = r >= 64
+  if (q == 0 && !signBit) || (q == -1 && signBit) {
+    bcat(acc, bone(r))
+  } else {
+    slebLoop(q, bcat(acc, bone(r | 128)))
+  }
+}
+
+pub fn sleb128(v: Int) -> ByteSeq {
+  slebLoop(v, BEmpty)
+}
+
+pub fn encodeName(s: String) -> ByteSeq {
+  bcat(uleb128(strLen(s)), brawStr(s))
+}
+
+pub fn encodeVec(xs, enc) -> ByteSeq {
+  arrFold(xs, uleb128(arrLen(xs)), fn(acc, x) => bcat(acc, enc(x)))
+}
+
+pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
+  bcat(bone(secId), bcat(uleb128(bsize(payload)), payload))
+}
+
+// --- WasmGC Value, Storage & Composite Types ---
+
+pub enum ValType {
+  VTI32,
+  VTExternRef,
+  VTAnyRef,
+  VTI31Ref,
+  VTRefNull(Int),
+  VTRefNonNull(Int)
+}
+
+pub fn encodeValType(vt: ValType) -> ByteSeq {
+  match vt {
+    VTI32             => bone(127),
+    VTExternRef       => bone(111),
+    VTAnyRef          => bone(110),
+    VTI31Ref          => bone(108),
+    VTRefNull(idx)    => bcat(bone(99), sleb128(idx)),
+    VTRefNonNull(idx) => bcat(bone(100), sleb128(idx))
+  }
+}
+
+pub enum StorageType {
+  STVal(ValType),
+  STPackedI8
+}
+
+pub fn encodeStorageType(st: StorageType) -> ByteSeq {
+  match st {
+    STVal(vt)  => encodeValType(vt),
+    STPackedI8 => bone(120)
+  }
+}
+
+pub enum BlockType {
+  BTEmpty,
+  BTVal(ValType)
+}
+
+pub fn encodeBlockType(bt: BlockType) -> ByteSeq {
+  match bt {
+    BTEmpty   => bone(64),
+    BTVal(vt) => encodeValType(vt)
+  }
+}
+
+pub type FieldType = { vt: ValType, isMut: Bool }
+
+pub fn encodeStorageField(st: StorageType, isMut: Bool) -> ByteSeq {
+  bcat(encodeStorageType(st), bone(if isMut { 1 } else { 0 }))
+}
+
+pub fn encodeFieldType(f: FieldType) -> ByteSeq {
+  bcat(encodeValType(f.vt), bone(if f.isMut { 1 } else { 0 }))
+}
+
+pub enum SubTypeDef {
+  STFunc(Array<ValType>, Array<ValType>),
+  STArrayStorage(StorageType, Bool),
+  STStructFinal(Array<FieldType>),
+  STStructOpen(Array<Int>, Array<FieldType>),
+  STStructSubFinal(Array<Int>, Array<FieldType>)
+}
+
+pub fn encodeSubTypeDef(sd: SubTypeDef) -> ByteSeq {
+  match sd {
+    STFunc(params, results) => {
+      bcat(bone(96), bcat(encodeVec(params, encodeValType), encodeVec(results, encodeValType)))
+    },
+    STArrayStorage(st, isMut) => {
+      bcat(bone(94), encodeStorageField(st, isMut))
+    },
+    STStructFinal(fields) => {
+      bcat(bone(95), encodeVec(fields, encodeFieldType))
+    },
+    STStructOpen(supers, fields) => {
+      bcatAll([bone(80), encodeVec(supers, uleb128), bone(95), encodeVec(fields, encodeFieldType)])
+    },
+    STStructSubFinal(supers, fields) => {
+      bcatAll([bone(79), encodeVec(supers, uleb128), bone(95), encodeVec(fields, encodeFieldType)])
+    }
+  }
+}
+
+pub enum TypeGroup {
+  TGSingle(SubTypeDef),
+  TGRecGroup(Array<SubTypeDef>)
+}
+
+pub fn encodeTypeGroup(tg: TypeGroup) -> ByteSeq {
+  match tg {
+    TGSingle(sd)    => encodeSubTypeDef(sd),
+    TGRecGroup(sds) => bcat(bone(78), encodeVec(sds, encodeSubTypeDef))
+  }
+}
+
+// --- Module Entries ---
+
+pub type ImportEntry = {
+  modName: String,
+  itemName: String,
+  funcTypeIdx: Int
+}
+
+pub fn encodeImport(imp: ImportEntry) -> ByteSeq {
+  bcatAll([encodeName(imp.modName), encodeName(imp.itemName), bone(0), uleb128(imp.funcTypeIdx)])
+}
+
+pub type ExportEntry = {
+  name: String,
+  funcIdx: Int
+}
+
+pub fn encodeExport(ex: ExportEntry) -> ByteSeq {
+  bcatAll([encodeName(ex.name), bone(0), uleb128(ex.funcIdx)])
+}
+
+pub type FuncBody = {
+  typeIdx: Int,
+  locals: Array<ValType>,
+  code: ByteSeq
+}
+
+pub fn encodeFuncBody(fb: FuncBody) -> ByteSeq {
+  let localDecls = encodeVec(fb.locals, fn(vt) => bcat(uleb128(1), encodeValType(vt)))
+  let raw = bcat(localDecls, bcat(fb.code, bone(11)))
+  bcat(uleb128(bsize(raw)), raw)
+}
+
+pub fn encodePassiveData(seg: String) -> ByteSeq {
+  bcatAll([bone(1), uleb128(strLen(seg)), brawStr(seg)])
+}
+
+pub type WasmModule = {
+  typeGroups: Array<TypeGroup>,
+  imports: Array<ImportEntry>,
+  tags: Array<Int>,
+  exports: Array<ExportEntry>,
+  declaredFuncs: Array<Int>,
+  funcs: Array<FuncBody>,
+  dataSegments: Array<String>
+}
+
+pub fn encodeModule(m: WasmModule) -> Bytes {
+  let header = bmany([0, 97, 115, 109, 1, 0, 0, 0])
+  let s1 = if arrLen(m.typeGroups) > 0 { encodeSection(1, encodeVec(m.typeGroups, encodeTypeGroup)) } else { BEmpty }
+  let s2 = if arrLen(m.imports) > 0 { encodeSection(2, encodeVec(m.imports, encodeImport)) } else { BEmpty }
+  let s3 = if arrLen(m.funcs) > 0 { encodeSection(3, encodeVec(m.funcs, fn(f) => uleb128(f.typeIdx))) } else { BEmpty }
+  let s13 = if arrLen(m.tags) > 0 {
+    encodeSection(13, encodeVec(m.tags, fn(tid) => bcat(bone(0), uleb128(tid))))
+  } else { BEmpty }
+  let s7 = if arrLen(m.exports) > 0 { encodeSection(7, encodeVec(m.exports, encodeExport)) } else { BEmpty }
+  let s9 = if arrLen(m.declaredFuncs) > 0 {
+    let seg = bcat(bmany([3, 0]), encodeVec(m.declaredFuncs, uleb128))
+    encodeSection(9, bcat(uleb128(1), seg))
+  } else { BEmpty }
+  let s12 = if arrLen(m.dataSegments) > 0 {
+    encodeSection(12, uleb128(arrLen(m.dataSegments)))
+  } else { BEmpty }
+  let s10 = if arrLen(m.funcs) > 0 { encodeSection(10, encodeVec(m.funcs, encodeFuncBody)) } else { BEmpty }
+  let s11 = if arrLen(m.dataSegments) > 0 { encodeSection(11, encodeVec(m.dataSegments, encodePassiveData)) } else { BEmpty }
+
+  byteSeqToBytes(bcatAll([header, s1, s2, s3, s13, s7, s9, s12, s10, s11]))
+}
+
+// --- Instruction Helpers ---
+
+pub fn insUnreachable() -> ByteSeq { bone(0) }
+pub fn insDrop() -> ByteSeq { bone(26) }
+pub fn insRet() -> ByteSeq { bone(15) }
+
+pub fn insI32Const(n: Int) -> ByteSeq { bcat(bone(65), sleb128(n)) }
+pub fn insI32Eqz() -> ByteSeq { bone(69) }
+pub fn insI32Eq() -> ByteSeq { bone(70) }
+pub fn insI32Ne() -> ByteSeq { bone(71) }
+pub fn insI32LtS() -> ByteSeq { bone(72) }
+pub fn insI32GtS() -> ByteSeq { bone(74) }
+pub fn insI32LeS() -> ByteSeq { bone(76) }
+pub fn insI32GeS() -> ByteSeq { bone(78) }
+pub fn insI32Add() -> ByteSeq { bone(106) }
+pub fn insI32Sub() -> ByteSeq { bone(107) }
+pub fn insI32Mul() -> ByteSeq { bone(108) }
+pub fn insI32DivS() -> ByteSeq { bone(109) }
+pub fn insI32RemS() -> ByteSeq { bone(111) }
+pub fn insI32And() -> ByteSeq { bone(113) }
+pub fn insI32Or() -> ByteSeq { bone(114) }
+pub fn insI32Xor() -> ByteSeq { bone(115) }
+pub fn insI32Shl() -> ByteSeq { bone(116) }
+pub fn insI32ShrU() -> ByteSeq { bone(118) }
+
+pub fn insLocalGet(idx: Int) -> ByteSeq { bcat(bone(32), uleb128(idx)) }
+pub fn insLocalSet(idx: Int) -> ByteSeq { bcat(bone(33), uleb128(idx)) }
+pub fn insLocalTee(idx: Int) -> ByteSeq { bcat(bone(34), uleb128(idx)) }
+
+pub fn insCall(funcIdx: Int) -> ByteSeq { bcat(bone(16), uleb128(funcIdx)) }
+pub fn insReturnCall(funcIdx: Int) -> ByteSeq { bcat(bone(18), uleb128(funcIdx)) }
+pub fn insCallRef(typeIdx: Int) -> ByteSeq { bcat(bone(20), uleb128(typeIdx)) }
+pub fn insReturnCallRef(typeIdx: Int) -> ByteSeq { bcat(bone(21), uleb128(typeIdx)) }
+pub fn insRefFunc(funcIdx: Int) -> ByteSeq { bcat(bone(210), uleb128(funcIdx)) }
+
+pub fn insStructNew(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 0]), uleb128(typeIdx)) }
+pub fn insStructGet(typeIdx: Int, fieldIdx: Int) -> ByteSeq {
+  bcatAll([bmany([251, 2]), uleb128(typeIdx), uleb128(fieldIdx)])
+}
+pub fn insStructSet(typeIdx: Int, fieldIdx: Int) -> ByteSeq {
+  bcatAll([bmany([251, 5]), uleb128(typeIdx), uleb128(fieldIdx)])
+}
+pub fn insArrayNewDefault(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 7]), uleb128(typeIdx)) }
+pub fn insArrayNewFixed(typeIdx: Int, count: Int) -> ByteSeq {
+  bcatAll([bmany([251, 8]), uleb128(typeIdx), uleb128(count)])
+}
+pub fn insArrayNewData(typeIdx: Int, dataIdx: Int) -> ByteSeq {
+  bcatAll([bmany([251, 9]), uleb128(typeIdx), uleb128(dataIdx)])
+}
+pub fn insArrayGet(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 11]), uleb128(typeIdx)) }
+pub fn insArrayGetU(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 13]), uleb128(typeIdx)) }
+pub fn insArraySet(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 14]), uleb128(typeIdx)) }
+pub fn insArrayLen() -> ByteSeq { bmany([251, 15]) }
+pub fn insArrayCopy(dstTypeIdx: Int, srcTypeIdx: Int) -> ByteSeq {
+  bcatAll([bmany([251, 17]), uleb128(dstTypeIdx), uleb128(srcTypeIdx)])
+}
+pub fn insRefCastNonNull(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 22]), sleb128(typeIdx)) }
+pub fn insRefCastNull(typeIdx: Int) -> ByteSeq { bcat(bmany([251, 23]), sleb128(typeIdx)) }
+pub fn insAnyConvertExtern() -> ByteSeq { bmany([251, 26]) }
+pub fn insExternConvertAny() -> ByteSeq { bmany([251, 27]) }
+pub fn insRefI31() -> ByteSeq { bmany([251, 28]) }
+pub fn insRefCastI31() -> ByteSeq { bmany([251, 22, 108]) }
+pub fn insI31GetS() -> ByteSeq { bmany([251, 29]) }
+
+pub fn insIfElse(bt: BlockType, thenCode: ByteSeq, elseOpt: Opt<ByteSeq>) -> ByteSeq {
+  let head = bcatAll([bone(4), encodeBlockType(bt), thenCode])
+  match elseOpt {
+    SomeVal(ec) => bcatAll([head, bone(5), ec, bone(11)]),
+    NoneVal     => bcat(head, bone(11))
+  }
+}
+
+pub fn insBlock(bt: BlockType, body: ByteSeq) -> ByteSeq {
+  bcatAll([bone(2), encodeBlockType(bt), body, bone(11)])
+}
+
+pub fn insLoop(bt: BlockType, body: ByteSeq) -> ByteSeq {
+  bcatAll([bone(3), encodeBlockType(bt), body, bone(11)])
+}
+
+pub fn insBr(depth: Int) -> ByteSeq { bcat(bone(12), uleb128(depth)) }
+pub fn insBrIf(depth: Int) -> ByteSeq { bcat(bone(13), uleb128(depth)) }
+pub fn insThrowTag(tagIdx: Int) -> ByteSeq { bcat(bone(8), uleb128(tagIdx)) }
+
+pub fn insCatchTagBlock(vt: ValType, tagIdx: Int, body: ByteSeq) -> ByteSeq {
+  let tryTbl = bcatAll([
+    bone(31),
+    encodeBlockType(BTVal(vt)),
+    uleb128(1),
+    bone(0),
+    uleb128(tagIdx),
+    uleb128(0),
+    body,
+    bone(11)
+  ])
+  insBlock(BTVal(vt), tryTbl)
+}

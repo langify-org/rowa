@@ -1,0 +1,432 @@
+import "./std.rowa"
+import "./syntax.rowa"
+import "./parser.rowa"
+import "./infer.rowa"
+
+// selfhost/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
+
+pub extern effect Fs {
+  fn readFile(path: String) -> String,
+  fn writeBytes(path: String, data: Bytes) -> Unit
+}
+
+// --- Pure Path Normalization & Relative Import Resolution ---
+
+fn lastSlashLoop(s: String, i: Int) -> Int {
+  if i < 0 {
+    -1
+  } else if strByteAt(s, i) == 47 {
+    i
+  } else {
+    lastSlashLoop(s, i - 1)
+  }
+}
+
+fn findDotAfter(s: String, startIdx: Int, i: Int) -> Bool {
+  if i >= strLen(s) {
+    false
+  } else if strByteAt(s, i) == 46 {
+    i > startIdx
+  } else {
+    findDotAfter(s, startIdx, i + 1)
+  }
+}
+
+fn hasExtension(p: String) -> Bool {
+  let slash = lastSlashLoop(p, strLen(p) - 1)
+  findDotAfter(p, slash + 1, slash + 1)
+}
+
+fn splitSlashLoop(s: String, start: Int, i: Int, acc: Array<String>) -> Array<String> {
+  if i >= strLen(s) {
+    arrPush(acc, strSlice(s, start, i))
+  } else if strByteAt(s, i) == 47 {
+    splitSlashLoop(s, i + 1, i + 1, arrPush(acc, strSlice(s, start, i)))
+  } else {
+    splitSlashLoop(s, start, i + 1, acc)
+  }
+}
+
+fn popLastStrLoop(xs: Array<String>, limit: Int, i: Int, acc: Array<String>) -> Array<String> {
+  if i >= limit { acc } else { popLastStrLoop(xs, limit, i + 1, arrPush(acc, xs[i])) }
+}
+
+pub fn normalizePath(p: String) -> String {
+  if strLen(p) == 0 {
+    "."
+  } else {
+    let isAbs = strByteAt(p, 0) == 47
+    let rawSegs = splitSlashLoop(p, 0, 0, [])
+    let segs = arrFold(rawSegs, [], fn(acc, seg) => {
+      if seg == "" || seg == "." {
+        acc
+      } else if seg == ".." {
+        let n = arrLen(acc)
+        if n > 0 && acc[n - 1] != ".." {
+          popLastStrLoop(acc, n - 1, 0, [])
+        } else if isAbs {
+          acc
+        } else {
+          arrPush(acc, "..")
+        }
+      } else {
+        arrPush(acc, seg)
+      }
+    })
+    let joined = strJoin(segs, "/")
+    if isAbs {
+      "/" ++ joined
+    } else if strLen(joined) == 0 {
+      "."
+    } else {
+      joined
+    }
+  }
+}
+
+fn parentDir(p: String) -> String {
+  let slash = lastSlashLoop(p, strLen(p) - 1)
+  if slash < 0 {
+    "."
+  } else if slash == 0 {
+    "/"
+  } else {
+    strSlice(p, 0, slash)
+  }
+}
+
+pub fn resolveImportPath(fromFile: String, impStr: String) -> String {
+  let withExt = if hasExtension(impStr) { impStr } else { impStr ++ ".rowa" }
+  if strLen(withExt) > 0 && strByteAt(withExt, 0) == 47 {
+    normalizePath(withExt)
+  } else {
+    let dir = parentDir(fromFile)
+    if dir == "." {
+      normalizePath(withExt)
+    } else if dir == "/" {
+      normalizePath("/" ++ withExt)
+    } else {
+      normalizePath(dir ++ "/" ++ withExt)
+    }
+  }
+}
+
+// --- Private Symbol Hygiene for Imported Modules ---
+
+fn renameTyExpr(
+  tyRen: Array<{ k: String, v: String }>,
+  effRen: Array<{ k: String, v: String }>,
+  te: TyExpr
+) -> TyExpr {
+  match te {
+    TyCon(name) => TyCon(mapGetStrOr(tyRen, name, name)),
+    TyApp(name, args) => {
+      TyApp(mapGetStrOr(tyRen, name, name), arrMap(args, fn(a) => renameTyExpr(tyRen, effRen, a)))
+    },
+    TyVar(v) => TyVar(v),
+    TyRecord(fs, rest) => {
+      TyRecord(arrMap(fs, fn(f) => { label: f.label, ty: renameTyExpr(tyRen, effRen, f.ty) }), rest)
+    },
+    TyVariant(cs, rest) => {
+      let cs1 = arrMap(cs, fn(c) => {
+        let p1 = match c.payload {
+          SomeVal(pt) => SomeVal(renameTyExpr(tyRen, effRen, pt)),
+          NoneVal     => NoneVal
+        }
+        { tag: c.tag, payload: p1 }
+      })
+      TyVariant(cs1, rest)
+    },
+    TyArrow(ps, ret, effOpt) => {
+      let eff1 = match effOpt {
+        SomeVal(er) => SomeVal({ effs: arrMap(er.effs, fn(en) => mapGetStrOr(effRen, en, en)), rest: er.rest }),
+        NoneVal     => NoneVal
+      }
+      TyArrow(arrMap(ps, fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
+    }
+  }
+}
+
+fn renamePattern(
+  tyRen: Array<{ k: String, v: String }>,
+  ctorRen: Array<{ k: String, v: String }>,
+  pat: Pattern
+) -> Pattern {
+  match pat {
+    PatCtor(enumOpt, cName, bvs) => {
+      let eo1 = match enumOpt {
+        SomeVal(en) => SomeVal(mapGetStrOr(tyRen, en, en)),
+        NoneVal     => NoneVal
+      }
+      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), bvs)
+    },
+    PatWild(bv) => PatWild(bv)
+  }
+}
+
+fn renameExpr(
+  fnRen: Array<{ k: String, v: String }>,
+  tyRen: Array<{ k: String, v: String }>,
+  ctorRen: Array<{ k: String, v: String }>,
+  effRen: Array<{ k: String, v: String }>,
+  bound: Array<String>,
+  e: Expr
+) -> Expr {
+  match e {
+    ELitInt(n)  => ELitInt(n),
+    ELitBool(b) => ELitBool(b),
+    ELitStr(s)  => ELitStr(s),
+    ELitUnit    => ELitUnit,
+    EVar(x)     => if arrContainsStr(bound, x) { EVar(x) } else { EVar(mapGetStrOr(fnRen, x, x)) },
+    EUnaryNeg(x) => EUnaryNeg(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
+    EUnaryNot(x) => EUnaryNot(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
+    EBinOp(op, l, r) => {
+      EBinOp(op, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, l), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, r))
+    },
+    ELetIn(x, v, b) => {
+      ELetIn(x, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, arrPush(bound, x), b))
+    },
+    EIf(c, tb, eb) => {
+      EIf(
+        renameExpr(fnRen, tyRen, ctorRen, effRen, bound, c),
+        renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tb),
+        renameExpr(fnRen, tyRen, ctorRen, effRen, bound, eb)
+      )
+    },
+    ELam(ps, b) => ELam(ps, renameExpr(fnRen, tyRen, ctorRen, effRen, arrConcat(ps, bound), b)),
+    EApp(f, args) => {
+      EApp(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f), arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+    },
+    EArrLit(es) => EArrLit(arrMap(es, fn(x) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x))),
+    EArrIndex(tg, ix) => {
+      EArrIndex(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tg), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, ix))
+    },
+    ERecLit(fs) => {
+      ERecLit(arrMap(fs, fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) }))
+    },
+    ERecUpdate(base, fs) => {
+      ERecUpdate(
+        renameExpr(fnRen, tyRen, ctorRen, effRen, bound, base),
+        arrMap(fs, fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) })
+      )
+    },
+    EField(tg, lbl) => EField(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tg), lbl),
+    ECtor(enumOpt, cName, args) => {
+      let eo1 = match enumOpt {
+        SomeVal(en) => SomeVal(mapGetStrOr(tyRen, en, en)),
+        NoneVal     => NoneVal
+      }
+      ECtor(eo1, mapGetStrOr(ctorRen, cName, cName), arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+    },
+    EMatch(scr, arms) => {
+      let arms1 = arrMap(arms, fn(arm) => {
+        let bVars = match arm.pat {
+          PatCtor(_, _, bs) => arrFold(bs, bound, fn(acc, bOpt) => match bOpt { SomeVal(v) => arrPush(acc, v), NoneVal => acc }),
+          PatWild(bvOpt)    => match bvOpt { SomeVal(v) => arrPush(bound, v), NoneVal => bound }
+        }
+        { pat: renamePattern(tyRen, ctorRen, arm.pat), body: renameExpr(fnRen, tyRen, ctorRen, effRen, bVars, arm.body) }
+      })
+      EMatch(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, scr), arms1)
+    },
+    EPerform(eff, op, args) => {
+      EPerform(mapGetStrOr(effRen, eff, eff), op, arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+    },
+    EHandle(body, cs) => {
+      let cs1 = arrMap(cs, fn(cl) => {
+        match cl {
+          HClause(eff, op, ps, cb) => {
+            HClause(mapGetStrOr(effRen, eff, eff), op, ps, renameExpr(fnRen, tyRen, ctorRen, effRen, arrConcat(ps, bound), cb))
+          }
+        }
+      })
+      EHandle(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, body), cs1)
+    },
+    EResume(arg) => EResume(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, arg))
+  }
+}
+
+fn manglePrivateSymbols(modIdx: Int, prog: Program) -> Program {
+  let idxStr = intToStr(modIdx)
+  let tyRen0 = arrFold(prog.typeAliases, [], fn(m, a) => {
+    if !a.isPub { mapSetStr(m, a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
+  })
+  let enumMangle = arrFold(prog.enums, { tyRen: tyRen0, ctorRen: [] }, fn(acc, ed) => {
+    if !ed.isPub {
+      let tr1 = mapSetStr(acc.tyRen, ed.name, "__N" ++ idxStr ++ "_" ++ ed.name)
+      let cr1 = arrFold(ed.ctors, acc.ctorRen, fn(cm, c) => mapSetStr(cm, c.name, "__C" ++ idxStr ++ "_" ++ c.name))
+      { tyRen: tr1, ctorRen: cr1 }
+    } else {
+      acc
+    }
+  })
+  let tyRen = enumMangle.tyRen
+  let ctorRen = enumMangle.ctorRen
+  let effRen = arrFold(prog.effects, [], fn(m, e) => {
+    if !e.isPub { mapSetStr(m, e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
+  })
+  let fnRen = arrFold(prog.fns, [], fn(m, f) => {
+    if !f.isPub { mapSetStr(m, f.name, "__m" ++ idxStr ++ "_" ++ f.name) } else { m }
+  })
+
+  let aliases1 = arrMap(prog.typeAliases, fn(a) => {
+    { ...a, name: mapGetStrOr(tyRen, a.name, a.name), body: renameTyExpr(tyRen, effRen, a.body) }
+  })
+  let enums1 = arrMap(prog.enums, fn(ed) => {
+    let cs1 = arrMap(ed.ctors, fn(c) => {
+      { name: mapGetStrOr(ctorRen, c.name, c.name), fields: arrMap(c.fields, fn(ft) => renameTyExpr(tyRen, effRen, ft)) }
+    })
+    { ...ed, name: mapGetStrOr(tyRen, ed.name, ed.name), ctors: cs1 }
+  })
+  let effects1 = arrMap(prog.effects, fn(e) => {
+    let ops1 = arrMap(e.ops, fn(op) => {
+      let ps1 = arrMap(op.params, fn(p) => {
+        let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
+        { name: p.name, ty: t1 }
+      })
+      let rt1 = match op.retTy { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
+      { ...op, params: ps1, retTy: rt1 }
+    })
+    { ...e, name: mapGetStrOr(effRen, e.name, e.name), ops: ops1 }
+  })
+  let fns1 = arrMap(prog.fns, fn(f) => {
+    let pNames = arrMap(f.params, fn(p) => p.name)
+    let ps1 = arrMap(f.params, fn(p) => {
+      let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
+      { name: p.name, ty: t1 }
+    })
+    let rt1 = match f.retTy { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
+    {
+      ...f,
+      name: mapGetStrOr(fnRen, f.name, f.name),
+      params: ps1,
+      retTy: rt1,
+      body: renameExpr(fnRen, tyRen, ctorRen, effRen, pNames, f.body)
+    }
+  })
+
+  { ...prog, typeAliases: aliases1, enums: enums1, effects: effects1, fns: fns1 }
+}
+
+// --- DAG Module Loader & Linker ---
+
+pub type LoadedModule = {
+  canonPath: String,
+  displayPath: String,
+  directImports: Array<String>,
+  ast: Program
+}
+
+fn visitDepsLoop(
+  canon: String,
+  imps: Array<String>,
+  i: Int,
+  visiting: Array<String>,
+  curLoaded: Array<LoadedModule>,
+  resolvedDeps: Array<String>
+) -> { loaded: Array<LoadedModule>, deps: Array<String> } {
+  if i >= arrLen(imps) {
+    { loaded: curLoaded, deps: resolvedDeps }
+  } else {
+    let depPath = resolveImportPath(canon, imps[i])
+    let nextLoaded = visitModule(depPath, arrPush(visiting, canon), curLoaded)
+    let nextDeps = pushUniqueStr(resolvedDeps, depPath)
+    visitDepsLoop(canon, imps, i + 1, visiting, nextLoaded, nextDeps)
+  }
+}
+
+fn visitModule(
+  reqPath: String,
+  visiting: Array<String>,
+  loaded: Array<LoadedModule>
+) -> Array<LoadedModule> {
+  let canon = normalizePath(reqPath)
+  if arrContainsStr(visiting, canon) {
+    let chain = strJoin(arrPush(visiting, canon), " -> ")
+    fail("module error: circular import detected: " ++ chain)
+  } else if arrAny(loaded, fn(m) => m.canonPath == canon) {
+    loaded
+  } else {
+    let src = Fs.readFile(canon)
+    let ast = handle {
+      parseProgram(src)
+    } with {
+      Diag.raise(msg) => fail(reqPath ++ ": " ++ msg)
+    }
+    let sub = visitDepsLoop(canon, ast.imports, 0, visiting, loaded, [])
+    let entry = {
+      canonPath: canon,
+      displayPath: reqPath,
+      directImports: sub.deps,
+      ast: ast
+    }
+    arrPush(sub.loaded, entry)
+  }
+}
+
+pub fn loadModuleDAG(entryPath: String) -> Array<LoadedModule> {
+  visitModule(entryPath, [], [])
+}
+
+pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgram } {
+  let mods = loadModuleDAG(entryPath)
+  let total = arrLen(mods)
+  if total == 0 {
+    fail("module error: empty module graph")
+  } else {
+    let ifaceMapRef = refNew([])
+    let allEnumsRef = refNew([])
+    let allEffectsRef = refNew([])
+    let allFnsRef = refNew([])
+    let rootRef = refNew({ enums: [], effects: [], fns: [] })
+    let nextIdRef = refNew(0)
+    let idxRef = refNew(0)
+
+    let _ = arrFold(mods, (), fn(_, m) => {
+      let idx = refGet(idxRef)
+      let isRoot = idx + 1 == total
+      let preppedAst = if isRoot { m.ast } else { manglePrivateSymbols(idx, m.ast) }
+      let curIfaces = refGet(ifaceMapRef)
+      let directIfaces = arrFold(m.directImports, [], fn(acc, dep) => {
+        match mapGetStr(curIfaces, dep) {
+          SomeVal(ifc) => arrPush(acc, ifc),
+          NoneVal      => acc
+        }
+      })
+      let res = inferModule(m.displayPath, directIfaces, preppedAst, refGet(nextIdRef))
+      refSet(nextIdRef, res.nextId)
+      refSet(ifaceMapRef, mapSetStr(refGet(ifaceMapRef), m.canonPath, res.iface))
+
+      let _ = arrFold(res.tprog.enums, (), fn(_, en) => {
+        let cur = refGet(allEnumsRef)
+        if !arrAny(cur, fn(ex) => ex.name == en.name) {
+          refSet(allEnumsRef, arrPush(cur, en))
+        } else { () }
+      })
+      let _ = arrFold(res.tprog.effects, (), fn(_, ef) => {
+        let cur = refGet(allEffectsRef)
+        if !arrAny(cur, fn(ex) => ex.name == ef.name) {
+          refSet(allEffectsRef, arrPush(cur, ef))
+        } else { () }
+      })
+
+      let _ = if isRoot {
+        refSet(rootRef, res.tprog)
+        refSet(allFnsRef, arrConcat(refGet(allFnsRef), res.tprog.fns))
+      } else {
+        let nonRootFns = arrMap(res.tprog.fns, fn(f) => { ...f, isPub: false })
+        refSet(allFnsRef, arrConcat(refGet(allFnsRef), nonRootFns))
+      }
+
+      refSet(idxRef, idx + 1)
+    })
+
+    {
+      linked: {
+        enums: refGet(allEnumsRef),
+        effects: refGet(allEffectsRef),
+        fns: refGet(allFnsRef)
+      },
+      root: refGet(rootRef)
+    }
+  }
+}
