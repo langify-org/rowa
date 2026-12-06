@@ -44,6 +44,12 @@ echo "$OUT2D"
 grep -q 'testWhileBreakContinue() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
 
+echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
+OUT2E="$($ROWA run tests/traits_and_methods.rowa)"
+echo "$OUT2E"
+grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|SomeVal(\[1, 2\])~OkVal(true)|H(9)|rowa=42' <<<"$OUT2E"
+grep -q 'testUnifiedMapAndSet() => Map{L(2): "readme", H(1): "lint", H(3): "deploy"}|read:missing|Set{"gc", "rowa", "wasm"}|Set{10, 20, 30}' <<<"$OUT2E"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -123,7 +129,7 @@ pub fn main() -> Unit {
 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_extern_brand.rowa" 2>"$TMPDIR_TEST/err7.txt"; then exit 1; fi
-grep -q "opaque Extern<DbConn> cannot unify with Extern<DomNode>" "$TMPDIR_TEST/err7.txt"
+grep -q "opaque Extern<DomNode> cannot unify with Extern<DbConn>" "$TMPDIR_TEST/err7.txt"
 echo "✓ Caught opaque Extern<Tag> brand mismatch: $(cat "$TMPDIR_TEST/err7.txt")"
 
 # 4h. `pub effect` missing explicit closed types
@@ -231,6 +237,43 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_break_lam.rowa" 2>"$TMPDIR_TEST/err16.txt"; then exit 1; fi
 grep -q "'break' can only be used inside a 'while' loop" "$TMPDIR_TEST/err16.txt"
 echo "✓ Caught 'break' across lambda boundary: $(cat "$TMPDIR_TEST/err16.txt")"
+
+# 4q. Missing trait implementation rejected with call-site span caret!
+cat > "$TMPDIR_TEST/bad_missing_trait.rowa" <<'EOF'
+import "std/traits"
+enum Opaque { MkOpaque }
+pub fn main() -> String { MkOpaque.show() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_missing_trait.rowa" 2>"$TMPDIR_TEST/err17.txt"; then exit 1; fi
+grep -q "type 'Opaque' does not implement trait 'Show'" "$TMPDIR_TEST/err17.txt"
+echo "✓ Caught missing trait implementation: $(cat "$TMPDIR_TEST/err17.txt")"
+
+# 4r. Duplicate conflicting trait impl rejected by coherence check!
+cat > "$TMPDIR_TEST/bad_dup_impl.rowa" <<'EOF'
+import "std/traits"
+enum Color { Red }
+impl Show for Color { fn show(self) -> String { "r1" } }
+impl Show for Color { fn show(self) -> String { "r2" } }
+pub fn main() -> String { Red.show() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_dup_impl.rowa" 2>"$TMPDIR_TEST/err18.txt"; then exit 1; fi
+grep -q "duplicate impl of trait 'Show' for type 'Color'" "$TMPDIR_TEST/err18.txt"
+echo "✓ Caught duplicate conflicting trait impl: $(cat "$TMPDIR_TEST/err18.txt")"
+
+# 4s. Undeclared trait bound inside generic `impl` rejected!
+cat > "$TMPDIR_TEST/bad_impl_bound.rowa" <<'EOF'
+import "std/traits"
+enum Wrap<a> { MkWrap(a) }
+impl<a> Show for Wrap<a> {
+  fn show(self) -> String {
+    match self { MkWrap(x) => x.show() }
+  }
+}
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_impl_bound.rowa" 2>"$TMPDIR_TEST/err19.txt"; then exit 1; fi
+grep -q "impl of 'Show' for 'Wrap' requires bound 'Show' in impl header" "$TMPDIR_TEST/err19.txt"
+echo "✓ Caught missing bound on generic impl header: $(cat "$TMPDIR_TEST/err19.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"

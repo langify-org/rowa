@@ -17,13 +17,15 @@ Instead of piling on ad-hoc features, **rowa** unifies three orthogonal axes und
 1. **Zero JS-Specific Builtin Dependencies**: Strings (`String`) and binary buffers (`Bytes`) are represented natively in Pure Core WebAssembly 3.0 as WasmGC UTF-8 byte arrays `(array (mut i8))` initialized via passive Data segments (`array.new_data`) and bulk `array.copy`, instantiating with plain `new WebAssembly.Module(wasmBytes)` (zero flags).
 2. **Recursive `enum` ADTs, Tarjan SCC Mutual Recursion & Tail Calls**: Arbitrary mutually recursive algebraic data types and top-level function groups, compiled with Wasm 3.0 `return_call` / `return_call_ref` tail-call elimination.
 3. **Effect-Tracked Host FFI (`extern effect` + `Extern<Tag>`)**: `extern fn` is forbidden by design. All host capabilities (`Fs`, `Cli`, `Http`, `Dom`, `Console`) cross explicit `extern effect` boundaries restricted to FFI-safe primitives (`Int`, `Bool`, `String`, `Bytes`, `Unit`) and nominal opaque `Extern<Tag>` handles (`externref`).
-4. **Rich Pattern Matching & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), literal patterns (`Int`, `-Int`, `Bool`, `String`, `()`), and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas — backed by Maranget's exhaustiveness matrix algorithm and multi-line `file:line:col` + `^^^` caret diagnostics.
-5. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, and deterministic $O(\log N)$ persistent AVL `std/map` & `std/set`), dogfooded inside the compiler itself.
-6. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
-7. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
+4. **Scoped-Effect `let mut` & Structured `while` Loops**: Koka/`ST s`-inspired local mutable bindings (`let mut x = ...`, `x = ...`) and `while` / `break` / `continue` loops. Uncaptured variables compile directly to Wasm locals; non-escaping inner closures (`xs.each(fn(v) => { sum = sum + v })`) thread a scoped `Local(x)$h` effect discharged at scope exit with skolem escape checking so enclosing functions remain 100% externally pure (`/ {}`).
+5. **Rust-Style `trait` / `impl` & Dot Method Chaining**: Single-parameter `trait` declarations (`Eq`, `Ord`, `Show`), constrained generic `impl<a: Show> Show for Array<a>`, inherent `impl` blocks, and `.method(...)` dot chaining (`items.filter(...).sort().map(...)`) that coexists cleanly with row-polymorphic records and compiles via zero-cost monomorphized static dispatch (zero runtime dictionary allocation).
+6. **Rich Pattern Matching & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), literal patterns (`Int`, `-Int`, `Bool`, `String`, `()`), and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas — backed by Maranget's exhaustiveness matrix algorithm and multi-line `file:line:col` + `^^^` caret diagnostics.
+7. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/traits`, `std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, and deterministic $O(\log N)$ persistent AVL `Map<k, v>` & `Set<k>`), dogfooded inside the compiler itself.
+8. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
+9. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
    - The compiler is developed directly in Rowa (`selfhost/*.rowa`) and built via a checked-in Pure Core Wasm 3.0 seed (`bootstrap/rowac.wasm`).
    - `bootstrap/rowac.wasm` compiles `selfhost/main.rowa` → `stage1.wasm` → `stage2.wasm` → `stage3.wasm`.
-   - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 14 Rowa modules in ~1.0s!).
+   - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 15 Rowa modules!).
 
 ## Quick Start
 
@@ -60,14 +62,15 @@ lake build Rowa.Soundness
 - `selfhost/main.rowa` — Self-hosted compiler entrypoint (`compileFile`, `compileFileWithStd`, `main`)
 
 ### Official Standard Library (`std/` — 100% Pure Rowa)
-- `std/option.rowa` — `Opt<a>` (`NoneVal`, `SomeVal(a)`) & combinators
-- `std/result.rowa` — `Res<a, e>` (`OkVal(a)`, `ErrVal(e)`) & combinators
-- `std/cmp.rowa` — Lexicographical `cmpInt`, `cmpBool`, `cmpStr`, `minInt`, `maxInt`, `clampInt`
-- `std/array.rowa` — Functional `Array<a>` combinators (`arrMap`, `arrFilter`, `arrFold`, `arrSlice`, `arrZip`, ...)
-- `std/string.rowa` — Pure UTF-8 `String` utilities (`strSplit`, `strJoin`, `strTrim`, `parseIntOpt`, ...)
+- `std/traits.rowa` — Core `Eq<a>`, `Ord<a>`, `Show<a>` traits & primitive implementations
+- `std/option.rowa` — `Opt<a>` (`NoneVal`, `SomeVal(a)`), `.map()` / `.andThen()` / `.unwrapOr()` & trait impls
+- `std/result.rowa` — `Result<a, e>` (`OkVal(a)`, `ErrVal(e)`), `.map()` / `.andThen()` & trait impls
+- `std/cmp.rowa` — Lexicographical `cmpInt`, `cmpStr`, `minInt`, `maxInt`, `minOrd`, `maxOrd`
+- `std/array.rowa` — `Array<a>` combinators & dot methods (`.map()`, `.filter()`, `.each()`, `.sort()`, `.contains()`, ...)
+- `std/string.rowa` — Pure UTF-8 `String` utilities & dot methods (`.trim()`, `.split()`, `.startsWith()`, `.slice()`, ...)
 - `std/bytes.rowa` — Binary `Bytes` helpers & $O(1)$-concat `ByteSeq` builder tree
-- `std/map.rowa` — Deterministic $O(\log N)$ persistent AVL `StrMap<v>` & `IntMap<v>`
-- `std/set.rowa` — Deterministic $O(\log N)$ persistent AVL `StrSet` & `IntSet`
+- `std/map.rowa` — Deterministic $O(\log N)$ persistent AVL `Map<k, v>` (over `k: Ord`), `StrMap<v>` & `IntMap<v>`
+- `std/set.rowa` — Deterministic $O(\log N)$ persistent AVL `Set<k>` (over `k: Ord`), `StrSet` & `IntSet`
 
 ### Formal Soundness Proof & Original Stage 0 Seed (`Rowa/` — Lean 4)
 - `Rowa/Soundness.lean` — Mechanized `sorry`-free Lean 4 proof of Progress, Preservation & Pure Effect Safety (`effect_soundness`)

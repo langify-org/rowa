@@ -1,7 +1,10 @@
+import "./traits.rowa"
 import "./option.rowa"
 import "./cmp.rowa"
+import "./array.rowa"
+import "./string.rowa"
 
-// std/map.rowa — Deterministic O(log N) persistent AVL maps (`StrMap<v>` & `IntMap<v>`)!
+// std/map.rowa — Deterministic O(log N) persistent AVL maps (`Map<k, v>`, `StrMap<v>`, `IntMap<v>`)!
 // Iteration order is strictly sorted by key, guaranteeing 100% deterministic builds.
 
 pub enum StrMap<v> {
@@ -299,4 +302,219 @@ pub fn imapSize(m: IntMap<v>) -> Int {
 
 pub fn imapEntries(m: IntMap<v>) -> Array<{ k: Int, v: v }> {
   imapFold(m, [], fn(acc, k, v) => arrPush(acc, { k: k, v: v }))
+}
+
+// --- Unified Trait-Polymorphic O(log N) Persistent AVL Map (`Map<k, v>` over `k: Ord`) ---
+
+pub enum Map<k, v> {
+  MEmpty,
+  MNode(Int, k, v, Map<k, v>, Map<k, v>)
+}
+
+pub fn mapEmpty() -> Map<k, v> {
+  MEmpty
+}
+
+fn mHeight(m: Map<k, v>) -> Int {
+  match m {
+    MEmpty               => 0,
+    MNode(h, _, _, _, _) => h
+  }
+}
+
+fn mkMNode(k: k, v: v, l: Map<k, v>, r: Map<k, v>) -> Map<k, v> {
+  MNode(1 + maxInt(mHeight(l), mHeight(r)), k, v, l, r)
+}
+
+fn rotRightM(node: Map<k, v>) -> Map<k, v> {
+  match node {
+    MNode(_, k, v, MNode(_, lk, lv, ll, lr), r) => mkMNode(lk, lv, ll, mkMNode(k, v, lr, r)),
+    other                                       => other
+  }
+}
+
+fn rotLeftM(node: Map<k, v>) -> Map<k, v> {
+  match node {
+    MNode(_, k, v, l, MNode(_, rk, rv, rl, rr)) => mkMNode(rk, rv, mkMNode(k, v, l, rl), rr),
+    other                                       => other
+  }
+}
+
+fn balanceM(k: k, v: v, l: Map<k, v>, r: Map<k, v>) -> Map<k, v> {
+  let bf = mHeight(l) - mHeight(r)
+  if bf > 1 {
+    match l {
+      MNode(_, _, _, ll, lr) => {
+        if mHeight(ll) >= mHeight(lr) {
+          rotRightM(mkMNode(k, v, l, r))
+        } else {
+          rotRightM(mkMNode(k, v, rotLeftM(l), r))
+        }
+      },
+      MEmpty => mkMNode(k, v, l, r)
+    }
+  } else if bf < -1 {
+    match r {
+      MNode(_, _, _, rl, rr) => {
+        if mHeight(rr) >= mHeight(rl) {
+          rotLeftM(mkMNode(k, v, l, r))
+        } else {
+          rotLeftM(mkMNode(k, v, l, rotRightM(r)))
+        }
+      },
+      MEmpty => mkMNode(k, v, l, r)
+    }
+  } else {
+    mkMNode(k, v, l, r)
+  }
+}
+
+pub fn mapGet(m: Map<k, v>, key: k) -> Opt<v> {
+  match m {
+    MEmpty => NoneVal,
+    MNode(_, k, v, l, r) => {
+      let c = key.cmp(k)
+      if c == 0 {
+        SomeVal(v)
+      } else if c < 0 {
+        mapGet(l, key)
+      } else {
+        mapGet(r, key)
+      }
+    }
+  }
+}
+
+pub fn mapGetOr(m: Map<k, v>, key: k, fallback: v) -> v {
+  match mapGet(m, key) {
+    SomeVal(v) => v,
+    NoneVal    => fallback
+  }
+}
+
+pub fn mapHas(m: Map<k, v>, key: k) -> Bool {
+  match mapGet(m, key) {
+    SomeVal(_) => true,
+    NoneVal    => false
+  }
+}
+
+pub fn mapSet(m: Map<k, v>, key: k, val: v) -> Map<k, v> {
+  match m {
+    MEmpty => MNode(1, key, val, MEmpty, MEmpty),
+    MNode(_, k, v, l, r) => {
+      let c = key.cmp(k)
+      if c == 0 {
+        mkMNode(key, val, l, r)
+      } else if c < 0 {
+        balanceM(k, v, mapSet(l, key, val), r)
+      } else {
+        balanceM(k, v, l, mapSet(r, key, val))
+      }
+    }
+  }
+}
+
+fn mExtractMin(m: Map<k, v>) -> { minK: k, minV: v, rest: Map<k, v> } {
+  match m {
+    MNode(_, k, v, MEmpty, r) => { minK: k, minV: v, rest: r },
+    MNode(_, k, v, l, r) => {
+      let sub = mExtractMin(l)
+      { minK: sub.minK, minV: sub.minV, rest: balanceM(k, v, sub.rest, r) }
+    },
+    MEmpty => mExtractMin(m)
+  }
+}
+
+pub fn mapRemove(m: Map<k, v>, key: k) -> Map<k, v> {
+  match m {
+    MEmpty => MEmpty,
+    MNode(_, k, v, l, r) => {
+      let c = key.cmp(k)
+      if c < 0 {
+        balanceM(k, v, mapRemove(l, key), r)
+      } else if c > 0 {
+        balanceM(k, v, l, mapRemove(r, key))
+      } else {
+        match r {
+          MEmpty => l,
+          _ => {
+            let { minK, minV, rest } = mExtractMin(r)
+            balanceM(minK, minV, l, rest)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn mapFold(m: Map<k, v>, init, f) {
+  match m {
+    MEmpty => init,
+    MNode(_, k, v, l, r) => {
+      let acc1 = mapFold(l, init, f)
+      let acc2 = f(acc1, k, v)
+      mapFold(r, acc2, f)
+    }
+  }
+}
+
+pub fn mapSize(m: Map<k, v>) -> Int {
+  mapFold(m, 0, fn(n, _, _) => n + 1)
+}
+
+pub fn mapKeys(m: Map<k, v>) -> Array<k> {
+  mapFold(m, [], fn(acc, k, _) => arrPush(acc, k))
+}
+
+pub fn mapValues(m: Map<k, v>) -> Array<v> {
+  mapFold(m, [], fn(acc, _, v) => arrPush(acc, v))
+}
+
+pub fn mapEntries(m: Map<k, v>) -> Array<{ k: k, v: v }> {
+  mapFold(m, [], fn(acc, k, v) => arrPush(acc, { k: k, v: v }))
+}
+
+pub impl<k, v> Map<k, v> {
+  pub fn isEmpty(self) -> Bool {
+    match self { MEmpty => true, _ => false }
+  }
+  pub fn size(self) -> Int { mapSize(self) }
+  pub fn get(self, key: k) -> Opt<v> { mapGet(self, key) }
+  pub fn getOr(self, key: k, fallback: v) -> v { mapGetOr(self, key, fallback) }
+  pub fn has(self, key: k) -> Bool { mapHas(self, key) }
+  pub fn set(self, key: k, val: v) -> Map<k, v> { mapSet(self, key, val) }
+  pub fn remove(self, key: k) -> Map<k, v> { mapRemove(self, key) }
+  pub fn keys(self) -> Array<k> { mapKeys(self) }
+  pub fn values(self) -> Array<v> { mapValues(self) }
+  pub fn entries(self) -> Array<{ k: k, v: v }> { mapEntries(self) }
+  pub fn fold(self, init, f) { mapFold(self, init, f) }
+}
+
+pub impl<k: Eq, v: Eq> Eq for Map<k, v> {
+  fn eq(self, other: Map<k, v>) -> Bool {
+    let es1 = mapEntries(self)
+    let es2 = mapEntries(other)
+    if es1.len() != es2.len() {
+      false
+    } else {
+      let mut i = 0
+      let mut ok = true
+      while i < es1.len() {
+        if !es1[i].k.eq(es2[i].k) || !es1[i].v.eq(es2[i].v) {
+          ok = false
+          break
+        } else { () }
+        i = i + 1
+      }
+      ok
+    }
+  }
+}
+
+pub impl<k: Show, v: Show> Show for Map<k, v> {
+  fn show(self) -> String {
+    let parts = mapFold(self, [], fn(acc, k, v) => acc.push(k.show() ++ ": " ++ v.show()))
+    "Map{" ++ strJoin(parts, ", ") ++ "}"
+  }
 }

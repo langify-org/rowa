@@ -30,9 +30,15 @@ pub enum Row {
   RExtend(String, Ty, Row)
 }
 
+pub type TraitConstraint = {
+  traitName: String,
+  tyVar: Int
+}
+
 pub type Scheme = {
   tyVars: Array<Int>,
   rowVars: Array<Int>,
+  constraints: Array<TraitConstraint>,
   ty: Ty
 }
 
@@ -79,6 +85,7 @@ pub enum TExpr {
   TETag(String, TExpr, Ty),
   TEMatch(TExpr, Array<{ pat: TPat, body: TExpr }>, Ty),
   TEEnumCtor(String, String, Array<TExpr>, Ty),
+  TETraitCall(String, String, Ty, Array<Ty>, Array<Row>, Array<TExpr>, Row, Ty),
   TEPerform(String, String, Array<TExpr>, Ty),
   TEHandle(Array<String>, TExpr, Array<THandlerClause>, Row, Ty),
   TEResume(TExpr, Ty)
@@ -115,6 +122,7 @@ pub type TFnDecl = {
   name: String,
   tyVars: Array<Int>,
   rowVars: Array<Int>,
+  constraints: Array<TraitConstraint>,
   params: Array<{ name: String, ty: Ty }>,
   retTy: Ty,
   effRow: Row,
@@ -124,9 +132,53 @@ pub type TFnDecl = {
   span: Span
 }
 
+pub type TTraitMethodInfo = {
+  name: String,
+  selfTyVar: Int,
+  extraTyVars: Array<Int>,
+  extraBounds: Array<TraitConstraint>,
+  rowVars: Array<Int>,
+  paramTys: Array<Ty>,
+  retTy: Ty,
+  effRow: Row
+}
+
+pub type TTraitInfo = {
+  isPub: Bool,
+  name: String,
+  paramVar: Int,
+  methods: Array<TTraitMethodInfo>
+}
+
+pub type TImplMethodMap = {
+  methodName: String,
+  implFnName: String
+}
+
+pub type TImplInfo = {
+  isPub: Bool,
+  originMod: String,
+  traitName: String,
+  headKey: String,
+  tyVars: Array<Int>,
+  constraints: Array<TraitConstraint>,
+  targetTy: Ty,
+  methods: Array<TImplMethodMap>
+}
+
+pub type TInherentInfo = {
+  isPub: Bool,
+  originMod: String,
+  headKey: String,
+  methodName: String,
+  implFnName: String,
+  scheme: Scheme
+}
+
 pub type TProgram = {
   enums: Array<TEnumInfo>,
   effects: Array<TEffectInfo>,
+  impls: Array<TImplInfo>,
   fns: Array<TFnDecl>
 }
 
@@ -135,6 +187,9 @@ pub type ModuleInterface = {
   pubAliases: Array<TypeAliasDecl>,
   pubEnums: Array<TEnumInfo>,
   pubEffects: Array<TEffectInfo>,
+  pubTraits: Array<TTraitInfo>,
+  pubImpls: Array<TImplInfo>,
+  pubInherents: Array<TInherentInfo>,
   pubFns: Array<{ name: String, scheme: Scheme }>
 }
 
@@ -181,6 +236,7 @@ pub fn texprTy(e: TExpr) -> Ty {
     TETag(_, _, t)            => t,
     TEMatch(_, _, t)          => t,
     TEEnumCtor(_, _, _, t)    => t,
+    TETraitCall(_, _, _, _, _, _, _, t) => t,
     TEPerform(_, _, _, t)     => t,
     TEHandle(_, _, _, _, t)   => t,
     TEResume(_, t)            => t
@@ -270,10 +326,16 @@ pub fn ppTy(t: Ty) -> String {
 
 enum EnvEntry {
   EnvLocal(Ty),
-  EnvMutLocal(Ty, String),
+  EnvMutLocal(Ty, String, Int),
   EnvScc(Ty),
   EnvPoly(Scheme),
   EnvBuiltin(String, Int)
+}
+
+type WantedConstraint = {
+  traitName: String,
+  ty: Ty,
+  span: Span
 }
 
 type InferSt = {
@@ -283,6 +345,7 @@ type InferSt = {
   rowSlots: Ref<Array<Ref<Opt<Row>>>>,
   extraTy: Ref<Array<{ k: Int, v: Ty }>>,
   extraRow: Ref<Array<{ k: Int, v: Row }>>,
+  wanted: Ref<Array<WantedConstraint>>,
   currSpan: Ref<Span>
 }
 
@@ -291,8 +354,12 @@ type InferCtx = {
   enums: StrMap<TEnumInfo>,
   enumArities: StrMap<Int>,
   effects: StrMap<TEffectInfo>,
+  traits: StrMap<TTraitInfo>,
+  inherents: StrMap<TInherentInfo>,
   typeAliases: StrMap<TypeAliasDecl>,
   currEff: Row,
+  activeLocals: Array<String>,
+  frameId: Int,
   resumeCtx: Opt<{ opRet: Ty, handleRes: Ty }>,
   inLoop: Bool
 }
@@ -305,7 +372,35 @@ fn mkInferSt(startNextId: Int) -> InferSt {
     rowSlots: refNew([]),
     extraTy: refNew([]),
     extraRow: refNew([]),
+    wanted: refNew([]),
     currSpan: refNew(emptySpan())
+  }
+}
+
+pub fn tyHeadKeyOpt(t: Ty) -> Opt<String> {
+  match t {
+    TInt         => SomeVal("Int"),
+    TBool        => SomeVal("Bool"),
+    TStr         => SomeVal("String"),
+    TBytes       => SomeVal("Bytes"),
+    TUnit        => SomeVal("Unit"),
+    TExtern(tag) => SomeVal("Extern$" ++ tag),
+    TArray(_)    => SomeVal("Array"),
+    TRef(_)      => SomeVal("Ref"),
+    TEnum(en, _) => SomeVal(en),
+    _            => NoneVal
+  }
+}
+
+fn addWanted(st: InferSt, traitName: String, ty: Ty) -> Unit {
+  refSet(st.wanted, arrPush(refGet(st.wanted), { traitName: traitName, ty: ty, span: refGet(st.currSpan) }))
+}
+
+fn pushUniqueConstraint(cs: Array<TraitConstraint>, c: TraitConstraint) -> Array<TraitConstraint> {
+  if arrAny(cs, fn(ex) => ex.traitName == c.traitName && ex.tyVar == c.tyVar) {
+    cs
+  } else {
+    arrPush(cs, c)
   }
 }
 
@@ -501,6 +596,18 @@ fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
     TEEnumCtor(en, ctor, args, t) => {
       TEEnumCtor(en, ctor, arrMap(args, fn(a) => zonkTExpr(st, a)), zonkTy(st, t))
     },
+    TETraitCall(tr, mn, stTy, exTys, rArgs, args, eff, t) => {
+      TETraitCall(
+        tr,
+        mn,
+        zonkTy(st, stTy),
+        arrMap(exTys, fn(x) => zonkTy(st, x)),
+        arrMap(rArgs, fn(r) => zonkRow(st, r)),
+        arrMap(args, fn(a) => zonkTExpr(st, a)),
+        zonkRow(st, eff),
+        zonkTy(st, t)
+      )
+    },
     TEPerform(eff, op, args, t) => {
       TEPerform(eff, op, arrMap(args, fn(a) => zonkTExpr(st, a)), zonkTy(st, t))
     },
@@ -554,6 +661,9 @@ fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExp
     TETag(c, p, t)          => TETag(c, finalizeSccRefs(tyVars, rowVars, p), t),
     TEMatch(s, arms, t)     => TEMatch(finalizeSccRefs(tyVars, rowVars, s), arrMap(arms, fn(arm) => { pat: arm.pat, body: finalizeSccRefs(tyVars, rowVars, arm.body) }), t),
     TEEnumCtor(en, c, as, t) => TEEnumCtor(en, c, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
+    TETraitCall(tr, mn, stTy, exTys, rArgs, as, ef, t) => {
+      TETraitCall(tr, mn, stTy, exTys, rArgs, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), ef, t)
+    },
     TEPerform(ef, op, as, t) => TEPerform(ef, op, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
     TEHandle(efs, b, cs, oe, t) => {
       let cs1 = arrMap(cs, fn(cl) => {
@@ -643,11 +753,11 @@ fn rowLblInTy(lbl: String, t: Ty) -> Bool {
 
 fn rowLblInEnvEntry(st: InferSt, lbl: String, ent: EnvEntry) -> Bool {
   match ent {
-    EnvLocal(t)       => rowLblInTy(lbl, zonkTy(st, t)),
-    EnvMutLocal(t, _) => rowLblInTy(lbl, zonkTy(st, t)),
-    EnvScc(t)         => rowLblInTy(lbl, zonkTy(st, t)),
-    EnvPoly(_)        => false,
-    EnvBuiltin(_, _)  => false
+    EnvLocal(t)          => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvMutLocal(t, _, _) => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvScc(t)            => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvPoly(_)           => false,
+    EnvBuiltin(_, _)     => false
   }
 }
 
@@ -920,6 +1030,9 @@ fn instantiateScheme(st: InferSt, sc: Scheme) -> { ty: Ty, tyArgs: Array<Ty>, ro
     let fr = freshRowVar(st)
     { rm: mapSetInt(acc.rm, rv, fr), args: arrPush(acc.args, fr) }
   })
+  let _ = arrFold(sc.constraints, (), fn(_, c) => {
+    addWanted(st, c.traitName, mapGetIntOr(tBuild.tm, c.tyVar, TVar(c.tyVar)))
+  })
   { ty: substVarsTy(tBuild.tm, rBuild.rm, sc.ty), tyArgs: tBuild.args, rowArgs: rBuild.args }
 }
 
@@ -1105,14 +1218,14 @@ fn elaborateTyExpr(
 
 fn containsResume(e: Expr) -> Bool {
   match e {
-    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EBreak | EContinue => false,
+    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EQualVar(_, _) | EBreak | EContinue => false,
     EResume(_)          => true,
     ESpan(_, inner)     => containsResume(inner),
     EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) | EAssign(_, x) => containsResume(x),
     EBinOp(_, l, r) | EArrIndex(l, r) | ELetIn(_, l, r) | ELetMut(_, _, l, r) | EWhile(l, r) => containsResume(l) || containsResume(r),
     EIf(c, tb, eb)      => containsResume(c) || containsResume(tb) || containsResume(eb),
     ELam(_, _)          => false,
-    EApp(f, args)       => containsResume(f) || arrAny(args, containsResume),
+    EApp(f, args) | EMethodCall(f, _, args) => containsResume(f) || arrAny(args, containsResume),
     EArrLit(es) | ECtor(_, _, es) | EPerform(_, _, es) => arrAny(es, containsResume),
     ERecLit(fs)         => arrAny(fs, fn(f) => containsResume(f.expr)),
     ERecUpdate(b, fs)   => containsResume(b) || arrAny(fs, fn(f) => containsResume(f.expr)),
@@ -1819,6 +1932,159 @@ fn stripExprSpan(e: Expr) -> Expr {
   }
 }
 
+fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> TExpr {
+  match argExpr {
+    ESpan(sp, inner) => {
+      let prev = refGet(st.currSpan)
+      refSet(st.currSpan, sp)
+      let res = inferOneArgWithHint(st, ctx, inner, expTy)
+      refSet(st.currSpan, prev)
+      res
+    },
+    ELam(params, body) => {
+      match zonkTy(st, expTy) {
+        TArrow(expPs, _, _) => {
+          if arrLen(params) == arrLen(expPs) {
+            let indexed = arrMapIdx(params, fn(i, p) => { name: p, ty: zonkTy(st, expPs[i]) })
+            let env1 = arrFold(indexed, ctx.env, fn(e, it) => smapSet(e, it.name, EnvLocal(it.ty)))
+            let lamEff = freshRowVar(st)
+            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }, body)
+            let retTy = zonkTy(st, texprTy(tBody))
+            let effRow = zonkRow(st, lamEff)
+            let paramPairs = arrMap(indexed, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+            let fnTy = TArrow(arrMap(paramPairs, fn(p) => p.ty), retTy, effRow)
+            TELam(paramPairs, tBody, effRow, fnTy)
+          } else {
+            inferExpr(st, ctx, argExpr)
+          }
+        },
+        _ => inferExpr(st, ctx, argExpr)
+      }
+    },
+    _ => inferExpr(st, ctx, argExpr)
+  }
+}
+
+fn inferArgsWithHintsLoop(
+  st: InferSt,
+  ctx: InferCtx,
+  args: Array<Expr>,
+  expTys: Array<Ty>,
+  i: Int,
+  acc: Array<TExpr>
+) -> Array<TExpr> {
+  if i >= arrLen(args) {
+    acc
+  } else {
+    let ta = if i < arrLen(expTys) {
+      let t = inferOneArgWithHint(st, ctx, args[i], expTys[i])
+      unifyTy(st, expTys[i], texprTy(t))
+      t
+    } else {
+      inferExpr(st, ctx, args[i])
+    }
+    inferArgsWithHintsLoop(st, ctx, args, expTys, i + 1, arrPush(acc, ta))
+  }
+}
+
+fn findTraitsWithMethod(
+  traits: StrMap<TTraitInfo>,
+  mName: String
+) -> Array<{ tr: TTraitInfo, m: TTraitMethodInfo }> {
+  smapFold(traits, [], fn(acc, _, tr) => {
+    match arrFind(tr.methods, fn(m) => m.name == mName) {
+      SomeVal(m) => arrPush(acc, { tr: tr, m: m }),
+      NoneVal    => acc
+    }
+  })
+}
+
+fn dischargeLocalEffs(st: InferSt, activeLocals: Array<String>, currEff: Row, callEffRaw: Row) -> Unit {
+  if arrLen(activeLocals) == 0 {
+    unifyRow(st, "effect", currEff, callEffRaw)
+  } else {
+    let flat = flattenRow(zonkRow(st, callEffRaw))
+    let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
+    let tailRow = match flat.tail {
+      NoneVal     => REmpty,
+      SomeVal(rv) => RVar(rv)
+    }
+    let rebuilt = arrFold(arrReverse(keptItems), tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
+    unifyRow(st, "effect", currEff, rebuilt)
+  }
+}
+
+fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, callEff: Row) -> Row {
+  let flat = flattenRow(zonkRow(st, callEff))
+  let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
+  let _ = arrFold(keptItems, (), fn(_, it) => {
+    let rest = freshRowVar(st)
+    unifyRow(st, "effect", currEff, RExtend(it.label, TUnit, rest))
+  })
+  match flat.tail {
+    SomeVal(rv) => {
+      unifyRow(st, "effect", currEff, RVar(rv))
+      zonkRow(st, currEff)
+    },
+    NoneVal => zonkRow(st, callEff)
+  }
+}
+
+fn inferTraitMethodCall(
+  st: InferSt,
+  ctx: InferCtx,
+  trInfo: TTraitInfo,
+  mInfo: TTraitMethodInfo,
+  recvOpt: Opt<TExpr>,
+  rawArgs: Array<Expr>
+) -> TExpr {
+  let hasRecv = match recvOpt { SomeVal(_) => 1, NoneVal => 0 }
+  let totalGot = hasRecv + arrLen(rawArgs)
+  let totalExp = arrLen(mInfo.paramTys)
+  if totalGot != totalExp {
+    fail("trait method '" ++ trInfo.name ++ "." ++ mInfo.name ++ "' expects " ++ intToStr(totalExp) ++ " argument(s), got " ++ intToStr(totalGot))
+  } else {
+    let selfTy = freshTyVar(st)
+    let exBuild = arrFold(mInfo.extraTyVars, { tm: mapSetInt([], mInfo.selfTyVar, selfTy), exArgs: [] }, fn(acc, tv) => {
+      let ft = freshTyVar(st)
+      { tm: mapSetInt(acc.tm, tv, ft), exArgs: arrPush(acc.exArgs, ft) }
+    })
+    let rBuild = arrFold(mInfo.rowVars, { rm: [], rArgs: [] }, fn(acc, rv) => {
+      let fr = freshRowVar(st)
+      { rm: mapSetInt(acc.rm, rv, fr), rArgs: arrPush(acc.rArgs, fr) }
+    })
+    let _ = arrFold(mInfo.extraBounds, (), fn(_, b) => {
+      addWanted(st, b.traitName, mapGetIntOr(exBuild.tm, b.tyVar, TVar(b.tyVar)))
+    })
+    let instParams = arrMap(mInfo.paramTys, fn(pt) => substVarsTy(exBuild.tm, rBuild.rm, pt))
+    let instRet = substVarsTy(exBuild.tm, rBuild.rm, mInfo.retTy)
+    let instEff = substVarsRow(exBuild.tm, rBuild.rm, mInfo.effRow)
+
+    let allTArgs = match recvOpt {
+      SomeVal(tRecv) => {
+        unifyTy(st, texprTy(tRecv), instParams[0])
+        let restExp = arrDrop(instParams, 1)
+        let tRest = inferArgsWithHintsLoop(st, ctx, rawArgs, restExp, 0, [])
+        arrConcat([tRecv], tRest)
+      },
+      NoneVal => inferArgsWithHintsLoop(st, ctx, rawArgs, instParams, 0, [])
+    }
+
+    addWanted(st, trInfo.name, zonkTy(st, selfTy))
+    let callEff = propagateCallEffects(st, ctx.activeLocals, ctx.currEff, instEff)
+    TETraitCall(
+      trInfo.name,
+      mInfo.name,
+      zonkTy(st, selfTy),
+      arrMap(exBuild.exArgs, fn(t) => zonkTy(st, t)),
+      arrMap(rBuild.rArgs, fn(r) => zonkRow(st, r)),
+      allTArgs,
+      callEff,
+      zonkTy(st, instRet)
+    )
+  }
+}
+
 fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
   match expr {
     ELitInt(n)  => TELitInt(n),
@@ -1831,9 +2097,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         SomeVal(entry) => {
           match entry {
             EnvLocal(t) => TELocalVar(name, zonkTy(st, t)),
-            EnvMutLocal(t, effLbl) => {
-              let restEff = freshRowVar(st)
-              unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+            EnvMutLocal(t, effLbl, declFrame) => {
+              let _ = if ctx.frameId != declFrame {
+                let restEff = freshRowVar(st)
+                unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+              } else { () }
               TEMutVarGet(name, zonkTy(st, t))
             },
             EnvScc(t)   => TESccFnRef(name, zonkTy(st, t)),
@@ -1913,8 +2181,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let regionId = freshId(st)
       let effLbl = "Local(" ++ name ++ ")$" ++ intToStr(regionId)
       let outerEff = ctx.currEff
-      let innerEff = RExtend(effLbl, TUnit, outerEff)
-      let ctxBody = { ...ctx, env: smapSet(ctx.env, name, EnvMutLocal(varTy, effLbl)), currEff: innerEff }
+      let ctxBody = {
+        ...ctx,
+        env: smapSet(ctx.env, name, EnvMutLocal(varTy, effLbl, ctx.frameId)),
+        activeLocals: arrPush(ctx.activeLocals, effLbl)
+      }
       let tBody = inferExpr(st, ctxBody, body)
       let resTy = zonkTy(st, texprTy(tBody))
       let zOuterEff = zonkRow(st, outerEff)
@@ -1929,11 +2200,13 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EAssign(name, rhs) => {
       match smapGet(ctx.env, name) {
-        SomeVal(EnvMutLocal(varTy, effLbl)) => {
+        SomeVal(EnvMutLocal(varTy, effLbl, declFrame)) => {
           let tRhs = inferExpr(st, ctx, rhs)
           unifyTy(st, texprTy(tRhs), varTy)
-          let restEff = freshRowVar(st)
-          unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+          let _ = if ctx.frameId != declFrame {
+            let restEff = freshRowVar(st)
+            unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+          } else { () }
           TEMutAssign(name, tRhs, zonkTy(st, varTy))
         },
         SomeVal(_) => fail("type error: cannot assign to immutable binding '" ++ name ++ "' (declare with 'let mut " ++ name ++ " = ...')"),
@@ -1980,7 +2253,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         { pairs: arrPush(acc.pairs, { name: p, ty: pt }), env: smapSet(acc.env, p, EnvLocal(pt)) }
       })
       let lamEff = freshRowVar(st)
-      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, inLoop: false }, body)
+      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }, body)
       let retTy = zonkTy(st, texprTy(tBody))
       let effRow = zonkRow(st, lamEff)
       let paramPairs = arrMap(built.pairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
@@ -2002,10 +2275,22 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         SomeVal(bi) => inferBuiltinCall(st, ctx, bi.bName, bi.arity, args),
         NoneVal => {
           let tFn = inferExpr(st, ctx, fnExpr)
-          let tArgs = arrMap(args, fn(a) => inferExpr(st, ctx, a))
+          let zFnTy = zonkTy(st, texprTy(tFn))
+          let tArgs = match zFnTy {
+            TArrow(expPs, _, _) => {
+              if arrLen(expPs) == arrLen(args) {
+                inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
+              } else {
+                arrMap(args, fn(a) => inferExpr(st, ctx, a))
+              }
+            },
+            _ => arrMap(args, fn(a) => inferExpr(st, ctx, a))
+          }
           let retTy = freshTyVar(st)
-          unifyTy(st, texprTy(tFn), TArrow(arrMap(tArgs, texprTy), retTy, ctx.currEff))
-          TEApp(tFn, tArgs, zonkRow(st, ctx.currEff), zonkTy(st, retTy))
+          let callEff = freshRowVar(st)
+          unifyTy(st, texprTy(tFn), TArrow(arrMap(tArgs, texprTy), retTy, callEff))
+          dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+          TEApp(tFn, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
         }
       }
     },
@@ -2064,6 +2349,122 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let restRow = freshRowVar(st)
       unifyTy(st, texprTy(tTgt), TRecord(RExtend(label, fieldTy, restRow)))
       TEField(tTgt, label, zonkTy(st, fieldTy))
+    },
+
+    EMethodCall(recvExpr, mName, args) => {
+      let tRecv = inferExpr(st, ctx, recvExpr)
+      let zRecv = zonkTy(st, texprTy(tRecv))
+      match tyHeadKeyOpt(zRecv) {
+        SomeVal(headKey) => {
+          let sccFnName = "__inh$" ++ headKey ++ "$" ++ mName
+          match smapGet(ctx.env, sccFnName) {
+            SomeVal(EnvScc(monoTy)) => {
+              let tFn = TESccFnRef(sccFnName, zonkTy(st, monoTy))
+              match zonkTy(st, monoTy) {
+                TArrow(expPs, _, _) => {
+                  if arrLen(expPs) != 1 + arrLen(args) {
+                    fail("method '" ++ headKey ++ "." ++ mName ++ "' expects " ++ intToStr(arrLen(expPs) - 1) ++ " argument(s), got " ++ intToStr(arrLen(args)))
+                  } else {
+                    unifyTy(st, zRecv, expPs[0])
+                    let tArgs = inferArgsWithHintsLoop(st, ctx, args, arrDrop(expPs, 1), 0, [])
+                    let retTy = freshTyVar(st)
+                    let callEff = freshRowVar(st)
+                    unifyTy(st, monoTy, TArrow(arrConcat([zRecv], arrMap(tArgs, texprTy)), retTy, callEff))
+                    dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+                    TEApp(tFn, arrConcat([tRecv], tArgs), zonkRow(st, callEff), zonkTy(st, retTy))
+                  }
+                },
+                _ => fail("internal error: non-arrow inherent SCC method")
+              }
+            },
+            _ => {
+              match smapGet(ctx.inherents, headKey ++ "$" ++ mName) {
+                SomeVal(inh) => {
+                  let inst = instantiateScheme(st, inh.scheme)
+                  match zonkTy(st, inst.ty) {
+                    TArrow(expPs, expRet, expEff) => {
+                      if arrLen(expPs) != 1 + arrLen(args) {
+                        fail("method '" ++ headKey ++ "." ++ mName ++ "' expects " ++ intToStr(arrLen(expPs) - 1) ++ " argument(s), got " ++ intToStr(arrLen(args)))
+                      } else {
+                        unifyTy(st, zRecv, expPs[0])
+                        let tArgs = inferArgsWithHintsLoop(st, ctx, args, arrDrop(expPs, 1), 0, [])
+                        dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, expEff)
+                        let zFnTy = zonkTy(st, inst.ty)
+                        let tFn = TETopFnRef(
+                          inh.implFnName,
+                          arrMap(inst.tyArgs, fn(t) => zonkTy(st, t)),
+                          arrMap(inst.rowArgs, fn(r) => zonkRow(st, r)),
+                          zFnTy
+                        )
+                        TEApp(tFn, arrConcat([tRecv], tArgs), zonkRow(st, expEff), zonkTy(st, expRet))
+                      }
+                    },
+                    _ => fail("internal error: non-arrow inherent scheme")
+                  }
+                },
+                NoneVal => {
+                  let hits = findTraitsWithMethod(ctx.traits, mName)
+                  if arrLen(hits) == 1 {
+                    inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, SomeVal(tRecv), args)
+                  } else if arrLen(hits) > 1 {
+                    fail("ambiguous trait method '" ++ mName ++ "' (qualify as 'Trait." ++ mName ++ "(...)')")
+                  } else {
+                    fail("type error: type '" ++ ppTy(zRecv) ++ "' has no method '" ++ mName ++ "'")
+                  }
+                }
+              }
+            }
+          }
+        },
+        NoneVal => {
+          let isUnknownVar = match zRecv { TVar(_) => true, _ => false }
+          let hits = if isUnknownVar { findTraitsWithMethod(ctx.traits, mName) } else { [] }
+          if isUnknownVar && arrLen(hits) == 1 {
+            inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, SomeVal(tRecv), args)
+          } else if isUnknownVar && arrLen(hits) > 1 {
+            fail("ambiguous trait method '" ++ mName ++ "' on type variable; qualify as 'Trait." ++ mName ++ "(...)'")
+          } else {
+            let fieldTy = freshTyVar(st)
+            let restRow = freshRowVar(st)
+            unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
+            let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
+            let tArgs = arrMap(args, fn(a) => inferExpr(st, ctx, a))
+            let retTy = freshTyVar(st)
+            let callEff = freshRowVar(st)
+            unifyTy(st, zonkTy(st, fieldTy), TArrow(arrMap(tArgs, texprTy), retTy, callEff))
+            dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+            TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+          }
+        }
+      }
+    },
+
+    EQualVar(upperName, mName) => {
+      match smapGet(ctx.traits, upperName) {
+        SomeVal(trInfo) => {
+          match arrFind(trInfo.methods, fn(m) => m.name == mName) {
+            SomeVal(mInfo) => {
+              let arity = arrLen(mInfo.paramTys)
+              let pNames = arrMapIdx(mInfo.paramTys, fn(i, _) => "__qv" ++ intToStr(i))
+              let pExprs = arrMap(pNames, fn(nm) => EVar(nm))
+              let built = arrFold(pNames, { pairs: [], env: ctx.env }, fn(acc, nm) => {
+                let pt = freshTyVar(st)
+                { pairs: arrPush(acc.pairs, { name: nm, ty: pt }), env: smapSet(acc.env, nm, EnvLocal(pt)) }
+              })
+              let lamEff = freshRowVar(st)
+              let lamCtx = { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }
+              let tCall = inferTraitMethodCall(st, lamCtx, trInfo, mInfo, NoneVal, pExprs)
+              let retTy = zonkTy(st, texprTy(tCall))
+              let effRow = zonkRow(st, lamEff)
+              let paramPairs = arrMap(built.pairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+              let fnTy = TArrow(arrMap(paramPairs, fn(p) => p.ty), retTy, effRow)
+              TELam(paramPairs, tCall, effRow, fnTy)
+            },
+            NoneVal => fail("trait '" ++ upperName ++ "' has no method '" ++ mName ++ "'")
+          }
+        },
+        NoneVal => fail("unknown trait '" ++ upperName ++ "' in '" ++ upperName ++ "." ++ mName ++ "'")
+      }
     },
 
     ECtor(enumOpt, ctorName, args) => {
@@ -2128,26 +2529,41 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     },
 
     EPerform(effName, opName, args) => {
-      let effInfo = match smapGet(ctx.effects, effName) {
-        SomeVal(info) => info,
-        NoneVal       => fail("unknown effect '" ++ effName ++ "'")
-      }
-      let opInfo = match arrFind(effInfo.ops, fn(o) => o.name == opName) {
-        SomeVal(op) => op,
-        NoneVal     => fail("effect '" ++ effName ++ "' has no operation '" ++ opName ++ "'")
-      }
-      if arrLen(args) != arrLen(opInfo.paramTys) {
-        fail("effect operation '" ++ effName ++ "." ++ opName ++ "' expects " ++ intToStr(arrLen(opInfo.paramTys)) ++ " argument(s), got " ++ intToStr(arrLen(args)))
-      } else {
-        let tm = arrFold(opInfo.tyVars, [], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
-        let rm = arrFold(opInfo.rowVars, [], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
-        let instParams = arrMap(opInfo.paramTys, fn(pt) => substVarsTy(tm, rm, pt))
-        let instRet = substVarsTy(tm, rm, opInfo.retTy)
-        let tArgs = arrMap(args, fn(a) => inferExpr(st, ctx, a))
-        unifyTyListLoop(st, arrMap(tArgs, texprTy), instParams, 0)
-        let restEff = freshRowVar(st)
-        unifyRow(st, "effect", ctx.currEff, RExtend(effName, TUnit, restEff))
-        TEPerform(effName, opName, tArgs, zonkTy(st, instRet))
+      match smapGet(ctx.effects, effName) {
+        SomeVal(effInfo) => {
+          let opInfo = match arrFind(effInfo.ops, fn(o) => o.name == opName) {
+            SomeVal(op) => op,
+            NoneVal     => fail("effect '" ++ effName ++ "' has no operation '" ++ opName ++ "'")
+          }
+          if arrLen(args) != arrLen(opInfo.paramTys) {
+            fail("effect operation '" ++ effName ++ "." ++ opName ++ "' expects " ++ intToStr(arrLen(opInfo.paramTys)) ++ " argument(s), got " ++ intToStr(arrLen(args)))
+          } else {
+            let tm = arrFold(opInfo.tyVars, [], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
+            let rm = arrFold(opInfo.rowVars, [], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
+            let instParams = arrMap(opInfo.paramTys, fn(pt) => substVarsTy(tm, rm, pt))
+            let instRet = substVarsTy(tm, rm, opInfo.retTy)
+            let tArgs = inferArgsWithHintsLoop(st, ctx, args, instParams, 0, [])
+            let restEff = freshRowVar(st)
+            unifyRow(st, "effect", ctx.currEff, RExtend(effName, TUnit, restEff))
+            TEPerform(effName, opName, tArgs, zonkTy(st, instRet))
+          }
+        },
+        NoneVal => {
+          match smapGet(ctx.traits, effName) {
+            SomeVal(trInfo) => {
+              match arrFind(trInfo.methods, fn(m) => m.name == opName) {
+                SomeVal(mInfo) => inferTraitMethodCall(st, ctx, trInfo, mInfo, NoneVal, args),
+                NoneVal        => fail("trait '" ++ effName ++ "' has no method '" ++ opName ++ "'")
+              }
+            },
+            NoneVal => {
+              match findEnumByCtor(ctx.enums, NoneVal, effName) {
+                SomeVal(_) => inferExpr(st, ctx, EMethodCall(ECtor(NoneVal, effName, []), opName, args)),
+                NoneVal    => fail("unknown effect or trait '" ++ effName ++ "'")
+              }
+            }
+          }
+        }
       }
     },
 
@@ -2285,10 +2701,15 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     ELitUnit          => acc,
     EBreak            => acc,
     EContinue         => acc,
+    EQualVar(_, _)    => acc,
     EVar(x)           => if arrContainsStr(bound, x) || arrContainsStr(acc, x) { acc } else { arrPush(acc, x) },
     EUnaryNeg(x)      => collectCallsExpr(bound, x, acc),
     EUnaryNot(x)      => collectCallsExpr(bound, x, acc),
     EField(x, _)      => collectCallsExpr(bound, x, acc),
+    EMethodCall(r, m, as) => {
+      let acc1 = collectCallsExpr(bound, r, pushUniqueStr(acc, "__dot$" ++ m))
+      arrFold(as, acc1, fn(a, x) => collectCallsExpr(bound, x, a))
+    },
     EAssign(_, x)     => collectCallsExpr(bound, x, acc),
     EResume(x)        => collectCallsExpr(bound, x, acc),
     EBinOp(_, l, r)   => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
@@ -2409,16 +2830,31 @@ fn buildNameIdxLoop(fns: Array<FnDecl>, i: Int, acc: StrMap<Int>) -> StrMap<Int>
   }
 }
 
-fn computeFnSCCs(fns: Array<FnDecl>) -> Array<Array<FnDecl>> {
+fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: StrMap<Array<String>>) -> Array<Array<FnDecl>> {
   let n = arrLen(fns)
   let nameToIdx = buildNameIdxLoop(fns, 0, smapEmpty())
   let adj = arrMap(fns, fn(f) => {
     let pNames = arrMap(f.params, fn(p) => p.name)
     let refs = collectCallsExpr(pNames, f.body, [])
     arrFold(refs, [], fn(acc, r) => {
-      match smapGet(nameToIdx, r) {
-        SomeVal(idx) => arrPush(acc, idx),
-        NoneVal      => acc
+      if strStartsWith(r, "__dot$") {
+        let mName = strSlice(r, 6, strLen(r))
+        match smapGet(dotInhMap, mName) {
+          SomeVal(fnNames) => {
+            arrFold(fnNames, acc, fn(a2, fnNm) => {
+              match smapGet(nameToIdx, fnNm) {
+                SomeVal(idx) => if arrContainsInt(a2, idx) { a2 } else { arrPush(a2, idx) },
+                NoneVal      => a2
+              }
+            })
+          },
+          NoneVal => acc
+        }
+      } else {
+        match smapGet(nameToIdx, r) {
+          SomeVal(idx) => if arrContainsInt(acc, idx) { acc } else { arrPush(acc, idx) },
+          NoneVal      => acc
+        }
       }
     })
   })
@@ -2474,6 +2910,105 @@ pub fn inferModule(
   }
 }
 
+type ImplMethodSpec = {
+  isPubImpl: Bool,
+  traitName: String,
+  methodName: String,
+  headKey: String,
+  implTyParams: Array<TyParamBound>,
+  extraTyParams: Array<TyParamBound>,
+  targetTyExpr: TyExpr,
+  traitMethod: TTraitMethodInfo
+}
+
+type InherentMethodSpec = {
+  isPub: Bool,
+  headKey: String,
+  methodName: String,
+  tyParams: Array<TyParamBound>,
+  targetTyExpr: TyExpr
+}
+
+fn collectTyExprVars(te: TyExpr, acc: Array<String>) -> Array<String> {
+  match te {
+    TyCon(_)             => acc,
+    TyVar(v)             => pushUniqueStr(acc, v),
+    TyApp(_, args)       => arrFold(args, acc, fn(a, x) => collectTyExprVars(x, a)),
+    TyRecord(fs, _)      => arrFold(fs, acc, fn(a, f) => collectTyExprVars(f.ty, a)),
+    TyVariant(cs, _)     => arrFold(cs, acc, fn(a, c) => match c.payload { SomeVal(p) => collectTyExprVars(p, a), NoneVal => a }),
+    TyArrow(ps, ret, _)  => collectTyExprVars(ret, arrFold(ps, acc, fn(a, p) => collectTyExprVars(p, a)))
+  }
+}
+
+fn mergeTyParamBounds(p1: Array<TyParamBound>, p2: Array<TyParamBound>) -> Array<TyParamBound> {
+  arrFold(p2, p1, fn(acc, b) => {
+    let idx = arrFindIdx(acc, fn(ex) => ex.name == b.name)
+    if idx < 0 {
+      arrPush(acc, b)
+    } else {
+      let mergedBounds = arrFold(b.bounds, acc[idx].bounds, pushUniqueStr)
+      arrSet(acc, idx, { name: b.name, bounds: mergedBounds })
+    }
+  })
+}
+
+fn completeImplTyParams(explicitPs: Array<TyParamBound>, targetTe: TyExpr) -> Array<TyParamBound> {
+  let freeInTgt = collectTyExprVars(targetTe, [])
+  arrFold(freeInTgt, explicitPs, fn(acc, v) => {
+    if arrAny(acc, fn(ex) => ex.name == v) { acc } else { arrPush(acc, { name: v, bounds: [] }) }
+  })
+}
+
+fn solveTraitConstraint(
+  st: InferSt,
+  implMap: StrMap<TImplInfo>,
+  sccTvs: Array<Int>,
+  depth: Int,
+  traitName: String,
+  rawTy: Ty,
+  acc: Array<TraitConstraint>
+) -> Array<TraitConstraint> {
+  if depth > 64 {
+    fail("trait resolution depth exceeded for '" ++ traitName ++ "'")
+  } else {
+    let zt = zonkTy(st, rawTy)
+    match zt {
+      TVar(v) => {
+        if arrContainsInt(sccTvs, v) {
+          pushUniqueConstraint(acc, { traitName: traitName, tyVar: v })
+        } else {
+          // Unconstrained ambiguous local type variable: try defaulting to Unit if Unit implements the trait
+          if smapHas(implMap, traitName ++ "$Unit") {
+            bindTyVar(st, v, TUnit)
+            acc
+          } else {
+            fail("type error: ambiguous type variable requires '" ++ traitName ++ "' annotation")
+          }
+        }
+      },
+      _ => {
+        match tyHeadKeyOpt(zt) {
+          NoneVal => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
+          SomeVal(headKey) => {
+            match smapGet(implMap, traitName ++ "$" ++ headKey) {
+              NoneVal => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
+              SomeVal(impInfo) => {
+                let tm = arrFold(impInfo.tyVars, [], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
+                let instTgt = substVarsTy(tm, [], impInfo.targetTy)
+                unifyTy(st, zt, instTgt)
+                arrFold(impInfo.constraints, acc, fn(a2, subC) => {
+                  let subTy = mapGetIntOr(tm, subC.tyVar, TVar(subC.tyVar))
+                  solveTraitConstraint(st, implMap, sccTvs, depth + 1, subC.traitName, subTy, a2)
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 fn inferModuleBody(
   st: InferSt,
   modPath: String,
@@ -2485,6 +3020,9 @@ fn inferModuleBody(
   let enumMapRef = refNew(smapEmpty())
   let enumArityRef = refNew(smapEmpty())
   let effMapRef = refNew(smapEmpty())
+  let traitMapRef = refNew(smapEmpty())
+  let implMapRef = refNew(smapEmpty())
+  let inhMapRef = refNew(smapEmpty())
   let envRef = refNew(seedBuiltins())
 
   // 1. Seed imported interfaces
@@ -2498,6 +3036,31 @@ fn inferModuleBody(
     })
     let _ = arrFold(iface.pubEffects, (), fn(_, ef) => {
       refSet(effMapRef, smapSet(refGet(effMapRef), ef.name, ef))
+    })
+    let _ = arrFold(iface.pubTraits, (), fn(_, tr) => {
+      refSet(traitMapRef, smapSet(refGet(traitMapRef), tr.name, tr))
+    })
+    let _ = arrFold(iface.pubImpls, (), fn(_, imp) => {
+      let key = imp.traitName ++ "$" ++ imp.headKey
+      match smapGet(refGet(implMapRef), key) {
+        SomeVal(ex) => {
+          if ex.originMod != imp.originMod {
+            fail("conflicting imported impls of trait '" ++ imp.traitName ++ "' for type '" ++ imp.headKey ++ "'")
+          } else { () }
+        },
+        NoneVal => refSet(implMapRef, smapSet(refGet(implMapRef), key, imp))
+      }
+    })
+    let _ = arrFold(iface.pubInherents, (), fn(_, inh) => {
+      let key = inh.headKey ++ "$" ++ inh.methodName
+      match smapGet(refGet(inhMapRef), key) {
+        SomeVal(ex) => {
+          if ex.originMod != inh.originMod {
+            fail("conflicting imported inherent method '" ++ inh.headKey ++ "." ++ inh.methodName ++ "'")
+          } else { () }
+        },
+        NoneVal => refSet(inhMapRef, smapSet(refGet(inhMapRef), key, inh))
+      }
     })
     arrFold(iface.pubFns, (), fn(_, fnKv) => {
       refSet(envRef, smapSet(refGet(envRef), fnKv.name, EnvPoly(fnKv.scheme)))
@@ -2549,8 +3112,8 @@ fn inferModuleBody(
   // 4. Elaborate local `effect` declarations
   let localEffInfosRef = refNew(arrMap(prog.effects, fn(effDecl) => {
     refSet(st.currSpan, effDecl.span)
-    if smapHas(refGet(effMapRef), effDecl.name) {
-      fail("duplicate effect '" ++ effDecl.name ++ "'")
+    if smapHas(refGet(effMapRef), effDecl.name) || smapHas(refGet(traitMapRef), effDecl.name) {
+      fail("duplicate effect/trait '" ++ effDecl.name ++ "'")
     } else {
       let ops = arrMap(effDecl.ops, fn(op) => {
         let _ = if effDecl.isPub || effDecl.isExtern {
@@ -2608,6 +3171,257 @@ fn inferModuleBody(
     }
   }))
 
+  // 4b. Elaborate local `trait` declarations
+  let _ = arrFold(prog.traits, (), fn(_, td) => {
+    refSet(st.currSpan, td.span)
+    if smapHas(refGet(traitMapRef), td.name) || smapHas(refGet(effMapRef), td.name) {
+      fail("duplicate trait/effect '" ++ td.name ++ "'")
+    } else if arrLen(td.methods) == 0 {
+      fail("trait '" ++ td.name ++ "' must declare at least one method")
+    } else {
+      let selfVid = freshId(st)
+      let methods = arrFold(td.methods, [], fn(mAcc, md) => {
+        if arrAny(mAcc, fn(ex) => ex.name == md.name) {
+          fail("duplicate method '" ++ md.name ++ "' in trait '" ++ td.name ++ "'")
+        } else if arrLen(md.params) == 0 {
+          fail("trait method '" ++ td.name ++ "." ++ md.name ++ "' must take at least 1 parameter ('self: " ++ td.param ++ "')")
+        } else {
+          let exInit = arrFold(md.tyParams, { exVars: [], names: mapSetStr([], td.param, TVar(selfVid)), bounds: [] }, fn(bAcc, tp) => {
+            if tp.name == td.param {
+              fail("method type parameter '" ++ tp.name ++ "' shadows trait parameter in '" ++ td.name ++ "." ++ md.name ++ "'")
+            } else {
+              let vid = freshId(st)
+              let bs = arrMap(tp.bounds, fn(trNm) => { traitName: trNm, tyVar: vid })
+              { exVars: arrPush(bAcc.exVars, vid), names: mapSetStr(bAcc.names, tp.name, TVar(vid)), bounds: arrConcat(bAcc.bounds, bs) }
+            }
+          })
+          let nameEnv = mkTyNameEnv(exInit.names)
+          let pTys = arrMap(md.params, fn(p) => {
+            match p.ty {
+              SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+              NoneVal     => fail("trait method '" ++ td.name ++ "." ++ md.name ++ "' must specify explicit parameter types")
+            }
+          })
+          let firstIsSelf = match pTys[0] {
+            TVar(id) => id == selfVid,
+            _        => false
+          }
+          let _ = if !firstIsSelf {
+            fail("first parameter of trait method '" ++ td.name ++ "." ++ md.name ++ "' must have type '" ++ td.param ++ "'")
+          } else { () }
+          let rTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, md.retTy)
+          let effRow = match md.effRow {
+            NoneVal => REmpty,
+            SomeVal(er) => {
+              let tail = match er.rest {
+                NoneVal     => REmpty,
+                SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+              }
+              arrFold(arrReverse(er.effs), tail, fn(acc, en) => RExtend(en, TUnit, acc))
+            }
+          }
+          let allExTvs = arrFold(refGet(nameEnv.tyNames), exInit.exVars, fn(acc, kv) => {
+            match kv.v {
+              TVar(id) => if id == selfVid || arrContainsInt(acc, id) { acc } else { arrPush(acc, id) },
+              _        => acc
+            }
+          })
+          let allRvs = arrFold(refGet(nameEnv.rowNames), [], fn(acc, kv) => {
+            match kv.v { RVar(id) => pushUniqueInt(acc, id), _ => acc }
+          })
+          arrPush(mAcc, {
+            name: md.name,
+            selfTyVar: selfVid,
+            extraTyVars: allExTvs,
+            extraBounds: exInit.bounds,
+            rowVars: allRvs,
+            paramTys: pTys,
+            retTy: rTy,
+            effRow: effRow
+          })
+        }
+      })
+      let tInfo = { isPub: td.isPub, name: td.name, paramVar: selfVid, methods: methods }
+      refSet(traitMapRef, smapSet(refGet(traitMapRef), td.name, tInfo))
+    }
+  })
+
+  // Validate trait bounds mentioned inside trait methods
+  let curTraitsForCheck = refGet(traitMapRef)
+  let _ = smapFold(curTraitsForCheck, (), fn(_, _, tr) => {
+    arrFold(tr.methods, (), fn(_, m) => {
+      arrFold(m.extraBounds, (), fn(_, b) => {
+        if !smapHas(curTraitsForCheck, b.traitName) {
+          fail("unknown trait '" ++ b.traitName ++ "' in method bound")
+        } else { () }
+      })
+    })
+  })
+
+  // 4c. Pre-register local `impl` headers (both Trait `impl` and Inherent `impl`) & synthesize underlying `FnDecl`s
+  let synthFnsRef = refNew([])
+  let implMethodSpecsRef = refNew(smapEmpty())
+  let inhMethodSpecsRef = refNew(smapEmpty())
+  let dotInhMapRef = refNew(smapEmpty())
+  let localImplKeysRef = refNew([])
+
+  let _ = arrFold(prog.impls, (), fn(_, imp) => {
+    refSet(st.currSpan, imp.span)
+    let curTraits = refGet(traitMapRef)
+    let kind = match imp.traitOpt {
+      SomeVal(trName) => { isTrait: true, trName: trName, tgtTe: imp.targetTy },
+      NoneVal => {
+        match imp.targetTy {
+          TyApp(uName, tArgs) => {
+            if smapHas(curTraits, uName) && arrLen(tArgs) == 1 {
+              { isTrait: true, trName: uName, tgtTe: tArgs[0] }
+            } else {
+              { isTrait: false, trName: "", tgtTe: imp.targetTy }
+            }
+          },
+          _ => { isTrait: false, trName: "", tgtTe: imp.targetTy }
+        }
+      }
+    }
+    let fullTyParams = completeImplTyParams(imp.tyParams, kind.tgtTe)
+    let _ = arrFold(fullTyParams, (), fn(_, tp) => {
+      arrFold(tp.bounds, (), fn(_, bTr) => {
+        if !smapHas(curTraits, bTr) {
+          fail("unknown trait '" ++ bTr ++ "' in impl bound")
+        } else { () }
+      })
+    })
+
+    // Probe target type to extract `headKey` and initial `TImplInfo`
+    let probeInit = arrFold(fullTyParams, { vars: [], names: [], constraints: [] }, fn(acc, tp) => {
+      let vid = freshId(st)
+      let cs = arrMap(tp.bounds, fn(bTr) => { traitName: bTr, tyVar: vid })
+      { vars: arrPush(acc.vars, vid), names: mapSetStr(acc.names, tp.name, TVar(vid)), constraints: arrConcat(acc.constraints, cs) }
+    })
+    let probeEnv = mkTyNameEnv(probeInit.names)
+    let probeTgt = elaborateTyExpr(st, aliasMap, enumArityMap, probeEnv, kind.tgtTe)
+    let headKey = match tyHeadKeyOpt(probeTgt) {
+      SomeVal(hk) => hk,
+      NoneVal     => fail("impl target must be a concrete primitive, Array, Ref, Extern, or enum type, got '" ++ ppTy(probeTgt) ++ "'")
+    }
+
+    if kind.isTrait {
+      let trInfo = match smapGet(curTraits, kind.trName) {
+        SomeVal(ti) => ti,
+        NoneVal     => fail("unknown trait '" ++ kind.trName ++ "' in impl")
+      }
+      let implKey = trInfo.name ++ "$" ++ headKey
+      if smapHas(refGet(implMapRef), implKey) {
+        fail("duplicate impl of trait '" ++ trInfo.name ++ "' for type '" ++ headKey ++ "'")
+      } else { () }
+
+      let _ = arrFold(trInfo.methods, (), fn(_, tm) => {
+        if !arrAny(imp.methods, fn(md) => md.name == tm.name) {
+          fail("impl of trait '" ++ trInfo.name ++ "' for '" ++ headKey ++ "' is missing method '" ++ tm.name ++ "'")
+        } else { () }
+      })
+      let _ = arrFold(imp.methods, (), fn(_, md) => {
+        if !arrAny(trInfo.methods, fn(tm) => tm.name == md.name) {
+          fail("trait '" ++ trInfo.name ++ "' has no method '" ++ md.name ++ "'")
+        } else { () }
+      })
+
+      let mMaps = arrMap(imp.methods, fn(md) => {
+        refSet(st.currSpan, md.span)
+        let tm = match arrFind(trInfo.methods, fn(x) => x.name == md.name) {
+          SomeVal(x) => x,
+          NoneVal    => fail("unknown trait method '" ++ md.name ++ "'")
+        }
+        if arrLen(md.params) != arrLen(tm.paramTys) {
+          fail("impl method '" ++ trInfo.name ++ "." ++ md.name ++ "' expects " ++ intToStr(arrLen(tm.paramTys)) ++ " parameter(s), got " ++ intToStr(arrLen(md.params)))
+        } else { () }
+        let fnName = "__impl$" ++ trInfo.name ++ "$" ++ headKey ++ "$" ++ md.name
+        let patchedParams = arrMapIdx(md.params, fn(idx, p) => {
+          if idx == 0 {
+            match p.ty {
+              SomeVal(_) => p,
+              NoneVal    => { name: p.name, ty: SomeVal(kind.tgtTe) }
+            }
+          } else {
+            p
+          }
+        })
+        let synthDecl = {
+          ...md,
+          isPub: false,
+          name: fnName,
+          tyParams: mergeTyParamBounds(fullTyParams, md.tyParams),
+          params: patchedParams
+        }
+        refSet(synthFnsRef, arrPush(refGet(synthFnsRef), synthDecl))
+        refSet(implMethodSpecsRef, smapSet(refGet(implMethodSpecsRef), fnName, {
+          isPubImpl: imp.isPub || trInfo.isPub,
+          traitName: trInfo.name,
+          methodName: md.name,
+          headKey: headKey,
+          implTyParams: fullTyParams,
+          extraTyParams: md.tyParams,
+          targetTyExpr: kind.tgtTe,
+          traitMethod: tm
+        }))
+        { methodName: md.name, implFnName: fnName }
+      })
+
+      let impInfo = {
+        isPub: imp.isPub || trInfo.isPub,
+        originMod: modPath,
+        traitName: trInfo.name,
+        headKey: headKey,
+        tyVars: probeInit.vars,
+        constraints: probeInit.constraints,
+        targetTy: probeTgt,
+        methods: mMaps
+      }
+      refSet(implMapRef, smapSet(refGet(implMapRef), implKey, impInfo))
+      refSet(localImplKeysRef, arrPush(refGet(localImplKeysRef), implKey))
+    } else {
+      let _ = arrFold(imp.methods, (), fn(_, md) => {
+        refSet(st.currSpan, md.span)
+        if arrLen(md.params) == 0 {
+          fail("inherent method '" ++ headKey ++ "." ++ md.name ++ "' must take 'self' as its first parameter")
+        } else { () }
+        let inhKey = headKey ++ "$" ++ md.name
+        let fnName = "__inh$" ++ headKey ++ "$" ++ md.name
+        if smapHas(refGet(inhMapRef), inhKey) || smapHas(refGet(inhMethodSpecsRef), fnName) {
+          fail("duplicate inherent method '" ++ headKey ++ "." ++ md.name ++ "'")
+        } else { () }
+        let patchedParams = arrMapIdx(md.params, fn(idx, p) => {
+          if idx == 0 {
+            match p.ty {
+              SomeVal(_) => p,
+              NoneVal    => { name: p.name, ty: SomeVal(kind.tgtTe) }
+            }
+          } else {
+            p
+          }
+        })
+        let mergedBounds = mergeTyParamBounds(fullTyParams, md.tyParams)
+        let synthDecl = {
+          ...md,
+          isPub: false,
+          name: fnName,
+          tyParams: mergedBounds,
+          params: patchedParams
+        }
+        refSet(synthFnsRef, arrPush(refGet(synthFnsRef), synthDecl))
+        refSet(inhMethodSpecsRef, smapSet(refGet(inhMethodSpecsRef), fnName, {
+          isPub: imp.isPub || md.isPub,
+          headKey: headKey,
+          methodName: md.name,
+          tyParams: mergedBounds,
+          targetTyExpr: kind.tgtTe
+        }))
+        let prevDot = smapGetOr(refGet(dotInhMapRef), md.name, [])
+        refSet(dotInhMapRef, smapSet(refGet(dotInhMapRef), md.name, arrPush(prevDot, fnName)))
+      })
+    }
+  })
+
   // 5. Check duplicate local `fn` names, then infer SCC-by-SCC
   let _ = arrFold(prog.fns, [], fn(seen, fd) => {
     refSet(st.currSpan, fd.span)
@@ -2618,15 +3432,35 @@ fn inferModuleBody(
     }
   })
 
-  let sccs = computeFnSCCs(prog.fns)
+  let allFnDecls = arrConcat(refGet(synthFnsRef), prog.fns)
+  let sccs = computeFnSCCs(allFnDecls, refGet(dotInhMapRef))
   let tFnMapRef = refNew(smapEmpty())
+  let localInhsRef = refNew([])
   let enumMap = refGet(enumMapRef)
+  let implMethodSpecs = refGet(implMethodSpecsRef)
+  let inhMethodSpecs = refGet(inhMethodSpecsRef)
+  let curTraitsAll = refGet(traitMapRef)
 
   let _ = arrFold(sccs, (), fn(_, scc) => {
+    refSet(st.wanted, [])
     let curEnv = refGet(envRef)
-    let specBuild = arrFold(scc, { specs: [], sccEnv: curEnv }, fn(acc, fnDecl) => {
+    let specBuild = arrFold(scc, { specs: [], sccEnv: curEnv, explicitBounds: [] }, fn(acc, fnDecl) => {
       refSet(st.currSpan, fnDecl.span)
-      let nameEnv = mkTyNameEnv([])
+      let tpInit = arrFold(fnDecl.tyParams, { orderedIds: [], names: [], bounds: [] }, fn(bAcc, tp) => {
+        let vid = freshId(st)
+        let _ = arrFold(tp.bounds, (), fn(_, bTr) => {
+          if !smapHas(curTraitsAll, bTr) {
+            fail("unknown trait '" ++ bTr ++ "' in bound on '" ++ fnDecl.name ++ "'")
+          } else { () }
+        })
+        let cs = arrMap(tp.bounds, fn(bTr) => { traitName: bTr, tyVar: vid })
+        {
+          orderedIds: arrPush(bAcc.orderedIds, vid),
+          names: mapSetStr(bAcc.names, tp.name, TVar(vid)),
+          bounds: arrConcat(bAcc.bounds, cs)
+        }
+      })
+      let nameEnv = mkTyNameEnv(tpInit.names)
       let paramPairs = arrMap(fnDecl.params, fn(p) => {
         let pt = match p.ty {
           SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
@@ -2639,14 +3473,55 @@ fn inferModuleBody(
         NoneVal     => freshTyVar(st)
       }
       let fnEff = freshRowVar(st)
+
+      // Enforce trait method signature contract if this is a synthesized `__impl$...` function
+      let implPinIds = match smapGet(implMethodSpecs, fnDecl.name) {
+        SomeVal(ims) => {
+          let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ims.targetTyExpr)
+          let exCount = arrLen(ims.traitMethod.extraTyVars)
+          let implCount = arrLen(ims.implTyParams)
+          let implVarIds = arrTake(tpInit.orderedIds, implCount)
+          let exBuild = arrFold(ims.traitMethod.extraTyVars, { tm: mapSetInt([], ims.traitMethod.selfTyVar, elabTgt), idx: 0, ids: [] }, fn(eAcc, tv) => {
+            let mappedTy = if implCount + eAcc.idx < arrLen(tpInit.orderedIds) {
+              TVar(tpInit.orderedIds[implCount + eAcc.idx])
+            } else {
+              freshTyVar(st)
+            }
+            let mid = match mappedTy { TVar(v) => v, _ => freshId(st) }
+            { tm: mapSetInt(eAcc.tm, tv, mappedTy), idx: eAcc.idx + 1, ids: arrPush(eAcc.ids, mid) }
+          })
+          let _ = exCount
+          let rm = arrFold(ims.traitMethod.rowVars, [], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
+          let expPs = arrMap(ims.traitMethod.paramTys, fn(pt) => substVarsTy(exBuild.tm, rm, pt))
+          let expRet = substVarsTy(exBuild.tm, rm, ims.traitMethod.retTy)
+          let expEff = substVarsRow(exBuild.tm, rm, ims.traitMethod.effRow)
+          unifyTyListLoop(st, arrMap(paramPairs, fn(p) => p.ty), expPs, 0)
+          unifyTy(st, fnRetTy, expRet)
+          unifyRow(st, "effect", fnEff, expEff)
+          arrConcat(implVarIds, exBuild.ids)
+        },
+        NoneVal => {
+          match smapGet(inhMethodSpecs, fnDecl.name) {
+            SomeVal(inhS) => {
+              let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, inhS.targetTyExpr)
+              unifyTy(st, paramPairs[0].ty, elabTgt)
+              tpInit.orderedIds
+            },
+            NoneVal => tpInit.orderedIds
+          }
+        }
+      }
+
       let monoTy = TArrow(arrMap(paramPairs, fn(p) => p.ty), fnRetTy, fnEff)
       {
-        specs: arrPush(acc.specs, { fnDecl: fnDecl, paramPairs: paramPairs, fnRetTy: fnRetTy, fnEff: fnEff }),
-        sccEnv: smapSet(acc.sccEnv, fnDecl.name, EnvScc(monoTy))
+        specs: arrPush(acc.specs, { fnDecl: fnDecl, paramPairs: paramPairs, fnRetTy: fnRetTy, fnEff: fnEff, pinIds: implPinIds, declBounds: tpInit.bounds }),
+        sccEnv: smapSet(acc.sccEnv, fnDecl.name, EnvScc(monoTy)),
+        explicitBounds: arrConcat(acc.explicitBounds, tpInit.bounds)
       }
     })
 
     let curEffMap = refGet(effMapRef)
+    let curInhMap = refGet(inhMapRef)
     let rawBodies = arrMap(specBuild.specs, fn(sp) => {
       refSet(st.currSpan, sp.fnDecl.span)
       let bodyEnv = arrFold(sp.paramPairs, specBuild.sccEnv, fn(e, p) => smapSet(e, p.name, EnvLocal(p.ty)))
@@ -2655,15 +3530,27 @@ fn inferModuleBody(
         enums: enumMap,
         enumArities: enumArityMap,
         effects: curEffMap,
+        traits: curTraitsAll,
+        inherents: curInhMap,
         typeAliases: aliasMap,
         currEff: sp.fnEff,
+        activeLocals: [],
+        frameId: freshId(st),
         resumeCtx: NoneVal,
         inLoop: false
       }
       let tBody = inferExpr(st, ctx, sp.fnDecl.body)
       refSet(st.currSpan, sp.fnDecl.span)
       unifyTy(st, texprTy(tBody), sp.fnRetTy)
-      { fnDecl: sp.fnDecl, paramPairs: sp.paramPairs, fnRetTy: sp.fnRetTy, fnEff: sp.fnEff, tBody: tBody }
+      {
+        fnDecl: sp.fnDecl,
+        paramPairs: sp.paramPairs,
+        fnRetTy: sp.fnRetTy,
+        fnEff: sp.fnEff,
+        pinIds: sp.pinIds,
+        declBounds: sp.declBounds,
+        tBody: tBody
+      }
     })
 
     // Zonk local effects before generalizing SCC
@@ -2690,7 +3577,16 @@ fn inferModuleBody(
       })
     })
 
-    let sccAllVars = arrFold(rawBodies, { tvs: [], rvs: [] }, fn(acc, rb) => {
+    let pinnedAll = arrFold(rawBodies, [], fn(acc, rb) => {
+      arrFold(rb.pinIds, acc, fn(a2, vid) => {
+        match zonkTy(st, TVar(vid)) {
+          TVar(zId) => pushUniqueInt(a2, zId),
+          _         => a2
+        }
+      })
+    })
+
+    let sccAllVars = arrFold(rawBodies, { tvs: pinnedAll, rvs: [] }, fn(acc, rb) => {
       let fTy = TArrow(arrMap(rb.paramPairs, fn(p) => zonkTy(st, p.ty)), zonkTy(st, rb.fnRetTy), zonkRow(st, rb.fnEff))
       collectVarsTy(fTy, acc)
     })
@@ -2698,20 +3594,73 @@ fn inferModuleBody(
     let tvs = arrFilter(sccAllVars.tvs, fn(v) => !arrContainsInt(effFree.tvs, v))
     let rvs = arrFilter(sccAllVars.rvs, fn(rv) => !arrContainsInt(effFree.rvs, rv))
 
+    // Solve all trait constraints demanded inside this SCC!
+    let curImplMap = refGet(implMapRef)
+    let explicitSolved = arrFold(specBuild.explicitBounds, [], fn(acc, eb) => {
+      solveTraitConstraint(st, curImplMap, tvs, 0, eb.traitName, TVar(eb.tyVar), acc)
+    })
+    let sccConstraints = arrFold(refGet(st.wanted), explicitSolved, fn(acc, w) => {
+      refSet(st.currSpan, w.span)
+      solveTraitConstraint(st, curImplMap, tvs, 0, w.traitName, w.ty, acc)
+    })
+
+    // Re-filter `tvs` in case `solveTraitConstraint` defaulted an ambiguous local TVar to Unit
+    let finalTvs = arrFilter(tvs, fn(v) => {
+      match zonkTy(st, TVar(v)) { TVar(zv) => zv == v, _ => false }
+    })
+    let finalConstraints = arrFilter(sccConstraints, fn(c) => arrContainsInt(finalTvs, c.tyVar))
+
     arrFold(rawBodies, (), fn(_, rb) => {
+      refSet(st.currSpan, rb.fnDecl.span)
+      // Verify `impl` methods do not demand undeclared trait bounds on `impl` type variables!
+      let _ = match smapGet(implMethodSpecs, rb.fnDecl.name) {
+        SomeVal(ims) => {
+          let declaredZonked = arrFold(rb.declBounds, [], fn(acc, db) => {
+            match zonkTy(st, TVar(db.tyVar)) {
+              TVar(zv) => pushUniqueConstraint(acc, { traitName: db.traitName, tyVar: zv }),
+              _        => acc
+            }
+          })
+          arrFold(finalConstraints, (), fn(_, reqC) => {
+            if !arrAny(declaredZonked, fn(dc) => dc.traitName == reqC.traitName && dc.tyVar == reqC.tyVar) {
+              fail("type error: impl of '" ++ ims.traitName ++ "' for '" ++ ims.headKey ++ "' requires bound '" ++ reqC.traitName ++ "' in impl header")
+            } else { () }
+          })
+        },
+        NoneVal => ()
+      }
+
       let finalParams = arrMap(rb.paramPairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
       let finalRet = zonkTy(st, rb.fnRetTy)
       let finalEff = zonkRow(st, rb.fnEff)
       let zonkedBody = zonkTExpr(st, rb.tBody)
-      let finalBody = finalizeSccRefs(tvs, rvs, zonkedBody)
+      let finalBody = finalizeSccRefs(finalTvs, rvs, zonkedBody)
       let fullFnTy = TArrow(arrMap(finalParams, fn(p) => p.ty), finalRet, finalEff)
-      let scheme = { tyVars: tvs, rowVars: rvs, ty: fullFnTy }
+      let scheme = { tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fullFnTy }
       refSet(envRef, smapSet(refGet(envRef), rb.fnDecl.name, EnvPoly(scheme)))
+
+      let _ = match smapGet(inhMethodSpecs, rb.fnDecl.name) {
+        SomeVal(inhS) => {
+          let inhInfo = {
+            isPub: inhS.isPub,
+            originMod: modPath,
+            headKey: inhS.headKey,
+            methodName: inhS.methodName,
+            implFnName: rb.fnDecl.name,
+            scheme: scheme
+          }
+          refSet(inhMapRef, smapSet(refGet(inhMapRef), inhS.headKey ++ "$" ++ inhS.methodName, inhInfo))
+          refSet(localInhsRef, arrPush(refGet(localInhsRef), inhInfo))
+        },
+        NoneVal => ()
+      }
+
       let tf = {
         isPub: rb.fnDecl.isPub,
         name: rb.fnDecl.name,
-        tyVars: tvs,
+        tyVars: finalTvs,
         rowVars: rvs,
+        constraints: finalConstraints,
         params: finalParams,
         retTy: finalRet,
         effRow: finalEff,
@@ -2725,7 +3674,7 @@ fn inferModuleBody(
   })
 
   let finalTFnMap = refGet(tFnMapRef)
-  let orderedTFns = arrFold(prog.fns, [], fn(acc, fd) => {
+  let orderedTFns = arrFold(allFnDecls, [], fn(acc, fd) => {
     match smapGet(finalTFnMap, fd.name) {
       SomeVal(tf) => arrPush(acc, tf),
       NoneVal     => acc
@@ -2748,21 +3697,35 @@ fn inferModuleBody(
 
   let pubFns = arrMap(arrFilter(zonedFns, fn(f) => f.isPub), fn(f) => {
     let fnTy = TArrow(arrMap(f.params, fn(p) => p.ty), f.retTy, f.effRow)
-    { name: f.name, scheme: { tyVars: f.tyVars, rowVars: f.rowVars, ty: fnTy } }
+    { name: f.name, scheme: { tyVars: f.tyVars, rowVars: f.rowVars, constraints: f.constraints, ty: fnTy } }
+  })
+
+  let finalImplMap = refGet(implMapRef)
+  let localImpls = arrFold(refGet(localImplKeysRef), [], fn(acc, k) => {
+    match smapGet(finalImplMap, k) {
+      SomeVal(imp) => arrPush(acc, imp),
+      NoneVal      => acc
+    }
   })
 
   let allKnownAliases = smapValues(refGet(aliasMapRef))
   let allKnownEnums = smapValues(refGet(enumMapRef))
+  let allKnownTraits = smapValues(refGet(traitMapRef))
+  let allKnownImpls = smapValues(finalImplMap)
+  let allKnownInherents = smapValues(refGet(inhMapRef))
   let iface = {
     modPath: modPath,
     pubAliases: arrFilter(allKnownAliases, fn(a) => a.isPub),
     pubEnums: arrFilter(allKnownEnums, fn(e) => e.isPub),
     pubEffects: arrFilter(zonedEffs, fn(e) => e.isPub),
+    pubTraits: arrFilter(allKnownTraits, fn(t) => t.isPub),
+    pubImpls: arrFilter(allKnownImpls, fn(i) => i.isPub),
+    pubInherents: arrFilter(allKnownInherents, fn(inh) => inh.isPub),
     pubFns: pubFns
   }
 
   {
-    tprog: { enums: localEnumInfos, effects: zonedEffs, fns: zonedFns },
+    tprog: { enums: localEnumInfos, effects: zonedEffs, impls: localImpls, fns: zonedFns },
     iface: iface,
     nextId: refGet(st.nextId)
   }

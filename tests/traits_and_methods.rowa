@@ -1,0 +1,118 @@
+import "std/traits"
+import "std/option"
+import "std/result"
+import "std/cmp"
+import "std/array"
+import "std/string"
+import "std/map"
+import "std/set"
+
+enum Priority {
+  Low(Int),
+  High(Int)
+}
+
+impl Priority {
+  pub fn weight(self) -> Int {
+    match self {
+      Low(n)  => n,
+      High(n) => 100 + n
+    }
+  }
+  pub fn isUrgent(self) -> Bool {
+    match self {
+      High(_) => true,
+      Low(_)  => false
+    }
+  }
+  pub fn badge(self) -> String {
+    match self {
+      Low(n)  => "  low#" ++ n.show() ++ " ",
+      High(n) => "  HIGH#" ++ n.show() ++ "  "
+    }
+  }
+}
+
+impl Eq for Priority {
+  fn eq(self, other: Priority) -> Bool {
+    self.weight() == other.weight()
+  }
+}
+
+impl Ord for Priority {
+  fn cmp(self, other: Priority) -> Int {
+    self.weight().cmp(other.weight())
+  }
+}
+
+impl Show for Priority {
+  fn show(self) -> String {
+    match self {
+      Low(n)  => "L(" ++ n.show() ++ ")",
+      High(n) => "H(" ++ n.show() ++ ")"
+    }
+  }
+}
+
+// Unannotated generic function: HM infers `<t0: Show, t1: Show>` automatically!
+fn formatPair(x, y) -> String {
+  x.show() ++ "~" ++ y.show()
+}
+
+// Explicit multi-bound `<a: Ord + Show>` generic function
+fn maxShown<a: Ord + Show>(xs: Array<a>, fallback: a) -> String {
+  let mut best = fallback
+  xs.each(fn(item) => {
+    if item.cmp(best) > 0 {
+      best = item
+    } else { () }
+  })
+  best.show()
+}
+
+// Row-polymorphic record access + closure field call + trait method on return value!
+fn runRecordHook(r) -> String {
+  let prefix = r.title ++ ""
+  prefix.trim() ++ "=" ++ r.onRun(7).show()
+}
+
+pub fn testMethodChainsAndTraits() -> String / {} {
+  let items = [Low(5), High(2), Low(1), High(9), High(4)]
+
+  // Rust-style dot method chain + bidirectional lambda inference (`p` needs no annotation!)
+  let urgentBadges = items
+    .filter(fn(p) => p.isUrgent())
+    .sort()
+    .map(fn(p) => p.badge().trim())
+
+  // `.each` mutating local `let mut` accumulator cleanly
+  let mut urgentWeight = 0
+  items
+    .filter(fn(p) => p.isUrgent())
+    .each(fn(p) => { urgentWeight = urgentWeight + p.weight() })
+
+  let sortedStr = items.sort().show()
+  let pairStr = formatPair(SomeVal([1, 2]), OkVal(true))
+  let bestStr = maxShown(items, Low(0))
+  let recStr = runRecordHook({ title: "  rowa ", extra: 99, onRun: fn(n) => n * 6 })
+
+  strJoin(urgentBadges, "/") ++ "|" ++ urgentWeight.show() ++ "|" ++ sortedStr ++ "|" ++ pairStr ++ "|" ++ bestStr ++ "|" ++ recStr
+}
+
+pub fn testUnifiedMapAndSet() -> String / {} {
+  // Unified `Map<Priority, String>` keyed by a user-defined `Ord` enum!
+  let m = mapEmpty()
+    .set(High(3), "deploy")
+    .set(Low(2), "docs")
+    .set(High(1), "lint")
+    .set(Low(2), "readme")
+
+  // Unified `Set<String>` and `Set<Int>` from the exact same `Set<k>` type!
+  let sStr = setEmpty().add("wasm").add("rowa").add("wasm").add("gc")
+  let sInt = setEmpty().add(30).add(10).add(20).add(10)
+
+  let lookupHit = m.get(Low(2)).map(fn(s) => s.slice(0, 4)).unwrapOr("none")
+  let lookupMiss = m.get(High(99)).unwrapOr("missing")
+
+  m.show() ++ "|" ++ lookupHit ++ ":" ++ lookupMiss ++ "|" ++ sStr.show() ++ "|" ++ sInt.show()
+}

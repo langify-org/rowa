@@ -37,13 +37,15 @@ fn formatFnSig(f: TFnDecl) -> String {
     },
     other => other
   }
+  let cParts = arrMap(f.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
+  let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
   let psStr = strJoin(arrMap(f.params, fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
   let pubPfx = if f.isPub { "pub " } else { "" }
   let effSuffix = match displayEff {
     REmpty => " / {}",
     r      => ppEffRow(r)
   }
-  pubPfx ++ "fn " ++ f.name ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
+  pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
 }
 
 fn formatRootDecls(root: TProgram) -> String {
@@ -65,7 +67,8 @@ fn formatRootDecls(root: TProgram) -> String {
     })
     pfx ++ "effect " ++ ef.name ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
   })
-  let fnLines = arrMap(root.fns, formatFnSig)
+  let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$"))
+  let fnLines = arrMap(visibleFns, formatFnSig)
   strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
 }
 
@@ -74,7 +77,7 @@ pub fn compileFileWithStd(stdRoot: String, inPath: String, outPath: String) -> I
     let res = loadAndInferEntryWithStd(stdRoot, inPath)
     let wasmBytes = compileProgramToWasm(res.linked)
     Fs.writeBytes(outPath, wasmBytes)
-    let pubNames = arrMap(arrFilter(res.linked.fns, fn(f) => f.isPub), fn(f) => f.name)
+    let pubNames = arrMap(arrFilter(res.linked.fns, isExportablePubFn), fn(f) => f.name)
     Ok({ size: bytesLen(wasmBytes), exports: strJoin(pubNames, ", ") })
   } with {
     Diag.raise(msg) => Err(msg)
@@ -108,7 +111,7 @@ fn tyAbiKind(t: Ty) -> String {
 }
 
 fn formatAbiJson(linked: TProgram) -> String {
-  let pubFns = arrFilter(linked.fns, fn(f) => f.isPub)
+  let pubFns = arrFilter(linked.fns, isExportablePubFn)
   let expEntries = arrMap(pubFns, fn(f) => {
     let rm0 = arrFold(f.rowVars, [], fn(m, rv) => mapSetInt(m, rv, REmpty))
     let hasExt = arrLen(canonEffNames(closeRow(substVarsRow([], rm0, f.effRow)))) > 0
