@@ -1,9 +1,9 @@
-// selfhost/std.rowa — Standard utilities, Option, Rope ByteSeq, and compiler Diagnostic effect
+import "std/option"
+import "std/array"
+import "std/string"
 
-pub enum Opt<a> {
-  NoneVal,
-  SomeVal(a)
-}
+// selfhost/std.rowa — Compiler diagnostic effect, source Span renderer & small local alist helpers
+// Core collections & utilities live in the official `std/` library!
 
 pub type Span = {
   line: Int,
@@ -13,42 +13,6 @@ pub type Span = {
 
 pub fn emptySpan() -> Span {
   { line: 0, col: 0, endCol: 0 }
-}
-
-fn repeatByteLoop(ch: String, n: Int, i: Int, acc: String) -> String {
-  if i >= n { acc } else { repeatByteLoop(ch, n, i + 1, acc ++ ch) }
-}
-
-pub fn repeatChar(byteVal: Int, count: Int) -> String {
-  if count <= 0 { "" } else { repeatByteLoop(strFromByte(byteVal), count, 0, "") }
-}
-
-fn findLineEndLoop(src: String, n: Int, idx: Int) -> Int {
-  if idx >= n {
-    n
-  } else {
-    match strByteAt(src, idx) {
-      10 | 13 => idx,
-      _       => findLineEndLoop(src, n, idx + 1)
-    }
-  }
-}
-
-fn findLineStartLoop(src: String, n: Int, targetLine: Int, curLine: Int, idx: Int) -> String {
-  if curLine == targetLine {
-    let endIdx = findLineEndLoop(src, n, idx)
-    strSlice(src, idx, endIdx)
-  } else if idx >= n {
-    ""
-  } else if strByteAt(src, idx) == 10 {
-    findLineStartLoop(src, n, targetLine, curLine + 1, idx + 1)
-  } else {
-    findLineStartLoop(src, n, targetLine, curLine, idx + 1)
-  }
-}
-
-pub fn getSourceLine(src: String, lineNum: Int) -> String {
-  if lineNum <= 0 { "" } else { findLineStartLoop(src, strLen(src), lineNum, 1, 0) }
 }
 
 pub fn formatDiagnostic(filePath: String, src: String, sp: Span, msg: String) -> String {
@@ -82,216 +46,16 @@ fn diverge() {
   diverge()
 }
 
-// Polymorphic abort helper: `(msg: String) -> a / { Diag | e }`
 pub fn fail(msg: String) {
   Diag.raise(msg)
   diverge()
 }
 
-// --- Array Combinators ---
-
-fn mapLoop(xs, f, i, acc) {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    let v = f(xs[i])
-    mapLoop(xs, f, i + 1, arrPush(acc, v))
-  }
-}
-
-pub fn arrMap(xs, f) {
-  mapLoop(xs, f, 0, [])
-}
-
-fn filterLoop(xs, pred, i, acc) {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    let item = xs[i]
-    let nextAcc = if pred(item) { arrPush(acc, item) } else { acc }
-    filterLoop(xs, pred, i + 1, nextAcc)
-  }
-}
-
-pub fn arrFilter(xs, pred) {
-  filterLoop(xs, pred, 0, [])
-}
-
-fn foldLoop(xs, acc, f, i) {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    foldLoop(xs, f(acc, xs[i]), f, i + 1)
-  }
-}
-
-pub fn arrFold(xs, init, f) {
-  foldLoop(xs, init, f, 0)
-}
-
-fn concatLoop(b, i, acc) {
-  if i >= arrLen(b) {
-    acc
-  } else {
-    concatLoop(b, i + 1, arrPush(acc, b[i]))
-  }
-}
-
-pub fn arrConcat(a, b) {
-  concatLoop(b, 0, a)
-}
-
-fn revLoop(xs, i, acc) {
-  if i < 0 {
-    acc
-  } else {
-    revLoop(xs, i - 1, arrPush(acc, xs[i]))
-  }
-}
-
-pub fn arrReverse(xs) {
-  revLoop(xs, arrLen(xs) - 1, [])
-}
-
-fn anyLoop(xs, pred, i) {
-  if i >= arrLen(xs) {
-    false
-  } else {
-    if pred(xs[i]) { true } else { anyLoop(xs, pred, i + 1) }
-  }
-}
-
-pub fn arrAny(xs, pred) {
-  anyLoop(xs, pred, 0)
-}
-
-fn allLoop(xs, pred, i) {
-  if i >= arrLen(xs) {
-    true
-  } else {
-    if pred(xs[i]) { allLoop(xs, pred, i + 1) } else { false }
-  }
-}
-
-pub fn arrAll(xs, pred) {
-  allLoop(xs, pred, 0)
-}
-
-fn findIdxLoop(xs, pred, i) {
-  if i >= arrLen(xs) {
-    -1
-  } else {
-    if pred(xs[i]) { i } else { findIdxLoop(xs, pred, i + 1) }
-  }
-}
-
-pub fn arrFindIdx(xs, pred) {
-  findIdxLoop(xs, pred, 0)
-}
-
-fn findLoop(xs, pred, i) {
-  if i >= arrLen(xs) {
-    NoneVal
-  } else {
-    let x = xs[i]
-    if pred(x) { SomeVal(x) } else { findLoop(xs, pred, i + 1) }
-  }
-}
-
-pub fn arrFind(xs, pred) {
-  findLoop(xs, pred, 0)
-}
-
-pub fn arrContainsStr(xs: Array<String>, target: String) -> Bool {
-  arrAny(xs, fn(s) => s == target)
-}
-
-pub fn arrContainsInt(xs: Array<Int>, target: Int) -> Bool {
-  arrAny(xs, fn(n) => n == target)
-}
-
-pub fn pushUniqueInt(xs: Array<Int>, v: Int) -> Array<Int> {
-  if arrContainsInt(xs, v) { xs } else { arrPush(xs, v) }
-}
-
-pub fn pushUniqueStr(xs: Array<String>, v: String) -> Array<String> {
-  if arrContainsStr(xs, v) { xs } else { arrPush(xs, v) }
-}
-
-fn joinLoop(xs: Array<String>, sep: String, i: Int, acc: String) -> String {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    let next = if i == 0 { xs[i] } else { acc ++ sep ++ xs[i] }
-    joinLoop(xs, sep, i + 1, next)
-  }
-}
-
-pub fn strJoin(xs: Array<String>, sep: String) -> String {
-  joinLoop(xs, sep, 0, "")
-}
-
-// Deterministic insertion-sort on `Array<a>`
-fn insertSorted(sorted, item, less, i, inserted, acc) {
-  if i >= arrLen(sorted) {
-    if inserted { acc } else { arrPush(acc, item) }
-  } else {
-    let cur = sorted[i]
-    if !inserted && less(item, cur) {
-      let acc1 = arrPush(acc, item)
-      insertSorted(sorted, item, less, i + 1, true, arrPush(acc1, cur))
-    } else {
-      insertSorted(sorted, item, less, i + 1, inserted, arrPush(acc, cur))
-    }
-  }
-}
-
-pub fn arrSortBy(xs, less) {
-  arrFold(xs, [], fn(acc, x) => insertSorted(acc, x, less, 0, false, []))
-}
-
-fn strLtLoop(a: String, b: String, i: Int) -> Bool {
-  let la = strLen(a)
-  let lb = strLen(b)
-  if i >= la && i >= lb {
-    false
-  } else if i >= la {
-    true
-  } else if i >= lb {
-    false
-  } else {
-    let ba = strByteAt(a, i)
-    let bb = strByteAt(b, i)
-    if ba < bb {
-      true
-    } else if ba > bb {
-      false
-    } else {
-      strLtLoop(a, b, i + 1)
-    }
-  }
-}
-
-pub fn strLt(a: String, b: String) -> Bool {
-  strLtLoop(a, b, 0)
-}
-
-pub fn strEndsWith(s: String, suffix: String) -> Bool {
-  let ls = strLen(s)
-  let lf = strLen(suffix)
-  if lf > ls {
-    false
-  } else {
-    strSlice(s, ls - lf, ls) == suffix
-  }
-}
-
-// --- Key-Value Association Maps (`Array<{ k: k, v: v }>`) ---
-
+// Small local association-list helpers (for 1-8 entry local scopes like `tm`, `rm`, `localMap`)
 pub fn mapGetStr(m, key: String) {
-  match arrFind(m, fn( kv ) => kv.k == key) {
-    SomeVal(kv) => SomeVal(kv.v),
-    NoneVal     => NoneVal
+  match arrFind(m, fn({ k }) => k == key) {
+    SomeVal({ v }) => SomeVal(v),
+    NoneVal        => NoneVal
   }
 }
 
@@ -303,22 +67,18 @@ pub fn mapGetStrOr(m, key: String, defVal) {
 }
 
 pub fn mapHasStr(m, key: String) -> Bool {
-  arrAny(m, fn(kv) => kv.k == key)
+  arrAny(m, fn({ k }) => k == key)
 }
 
 pub fn mapSetStr(m, key: String, val) {
-  let idx = arrFindIdx(m, fn(kv) => kv.k == key)
-  if idx >= 0 {
-    arrSet(m, idx, { k: key, v: val })
-  } else {
-    arrPush(m, { k: key, v: val })
-  }
+  let idx = arrFindIdx(m, fn({ k }) => k == key)
+  if idx >= 0 { arrSet(m, idx, { k: key, v: val }) } else { arrPush(m, { k: key, v: val }) }
 }
 
 pub fn mapGetInt(m, key: Int) {
-  match arrFind(m, fn(kv) => kv.k == key) {
-    SomeVal(kv) => SomeVal(kv.v),
-    NoneVal     => NoneVal
+  match arrFind(m, fn({ k }) => k == key) {
+    SomeVal({ v }) => SomeVal(v),
+    NoneVal        => NoneVal
   }
 }
 
@@ -330,162 +90,10 @@ pub fn mapGetIntOr(m, key: Int, defVal) {
 }
 
 pub fn mapHasInt(m, key: Int) -> Bool {
-  arrAny(m, fn(kv) => kv.k == key)
+  arrAny(m, fn({ k }) => k == key)
 }
 
 pub fn mapSetInt(m, key: Int, val) {
-  let idx = arrFindIdx(m, fn(kv) => kv.k == key)
-  if idx >= 0 {
-    arrSet(m, idx, { k: key, v: val })
-  } else {
-    arrPush(m, { k: key, v: val })
-  }
-}
-
-// --- ASCII Character Classification ---
-
-pub fn isDigit(b: Int) -> Bool {
-  b >= 48 && b <= 57
-}
-
-pub fn isUpper(b: Int) -> Bool {
-  b >= 65 && b <= 90
-}
-
-pub fn isLower(b: Int) -> Bool {
-  b >= 97 && b <= 122
-}
-
-pub fn isAlpha(b: Int) -> Bool {
-  isUpper(b) || isLower(b)
-}
-
-pub fn isIdentStart(b: Int) -> Bool {
-  isAlpha(b) || b == 95
-}
-
-pub fn isIdentCont(b: Int) -> Bool {
-  isAlpha(b) || isDigit(b) || b == 95
-}
-
-fn parseNatLoop(s: String, i: Int, acc: Int) -> Int {
-  if i >= strLen(s) {
-    acc
-  } else {
-    parseNatLoop(s, i + 1, acc * 10 + (strByteAt(s, i) - 48))
-  }
-}
-
-pub fn parseDecimalInt(s: String) -> Int {
-  parseNatLoop(s, 0, 0)
-}
-
-// --- O(1) Weight-Balanced Coalescing Byte Rope (`ByteSeq`) for Wasm Binary Emission ---
-
-pub enum ByteSeq {
-  BEmpty,
-  BRawStr(String),
-  BCat(Int, ByteSeq, ByteSeq)
-}
-
-pub fn bsize(b: ByteSeq) -> Int {
-  match b {
-    BEmpty        => 0,
-    BRawStr(s)    => strLen(s),
-    BCat(n, _, _) => n
-  }
-}
-
-pub fn bempty() -> ByteSeq {
-  BEmpty
-}
-
-pub fn bone(byteVal: Int) -> ByteSeq {
-  BRawStr(strFromByte(byteVal & 255))
-}
-
-fn manyToStrLoop(xs: Array<Int>, i: Int, acc: String) -> String {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    manyToStrLoop(xs, i + 1, acc ++ strFromByte(xs[i] & 255))
-  }
-}
-
-pub fn bmany(xs: Array<Int>) -> ByteSeq {
-  if arrLen(xs) == 0 { BEmpty } else { BRawStr(manyToStrLoop(xs, 0, "")) }
-}
-
-pub fn brawStr(s: String) -> ByteSeq {
-  if strLen(s) == 0 { BEmpty } else { BRawStr(s) }
-}
-
-fn rawCat(a: ByteSeq, b: ByteSeq) -> ByteSeq {
-  let sa = bsize(a)
-  let sb = bsize(b)
-  if sa == 0 {
-    b
-  } else if sb == 0 {
-    a
-  } else {
-    BCat(sa + sb, a, b)
-  }
-}
-
-fn byteSeqToStr(b: ByteSeq) -> String {
-  match b {
-    BEmpty        => "",
-    BRawStr(s)    => s,
-    BCat(_, l, r) => byteSeqToStr(l) ++ byteSeqToStr(r)
-  }
-}
-
-pub fn bcat(a: ByteSeq, b: ByteSeq) -> ByteSeq {
-  let sa = bsize(a)
-  let sb = bsize(b)
-  if sa == 0 {
-    b
-  } else if sb == 0 {
-    a
-  } else if sa + sb <= 256 {
-    BRawStr(byteSeqToStr(a) ++ byteSeqToStr(b))
-  } else if sa > sb * 3 {
-    match a {
-      BCat(_, al, ar) => {
-        if bsize(ar) <= bsize(al) * 2 {
-          rawCat(al, bcat(ar, b))
-        } else {
-          match ar {
-            BCat(_, arl, arr) => rawCat(rawCat(al, arl), bcat(arr, b)),
-            _                 => rawCat(al, bcat(ar, b))
-          }
-        }
-      },
-      _ => rawCat(a, b)
-    }
-  } else if sb > sa * 3 {
-    match b {
-      BCat(_, bl, br) => {
-        if bsize(bl) <= bsize(br) * 2 {
-          rawCat(bcat(a, bl), br)
-        } else {
-          match bl {
-            BCat(_, bll, blr) => rawCat(bcat(a, bll), rawCat(blr, br)),
-            _                 => rawCat(bcat(a, bl), br)
-          }
-        }
-      },
-      _ => rawCat(a, b)
-    }
-  } else {
-    rawCat(a, b)
-  }
-}
-
-pub fn bcatAll(seqs: Array<ByteSeq>) -> ByteSeq {
-  arrFold(seqs, BEmpty, fn(acc, s) => bcat(acc, s))
-}
-
-pub fn byteSeqToBytes(b: ByteSeq) -> Bytes {
-  strToBytes(byteSeqToStr(b))
+  let idx = arrFindIdx(m, fn({ k }) => k == key)
+  if idx >= 0 { arrSet(m, idx, { k: key, v: val }) } else { arrPush(m, { k: key, v: val }) }
 }

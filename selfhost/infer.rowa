@@ -1,3 +1,8 @@
+import "std/option"
+import "std/cmp"
+import "std/array"
+import "std/string"
+import "std/map"
 import "./std.rowa"
 import "./syntax.rowa"
 
@@ -269,11 +274,11 @@ type InferSt = {
 }
 
 type InferCtx = {
-  env: Array<{ k: String, v: EnvEntry }>,
-  enums: Array<{ k: String, v: TEnumInfo }>,
-  enumArities: Array<{ k: String, v: Int }>,
-  effects: Array<{ k: String, v: TEffectInfo }>,
-  typeAliases: Array<{ k: String, v: TypeAliasDecl }>,
+  env: StrMap<EnvEntry>,
+  enums: StrMap<TEnumInfo>,
+  enumArities: StrMap<Int>,
+  effects: StrMap<TEffectInfo>,
+  typeAliases: StrMap<TypeAliasDecl>,
   currEff: Row,
   resumeCtx: Opt<{ opRet: Ty, handleRes: Ty }>
 }
@@ -886,8 +891,8 @@ fn bindAliasParamsLoop(m: Array<{ k: String, v: Ty }>, ps: Array<String>, args: 
 
 fn elaborateTyExpr(
   st: InferSt,
-  aliasMap: Array<{ k: String, v: TypeAliasDecl }>,
-  enumArityMap: Array<{ k: String, v: Int }>,
+  aliasMap: StrMap<TypeAliasDecl>,
+  enumArityMap: StrMap<Int>,
   nameEnv: TyNameEnv,
   te: TyExpr
 ) -> Ty {
@@ -904,7 +909,7 @@ fn elaborateTyExpr(
       } else if name == "Unit" {
         TUnit
       } else {
-        match mapGetStr(enumArityMap, name) {
+        match smapGet(enumArityMap, name) {
           SomeVal(arity) => {
             if arity != 0 {
               fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s)")
@@ -913,7 +918,7 @@ fn elaborateTyExpr(
             }
           },
           NoneVal => {
-            match mapGetStr(aliasMap, name) {
+            match smapGet(aliasMap, name) {
               SomeVal(decl) => {
                 if arrLen(decl.params) > 0 {
                   fail("type alias '" ++ name ++ "' expects " ++ intToStr(arrLen(decl.params)) ++ " type argument(s)")
@@ -950,7 +955,7 @@ fn elaborateTyExpr(
           fail("'Extern<Tag>' expects a single UpperCase phantom tag identifier")
         }
       } else {
-        match mapGetStr(enumArityMap, name) {
+        match smapGet(enumArityMap, name) {
           SomeVal(arity) => {
             if arity != arrLen(args) {
               fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s), got " ++ intToStr(arrLen(args)))
@@ -959,7 +964,7 @@ fn elaborateTyExpr(
             }
           },
           NoneVal => {
-            match mapGetStr(aliasMap, name) {
+            match smapGet(aliasMap, name) {
               SomeVal(decl) => {
                 if arrLen(decl.params) != arrLen(args) {
                   fail("type alias '" ++ name ++ "' expects " ++ intToStr(arrLen(decl.params)) ++ " type argument(s), got " ++ intToStr(arrLen(args)))
@@ -1101,13 +1106,13 @@ fn checkTailResume(st: InferSt, e: Expr) -> Unit {
 // --- Enum Lookup Helper ---
 
 fn findEnumByCtor(
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   enumOpt: Opt<String>,
   ctorName: String
 ) -> Opt<TEnumInfo> {
   match enumOpt {
     SomeVal(eName) => {
-      match mapGetStr(enums, eName) {
+      match smapGet(enums, eName) {
         SomeVal(info) => {
           if arrAny(info.ctors, fn(c) => c.name == ctorName) {
             SomeVal(info)
@@ -1119,14 +1124,16 @@ fn findEnumByCtor(
       }
     },
     NoneVal => {
-      let hits = arrFilter(enums, fn(kv) => arrAny(kv.v.ctors, fn(c) => c.name == ctorName))
+      let hits = smapFold(enums, [], fn(acc, _, info) => {
+        if arrAny(info.ctors, fn(c) => c.name == ctorName) { arrPush(acc, info) } else { acc }
+      })
       if arrLen(hits) == 0 {
         NoneVal
       } else if arrLen(hits) == 1 {
-        SomeVal(hits[0].v)
+        SomeVal(hits[0])
       } else {
-        let n1 = hits[0].v.name
-        let n2 = hits[1].v.name
+        let n1 = hits[0].name
+        let n2 = hits[1].name
         fail("ambiguous constructor '" ++ ctorName ++ "' (defined in both '" ++ n1 ++ "' and '" ++ n2 ++ "'; qualify as '" ++ n1 ++ "." ++ ctorName ++ "')")
       }
     }
@@ -1426,7 +1433,7 @@ fn defaultMatrix(matrix: Array<Array<TPat>>) -> Array<Array<TPat>> {
 
 fn checkBoolCases(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   val: Bool
@@ -1451,7 +1458,7 @@ fn checkBoolCases(
 
 fn checkIntLiteralsLoop(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   lits: Array<Int>,
@@ -1482,7 +1489,7 @@ fn checkIntLiteralsLoop(
 
 fn checkStrLiteralsLoop(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   lits: Array<String>,
@@ -1521,7 +1528,7 @@ fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Array<{ k: I
 
 fn checkEnumCtorsLoop(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   enumName: String,
   tm: Array<{ k: Int, v: Ty }>,
   ctors: Array<{ name: String, fields: Array<Ty> }>,
@@ -1562,7 +1569,7 @@ fn checkEnumCtorsLoop(
 
 fn checkVariantCasesLoop(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   cases: Array<{ label: String, ty: Ty }>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
@@ -1606,7 +1613,7 @@ fn dedupRowItems(items: Array<{ label: String, ty: Ty }>) -> Array<{ label: Stri
 
 fn checkExhaustiveMatrix(
   st: InferSt,
-  enums: Array<{ k: String, v: TEnumInfo }>,
+  enums: StrMap<TEnumInfo>,
   rawMatrix: Array<Array<TPat>>,
   colTys: Array<Ty>
 ) -> Opt<String> {
@@ -1678,7 +1685,7 @@ fn checkExhaustiveMatrix(
         checkExhaustiveMatrix(st, enums, spec, arrConcat(fTys, restTys))
       },
       TEnum(enumName, tyArgs) => {
-        let eInfo = match mapGetStr(enums, enumName) {
+        let eInfo = match smapGet(enums, enumName) {
           SomeVal(info) => info,
           NoneVal       => fail("unknown enum '" ++ enumName ++ "'")
         }
@@ -1748,7 +1755,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELitUnit    => TELitUnit,
 
     EVar(name) => {
-      match mapGetStr(ctx.env, name) {
+      match smapGet(ctx.env, name) {
         SomeVal(entry) => {
           match entry {
             EnvLocal(t) => TELocalVar(name, zonkTy(st, t)),
@@ -1811,7 +1818,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELetIn(name, val, body) => {
       let tVal = inferExpr(st, ctx, val)
       let valTy = zonkTy(st, texprTy(tVal))
-      let ctxBody = { ...ctx, env: mapSetStr(ctx.env, name, EnvLocal(valTy)) }
+      let ctxBody = { ...ctx, env: smapSet(ctx.env, name, EnvLocal(valTy)) }
       let tBody = inferExpr(st, ctxBody, body)
       TELetIn(name, tVal, valTy, tBody, zonkTy(st, texprTy(tBody)))
     },
@@ -1828,7 +1835,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELam(params, body) => {
       let built = arrFold(params, { pairs: [], env: ctx.env }, fn(acc, p) => {
         let pt = freshTyVar(st)
-        { pairs: arrPush(acc.pairs, { name: p, ty: pt }), env: mapSetStr(acc.env, p, EnvLocal(pt)) }
+        { pairs: arrPush(acc.pairs, { name: p, ty: pt }), env: smapSet(acc.env, p, EnvLocal(pt)) }
       })
       let lamEff = freshRowVar(st)
       let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff }, body)
@@ -1842,7 +1849,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     EApp(fnExpr, args) => {
       let isBuiltin = match stripExprSpan(fnExpr) {
         EVar(fnName) => {
-          match mapGetStr(ctx.env, fnName) {
+          match smapGet(ctx.env, fnName) {
             SomeVal(EnvBuiltin(bName, arity)) => SomeVal({ bName: bName, arity: arity }),
             _                                 => NoneVal
           }
@@ -1962,7 +1969,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let resTy = freshTyVar(st)
         let tArms = arrMap(arms, fn(arm) => {
           let pRes = inferPat(st, ctx, scrTy, arm.pat)
-          let armEnv = arrFold(pRes.binds, ctx.env, fn(e, b) => mapSetStr(e, b.name, EnvLocal(zonkTy(st, b.ty))))
+          let armEnv = arrFold(pRes.binds, ctx.env, fn(e, b) => smapSet(e, b.name, EnvLocal(zonkTy(st, b.ty))))
           let tBody = inferExpr(st, { ...ctx, env: armEnv }, arm.body)
           unifyTy(st, texprTy(tBody), resTy)
           { pat: zonkTPat(st, pRes.tpat), body: tBody }
@@ -1979,7 +1986,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     },
 
     EPerform(effName, opName, args) => {
-      let effInfo = match mapGetStr(ctx.effects, effName) {
+      let effInfo = match smapGet(ctx.effects, effName) {
         SomeVal(info) => info,
         NoneVal       => fail("unknown effect '" ++ effName ++ "'")
       }
@@ -2010,7 +2017,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           match cl { HClause(en, _, _, _) => pushUniqueStr(acc, en) }
         })
         let _ = arrFold(handledEffs, (), fn(_, effName) => {
-          let effInfo = match mapGetStr(ctx.effects, effName) {
+          let effInfo = match smapGet(ctx.effects, effName) {
             SomeVal(info) => info,
             NoneVal       => fail("unknown effect '" ++ effName ++ "' in handler")
           }
@@ -2040,7 +2047,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let tClauses = arrMap(clauses, fn(cl) => {
           match cl {
             HClause(en, on, pNames, cb) => {
-              let effInfo = match mapGetStr(ctx.effects, en) {
+              let effInfo = match smapGet(ctx.effects, en) {
                 SomeVal(info) => info,
                 NoneVal       => fail("unknown effect '" ++ en ++ "'")
               }
@@ -2096,18 +2103,18 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 }
 
 fn bindClauseParamsLoop(
-  env0: Array<{ k: String, v: EnvEntry }>,
+  env0: StrMap<EnvEntry>,
   pNames: Array<String>,
   pTys: Array<Ty>,
   i: Int,
   acc: Array<{ name: String, ty: Ty }>
-) -> { env: Array<{ k: String, v: EnvEntry }>, pairs: Array<{ name: String, ty: Ty }> } {
+) -> { env: StrMap<EnvEntry>, pairs: Array<{ name: String, ty: Ty }> } {
   if i >= arrLen(pNames) {
     { env: env0, pairs: acc }
   } else {
     let nm = pNames[i]
     let ty = pTys[i]
-    bindClauseParamsLoop(mapSetStr(env0, nm, EnvLocal(ty)), pNames, pTys, i + 1, arrPush(acc, { name: nm, ty: ty }))
+    bindClauseParamsLoop(smapSet(env0, nm, EnvLocal(ty)), pNames, pTys, i + 1, arrPush(acc, { name: nm, ty: ty }))
   }
 }
 
@@ -2175,10 +2182,6 @@ type TarjanSt = {
   sccs: Ref<Array<Array<Int>>>
 }
 
-fn minInt(a: Int, b: Int) -> Int {
-  if a < b { a } else { b }
-}
-
 fn makeRepeatInt(n: Int, v: Int, i: Int, acc: Array<Int>) -> Array<Int> {
   if i >= n { acc } else { makeRepeatInt(n, v, i + 1, arrPush(acc, v)) }
 }
@@ -2196,14 +2199,6 @@ fn popSccGroup(tj: TarjanSt, v: Int, comp: Array<Int>) -> Array<Int> {
   refSet(tj.onStack, arrSet(refGet(tj.onStack), w, false))
   let comp1 = arrPush(comp, w)
   if w == v { comp1 } else { popSccGroup(tj, v, comp1) }
-}
-
-fn arrTakeLoop(xs: Array<Int>, limit: Int, i: Int, acc: Array<Int>) -> Array<Int> {
-  if i >= limit { acc } else { arrTakeLoop(xs, limit, i + 1, arrPush(acc, xs[i])) }
-}
-
-fn arrTake(xs: Array<Int>, limit: Int) -> Array<Int> {
-  arrTakeLoop(xs, limit, 0, [])
 }
 
 fn strongConnectEdges(tj: TarjanSt, adj: Array<Array<Int>>, v: Int, neighbors: Array<Int>, i: Int) -> Unit {
@@ -2258,22 +2253,22 @@ fn runTarjanAll(tj: TarjanSt, adj: Array<Array<Int>>, n: Int, i: Int) -> Unit {
   }
 }
 
-fn buildNameIdxLoop(fns: Array<FnDecl>, i: Int, acc: Array<{ k: String, v: Int }>) -> Array<{ k: String, v: Int }> {
+fn buildNameIdxLoop(fns: Array<FnDecl>, i: Int, acc: StrMap<Int>) -> StrMap<Int> {
   if i >= arrLen(fns) {
     acc
   } else {
-    buildNameIdxLoop(fns, i + 1, mapSetStr(acc, fns[i].name, i))
+    buildNameIdxLoop(fns, i + 1, smapSet(acc, fns[i].name, i))
   }
 }
 
 fn computeFnSCCs(fns: Array<FnDecl>) -> Array<Array<FnDecl>> {
   let n = arrLen(fns)
-  let nameToIdx = buildNameIdxLoop(fns, 0, [])
+  let nameToIdx = buildNameIdxLoop(fns, 0, smapEmpty())
   let adj = arrMap(fns, fn(f) => {
     let pNames = arrMap(f.params, fn(p) => p.name)
     let refs = collectCallsExpr(pNames, f.body, [])
     arrFold(refs, [], fn(acc, r) => {
-      match mapGetStr(nameToIdx, r) {
+      match smapGet(nameToIdx, r) {
         SomeVal(idx) => arrPush(acc, idx),
         NoneVal      => acc
       }
@@ -2293,25 +2288,25 @@ fn computeFnSCCs(fns: Array<FnDecl>) -> Array<Array<FnDecl>> {
 
 // --- Modular & Whole-Program Inference ---
 
-fn seedBuiltins() -> Array<{ k: String, v: EnvEntry }> {
-  let b0 = []
-  let b1 = mapSetStr(b0, "strLen", EnvBuiltin("strLen", 1))
-  let b2 = mapSetStr(b1, "strEq", EnvBuiltin("strEq", 2))
-  let b3 = mapSetStr(b2, "strByteAt", EnvBuiltin("strByteAt", 2))
-  let b4 = mapSetStr(b3, "strSlice", EnvBuiltin("strSlice", 3))
-  let b5 = mapSetStr(b4, "strFromByte", EnvBuiltin("strFromByte", 1))
-  let b6 = mapSetStr(b5, "intToStr", EnvBuiltin("intToStr", 1))
-  let b7 = mapSetStr(b6, "arrLen", EnvBuiltin("arrLen", 1))
-  let b8 = mapSetStr(b7, "arrPush", EnvBuiltin("arrPush", 2))
-  let b9 = mapSetStr(b8, "arrSet", EnvBuiltin("arrSet", 3))
-  let b10 = mapSetStr(b9, "bytesFromArray", EnvBuiltin("bytesFromArray", 1))
-  let b11 = mapSetStr(b10, "bytesToArray", EnvBuiltin("bytesToArray", 1))
-  let b12 = mapSetStr(b11, "bytesLen", EnvBuiltin("bytesLen", 1))
-  let b13 = mapSetStr(b12, "bytesGet", EnvBuiltin("bytesGet", 2))
-  let b14 = mapSetStr(b13, "strToBytes", EnvBuiltin("strToBytes", 1))
-  let b15 = mapSetStr(b14, "refNew", EnvBuiltin("refNew", 1))
-  let b16 = mapSetStr(b15, "refGet", EnvBuiltin("refGet", 1))
-  mapSetStr(b16, "refSet", EnvBuiltin("refSet", 2))
+fn seedBuiltins() -> StrMap<EnvEntry> {
+  let b0 = smapEmpty()
+  let b1 = smapSet(b0, "strLen", EnvBuiltin("strLen", 1))
+  let b2 = smapSet(b1, "strEq", EnvBuiltin("strEq", 2))
+  let b3 = smapSet(b2, "strByteAt", EnvBuiltin("strByteAt", 2))
+  let b4 = smapSet(b3, "strSlice", EnvBuiltin("strSlice", 3))
+  let b5 = smapSet(b4, "strFromByte", EnvBuiltin("strFromByte", 1))
+  let b6 = smapSet(b5, "intToStr", EnvBuiltin("intToStr", 1))
+  let b7 = smapSet(b6, "arrLen", EnvBuiltin("arrLen", 1))
+  let b8 = smapSet(b7, "arrPush", EnvBuiltin("arrPush", 2))
+  let b9 = smapSet(b8, "arrSet", EnvBuiltin("arrSet", 3))
+  let b10 = smapSet(b9, "bytesFromArray", EnvBuiltin("bytesFromArray", 1))
+  let b11 = smapSet(b10, "bytesToArray", EnvBuiltin("bytesToArray", 1))
+  let b12 = smapSet(b11, "bytesLen", EnvBuiltin("bytesLen", 1))
+  let b13 = smapSet(b12, "bytesGet", EnvBuiltin("bytesGet", 2))
+  let b14 = smapSet(b13, "strToBytes", EnvBuiltin("strToBytes", 1))
+  let b15 = smapSet(b14, "refNew", EnvBuiltin("refNew", 1))
+  let b16 = smapSet(b15, "refGet", EnvBuiltin("refGet", 1))
+  smapSet(b16, "refSet", EnvBuiltin("refSet", 2))
 }
 
 pub fn inferModule(
@@ -2338,45 +2333,45 @@ fn inferModuleBody(
   imported: Array<ModuleInterface>,
   prog: Program
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
-  let aliasMapRef = refNew([])
-  let enumMapRef = refNew([])
-  let enumArityRef = refNew([])
-  let effMapRef = refNew([])
+  let aliasMapRef = refNew(smapEmpty())
+  let enumMapRef = refNew(smapEmpty())
+  let enumArityRef = refNew(smapEmpty())
+  let effMapRef = refNew(smapEmpty())
   let envRef = refNew(seedBuiltins())
 
   // 1. Seed imported interfaces
   let _ = arrFold(imported, (), fn(_, iface) => {
     let _ = arrFold(iface.pubAliases, (), fn(_, a) => {
-      refSet(aliasMapRef, mapSetStr(refGet(aliasMapRef), a.name, a))
+      refSet(aliasMapRef, smapSet(refGet(aliasMapRef), a.name, a))
     })
     let _ = arrFold(iface.pubEnums, (), fn(_, en) => {
-      refSet(enumMapRef, mapSetStr(refGet(enumMapRef), en.name, en))
-      refSet(enumArityRef, mapSetStr(refGet(enumArityRef), en.name, arrLen(en.tyVars)))
+      refSet(enumMapRef, smapSet(refGet(enumMapRef), en.name, en))
+      refSet(enumArityRef, smapSet(refGet(enumArityRef), en.name, arrLen(en.tyVars)))
     })
     let _ = arrFold(iface.pubEffects, (), fn(_, ef) => {
-      refSet(effMapRef, mapSetStr(refGet(effMapRef), ef.name, ef))
+      refSet(effMapRef, smapSet(refGet(effMapRef), ef.name, ef))
     })
     arrFold(iface.pubFns, (), fn(_, fnKv) => {
-      refSet(envRef, mapSetStr(refGet(envRef), fnKv.name, EnvPoly(fnKv.scheme)))
+      refSet(envRef, smapSet(refGet(envRef), fnKv.name, EnvPoly(fnKv.scheme)))
     })
   })
 
   // 2. Register local type aliases & pre-register local `enum` arities
   let _ = arrFold(prog.typeAliases, (), fn(_, a) => {
     refSet(st.currSpan, a.span)
-    if mapHasStr(refGet(aliasMapRef), a.name) || mapHasStr(refGet(enumArityRef), a.name) {
+    if smapHas(refGet(aliasMapRef), a.name) || smapHas(refGet(enumArityRef), a.name) {
       fail("duplicate type '" ++ a.name ++ "'")
     } else {
-      refSet(aliasMapRef, mapSetStr(refGet(aliasMapRef), a.name, a))
+      refSet(aliasMapRef, smapSet(refGet(aliasMapRef), a.name, a))
     }
   })
 
   let _ = arrFold(prog.enums, (), fn(_, ed) => {
     refSet(st.currSpan, ed.span)
-    if mapHasStr(refGet(enumArityRef), ed.name) || mapHasStr(refGet(aliasMapRef), ed.name) {
+    if smapHas(refGet(enumArityRef), ed.name) || smapHas(refGet(aliasMapRef), ed.name) {
       fail("duplicate enum/type '" ++ ed.name ++ "'")
     } else {
-      refSet(enumArityRef, mapSetStr(refGet(enumArityRef), ed.name, arrLen(ed.params)))
+      refSet(enumArityRef, smapSet(refGet(enumArityRef), ed.name, arrLen(ed.params)))
     }
   })
 
@@ -2399,14 +2394,14 @@ fn inferModuleBody(
       }
     })
     let info = { isPub: ed.isPub, name: ed.name, tyVars: pInit.vars, ctors: elabCtors }
-    refSet(enumMapRef, mapSetStr(refGet(enumMapRef), ed.name, info))
+    refSet(enumMapRef, smapSet(refGet(enumMapRef), ed.name, info))
     info
   })
 
   // 4. Elaborate local `effect` declarations
   let localEffInfosRef = refNew(arrMap(prog.effects, fn(effDecl) => {
     refSet(st.currSpan, effDecl.span)
-    if mapHasStr(refGet(effMapRef), effDecl.name) {
+    if smapHas(refGet(effMapRef), effDecl.name) {
       fail("duplicate effect '" ++ effDecl.name ++ "'")
     } else {
       let ops = arrMap(effDecl.ops, fn(op) => {
@@ -2460,7 +2455,7 @@ fn inferModuleBody(
         { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
       })
       let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, ops: ops }
-      refSet(effMapRef, mapSetStr(refGet(effMapRef), effDecl.name, info))
+      refSet(effMapRef, smapSet(refGet(effMapRef), effDecl.name, info))
       info
     }
   }))
@@ -2468,7 +2463,7 @@ fn inferModuleBody(
   // 5. Check duplicate local `fn` names, then infer SCC-by-SCC
   let _ = arrFold(prog.fns, [], fn(seen, fd) => {
     refSet(st.currSpan, fd.span)
-    if mapHasStr(refGet(envRef), fd.name) || arrContainsStr(seen, fd.name) {
+    if smapHas(refGet(envRef), fd.name) || arrContainsStr(seen, fd.name) {
       fail("duplicate function name '" ++ fd.name ++ "'")
     } else {
       arrPush(seen, fd.name)
@@ -2476,7 +2471,7 @@ fn inferModuleBody(
   })
 
   let sccs = computeFnSCCs(prog.fns)
-  let tFnMapRef = refNew([])
+  let tFnMapRef = refNew(smapEmpty())
   let enumMap = refGet(enumMapRef)
 
   let _ = arrFold(sccs, (), fn(_, scc) => {
@@ -2499,14 +2494,14 @@ fn inferModuleBody(
       let monoTy = TArrow(arrMap(paramPairs, fn(p) => p.ty), fnRetTy, fnEff)
       {
         specs: arrPush(acc.specs, { fnDecl: fnDecl, paramPairs: paramPairs, fnRetTy: fnRetTy, fnEff: fnEff }),
-        sccEnv: mapSetStr(acc.sccEnv, fnDecl.name, EnvScc(monoTy))
+        sccEnv: smapSet(acc.sccEnv, fnDecl.name, EnvScc(monoTy))
       }
     })
 
     let curEffMap = refGet(effMapRef)
     let rawBodies = arrMap(specBuild.specs, fn(sp) => {
       refSet(st.currSpan, sp.fnDecl.span)
-      let bodyEnv = arrFold(sp.paramPairs, specBuild.sccEnv, fn(e, p) => mapSetStr(e, p.name, EnvLocal(p.ty)))
+      let bodyEnv = arrFold(sp.paramPairs, specBuild.sccEnv, fn(e, p) => smapSet(e, p.name, EnvLocal(p.ty)))
       let ctx = {
         env: bodyEnv,
         enums: enumMap,
@@ -2528,7 +2523,7 @@ fn inferModuleBody(
         { ...o, paramTys: arrMap(o.paramTys, fn(pt) => zonkTy(st, pt)), retTy: zonkTy(st, o.retTy) }
       })
       let ei1 = { ...ei, ops: ops1 }
-      refSet(effMapRef, mapSetStr(refGet(effMapRef), ei1.name, ei1))
+      refSet(effMapRef, smapSet(refGet(effMapRef), ei1.name, ei1))
       ei1
     })
     refSet(localEffInfosRef, updatedEffs)
@@ -2562,7 +2557,7 @@ fn inferModuleBody(
       let finalBody = finalizeSccRefs(tvs, rvs, zonkedBody)
       let fullFnTy = TArrow(arrMap(finalParams, fn(p) => p.ty), finalRet, finalEff)
       let scheme = { tyVars: tvs, rowVars: rvs, ty: fullFnTy }
-      refSet(envRef, mapSetStr(refGet(envRef), rb.fnDecl.name, EnvPoly(scheme)))
+      refSet(envRef, smapSet(refGet(envRef), rb.fnDecl.name, EnvPoly(scheme)))
       let tf = {
         isPub: rb.fnDecl.isPub,
         name: rb.fnDecl.name,
@@ -2576,13 +2571,13 @@ fn inferModuleBody(
         src: src,
         span: rb.fnDecl.span
       }
-      refSet(tFnMapRef, mapSetStr(refGet(tFnMapRef), rb.fnDecl.name, tf))
+      refSet(tFnMapRef, smapSet(refGet(tFnMapRef), rb.fnDecl.name, tf))
     })
   })
 
   let finalTFnMap = refGet(tFnMapRef)
   let orderedTFns = arrFold(prog.fns, [], fn(acc, fd) => {
-    match mapGetStr(finalTFnMap, fd.name) {
+    match smapGet(finalTFnMap, fd.name) {
       SomeVal(tf) => arrPush(acc, tf),
       NoneVal     => acc
     }
@@ -2607,8 +2602,8 @@ fn inferModuleBody(
     { name: f.name, scheme: { tyVars: f.tyVars, rowVars: f.rowVars, ty: fnTy } }
   })
 
-  let allKnownAliases = arrMap(refGet(aliasMapRef), fn({ v }) => v)
-  let allKnownEnums = arrMap(refGet(enumMapRef), fn({ v }) => v)
+  let allKnownAliases = smapValues(refGet(aliasMapRef))
+  let allKnownEnums = smapValues(refGet(enumMapRef))
   let iface = {
     modPath: modPath,
     pubAliases: arrFilter(allKnownAliases, fn(a) => a.isPub),

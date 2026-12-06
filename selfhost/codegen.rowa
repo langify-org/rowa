@@ -1,3 +1,9 @@
+import "std/option"
+import "std/cmp"
+import "std/array"
+import "std/string"
+import "std/bytes"
+import "std/map"
 import "./std.rowa"
 import "./syntax.rowa"
 import "./infer.rowa"
@@ -253,6 +259,7 @@ type PendingMonoFn = {
 
 type CGState = {
   prog: TProgram,
+  fnMap: StrMap<TFnDecl>,
   preSingleTypes: Ref<Array<SubTypeDef>>,
   recDefs: Ref<Array<Ref<SubTypeDef>>>,
   nextTypeIdx: Ref<Int>,
@@ -264,29 +271,31 @@ type CGState = {
   rtIntToStrIdx: Ref<Int>,
   nextFuncIdx: Ref<Int>,
   dataSegments: Ref<Array<String>>,
-  strDataMap: Ref<Array<{ k: String, v: { segIdx: Int, byteLen: Int } }>>,
+  strDataMap: Ref<StrMap<{ segIdx: Int, byteLen: Int }>>,
   tags: Ref<Array<Int>>,
   exports: Ref<Array<ExportEntry>>,
   declaredFuncs: Ref<Array<Int>>,
-  compiledFuncs: Ref<Array<{ k: Int, v: FuncBody }>>,
-  hostSigCache: Ref<Array<{ k: String, v: Int }>>,
-  funcSigCache: Ref<Array<{ k: String, v: Int }>>,
-  arrCache: Ref<Array<{ k: String, v: Int }>>,
-  refCache: Ref<Array<{ k: String, v: Int }>>,
-  recCache: Ref<Array<{ k: String, v: { structIdx: Int, fields: Array<{ label: String, ty: Ty }> } }>>,
-  varCache: Ref<Array<{ k: String, v: VariantLayout }>>,
-  enumBaseCache: Ref<Array<{ k: String, v: Int }>>,
-  enumFullCache: Ref<Array<{ k: String, v: EnumLayout }>>,
-  closCache: Ref<Array<{ k: String, v: ClosureLayout }>>,
-  evCache: Ref<Array<{ k: String, v: EvStructLayout }>>,
-  monoCache: Ref<Array<{ k: String, v: Int }>>,
+  compiledFuncs: Ref<IntMap<FuncBody>>,
+  hostSigCache: Ref<StrMap<Int>>,
+  funcSigCache: Ref<StrMap<Int>>,
+  arrCache: Ref<StrMap<Int>>,
+  refCache: Ref<StrMap<Int>>,
+  recCache: Ref<StrMap<{ structIdx: Int, fields: Array<{ label: String, ty: Ty }> }>>,
+  varCache: Ref<StrMap<VariantLayout>>,
+  enumBaseCache: Ref<StrMap<Int>>,
+  enumFullCache: Ref<StrMap<EnumLayout>>,
+  closCache: Ref<StrMap<ClosureLayout>>,
+  evCache: Ref<StrMap<EvStructLayout>>,
+  monoCache: Ref<StrMap<{ funcIdx: Int, effNames: Array<String> }>>,
   worklist: Ref<Array<PendingMonoFn>>,
   workHead: Ref<Int>
 }
 
 fn mkCGState(tprog: TProgram) -> CGState {
+  let fMap = arrFold(tprog.fns, smapEmpty(), fn(m, f) => smapSet(m, f.name, f))
   {
     prog: tprog,
+    fnMap: fMap,
     preSingleTypes: refNew([STArrayStorage(STPackedI8, true)]),
     recDefs: refNew([]),
     nextTypeIdx: refNew(1),
@@ -298,22 +307,22 @@ fn mkCGState(tprog: TProgram) -> CGState {
     rtIntToStrIdx: refNew(4),
     nextFuncIdx: refNew(9),
     dataSegments: refNew([]),
-    strDataMap: refNew([]),
+    strDataMap: refNew(smapEmpty()),
     tags: refNew([]),
     exports: refNew([]),
     declaredFuncs: refNew([]),
-    compiledFuncs: refNew([]),
-    hostSigCache: refNew([]),
-    funcSigCache: refNew([]),
-    arrCache: refNew([]),
-    refCache: refNew([]),
-    recCache: refNew([]),
-    varCache: refNew([]),
-    enumBaseCache: refNew([]),
-    enumFullCache: refNew([]),
-    closCache: refNew([]),
-    evCache: refNew([]),
-    monoCache: refNew([]),
+    compiledFuncs: refNew(imapEmpty()),
+    hostSigCache: refNew(smapEmpty()),
+    funcSigCache: refNew(smapEmpty()),
+    arrCache: refNew(smapEmpty()),
+    refCache: refNew(smapEmpty()),
+    recCache: refNew(smapEmpty()),
+    varCache: refNew(smapEmpty()),
+    enumBaseCache: refNew(smapEmpty()),
+    enumFullCache: refNew(smapEmpty()),
+    closCache: refNew(smapEmpty()),
+    evCache: refNew(smapEmpty()),
+    monoCache: refNew(smapEmpty()),
     worklist: refNew([]),
     workHead: refNew(0)
   }
@@ -364,11 +373,11 @@ fn valTypeKey(vt: ValType) -> String {
 
 fn internHostFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
   let key = "host:(" ++ strJoin(arrMap(params, valTypeKey), ",") ++ ")->(" ++ strJoin(arrMap(results, valTypeKey), ",") ++ ")"
-  match mapGetStr(refGet(cg.hostSigCache), key) {
+  match smapGet(refGet(cg.hostSigCache), key) {
     SomeVal(idx) => idx,
     NoneVal => {
       let idx = addPreSingleType(cg, STFunc(params, results))
-      refSet(cg.hostSigCache, mapSetStr(refGet(cg.hostSigCache), key, idx))
+      refSet(cg.hostSigCache, smapSet(refGet(cg.hostSigCache), key, idx))
       idx
     }
   }
@@ -376,11 +385,11 @@ fn internHostFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType
 
 fn internFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
   let key = "(" ++ strJoin(arrMap(params, valTypeKey), ",") ++ ")->(" ++ strJoin(arrMap(results, valTypeKey), ",") ++ ")"
-  match mapGetStr(refGet(cg.funcSigCache), key) {
+  match smapGet(refGet(cg.funcSigCache), key) {
     SomeVal(idx) => idx,
     NoneVal => {
       let idx = addRecDef(cg, STFunc(params, results))
-      refSet(cg.funcSigCache, mapSetStr(refGet(cg.funcSigCache), key, idx))
+      refSet(cg.funcSigCache, smapSet(refGet(cg.funcSigCache), key, idx))
       idx
     }
   }
@@ -391,13 +400,13 @@ fn internStringData(cg: CGState, str: String) -> { segOpt: Opt<Int>, byteLen: In
   if n == 0 {
     { segOpt: NoneVal, byteLen: 0 }
   } else {
-    match mapGetStr(refGet(cg.strDataMap), str) {
+    match smapGet(refGet(cg.strDataMap), str) {
       SomeVal(hit) => { segOpt: SomeVal(hit.segIdx), byteLen: hit.byteLen },
       NoneVal => {
         let segs = refGet(cg.dataSegments)
         let segIdx = arrLen(segs)
         refSet(cg.dataSegments, arrPush(segs, str))
-        refSet(cg.strDataMap, mapSetStr(refGet(cg.strDataMap), str, { segIdx: segIdx, byteLen: n }))
+        refSet(cg.strDataMap, smapSet(refGet(cg.strDataMap), str, { segIdx: segIdx, byteLen: n }))
         { segOpt: SomeVal(segIdx), byteLen: n }
       }
     }
@@ -428,7 +437,7 @@ fn allocTag(cg: CGState, paramVt: ValType) -> Int {
 }
 
 fn putCompiledFunc(cg: CGState, fIdx: Int, fb: FuncBody) -> Unit {
-  refSet(cg.compiledFuncs, mapSetInt(refGet(cg.compiledFuncs), fIdx, fb))
+  refSet(cg.compiledFuncs, imapSet(refGet(cg.compiledFuncs), fIdx, fb))
 }
 
 fn zipSubstTyLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Array<{ k: Int, v: Ty }>) -> Array<{ k: Int, v: Ty }> {
@@ -452,11 +461,11 @@ fn zipSubstRowLoop(vars: Array<Int>, args: Array<Row>, i: Int, acc: Array<{ k: I
 fn getArrayLayout(cg: CGState, elemTy: Ty) -> Int {
   let closedElem = closeTy(elemTy)
   let key = tyKey(TArray(closedElem))
-  match mapGetStr(refGet(cg.arrCache), key) {
+  match smapGet(refGet(cg.arrCache), key) {
     SomeVal(idx) => idx,
     NoneVal => {
       let res = reserveRecSlot(cg)
-      refSet(cg.arrCache, mapSetStr(refGet(cg.arrCache), key, res.typeIdx))
+      refSet(cg.arrCache, smapSet(refGet(cg.arrCache), key, res.typeIdx))
       let elemVt = toValType(cg, closedElem)
       fillRecSlot(cg, res.slotPos, STArrayStorage(STVal(elemVt), true))
       res.typeIdx
@@ -467,11 +476,11 @@ fn getArrayLayout(cg: CGState, elemTy: Ty) -> Int {
 fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
   let closedInner = closeTy(innerTy)
   let key = tyKey(TRef(closedInner))
-  match mapGetStr(refGet(cg.refCache), key) {
+  match smapGet(refGet(cg.refCache), key) {
     SomeVal(idx) => idx,
     NoneVal => {
       let res = reserveRecSlot(cg)
-      refSet(cg.refCache, mapSetStr(refGet(cg.refCache), key, res.typeIdx))
+      refSet(cg.refCache, smapSet(refGet(cg.refCache), key, res.typeIdx))
       let innerVt = toValType(cg, closedInner)
       fillRecSlot(cg, res.slotPos, STStructFinal([{ vt: innerVt, isMut: true }]))
       res.typeIdx
@@ -482,12 +491,12 @@ fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
 fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{ label: String, ty: Ty }> } {
   let fields = canonRowFields(r)
   let key = tyKey(TRecord(r))
-  match mapGetStr(refGet(cg.recCache), key) {
+  match smapGet(refGet(cg.recCache), key) {
     SomeVal(info) => info,
     NoneVal => {
       let res = reserveRecSlot(cg)
       let info = { structIdx: res.typeIdx, fields: fields }
-      refSet(cg.recCache, mapSetStr(refGet(cg.recCache), key, info))
+      refSet(cg.recCache, smapSet(refGet(cg.recCache), key, info))
       let wasmFields = arrMap(fields, fn(f) => { vt: toValType(cg, f.ty), isMut: false })
       fillRecSlot(cg, res.slotPos, STStructFinal(wasmFields))
       info
@@ -498,7 +507,7 @@ fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{ lab
 fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
   let cases = canonRowFields(r)
   let key = tyKey(TVariant(r))
-  match mapGetStr(refGet(cg.varCache), key) {
+  match smapGet(refGet(cg.varCache), key) {
     SomeVal(lay) => lay,
     NoneVal => {
       let baseIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
@@ -508,7 +517,7 @@ fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
         { ctor: c.label, payloadTy: c.ty, subIdx: subIdx }
       })
       let lay = { baseTypeIdx: baseIdx, cases: caseLayouts }
-      refSet(cg.varCache, mapSetStr(refGet(cg.varCache), key, lay))
+      refSet(cg.varCache, smapSet(refGet(cg.varCache), key, lay))
       lay
     }
   }
@@ -517,7 +526,7 @@ fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
 fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
   let closedArgs = arrMap(tyArgs, closeTy)
   let key = tyKey(TEnum(enumName, closedArgs))
-  match mapGetStr(refGet(cg.enumBaseCache), key) {
+  match smapGet(refGet(cg.enumBaseCache), key) {
     SomeVal(bIdx) => bIdx,
     NoneVal       => getEnumLayout(cg, enumName, closedArgs).baseTypeIdx
   }
@@ -526,18 +535,18 @@ fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
 fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLayout {
   let closedArgs = arrMap(tyArgs, closeTy)
   let key = tyKey(TEnum(enumName, closedArgs))
-  match mapGetStr(refGet(cg.enumFullCache), key) {
+  match smapGet(refGet(cg.enumFullCache), key) {
     SomeVal(lay) => lay,
     NoneVal => {
       let eInfo = match arrFind(cg.prog.enums, fn(e) => e.name == enumName) {
         SomeVal(info) => info,
         NoneVal       => fail("codegen error: unknown enum '" ++ enumName ++ "'")
       }
-      let baseIdx = match mapGetStr(refGet(cg.enumBaseCache), key) {
+      let baseIdx = match smapGet(refGet(cg.enumBaseCache), key) {
         SomeVal(bIdx) => bIdx,
         NoneVal => {
           let bIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
-          refSet(cg.enumBaseCache, mapSetStr(refGet(cg.enumBaseCache), key, bIdx))
+          refSet(cg.enumBaseCache, smapSet(refGet(cg.enumBaseCache), key, bIdx))
           bIdx
         }
       }
@@ -553,7 +562,7 @@ fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLayout
         { ctor: c.name, fields: instFields, subIdx: subRes.typeIdx }
       })
       let lay = { baseTypeIdx: baseIdx, ctors: ctorLayouts }
-      refSet(cg.enumFullCache, mapSetStr(refGet(cg.enumFullCache), key, lay))
+      refSet(cg.enumFullCache, smapSet(refGet(cg.enumFullCache), key, lay))
       lay
     }
   }
@@ -561,13 +570,13 @@ fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLayout
 
 fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> ClosureLayout {
   let key = tyKey(TArrow(params, ret, eff))
-  match mapGetStr(refGet(cg.closCache), key) {
+  match smapGet(refGet(cg.closCache), key) {
     SomeVal(lay) => lay,
     NoneVal => {
       let closSlot = reserveRecSlot(cg)
       let codeSlot = reserveRecSlot(cg)
       let lay = { closBaseIdx: closSlot.typeIdx, codeSigIdx: codeSlot.typeIdx }
-      refSet(cg.closCache, mapSetStr(refGet(cg.closCache), key, lay))
+      refSet(cg.closCache, smapSet(refGet(cg.closCache), key, lay))
       let effNames = canonEffNames(eff)
       let evVts = arrMap(effNames, fn(en) => VTRefNull(getEvStructLayout(cg, en).structTypeIdx))
       let paramVts = arrMap(params, fn(pt) => toValType(cg, pt))
@@ -595,7 +604,7 @@ fn isTVar(t: Ty) -> Bool {
 }
 
 fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
-  match mapGetStr(refGet(cg.evCache), effName) {
+  match smapGet(refGet(cg.evCache), effName) {
     SomeVal(lay) => lay,
     NoneVal => {
       let effInfo = match arrFind(cg.prog.effects, fn(e) => e.name == effName) {
@@ -616,7 +625,7 @@ fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
       })
       let structIdx = addRecDef(cg, STStructFinal(built.fields))
       let lay = { structTypeIdx: structIdx, ops: built.ops }
-      refSet(cg.evCache, mapSetStr(refGet(cg.evCache), effName, lay))
+      refSet(cg.evCache, smapSet(refGet(cg.evCache), effName, lay))
       lay
     }
   }
@@ -684,22 +693,21 @@ fn unboxFromAnyRef(cg: CGState, targetTy: Ty) -> ByteSeq {
 fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>) -> { funcIdx: Int, effNames: Array<String> } {
   let keyParts = arrConcat(arrMap(tyArgs, tyKey), arrMap(rowArgs, rowKey))
   let key = fnName ++ "<" ++ strJoin(keyParts, ",") ++ ">"
-  let decl = match arrFind(cg.prog.fns, fn(f) => f.name == fnName) {
-    SomeVal(d) => d,
-    NoneVal    => fail("codegen error: unknown function '" ++ fnName ++ "'")
-  }
-  let closedTAs = arrMap(tyArgs, closeTy)
-  let closedRAs = arrMap(rowArgs, closeRow)
-  let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
-  let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
-  let paramTys = arrMap(decl.params, fn(p) => closeTy(substVarsTy(tm, rm, p.ty)))
-  let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
-  let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
-  let effNames = canonEffNames(effRow)
-
-  match mapGetStr(refGet(cg.monoCache), key) {
-    SomeVal(fIdx) => { funcIdx: fIdx, effNames: effNames },
+  match smapGet(refGet(cg.monoCache), key) {
+    SomeVal(cached) => cached,
     NoneVal => {
+      let decl = match smapGet(cg.fnMap, fnName) {
+        SomeVal(d) => d,
+        NoneVal    => fail("codegen error: unknown function '" ++ fnName ++ "'")
+      }
+      let closedTAs = arrMap(tyArgs, closeTy)
+      let closedRAs = arrMap(rowArgs, closeRow)
+      let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
+      let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
+      let paramTys = arrMap(decl.params, fn(p) => closeTy(substVarsTy(tm, rm, p.ty)))
+      let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
+      let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
+      let effNames = canonEffNames(effRow)
       let fIdx = allocFuncIdx(cg)
       let pending = {
         funcIdx: fIdx,
@@ -710,9 +718,10 @@ fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<R
         retTy: retTy,
         effNames: effNames
       }
-      refSet(cg.monoCache, mapSetStr(refGet(cg.monoCache), key, fIdx))
+      let entry = { funcIdx: fIdx, effNames: effNames }
+      refSet(cg.monoCache, smapSet(refGet(cg.monoCache), key, entry))
       refSet(cg.worklist, arrPush(refGet(cg.worklist), pending))
-      { funcIdx: fIdx, effNames: effNames }
+      entry
     }
   }
 }
@@ -2124,7 +2133,7 @@ fn drainWorklistLoop(cg: CGState) -> Unit {
 }
 
 fn collectOrderedFuncsLoop(
-  compiled: Array<{ k: Int, v: FuncBody }>,
+  compiled: IntMap<FuncBody>,
   fIdx: Int,
   endIdx: Int,
   acc: Array<FuncBody>
@@ -2132,7 +2141,7 @@ fn collectOrderedFuncsLoop(
   if fIdx >= endIdx {
     acc
   } else {
-    match mapGetInt(compiled, fIdx) {
+    match imapGet(compiled, fIdx) {
       SomeVal(fb) => collectOrderedFuncsLoop(compiled, fIdx + 1, endIdx, arrPush(acc, fb)),
       NoneVal     => fail("codegen internal error: missing compiled body for funcIdx " ++ intToStr(fIdx))
     }
