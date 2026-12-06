@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+// bin/rowac — Standalone CLI for the self-hosted Pure Core Wasm 3.0 Rowa compiler (`bootstrap/rowac.wasm`).
+// Supports `check`, `build`, and `run` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runRowacWasm } from '../selfhost/rowac.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const defaultSeedPath = path.join(repoRoot, 'bootstrap', 'rowac.wasm');
+
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+
+async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' }) {
+  const mod = new WebAssembly.Module(wasmBytes);
+  const userHandlers = hostPath
+    ? (await import(pathToFileURL(path.resolve(hostPath)).href)).default || {}
+    : {};
+  const defaultHandlers = {
+    Console: {
+      log: (msg) => { console.log(msg); },
+      error: (msg) => { console.error(msg); },
+    },
+    Fs: {
+      readFile: (p) => fs.readFileSync(p, 'utf8'),
+      writeBytes: (p, bytes) => { fs.writeFileSync(p, bytes); },
+    },
+  };
+
+  let inst;
+  const readBytes = (ref) => {
+    const len = inst.exports.__rowa_bytes_len(ref);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = inst.exports.__rowa_bytes_get(ref, i);
+    return out;
+  };
+  const writeBytes = (u8) => {
+    const ref = inst.exports.__rowa_bytes_new(u8.length);
+    for (let i = 0; i < u8.length; i++) inst.exports.__rowa_bytes_set(ref, i, u8[i]);
+    return ref;
+  };
+
+  const fromWasm = (val, kind) => {
+    if (kind === 'str') return dec.decode(readBytes(val));
+    if (kind === 'bytes') return readBytes(val);
+    if (kind === 'bool') return val !== 0;
+    if (kind === 'unit') return undefined;
+    return val;
+  };
+
+  const toWasm = (val, kind) => {
+    if (kind === 'str') return writeBytes(enc.encode(String(val)));
+    if (kind === 'bytes') return writeBytes(val instanceof Uint8Array ? val : new Uint8Array(val));
+    if (kind === 'bool') return val ? 1 : 0;
+    if (kind === 'unit' || val === undefined || val === null) return 0;
+    return val;
+  };
+
+  const imports = {};
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (imp.module.startsWith('effect:')) {
+      const effName = imp.module.slice('effect:'.length);
+      const grp = userHandlers[effName] || defaultHandlers[effName];
+      const impl = grp && grp[imp.name] ? grp[imp.name].bind(grp) : null;
+      if (!impl) {
+        throw new Error(`Missing host handler for extern effect '${effName}.${imp.name}'`);
+      }
+      const [pKinds, rKind] = abi.effects[`${effName}.${imp.name}`] || [[], 'int'];
+      if (!imports[imp.module]) imports[imp.module] = {};
+      imports[imp.module][imp.name] = new WebAssembly.Suspending(async (...rawArgs) => {
+        const jsArgs = rawArgs.map((a, idx) => fromWasm(a, pKinds[idx] || 'int'));
+        const res = await impl(...jsArgs);
+        return toWasm(res, rKind);
+      });
+    }
+  }
+
+  inst = new WebAssembly.Instance(mod, imports);
+  const selected = targetFn
+    ? abi.exports.filter(([name]) => name === targetFn)
+    : abi.exports;
+  if (targetFn && selected.length === 0) {
+    throw new Error(`No exported 'pub fn ${targetFn}' found`);
+  }
+  for (const [fnName, kind, isAsync] of selected) {
+    const callable = isAsync
+      ? WebAssembly.promising(inst.exports[fnName])
+      : inst.exports[fnName];
+    const raw = await callable();
+    let fmt;
+    if (kind === 'str') fmt = fromWasm(raw, 'str');
+    else if (kind === 'bytes') fmt = `<Bytes ${readBytes(raw).length}B>`;
+    else if (kind === 'bool') fmt = raw !== 0 ? 'true' : 'false';
+    else if (kind === 'unit') fmt = '()';
+    else if (kind === 'int') fmt = String(raw);
+    else fmt = '<wasm-gc-value>';
+    console.log(`${fnName}() => ${fmt}`);
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let wasmPath = process.env.ROWAC_WASM || defaultSeedPath;
+  let i = 0;
+  if (args[i] === '--wasm') {
+    wasmPath = args[i + 1];
+    i += 2;
+  }
+  const cmd = args[i];
+  const inputPath = args[i + 1];
+  if (!cmd || !inputPath) {
+    console.log(
+      'rowac — Self-Hosted Pure Core Wasm 3.0 Compiler\n\n' +
+      'Usage:\n' +
+      '  rowac check <file.rowa>\n' +
+      '  rowac build <file.rowa> [-o out.wasm]\n' +
+      '  rowac run   <file.rowa> [--host h.mjs] [fnName]'
+    );
+    process.exit(1);
+  }
+
+  const compilerBytes = fs.readFileSync(wasmPath);
+  if (cmd === 'check') {
+    const { code } = runRowacWasm(compilerBytes, { mode: 'check', inputPath });
+    process.exit(code);
+  } else if (cmd === 'build') {
+    const outputPath = args[i + 2] === '-o' ? args[i + 3] : inputPath.replace(/\.rowa$/, '.wasm');
+    const { code } = runRowacWasm(compilerBytes, { mode: 'build', inputPath, outputPath });
+    process.exit(code);
+  } else if (cmd === 'run') {
+    let hostPath = '';
+    let targetFn = '';
+    let j = i + 2;
+    while (j < args.length) {
+      if (args[j] === '--host') {
+        hostPath = args[j + 1] || '';
+        j += 2;
+      } else {
+        targetFn = args[j];
+        j += 1;
+      }
+    }
+    const tmpOut = path.join(os.tmpdir(), `rowac-run-${process.pid}-${Date.now()}.wasm`);
+    try {
+      const { code, logs, errors } = runRowacWasm(compilerBytes, {
+        mode: 'build-abi',
+        inputPath,
+        outputPath: tmpOut,
+        silent: true,
+      });
+      if (code !== 0) {
+        for (const e of errors) console.error(e);
+        process.exit(code);
+      }
+      const abi = JSON.parse(logs[logs.length - 1]);
+      const appBytes = fs.readFileSync(tmpOut);
+      await runCompiledWasm(appBytes, abi, { hostPath, targetFn });
+    } finally {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    }
+  } else {
+    console.error(`Unknown command '${cmd}'`);
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

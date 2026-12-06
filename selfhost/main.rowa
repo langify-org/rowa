@@ -87,6 +87,48 @@ pub fn compileFile(inPath: String, outPath: String) -> Int {
   }
 }
 
+fn tyAbiKind(t: Ty) -> String {
+  match closeTy(t) {
+    TInt       => "int",
+    TBool      => "bool",
+    TStr       => "str",
+    TBytes     => "bytes",
+    TUnit      => "unit",
+    TExtern(_) => "extern",
+    _          => "wasm-gc-ref"
+  }
+}
+
+fn formatAbiJson(linked: TProgram) -> String {
+  let pubFns = arrFilter(linked.fns, fn(f) => f.isPub)
+  let expEntries = arrMap(pubFns, fn(f) => {
+    let rm0 = arrFold(f.rowVars, [], fn(m, rv) => mapSetInt(m, rv, REmpty))
+    let hasExt = arrLen(canonEffNames(closeRow(substVarsRow([], rm0, f.effRow)))) > 0
+    let extStr = if hasExt { "true" } else { "false" }
+    "[\"" ++ f.name ++ "\",\"" ++ tyAbiKind(f.retTy) ++ "\"," ++ extStr ++ "]"
+  })
+  let effEntries = arrFold(linked.effects, [], fn(acc, eff) => {
+    if eff.isExtern {
+      arrFold(eff.ops, acc, fn(eAcc, op) => {
+        let pKinds = arrMap(op.paramTys, fn(pt) => "\"" ++ tyAbiKind(pt) ++ "\"")
+        let rKind = tyAbiKind(op.retTy)
+        let entry = "\"" ++ eff.name ++ "." ++ op.name ++ "\":[[" ++ strJoin(pKinds, ",") ++ "],\"" ++ rKind ++ "\"]"
+        arrPush(eAcc, entry)
+      })
+    } else {
+      acc
+    }
+  })
+  "{\"exports\":[" ++ strJoin(expEntries, ",") ++ "],\"effects\":{" ++ strJoin(effEntries, ",") ++ "}}"
+}
+
+fn compileWithAbi(inPath: String, outPath: String) -> String {
+  let res = loadAndInferEntry(inPath)
+  let wasmBytes = compileProgramToWasm(res.linked)
+  Fs.writeBytes(outPath, wasmBytes)
+  formatAbiJson(res.linked)
+}
+
 pub fn main() -> Int {
   let mode = Cli.mode()
   let inPath = Cli.inputPath()
@@ -109,8 +151,24 @@ pub fn main() -> Int {
     }
   } else if mode == "build" {
     compileFile(inPath, Cli.outputPath())
+  } else if mode == "build-abi" {
+    let outcome = handle {
+      Ok(compileWithAbi(inPath, Cli.outputPath()))
+    } with {
+      Diag.raise(msg) => Err(msg)
+    }
+    match outcome {
+      Ok(abiJson) => {
+        Console.log(abiJson)
+        0
+      },
+      Err(err) => {
+        Console.error("✗ " ++ err)
+        1
+      }
+    }
   } else {
-    Console.error("✗ unknown mode '" ++ mode ++ "' (expected 'check' or 'build')")
+    Console.error("✗ unknown mode '" ++ mode ++ "' (expected 'check', 'build', or 'build-abi')")
     1
   }
 }

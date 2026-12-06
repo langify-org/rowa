@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROWA="./.lake/build/bin/rowa"
+ROWA="./bin/rowac"
 
 echo "=== 0. Verify Zero 'sorry' in Mechanized Lean 4 Proof (Rowa/Soundness.lean) ==="
 if grep -n '\bsorry\b' Rowa/Soundness.lean; then
@@ -137,7 +137,7 @@ if $ROWA check "$TMPDIR_TEST/priv_leak.rowa" 2>"$TMPDIR_TEST/err10.txt"; then ex
 grep -q "unbound variable 'mapLoop'" "$TMPDIR_TEST/err10.txt"
 echo "✓ Caught private module symbol access: $(cat "$TMPDIR_TEST/err10.txt")"
 
-echo "=== 5. Self-Hosting Bootstrap Fixed Point (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3) ==="
+echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
 node selfhost/bootstrap_verify.mjs "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
 
