@@ -10,6 +10,8 @@ import "./syntax.rowa"
 
 pub enum Ty {
   TInt,
+  TInt64,
+  TFloat,
   TBool,
   TStr,
   TBytes,
@@ -58,6 +60,8 @@ pub enum TPat {
 
 pub enum TExpr {
   TELitInt(Int),
+  TELitInt64(String),
+  TELitFloat(String),
   TELitBool(Bool),
   TELitStr(String),
   TELitUnit,
@@ -197,6 +201,8 @@ pub type ModuleInterface = {
 pub fn isFfiSafeTy(t: Ty) -> Bool {
   match t {
     TInt       => true,
+    TInt64     => true,
+    TFloat     => true,
     TBool      => true,
     TStr       => true,
     TBytes     => true,
@@ -209,6 +215,8 @@ pub fn isFfiSafeTy(t: Ty) -> Bool {
 pub fn texprTy(e: TExpr) -> Ty {
   match e {
     TELitInt(_)               => TInt,
+    TELitInt64(_)             => TInt64,
+    TELitFloat(_)             => TFloat,
     TELitBool(_)              => TBool,
     TELitStr(_)               => TStr,
     TELitUnit                 => TUnit,
@@ -216,7 +224,7 @@ pub fn texprTy(e: TExpr) -> Ty {
     TESccFnRef(_, t)          => t,
     TETopFnRef(_, _, _, t)    => t,
     TEBuiltin(_, _, t)        => t,
-    TEUnaryNeg(_)             => TInt,
+    TEUnaryNeg(inner)         => texprTy(inner),
     TEUnaryNot(_)             => TBool,
     TEBinOp(_, _, _, t)       => t,
     TELetIn(_, _, _, _, t)    => t,
@@ -284,6 +292,8 @@ pub fn ppEffRow(r: Row) -> String {
 pub fn ppTy(t: Ty) -> String {
   match t {
     TInt           => "Int",
+    TInt64         => "Int64",
+    TFloat         => "Float",
     TBool          => "Bool",
     TStr           => "String",
     TBytes         => "Bytes",
@@ -387,6 +397,8 @@ fn mkInferSt(startNextId: Int) -> InferSt {
 pub fn tyHeadKeyOpt(t: Ty) -> Opt<String> {
   match t {
     TInt         => SomeVal("Int"),
+    TInt64       => SomeVal("Int64"),
+    TFloat       => SomeVal("Float"),
     TBool        => SomeVal("Bool"),
     TStr         => SomeVal("String"),
     TBytes       => SomeVal("Bytes"),
@@ -470,6 +482,8 @@ fn setRowSubst(st: InferSt, id: Int, r: Row) -> Unit {
 fn zonkTy(st: InferSt, t: Ty) -> Ty {
   match t {
     TInt         => TInt,
+    TInt64       => TInt64,
+    TFloat       => TFloat,
     TBool        => TBool,
     TStr         => TStr,
     TBytes       => TBytes,
@@ -540,6 +554,8 @@ fn zonkTPat(st: InferSt, pat: TPat) -> TPat {
 fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
   match expr {
     TELitInt(n)        => TELitInt(n),
+    TELitInt64(s)      => TELitInt64(s),
+    TELitFloat(s)      => TELitFloat(s),
     TELitBool(b)       => TELitBool(b),
     TELitStr(s)        => TELitStr(s),
     TELitUnit          => TELitUnit,
@@ -642,6 +658,8 @@ fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExp
       TETopFnRef(f, arrMap(tyVars, fn(v) => TVar(v)), arrMap(rowVars, fn(rv) => RVar(rv)), t)
     },
     TELitInt(n)             => TELitInt(n),
+    TELitInt64(s)           => TELitInt64(s),
+    TELitFloat(s)           => TELitFloat(s),
     TELitBool(b)            => TELitBool(b),
     TELitStr(s)             => TELitStr(s),
     TELitUnit               => TELitUnit,
@@ -690,6 +708,8 @@ fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExp
 fn occursTyInTy(v: Int, t: Ty) -> Bool {
   match t {
     TInt             => false,
+    TInt64           => false,
+    TFloat           => false,
     TBool            => false,
     TStr             => false,
     TBytes           => false,
@@ -717,6 +737,8 @@ fn occursTyInRow(v: Int, r: Row) -> Bool {
 fn occursRowInTy(rv: Int, t: Ty) -> Bool {
   match t {
     TInt             => false,
+    TInt64           => false,
+    TFloat           => false,
     TBool            => false,
     TStr             => false,
     TBytes           => false,
@@ -751,7 +773,7 @@ fn rowLblInRow(lbl: String, r: Row) -> Bool {
 
 fn rowLblInTy(lbl: String, t: Ty) -> Bool {
   match t {
-    TInt | TBool | TStr | TBytes | TUnit | TExtern(_) | TRegion(_) | TVar(_) => false,
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TExtern(_) | TRegion(_) | TVar(_) => false,
     TArray(el)        => rowLblInTy(lbl, el),
     TRef(h, inn)      => rowLblInTy(lbl, h) || rowLblInTy(lbl, inn),
     TEnum(_, as)      => arrAny(as, fn(a) => rowLblInTy(lbl, a)),
@@ -772,7 +794,7 @@ fn regionInRow(regId: Int, r: Row) -> Bool {
 fn regionInTy(regId: Int, t: Ty) -> Bool {
   match t {
     TRegion(id)       => id == regId,
-    TInt | TBool | TStr | TBytes | TUnit | TExtern(_) | TVar(_) => false,
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TExtern(_) | TVar(_) => false,
     TArray(el)        => regionInTy(regId, el),
     TRef(h, inn)      => regionInTy(regId, h) || regionInTy(regId, inn),
     TEnum(_, as)      => arrAny(as, fn(a) => regionInTy(regId, a)),
@@ -944,6 +966,12 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
             TInt => {
               match t2 { TInt => (), _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2)) }
             },
+            TInt64 => {
+              match t2 { TInt64 => (), _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2)) }
+            },
+            TFloat => {
+              match t2 { TFloat => (), _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2)) }
+            },
             TBool => {
               match t2 { TBool => (), _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2)) }
             },
@@ -1038,6 +1066,8 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
 pub fn collectVarsTy(t: Ty, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } {
   match t {
     TInt             => acc,
+    TInt64           => acc,
+    TFloat           => acc,
     TBool            => acc,
     TStr             => acc,
     TBytes           => acc,
@@ -1069,6 +1099,8 @@ pub fn collectVarsRow(r: Row, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tv
 pub fn substVarsTy(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, t: Ty) -> Ty {
   match t {
     TInt         => TInt,
+    TInt64       => TInt64,
+    TFloat       => TFloat,
     TBool        => TBool,
     TStr         => TStr,
     TBytes       => TBytes,
@@ -1152,6 +1184,10 @@ fn elaborateTyExpr(
     TyCon(name) => {
       if name == "Int" {
         TInt
+      } else if name == "Int64" {
+        TInt64
+      } else if name == "Float" {
+        TFloat
       } else if name == "Bool" {
         TBool
       } else if name == "String" {
@@ -1298,7 +1334,7 @@ fn elaborateTyExpr(
 
 fn containsResume(e: Expr) -> Bool {
   match e {
-    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EQualVar(_, _) | EBreak | EContinue => false,
+    ELitInt(_) | ELitInt64(_) | ELitFloat(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EQualVar(_, _) | EBreak | EContinue => false,
     EResume(_)          => true,
     ESpan(_, inner)     => containsResume(inner),
     EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) | EAssign(_, x) => containsResume(x),
@@ -1483,6 +1519,36 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
     } else if bName == "intToStr" {
       unifyTy(st, texprTy(tArgs[0]), TInt)
       TEBuiltin("intToStr", tArgs, TStr)
+    } else if bName == "int64ToStr" {
+      unifyTy(st, texprTy(tArgs[0]), TInt64)
+      TEBuiltin("int64ToStr", tArgs, TStr)
+    } else if bName == "intToInt64" {
+      unifyTy(st, texprTy(tArgs[0]), TInt)
+      TEBuiltin("intToInt64", tArgs, TInt64)
+    } else if bName == "int64ToInt" {
+      unifyTy(st, texprTy(tArgs[0]), TInt64)
+      TEBuiltin("int64ToInt", tArgs, TInt)
+    } else if bName == "intToFloat" {
+      unifyTy(st, texprTy(tArgs[0]), TInt)
+      TEBuiltin("intToFloat", tArgs, TFloat)
+    } else if bName == "int64ToFloat" {
+      unifyTy(st, texprTy(tArgs[0]), TInt64)
+      TEBuiltin("int64ToFloat", tArgs, TFloat)
+    } else if bName == "floatToInt" {
+      unifyTy(st, texprTy(tArgs[0]), TFloat)
+      TEBuiltin("floatToInt", tArgs, TInt)
+    } else if bName == "floatToInt64" {
+      unifyTy(st, texprTy(tArgs[0]), TFloat)
+      TEBuiltin("floatToInt64", tArgs, TInt64)
+    } else if bName == "floatToBits" {
+      unifyTy(st, texprTy(tArgs[0]), TFloat)
+      TEBuiltin("floatToBits", tArgs, TInt64)
+    } else if bName == "floatFromBits" {
+      unifyTy(st, texprTy(tArgs[0]), TInt64)
+      TEBuiltin("floatFromBits", tArgs, TFloat)
+    } else if bName == "floatAbs" || bName == "floatSqrt" || bName == "floatFloor" || bName == "floatCeil" || bName == "floatTrunc" {
+      unifyTy(st, texprTy(tArgs[0]), TFloat)
+      TEBuiltin(bName, tArgs, TFloat)
     } else if bName == "arrLen" {
       let elemTy = freshTyVar(st)
       unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
@@ -1976,6 +2042,12 @@ fn checkExhaustiveMatrix(
           NoneVal    => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, 0)
         }
       },
+      TInt64 | TFloat => {
+        match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
+          SomeVal(_) => SomeVal("non-exhaustive numeric match (add '_' catch-all)"),
+          NoneVal    => NoneVal
+        }
+      },
       TStr => {
         let lits = arrFold(matrix, [], fn(acc, row) => {
           match row[0] { TPLitStr(s) => pushUniqueStr(acc, s), _ => acc }
@@ -2225,8 +2297,10 @@ fn inferTraitMethodCall(
 
 fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
   match expr {
-    ELitInt(n)  => TELitInt(n),
-    ELitBool(b) => TELitBool(b),
+    ELitInt(n)    => TELitInt(n),
+    ELitInt64(s)  => TELitInt64(s),
+    ELitFloat(s)  => TELitFloat(s),
+    ELitBool(b)   => TELitBool(b),
     ELitStr(s)  => TELitStr(s),
     ELitUnit    => TELitUnit,
 
@@ -2256,8 +2330,15 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EUnaryNeg(e) => {
       let te = inferExpr(st, ctx, e)
-      unifyTy(st, texprTy(te), TInt)
-      TEUnaryNeg(te)
+      let zt = zonkTy(st, texprTy(te))
+      match zt {
+        TInt64 => TEUnaryNeg(te),
+        TFloat => TEUnaryNeg(te),
+        _ => {
+          unifyTy(st, zt, TInt)
+          TEUnaryNeg(te)
+        }
+      }
     },
 
     EUnaryNot(e) => {
@@ -2269,15 +2350,38 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     EBinOp(op, lhs, rhs) => {
       let tl = inferExpr(st, ctx, lhs)
       let tr = inferExpr(st, ctx, rhs)
+      let zl = zonkTy(st, texprTy(tl))
+      let zr = zonkTy(st, texprTy(tr))
+      let numTarget = match zl {
+        TInt64 => TInt64,
+        TFloat => TFloat,
+        _ => {
+          match zr {
+            TInt64 => TInt64,
+            TFloat => TFloat,
+            _      => TInt
+          }
+        }
+      }
       match op {
-        OpAdd | OpSub | OpMul | OpDiv | OpMod | OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShrU => {
-          unifyTy(st, texprTy(tl), TInt)
-          unifyTy(st, texprTy(tr), TInt)
-          TEBinOp(op, tl, tr, TInt)
+        OpAdd | OpSub | OpMul | OpDiv => {
+          unifyTy(st, texprTy(tl), numTarget)
+          unifyTy(st, texprTy(tr), numTarget)
+          TEBinOp(op, tl, tr, numTarget)
+        },
+        OpMod | OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShrU => {
+          let intTarget = match numTarget {
+            TInt64 => TInt64,
+            TFloat => fail("type error: integer/bitwise operator is not supported on Float"),
+            _      => TInt
+          }
+          unifyTy(st, texprTy(tl), intTarget)
+          unifyTy(st, texprTy(tr), intTarget)
+          TEBinOp(op, tl, tr, intTarget)
         },
         OpLt | OpLe | OpGt | OpGe => {
-          unifyTy(st, texprTy(tl), TInt)
-          unifyTy(st, texprTy(tr), TInt)
+          unifyTy(st, texprTy(tl), numTarget)
+          unifyTy(st, texprTy(tr), numTarget)
           TEBinOp(op, tl, tr, TBool)
         },
         OpAnd | OpOr => {
@@ -2834,6 +2938,8 @@ fn collectPatVarsForScc(pat: Pattern, acc: Array<String>) -> Array<String> {
 fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<String> {
   match e {
     ELitInt(_)        => acc,
+    ELitInt64(_)      => acc,
+    ELitFloat(_)      => acc,
     ELitBool(_)       => acc,
     ELitStr(_)        => acc,
     ELitUnit          => acc,
@@ -3014,7 +3120,21 @@ fn seedBuiltins() -> StrMap<EnvEntry> {
   let b15 = smapSet(b14, "refNew", EnvBuiltin("refNew", 1))
   let b16 = smapSet(b15, "refGet", EnvBuiltin("refGet", 1))
   let b17 = smapSet(b16, "refSet", EnvBuiltin("refSet", 2))
-  smapSet(b17, "runSt", EnvBuiltin("runSt", 1))
+  let b18 = smapSet(b17, "runSt", EnvBuiltin("runSt", 1))
+  let b19 = smapSet(b18, "int64ToStr", EnvBuiltin("int64ToStr", 1))
+  let b20 = smapSet(b19, "intToInt64", EnvBuiltin("intToInt64", 1))
+  let b21 = smapSet(b20, "int64ToInt", EnvBuiltin("int64ToInt", 1))
+  let b22 = smapSet(b21, "intToFloat", EnvBuiltin("intToFloat", 1))
+  let b23 = smapSet(b22, "int64ToFloat", EnvBuiltin("int64ToFloat", 1))
+  let b24 = smapSet(b23, "floatToInt", EnvBuiltin("floatToInt", 1))
+  let b25 = smapSet(b24, "floatToInt64", EnvBuiltin("floatToInt64", 1))
+  let b26 = smapSet(b25, "floatToBits", EnvBuiltin("floatToBits", 1))
+  let b27 = smapSet(b26, "floatFromBits", EnvBuiltin("floatFromBits", 1))
+  let b28 = smapSet(b27, "floatAbs", EnvBuiltin("floatAbs", 1))
+  let b29 = smapSet(b28, "floatSqrt", EnvBuiltin("floatSqrt", 1))
+  let b30 = smapSet(b29, "floatFloor", EnvBuiltin("floatFloor", 1))
+  let b31 = smapSet(b30, "floatCeil", EnvBuiltin("floatCeil", 1))
+  smapSet(b31, "floatTrunc", EnvBuiltin("floatTrunc", 1))
 }
 
 pub fn inferModule(

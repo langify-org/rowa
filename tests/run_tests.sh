@@ -51,6 +51,14 @@ echo "$OUT2E"
 grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|SomeVal(\[1, 2\])~OkVal(true)|H(9)|rowa=42' <<<"$OUT2E"
 grep -q 'testUnifiedMapAndSet() => Map{L(2): "readme", H(1): "lint", H(3): "deploy"}|read:missing|Set{"gc", "rowa", "wasm"}|Set{10, 20, 30}' <<<"$OUT2E"
 
+echo "=== 2f. 64-Bit Primitives (Int64 & IEEE-754 Float) E2E ==="
+OUT2F="$($ROWA run tests/primitives_num.rowa)"
+echo "$OUT2F"
+grep -q 'testInt64OpsAndTraits() => 9246913578000|-9223372036854775808|1099511628031|9246913579000|\[-9223372036854775808, 42, 9223372036854775807\]' <<<"$OUT2F"
+grep -q 'testFloatOpsAndTraits() => 5.0|19.625|10.25|-3:3|20.0|\[-1.25, 0.0, 0.0025, 3.5, 42.0\]|true,Infinity' <<<"$OUT2F"
+grep -q 'testDirectInt64() => 7000000000042L' <<<"$OUT2F"
+grep -q 'testDirectFloat() => 6.25' <<<"$OUT2F"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -314,6 +322,22 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_st_clos_escape.rowa" 2>"$TMPDIR_TEST/err22.txt"; then exit 1; fi
 grep -q "stateful 'Ref' or 'St' closure cannot escape 'runSt' scope" "$TMPDIR_TEST/err22.txt"
 echo "✓ Caught escaping St<h> closure from runSt: $(cat "$TMPDIR_TEST/err22.txt")"
+
+# 4w. Implicit `Int` vs `Int64` mixing rejected without explicit conversion!
+cat > "$TMPDIR_TEST/bad_int_int64_mix.rowa" <<'EOF'
+pub fn main() -> Int64 { 10L + 5 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_int_int64_mix.rowa" 2>"$TMPDIR_TEST/err23.txt"; then exit 1; fi
+grep -q "cannot unify Int with Int64" "$TMPDIR_TEST/err23.txt"
+echo "✓ Caught implicit Int/Int64 mixing: $(cat "$TMPDIR_TEST/err23.txt")"
+
+# 4x. Bitwise/integer modulo operator on `Float` rejected!
+cat > "$TMPDIR_TEST/bad_float_mod.rowa" <<'EOF'
+pub fn main() -> Float { 3.5 % 1.2 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_float_mod.rowa" 2>"$TMPDIR_TEST/err24.txt"; then exit 1; fi
+grep -q "integer/bitwise operator is not supported on Float" "$TMPDIR_TEST/err24.txt"
+echo "✓ Caught invalid modulo on Float: $(cat "$TMPDIR_TEST/err24.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"

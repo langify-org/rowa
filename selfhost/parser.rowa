@@ -143,11 +143,47 @@ pub fn tokenize(src: String) -> Array<Token> {
       while j < n && isDigit(strByteAt(src, j)) {
         j = j + 1
       }
-      let numStr = strSlice(src, i, j)
-      let numVal = parseDecimalInt(numStr)
-      acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
-      col = col + (j - i)
-      i = j
+      if j < n && strByteAt(src, j) == 76 {
+        let numStr = strSlice(src, i, j)
+        acc = arrPush(acc, mkTok("int64", numStr, 0, line, col))
+        col = col + (j + 1 - i)
+        i = j + 1
+      } else {
+        let mut k = j
+        let mut isFlt = false
+        if k + 1 < n && strByteAt(src, k) == 46 && isDigit(strByteAt(src, k + 1)) {
+          isFlt = true
+          k = k + 2
+          while k < n && isDigit(strByteAt(src, k)) {
+            k = k + 1
+          }
+        }
+        if k < n && (strByteAt(src, k) == 101 || strByteAt(src, k) == 69) {
+          let mut ep = k + 1
+          if ep < n && (strByteAt(src, ep) == 43 || strByteAt(src, ep) == 45) {
+            ep = ep + 1
+          }
+          if ep < n && isDigit(strByteAt(src, ep)) {
+            isFlt = true
+            k = ep + 1
+            while k < n && isDigit(strByteAt(src, k)) {
+              k = k + 1
+            }
+          }
+        }
+        if isFlt {
+          let fltStr = strSlice(src, i, k)
+          acc = arrPush(acc, mkTok("float", fltStr, 0, line, col))
+          col = col + (k - i)
+          i = k
+        } else {
+          let numStr = strSlice(src, i, j)
+          let numVal = parseDecimalInt(numStr)
+          acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
+          col = col + (j - i)
+          i = j
+        }
+      }
     } else if isIdentStart(b) {
       let mut j = i + 1
       while j < n && isIdentCont(strByteAt(src, j)) {
@@ -199,6 +235,8 @@ fn tokDisplayLen(tok: Token) -> Int {
   let raw = strLen(tok.text)
   if tok.tag == "str" {
     raw + 2
+  } else if tok.tag == "int64" {
+    raw + 1
   } else if raw > 0 {
     raw
   } else {
@@ -636,6 +674,12 @@ fn parseAtomRaw() -> Expr {
   if tok.tag == "int" {
     let _ = Parse.bump()
     ELitInt(tok.intVal)
+  } else if tok.tag == "int64" {
+    let _ = Parse.bump()
+    ELitInt64(tok.text)
+  } else if tok.tag == "float" {
+    let _ = Parse.bump()
+    ELitFloat(tok.text)
   } else if tok.tag == "str" {
     let _ = Parse.bump()
     ELitStr(tok.text)

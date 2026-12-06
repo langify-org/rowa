@@ -59,6 +59,158 @@ pub impl Show for Int {
   fn show(self) -> String { intToStr(self) }
 }
 
+pub impl Int {
+  pub fn toInt64(self) -> Int64 { intToInt64(self) }
+  pub fn toFloat(self) -> Float { intToFloat(self) }
+  pub fn abs(self) -> Int { if self < 0 { 0 - self } else { self } }
+}
+
+pub impl Eq for Int64 {
+  fn eq(self, other: Int64) -> Bool { self == other }
+}
+
+pub impl Ord for Int64 {
+  fn cmp(self, other: Int64) -> Int {
+    if self < other { -1 } else if self > other { 1 } else { 0 }
+  }
+}
+
+pub impl Show for Int64 {
+  fn show(self) -> String { int64ToStr(self) }
+}
+
+pub impl Int64 {
+  pub fn toInt(self) -> Int { int64ToInt(self) }
+  pub fn toFloat(self) -> Float { int64ToFloat(self) }
+  pub fn abs(self) -> Int64 { if self < 0L { 0L - self } else { self } }
+}
+
+fn pow10Float(exp: Int) -> Float {
+  let mut res = 1.0
+  let mut base = 10.0
+  let mut e = exp
+  while e > 0 {
+    if (e & 1) != 0 {
+      res = res * base
+    }
+    e = e >> 1
+    if e > 0 {
+      base = base * base
+    }
+  }
+  res
+}
+
+fn repeatZeros(count: Int) -> String {
+  let mut i = 0
+  let mut out = ""
+  while i < count {
+    out = out ++ "0"
+    i = i + 1
+  }
+  out
+}
+
+fn stripTrailingZerosFrom(s: String, minLen: Int) -> String {
+  let mut end = strLen(s)
+  while end > minLen && strByteAt(s, end - 1) == 48 {
+    end = end - 1
+  }
+  strSlice(s, 0, end)
+}
+
+pub fn floatToStr(x: Float) -> String {
+  let bits = floatToBits(x)
+  let signBit = (bits >> 63L) & 1L
+  let expBits = int64ToInt((bits >> 52L) & 2047L)
+  let mantBits = bits & 4503599627370495L
+  if expBits == 2047 {
+    if mantBits != 0L {
+      "NaN"
+    } else if signBit != 0L {
+      "-Infinity"
+    } else {
+      "Infinity"
+    }
+  } else if expBits == 0 && mantBits == 0L {
+    if signBit != 0L { "-0.0" } else { "0.0" }
+  } else {
+    let pfx = if signBit != 0L { "-" } else { "" }
+    let ax = floatAbs(x)
+    if ax >= 1.0 && ax < 1.0e15 && floatFloor(ax) == ax {
+      pfx ++ int64ToStr(floatToInt64(ax)) ++ ".0"
+    } else {
+      let mut e10 = 0
+      let mut probe = ax
+      while probe >= 1.0e16 { probe = probe / 1.0e16; e10 = e10 + 16 }
+      while probe >= 10.0 { probe = probe / 10.0; e10 = e10 + 1 }
+      while probe < 1.0e-15 { probe = probe * 1.0e16; e10 = e10 - 16 }
+      while probe < 1.0 { probe = probe * 10.0; e10 = e10 - 1 }
+
+      let sigShift = 14 - e10
+      let scaled = if sigShift >= 0 {
+        if sigShift > 290 {
+          (ax * pow10Float(290)) * pow10Float(sigShift - 290)
+        } else {
+          ax * pow10Float(sigShift)
+        }
+      } else {
+        ax / pow10Float(0 - sigShift)
+      }
+      let mut digits64 = floatToInt64(scaled + 0.5)
+      if digits64 >= 1000000000000000L {
+        digits64 = digits64 / 10L
+        e10 = e10 + 1
+      }
+      let rawDigits = int64ToStr(digits64)
+      if e10 >= 0 && e10 < 15 {
+        let splitPos = e10 + 1
+        let intPart = strSlice(rawDigits, 0, splitPos)
+        let fracRaw = strSlice(rawDigits, splitPos, strLen(rawDigits))
+        let fracClean = stripTrailingZerosFrom(fracRaw, 1)
+        pfx ++ intPart ++ "." ++ fracClean
+      } else if e10 < 0 && e10 >= -4 {
+        let trimmed = stripTrailingZerosFrom(rawDigits, 1)
+        pfx ++ "0." ++ repeatZeros(0 - e10 - 1) ++ trimmed
+      } else {
+        let head = strSlice(rawDigits, 0, 1)
+        let tail = stripTrailingZerosFrom(strSlice(rawDigits, 1, strLen(rawDigits)), 1)
+        pfx ++ head ++ "." ++ tail ++ "e" ++ intToStr(e10)
+      }
+    }
+  }
+}
+
+pub impl Eq for Float {
+  fn eq(self, other: Float) -> Bool { self == other }
+}
+
+pub impl Ord for Float {
+  fn cmp(self, other: Float) -> Int {
+    if self < other { -1 } else if self > other { 1 } else { 0 }
+  }
+}
+
+pub impl Show for Float {
+  fn show(self) -> String { floatToStr(self) }
+}
+
+pub impl Float {
+  pub fn toInt(self) -> Int { floatToInt(self) }
+  pub fn toInt64(self) -> Int64 { floatToInt64(self) }
+  pub fn toBits(self) -> Int64 { floatToBits(self) }
+  pub fn abs(self) -> Float { floatAbs(self) }
+  pub fn sqrt(self) -> Float { floatSqrt(self) }
+  pub fn floor(self) -> Float { floatFloor(self) }
+  pub fn ceil(self) -> Float { floatCeil(self) }
+  pub fn trunc(self) -> Float { floatTrunc(self) }
+  pub fn isNaN(self) -> Bool { self != self }
+  pub fn isFinite(self) -> Bool {
+    let expBits = int64ToInt((floatToBits(self) >> 52L) & 2047L)
+    expBits != 2047
+  }
+}
+
 pub impl Eq for Bool {
   fn eq(self, other: Bool) -> Bool { self == other }
 }

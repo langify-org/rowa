@@ -14,6 +14,8 @@ import "./wasm.rowa"
 pub fn closeTy(t: Ty) -> Ty {
   match t {
     TInt         => TInt,
+    TInt64       => TInt64,
+    TFloat       => TFloat,
     TBool        => TBool,
     TStr         => TStr,
     TBytes       => TBytes,
@@ -23,7 +25,7 @@ pub fn closeTy(t: Ty) -> Ty {
     TArray(el)   => TArray(closeTy(el)),
     TRef(h, inn) => TRef(closeTy(h), closeTy(inn)),
     TEnum(n, as) => TEnum(n, arrMap(as, closeTy)),
-    TVar(_)      => TUnit,
+    TVar(id)     => if id < 0 { TVar(id) } else { TUnit },
     TArrow(ps, ret, eff) => TArrow(arrMap(ps, closeTy), closeTy(ret), closeRow(eff)),
     TRecord(r)   => TRecord(closeRow(r)),
     TVariant(r)  => TVariant(closeRow(r))
@@ -79,6 +81,8 @@ fn substAndCloseTPat(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>
 fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, expr: TExpr) -> TExpr {
   match expr {
     TELitInt(n)      => TELitInt(n),
+    TELitInt64(s)    => TELitInt64(s),
+    TELitFloat(s)    => TELitFloat(s),
     TELitBool(b)     => TELitBool(b),
     TELitStr(s)      => TELitStr(s),
     TELitUnit        => TELitUnit,
@@ -191,8 +195,12 @@ fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }
       let cs1 = arrMap(cs, fn(cl) => {
         match cl {
           THClause(en, on, ps, ort, b) => {
-            let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: substCloseTy(tm, rm, p.ty) })
-            THClause(en, on, ps1, substCloseTy(tm, rm, ort), substAndCloseTExpr(tm, rm, b))
+            let subParamTys = arrMap(ps, fn(p) => substVarsTy(tm, rm, p.ty))
+            let subOrt = substVarsTy(tm, rm, ort)
+            let polyVars = collectVarsTy(TArrow(subParamTys, subOrt, REmpty), { tvs: [], rvs: [] }).tvs
+            let tmCl = arrFold(polyVars, tm, fn(m, v) => if v >= 0 { mapSetInt(m, v, TVar(-1)) } else { m })
+            let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: substCloseTy(tmCl, rm, p.ty) })
+            THClause(en, on, ps1, substCloseTy(tmCl, rm, ort), substAndCloseTExpr(tmCl, rm, b))
           }
         }
       })
@@ -221,6 +229,8 @@ pub fn canonEffNames(r: Row) -> Array<String> {
 fn tyKey(t: Ty) -> String {
   match t {
     TInt         => "i",
+    TInt64       => "i64",
+    TFloat       => "f64",
     TBool        => "b",
     TStr         => "s",
     TBytes       => "bs",
@@ -304,6 +314,7 @@ type CGState = {
   rtSliceIdx: Ref<Int>,
   rtFromByteIdx: Ref<Int>,
   rtIntToStrIdx: Ref<Int>,
+  rtInt64ToStrIdx: Ref<Int>,
   nextFuncIdx: Ref<Int>,
   dataSegments: Ref<Array<String>>,
   strDataMap: Ref<StrMap<{ segIdx: Int, byteLen: Int }>>,
@@ -342,7 +353,8 @@ fn mkCGState(tprog: TProgram) -> CGState {
     rtSliceIdx: refNew(2),
     rtFromByteIdx: refNew(3),
     rtIntToStrIdx: refNew(4),
-    nextFuncIdx: refNew(9),
+    rtInt64ToStrIdx: refNew(5),
+    nextFuncIdx: refNew(10),
     dataSegments: refNew([]),
     strDataMap: refNew(smapEmpty()),
     tags: refNew([]),
@@ -400,6 +412,8 @@ fn fillRecSlot(cg: CGState, slotPos: Int, stDef: SubTypeDef) -> Unit {
 fn valTypeKey(vt: ValType) -> String {
   match vt {
     VTI32             => "i32",
+    VTI64             => "i64",
+    VTF64             => "f64",
     VTExternRef       => "ext",
     VTAnyRef          => "any",
     VTI31Ref          => "i31",
@@ -671,6 +685,8 @@ fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
 fn toValType(cg: CGState, t: Ty) -> ValType {
   match t {
     TInt                => VTI32,
+    TInt64              => VTI64,
+    TFloat              => VTF64,
     TBool               => VTI32,
     TUnit               => VTI32,
     TStr                => VTRefNull(byteArrTypeIdx()),
@@ -690,6 +706,8 @@ fn toValType(cg: CGState, t: Ty) -> ValType {
 fn ffiValType(t: Ty) -> ValType {
   match t {
     TInt       => VTI32,
+    TInt64     => VTI64,
+    TFloat     => VTF64,
     TBool      => VTI32,
     TUnit      => VTI32,
     TStr       => VTRefNull(byteArrTypeIdx()),
@@ -699,9 +717,11 @@ fn ffiValType(t: Ty) -> ValType {
   }
 }
 
-fn boxToAnyRef(actualTy: Ty) -> ByteSeq {
+fn boxToAnyRef(cg: CGState, actualTy: Ty) -> ByteSeq {
   match actualTy {
     TInt       => insRefI31(),
+    TInt64     => insStructNew(getRefLayout(cg, TInt64)),
+    TFloat     => insStructNew(getRefLayout(cg, TFloat)),
     TBool      => insRefI31(),
     TUnit      => insRefI31(),
     TExtern(_) => insAnyConvertExtern(),
@@ -712,6 +732,14 @@ fn boxToAnyRef(actualTy: Ty) -> ByteSeq {
 fn unboxFromAnyRef(cg: CGState, targetTy: Ty) -> ByteSeq {
   match targetTy {
     TInt       => bcat(insRefCastI31(), insI31GetS()),
+    TInt64     => {
+      let bIdx = getRefLayout(cg, TInt64)
+      bcat(insRefCastNonNull(bIdx), insStructGet(bIdx, 0))
+    },
+    TFloat     => {
+      let bIdx = getRefLayout(cg, TFloat)
+      bcat(insRefCastNonNull(bIdx), insStructGet(bIdx, 0))
+    },
     TBool      => bcat(insRefCastI31(), insI31GetS()),
     TUnit      => bcat(insRefCastI31(), insI31GetS()),
     TExtern(_) => insExternConvertAny(),
@@ -792,6 +820,8 @@ fn collectTPatBoundVars(pat: TPat, acc: Array<{ name: String, ty: Ty }>) -> Arra
 fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
   match e {
     TELitInt(_)              => acc,
+    TELitInt64(_)            => acc,
+    TELitFloat(_)            => acc,
     TELitBool(_)             => acc,
     TELitStr(_)              => acc,
     TELitUnit                => acc,
@@ -842,7 +872,7 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
 
 fn isCapturedByClosure(varName: String, inClos: Bool, e: TExpr) -> Bool {
   match e {
-    TELitInt(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TESccFnRef(_, _) | TETopFnRef(_, _, _, _) | TEBreak(_) | TEContinue(_) => false,
     TELocalVar(x, _)      => inClos && x == varName,
     TEMutVarGet(x, _)     => inClos && x == varName,
@@ -1127,7 +1157,7 @@ fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
   match e {
     TEResume(arg, _) => {
       let argCode = emitExpr(cg, fnSt, arg)
-      let boxCode = if tgt.isPolyRet { boxToAnyRef(texprTy(arg)) } else { BEmpty }
+      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, texprTy(arg)) } else { BEmpty }
       bcat(argCode, boxCode)
     },
     TELetIn(x, val, valTy, body, _) => {
@@ -1170,7 +1200,7 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
   match e {
     TEResume(arg, _) => {
       let argCode = emitExpr(cg, fnSt, arg)
-      let boxCode = if tgt.isPolyRet { boxToAnyRef(texprTy(arg)) } else { BEmpty }
+      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, texprTy(arg)) } else { BEmpty }
       bcatAll([argCode, boxCode, insRet()])
     },
     TELetIn(x, val, valTy, body, _) => {
@@ -1526,7 +1556,7 @@ fn emitPerformArgsLoop(
   } else {
     let argExpr = args[i]
     let aCode = emitExpr(cg, fnSt, argExpr)
-    let boxCode = if isPolyPs[i] { boxToAnyRef(texprTy(argExpr)) } else { BEmpty }
+    let boxCode = if isPolyPs[i] { boxToAnyRef(cg, texprTy(argExpr)) } else { BEmpty }
     emitPerformArgsLoop(cg, fnSt, args, isPolyPs, i + 1, bcat(acc, bcat(aCode, boxCode)))
   }
 }
@@ -1581,8 +1611,10 @@ fn bindHandlerParamsLoop(
 fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
   let bArrIdx = byteArrTypeIdx()
   match e {
-    TELitInt(n)  => insI32Const(n),
-    TELitBool(b) => insI32Const(if b { 1 } else { 0 }),
+    TELitInt(n)    => insI32Const(n),
+    TELitInt64(s)  => insI64ConstDec(s),
+    TELitFloat(s)  => insF64ConstDec(s),
+    TELitBool(b)   => insI32Const(if b { 1 } else { 0 }),
     TELitUnit    => insI32Const(0),
     TELitStr(s) => {
       let interned = internStringData(cg, s)
@@ -1645,6 +1677,34 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         bcat(emitExpr(cg, fnSt, args[0]), insCall(refGet(cg.rtFromByteIdx)))
       } else if bName == "intToStr" {
         bcat(emitExpr(cg, fnSt, args[0]), insCall(refGet(cg.rtIntToStrIdx)))
+      } else if bName == "int64ToStr" {
+        bcat(emitExpr(cg, fnSt, args[0]), insCall(refGet(cg.rtInt64ToStrIdx)))
+      } else if bName == "intToInt64" {
+        bcat(emitExpr(cg, fnSt, args[0]), insI64ExtendI32S())
+      } else if bName == "int64ToInt" {
+        bcat(emitExpr(cg, fnSt, args[0]), insI32WrapI64())
+      } else if bName == "intToFloat" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64ConvertI32S())
+      } else if bName == "int64ToFloat" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64ConvertI64S())
+      } else if bName == "floatToInt" {
+        bcat(emitExpr(cg, fnSt, args[0]), insI32TruncSatF64S())
+      } else if bName == "floatToInt64" {
+        bcat(emitExpr(cg, fnSt, args[0]), insI64TruncSatF64S())
+      } else if bName == "floatToBits" {
+        bcat(emitExpr(cg, fnSt, args[0]), insI64ReinterpretF64())
+      } else if bName == "floatFromBits" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64ReinterpretI64())
+      } else if bName == "floatAbs" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64Abs())
+      } else if bName == "floatSqrt" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64Sqrt())
+      } else if bName == "floatFloor" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64Floor())
+      } else if bName == "floatCeil" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64Ceil())
+      } else if bName == "floatTrunc" {
+        bcat(emitExpr(cg, fnSt, args[0]), insF64Trunc())
       } else if bName == "arrLen" {
         bcat(emitExpr(cg, fnSt, args[0]), insArrayLen())
       } else if bName == "arrPush" {
@@ -1815,7 +1875,13 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       }
     },
 
-    TEUnaryNeg(x) => bcatAll([insI32Const(0), emitExpr(cg, fnSt, x), insI32Sub()]),
+    TEUnaryNeg(x) => {
+      match texprTy(x) {
+        TInt64 => bcatAll([insI64ConstSmall(0), emitExpr(cg, fnSt, x), insI64Sub()]),
+        TFloat => bcat(emitExpr(cg, fnSt, x), insF64Neg()),
+        _      => bcatAll([insI32Const(0), emitExpr(cg, fnSt, x), insI32Sub()])
+      }
+    },
     TEUnaryNot(x) => bcat(emitExpr(cg, fnSt, x), insI32Eqz()),
 
     TEBinOp(op, lhs, rhs, _) => {
@@ -1842,50 +1908,80 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         OpEq => {
           let lCode = emitExpr(cg, fnSt, lhs)
           let rCode = emitExpr(cg, fnSt, rhs)
-          let isByteLike = match texprTy(lhs) {
-            TStr   => true,
-            TBytes => true,
-            _      => false
-          }
-          if isByteLike {
-            bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx))])
-          } else {
-            bcatAll([lCode, rCode, insI32Eq()])
+          match texprTy(lhs) {
+            TStr   => bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx))]),
+            TBytes => bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx))]),
+            TInt64 => bcatAll([lCode, rCode, insI64Eq()]),
+            TFloat => bcatAll([lCode, rCode, insF64Eq()]),
+            _      => bcatAll([lCode, rCode, insI32Eq()])
           }
         },
         OpNeq => {
           let lCode = emitExpr(cg, fnSt, lhs)
           let rCode = emitExpr(cg, fnSt, rhs)
-          let isByteLike = match texprTy(lhs) {
-            TStr   => true,
-            TBytes => true,
-            _      => false
-          }
-          if isByteLike {
-            bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx)), insI32Eqz()])
-          } else {
-            bcatAll([lCode, rCode, insI32Ne()])
+          match texprTy(lhs) {
+            TStr   => bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx)), insI32Eqz()]),
+            TBytes => bcatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx)), insI32Eqz()]),
+            TInt64 => bcatAll([lCode, rCode, insI64Ne()]),
+            TFloat => bcatAll([lCode, rCode, insF64Ne()]),
+            _      => bcatAll([lCode, rCode, insI32Ne()])
           }
         },
         _ => {
           let lCode = emitExpr(cg, fnSt, lhs)
           let rCode = emitExpr(cg, fnSt, rhs)
-          let opIns = match op {
-            OpAdd    => insI32Add(),
-            OpSub    => insI32Sub(),
-            OpMul    => insI32Mul(),
-            OpDiv    => insI32DivS(),
-            OpMod    => insI32RemS(),
-            OpBitAnd => insI32And(),
-            OpBitOr  => insI32Or(),
-            OpBitXor => insI32Xor(),
-            OpShl    => insI32Shl(),
-            OpShrU   => insI32ShrU(),
-            OpLt     => insI32LtS(),
-            OpLe     => insI32LeS(),
-            OpGt     => insI32GtS(),
-            OpGe     => insI32GeS(),
-            _        => BEmpty
+          let opIns = match texprTy(lhs) {
+            TInt64 => {
+              match op {
+                OpAdd    => insI64Add(),
+                OpSub    => insI64Sub(),
+                OpMul    => insI64Mul(),
+                OpDiv    => insI64DivS(),
+                OpMod    => insI64RemS(),
+                OpBitAnd => insI64And(),
+                OpBitOr  => insI64Or(),
+                OpBitXor => insI64Xor(),
+                OpShl    => insI64Shl(),
+                OpShrU   => insI64ShrU(),
+                OpLt     => insI64LtS(),
+                OpLe     => insI64LeS(),
+                OpGt     => insI64GtS(),
+                OpGe     => insI64GeS(),
+                _        => BEmpty
+              }
+            },
+            TFloat => {
+              match op {
+                OpAdd => insF64Add(),
+                OpSub => insF64Sub(),
+                OpMul => insF64Mul(),
+                OpDiv => insF64Div(),
+                OpLt  => insF64Lt(),
+                OpLe  => insF64Le(),
+                OpGt  => insF64Gt(),
+                OpGe  => insF64Ge(),
+                _     => BEmpty
+              }
+            },
+            _ => {
+              match op {
+                OpAdd    => insI32Add(),
+                OpSub    => insI32Sub(),
+                OpMul    => insI32Mul(),
+                OpDiv    => insI32DivS(),
+                OpMod    => insI32RemS(),
+                OpBitAnd => insI32And(),
+                OpBitOr  => insI32Or(),
+                OpBitXor => insI32Xor(),
+                OpShl    => insI32Shl(),
+                OpShrU   => insI32ShrU(),
+                OpLt     => insI32LtS(),
+                OpLe     => insI32LeS(),
+                OpGt     => insI32GtS(),
+                OpGe     => insI32GeS(),
+                _        => BEmpty
+              }
+            }
           }
           bcatAll([lCode, rCode, opIns])
         }
@@ -2351,7 +2447,29 @@ fn emitRuntimeHelpers(cg: CGState) -> Unit {
   )
   let codeIntToStr = bcatAll([zeroCheck, initVars, insLoop(BTEmpty, i2sLoop), signFix, insLocalGet(3)])
 
-  let abiBase = refGet(cg.rtBaseFuncIdx) + 5
+  let sigInt64ToStr = internFuncSig(cg, [VTI64], [byteVt])
+  let zeroCheck64 = bcatAll([
+    insLocalGet(0), insI64Eqz(),
+    insIfElse(BTEmpty, bcatAll([insI32Const(48), insCall(rtFromByte), insRet()]), NoneVal)
+  ])
+  let initVars64 = bcatAll([
+    insLocalGet(0), insI64ConstSmall(0), insI64LtS(), insLocalTee(1),
+    insIfElse(BTVal(VTI64), bcatAll([insI64ConstSmall(0), insLocalGet(0), insI64Sub()]), SomeVal(insLocalGet(0))),
+    insLocalSet(2),
+    insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
+  ])
+  let i64sLoop = bcatAll([
+    insLocalGet(2), insI64ConstSmall(10), insI64RemU(), insI32WrapI64(), insLocalSet(4),
+    insLocalGet(2), insI64ConstSmall(10), insI64DivU(), insLocalSet(2),
+    insI32Const(48), insLocalGet(4), insI32Add(), insCall(rtFromByte),
+    insLocalGet(3),
+    insCall(rtConcat),
+    insLocalSet(3),
+    insLocalGet(2), insI64ConstSmall(0), insI64Ne(), insBrIf(0)
+  ])
+  let codeInt64ToStr = bcatAll([zeroCheck64, initVars64, insLoop(BTEmpty, i64sLoop), signFix, insLocalGet(3)])
+
+  let abiBase = refGet(cg.rtBaseFuncIdx) + 6
   let sigAbiLen = internFuncSig(cg, [byteVt], [VTI32])
   let sigAbiGet = internFuncSig(cg, [byteVt, VTI32], [VTI32])
   let sigAbiNew = internFuncSig(cg, [VTI32], [byteVt])
@@ -2362,6 +2480,7 @@ fn emitRuntimeHelpers(cg: CGState) -> Unit {
   putCompiledFunc(cg, refGet(cg.rtSliceIdx), { typeIdx: sigSlice, locals: [VTI32, byteVt], code: codeSlice })
   putCompiledFunc(cg, rtFromByte, { typeIdx: sigFromByte, locals: [byteVt], code: codeFromByte })
   putCompiledFunc(cg, refGet(cg.rtIntToStrIdx), { typeIdx: sigIntToStr, locals: [VTI32, VTI32, byteVt, VTI32], code: codeIntToStr })
+  putCompiledFunc(cg, refGet(cg.rtInt64ToStrIdx), { typeIdx: sigInt64ToStr, locals: [VTI32, VTI64, byteVt, VTI32], code: codeInt64ToStr })
 
   putCompiledFunc(cg, abiBase + 0, { typeIdx: sigAbiLen, locals: [], code: bcat(insLocalGet(0), insArrayLen()) })
   putCompiledFunc(cg, abiBase + 1, { typeIdx: sigAbiGet, locals: [], code: bcatAll([insLocalGet(0), insLocalGet(1), insArrayGetU(bArrIdx)]) })
@@ -2517,7 +2636,7 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
       })
     })
 
-    // 2. Reserve the 9 pure-Wasm runtime + ABI helper functions
+    // 2. Reserve the 10 pure-Wasm runtime + ABI helper functions
     let rtBase = impBuild.nextIdx
     refSet(cg.rtBaseFuncIdx, rtBase)
     refSet(cg.rtConcatIdx, rtBase + 0)
@@ -2525,7 +2644,8 @@ pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
     refSet(cg.rtSliceIdx, rtBase + 2)
     refSet(cg.rtFromByteIdx, rtBase + 3)
     refSet(cg.rtIntToStrIdx, rtBase + 4)
-    refSet(cg.nextFuncIdx, rtBase + 9)
+    refSet(cg.rtInt64ToStrIdx, rtBase + 5)
+    refSet(cg.nextFuncIdx, rtBase + 10)
     emitRuntimeHelpers(cg)
 
     // 3. Synthesize `$mkHostEv_<Eff>` builders for needed `extern effect`s

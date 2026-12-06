@@ -50,6 +50,8 @@ pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
 
 pub enum ValType {
   VTI32,
+  VTI64,
+  VTF64,
   VTExternRef,
   VTAnyRef,
   VTI31Ref,
@@ -60,6 +62,8 @@ pub enum ValType {
 pub fn encodeValType(vt: ValType) -> ByteSeq {
   match vt {
     VTI32             => bone(127),
+    VTI64             => bone(126),
+    VTF64             => bone(124),
     VTExternRef       => bone(111),
     VTAnyRef          => bone(110),
     VTI31Ref          => bone(108),
@@ -235,6 +239,336 @@ pub fn insI32Or() -> ByteSeq { bone(114) }
 pub fn insI32Xor() -> ByteSeq { bone(115) }
 pub fn insI32Shl() -> ByteSeq { bone(116) }
 pub fn insI32ShrU() -> ByteSeq { bone(118) }
+
+// --- 64-bit `i64` & IEEE-754 `f64` Constant Encoders and Instructions ---
+
+pub fn sleb128Limbs64(w0Init: Int, w1Init: Int, w2Init: Int, w3Init: Int) -> ByteSeq {
+  let mut w0 = w0Init
+  let mut w1 = w1Init
+  let mut w2 = w2Init
+  let mut w3 = w3Init
+  let mut acc = BEmpty
+  let mut done = false
+  while !done {
+    let b = w0 & 127
+    let signFill = if (w3 & 32768) != 0 { 65024 } else { 0 }
+    let nw0 = (w0 >> 7) | ((w1 & 127) << 9)
+    let nw1 = (w1 >> 7) | ((w2 & 127) << 9)
+    let nw2 = (w2 >> 7) | ((w3 & 127) << 9)
+    let nw3 = (w3 >> 7) | signFill
+    let signBit = (b & 64) != 0
+    if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
+       (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
+      acc = bcat(acc, bone(b))
+      done = true
+    } else {
+      acc = bcat(acc, bone(b | 128))
+      w0 = nw0
+      w1 = nw1
+      w2 = nw2
+      w3 = nw3
+    }
+  }
+  acc
+}
+
+pub fn insI64ConstSmall(n: Int) -> ByteSeq {
+  bcat(bone(66), sleb128(n))
+}
+
+pub fn insI64ConstDec(decStr: String) -> ByteSeq {
+  let n = strLen(decStr)
+  let mut i = 0
+  let mut w0 = 0
+  let mut w1 = 0
+  let mut w2 = 0
+  let mut w3 = 0
+  while i < n {
+    let d = strByteAt(decStr, i) - 48
+    let t0 = w0 * 10 + d
+    w0 = t0 & 65535
+    let c0 = t0 >> 16
+    let t1 = w1 * 10 + c0
+    w1 = t1 & 65535
+    let c1 = t1 >> 16
+    let t2 = w2 * 10 + c1
+    w2 = t2 & 65535
+    let c2 = t2 >> 16
+    let t3 = w3 * 10 + c2
+    w3 = t3 & 65535
+    i = i + 1
+  }
+  bcat(bone(66), sleb128Limbs64(w0, w1, w2, w3))
+}
+
+fn encodeF64BytesDec(s: String) -> Array<Int> {
+  let n = strLen(s)
+  let mut i = 0
+  let mut w0 = 0
+  let mut w1 = 0
+  let mut w2 = 0
+  let mut w3 = 0
+  let mut sigDigits = 0
+  let mut exp10 = 0
+  let mut seenDot = false
+  while i < n {
+    let b = strByteAt(s, i)
+    if b == 46 {
+      seenDot = true
+      i = i + 1
+    } else if b == 101 || b == 69 {
+      i = i + 1
+      let mut eNeg = false
+      if i < n && (strByteAt(s, i) == 45 || strByteAt(s, i) == 43) {
+        eNeg = strByteAt(s, i) == 45
+        i = i + 1
+      }
+      let mut ev = 0
+      while i < n {
+        ev = ev * 10 + (strByteAt(s, i) - 48)
+        i = i + 1
+      }
+      exp10 = exp10 + (if eNeg { 0 - ev } else { ev })
+    } else {
+      let d = b - 48
+      if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 && d == 0 {
+        if seenDot { exp10 = exp10 - 1 }
+      } else if sigDigits < 19 {
+        let t0 = w0 * 10 + d
+        w0 = t0 & 65535
+        let c0 = t0 >> 16
+        let t1 = w1 * 10 + c0
+        w1 = t1 & 65535
+        let c1 = t1 >> 16
+        let t2 = w2 * 10 + c1
+        w2 = t2 & 65535
+        let c2 = t2 >> 16
+        let t3 = w3 * 10 + c2
+        w3 = t3 & 65535
+        sigDigits = sigDigits + 1
+        if seenDot { exp10 = exp10 - 1 }
+      } else {
+        if !seenDot { exp10 = exp10 + 1 }
+      }
+      i = i + 1
+    }
+  }
+
+  if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 {
+    [0, 0, 0, 0, 0, 0, 0, 0]
+  } else if exp10 > 310 {
+    [0, 0, 0, 0, 0, 0, 240, 127]
+  } else if exp10 < -350 {
+    [0, 0, 0, 0, 0, 0, 0, 0]
+  } else {
+    let mut u = [0, 0, 0, 0, w0, w1, w2, w3]
+    let mut e2 = -64
+
+    while ((u[7] >> 15) & 1) == 0 {
+      let mut c = 0
+      let mut k = 0
+      while k < 8 {
+        let nxt = (u[k] << 1) | c
+        u = arrSet(u, k, nxt & 65535)
+        c = (nxt >> 16) & 1
+        k = k + 1
+      }
+      e2 = e2 - 1
+    }
+
+    while exp10 > 0 {
+      while (u[7] >> 13) != 0 {
+        let sticky = u[0] & 1
+        let mut c = 0
+        let mut k = 7
+        while k >= 0 {
+          let cur = u[k]
+          u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+          c = cur & 1
+          k = k - 1
+        }
+        u = arrSet(u, 0, u[0] | sticky)
+        e2 = e2 + 1
+      }
+      let mut c = 0
+      let mut k = 0
+      while k < 8 {
+        let prod = u[k] * 5 + c
+        u = arrSet(u, k, prod & 65535)
+        c = prod >> 16
+        k = k + 1
+      }
+      e2 = e2 + 1
+      while ((u[7] >> 15) & 1) == 0 {
+        let mut c2 = 0
+        let mut k2 = 0
+        while k2 < 8 {
+          let nxt = (u[k2] << 1) | c2
+          u = arrSet(u, k2, nxt & 65535)
+          c2 = (nxt >> 16) & 1
+          k2 = k2 + 1
+        }
+        e2 = e2 - 1
+      }
+      exp10 = exp10 - 1
+    }
+
+    while exp10 < 0 {
+      while ((u[7] >> 15) & 1) == 0 {
+        let mut c = 0
+        let mut k = 0
+        while k < 8 {
+          let nxt = (u[k] << 1) | c
+          u = arrSet(u, k, nxt & 65535)
+          c = (nxt >> 16) & 1
+          k = k + 1
+        }
+        e2 = e2 - 1
+      }
+      let mut rem = 0
+      let mut k = 7
+      while k >= 0 {
+        let cur = (rem << 16) | u[k]
+        u = arrSet(u, k, cur / 5)
+        rem = cur % 5
+        k = k - 1
+      }
+      if rem != 0 {
+        u = arrSet(u, 0, u[0] | 1)
+      }
+      e2 = e2 - 1
+      while ((u[7] >> 15) & 1) == 0 {
+        let mut c2 = 0
+        let mut k2 = 0
+        while k2 < 8 {
+          let nxt = (u[k2] << 1) | c2
+          u = arrSet(u, k2, nxt & 65535)
+          c2 = (nxt >> 16) & 1
+          k2 = k2 + 1
+        }
+        e2 = e2 - 1
+      }
+      exp10 = exp10 + 1
+    }
+
+    let unbiasedExp = e2 + 127
+    if unbiasedExp > 1023 {
+      [0, 0, 0, 0, 0, 0, 240, 127]
+    } else {
+      let mut shiftRight = 75
+      let mut biasedExp = unbiasedExp + 1023
+      if biasedExp <= 0 {
+        shiftRight = shiftRight + (1 - biasedExp)
+        biasedExp = 0
+      }
+      if shiftRight > 130 {
+        [0, 0, 0, 0, 0, 0, 0, 0]
+      } else {
+        let mut roundBit = 0
+        let mut stickyBit = 0
+        let mut sIdx = 0
+        while sIdx < shiftRight {
+          stickyBit = stickyBit | roundBit
+          roundBit = u[0] & 1
+          let mut c = 0
+          let mut k = 7
+          while k >= 0 {
+            let cur = u[k]
+            u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+            c = cur & 1
+            k = k - 1
+          }
+          sIdx = sIdx + 1
+        }
+        if roundBit == 1 && (stickyBit == 1 || (u[0] & 1) == 1) {
+          let mut c = 1
+          let mut k = 0
+          while k < 4 {
+            let s2 = u[k] + c
+            u = arrSet(u, k, s2 & 65535)
+            c = s2 >> 16
+            k = k + 1
+          }
+          if (u[3] >> 5) != 0 {
+            let mut cc = 0
+            let mut k2 = 3
+            while k2 >= 0 {
+              let cur = u[k2]
+              u = arrSet(u, k2, ((cur >> 1) | (cc << 15)) & 65535)
+              cc = cur & 1
+              k2 = k2 - 1
+            }
+            biasedExp = biasedExp + 1
+          } else if biasedExp == 0 && (u[3] >> 4) != 0 {
+            biasedExp = 1
+          }
+        }
+        if biasedExp >= 2047 {
+          [0, 0, 0, 0, 0, 0, 240, 127]
+        } else {
+          let fracHi = u[3] & 15
+          let w3Final = fracHi | (biasedExp << 4)
+          [
+            u[0] & 255, (u[0] >> 8) & 255,
+            u[1] & 255, (u[1] >> 8) & 255,
+            u[2] & 255, (u[2] >> 8) & 255,
+            w3Final & 255, (w3Final >> 8) & 255
+          ]
+        }
+      }
+    }
+  }
+}
+
+pub fn insF64ConstDec(decStr: String) -> ByteSeq {
+  bcat(bone(68), bmany(encodeF64BytesDec(decStr)))
+}
+
+pub fn insI64Eqz() -> ByteSeq { bone(80) }
+pub fn insI64Eq() -> ByteSeq { bone(81) }
+pub fn insI64Ne() -> ByteSeq { bone(82) }
+pub fn insI64LtS() -> ByteSeq { bone(83) }
+pub fn insI64GtS() -> ByteSeq { bone(85) }
+pub fn insI64LeS() -> ByteSeq { bone(87) }
+pub fn insI64GeS() -> ByteSeq { bone(89) }
+pub fn insI64Add() -> ByteSeq { bone(124) }
+pub fn insI64Sub() -> ByteSeq { bone(125) }
+pub fn insI64Mul() -> ByteSeq { bone(126) }
+pub fn insI64DivS() -> ByteSeq { bone(127) }
+pub fn insI64DivU() -> ByteSeq { bone(128) }
+pub fn insI64RemS() -> ByteSeq { bone(129) }
+pub fn insI64RemU() -> ByteSeq { bone(130) }
+pub fn insI64And() -> ByteSeq { bone(131) }
+pub fn insI64Or() -> ByteSeq { bone(132) }
+pub fn insI64Xor() -> ByteSeq { bone(133) }
+pub fn insI64Shl() -> ByteSeq { bone(134) }
+pub fn insI64ShrU() -> ByteSeq { bone(136) }
+
+pub fn insF64Eq() -> ByteSeq { bone(97) }
+pub fn insF64Ne() -> ByteSeq { bone(98) }
+pub fn insF64Lt() -> ByteSeq { bone(99) }
+pub fn insF64Gt() -> ByteSeq { bone(100) }
+pub fn insF64Le() -> ByteSeq { bone(101) }
+pub fn insF64Ge() -> ByteSeq { bone(102) }
+pub fn insF64Abs() -> ByteSeq { bone(153) }
+pub fn insF64Neg() -> ByteSeq { bone(154) }
+pub fn insF64Ceil() -> ByteSeq { bone(155) }
+pub fn insF64Floor() -> ByteSeq { bone(156) }
+pub fn insF64Trunc() -> ByteSeq { bone(157) }
+pub fn insF64Sqrt() -> ByteSeq { bone(159) }
+pub fn insF64Add() -> ByteSeq { bone(160) }
+pub fn insF64Sub() -> ByteSeq { bone(161) }
+pub fn insF64Mul() -> ByteSeq { bone(162) }
+pub fn insF64Div() -> ByteSeq { bone(163) }
+
+pub fn insI32WrapI64() -> ByteSeq { bone(167) }
+pub fn insI32TruncSatF64S() -> ByteSeq { bmany([252, 2]) }
+pub fn insI64ExtendI32S() -> ByteSeq { bone(172) }
+pub fn insI64TruncSatF64S() -> ByteSeq { bmany([252, 6]) }
+pub fn insF64ConvertI32S() -> ByteSeq { bone(183) }
+pub fn insF64ConvertI64S() -> ByteSeq { bone(185) }
+pub fn insI64ReinterpretF64() -> ByteSeq { bone(189) }
+pub fn insF64ReinterpretI64() -> ByteSeq { bone(191) }
 
 pub fn insLocalGet(idx: Int) -> ByteSeq { bcat(bone(32), uleb128(idx)) }
 pub fn insLocalSet(idx: Int) -> ByteSeq { bcat(bone(33), uleb128(idx)) }
