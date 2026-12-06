@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROWA="./.lake/build/bin/rowa"
+
+echo "=== 0. Verify Zero 'sorry' in Mechanized Lean 4 Proof (Rowa/Soundness.lean) ==="
+if grep -n '\bsorry\b' Rowa/Soundness.lean; then
+  echo "FAIL: found sorry in Rowa/Soundness.lean"; exit 1
+fi
+echo "✓ Zero 'sorry' in Rowa/Soundness.lean"
+
+echo "=== 1. Showcase E2E ==="
+OUT1="$($ROWA run examples/showcase.rowa)"
+echo "$OUT1"
+grep -q 'demoRecords() => Hello, Alice! / Hello, Bob! / p=10' <<<"$OUT1"
+grep -q 'demoEffectsOk() => DONE: Write rowa in Lean 4' <<<"$OUT1"
+grep -q 'demoEffectsAbort() => ABORTED => forbidden: guest' <<<"$OUT1"
+grep -q 'demoClosuresAndRec() => 140' <<<"$OUT1"
+
+echo "=== 2. Edge Cases E2E ==="
+OUT2="$($ROWA run tests/edge_cases.rowa)"
+echo "$OUT2"
+grep -q 'testHigherOrderEffect() => 45' <<<"$OUT2"
+grep -q 'testMiddlewareForwarding() => 73' <<<"$OUT2"
+grep -q 'testPolyAbort() => answer=42|E:bad int|E:bad str' <<<"$OUT2"
+grep -q 'testOpenVariant() => 38' <<<"$OUT2"
+
+echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
+$ROWA check examples/webapp/app.rowa
+OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
+echo "$OUT3"
+grep -q 'renderLive() => <ul><li>\[WASM\]</li><li>\[LEAN\]</li><li>\[ROWA\] ★</li></ul>' <<<"$OUT3"
+grep -q 'testOfflineMock() => mock:/items/alpha, mock:/items/beta' <<<"$OUT3"
+
+echo "=== 4. Negative Type, Effect & Module Soundness Checks ==="
+TMPDIR_TEST="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
+# 4a. Missing record field
+cat > "$TMPDIR_TEST/bad_rec.rowa" <<'EOF'
+fn greet(u) { u.name }
+pub fn main() -> String { greet({ age: 20 }) }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_rec.rowa" 2>"$TMPDIR_TEST/err1.txt"; then exit 1; fi
+grep -q "missing record field 'name'" "$TMPDIR_TEST/err1.txt"
+echo "✓ Caught missing record field: $(cat "$TMPDIR_TEST/err1.txt")"
+
+# 4b. Non-exhaustive variant match
+cat > "$TMPDIR_TEST/bad_var.rowa" <<'EOF'
+fn make(b) { if b { Ok(1) } else { Err("no") } }
+pub fn main() -> Int { match make(true) { Ok(x) => x } }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_var.rowa" 2>"$TMPDIR_TEST/err2.txt"; then exit 1; fi
+grep -q "missing variant case 'Err'" "$TMPDIR_TEST/err2.txt"
+echo "✓ Caught non-exhaustive match: $(cat "$TMPDIR_TEST/err2.txt")"
+
+# 4c. Unhandled internal effect on exported pub fn
+cat > "$TMPDIR_TEST/bad_eff.rowa" <<'EOF'
+effect Db { fn get(id: Int) -> Int }
+pub fn main() -> Int { Db.get(1) }
+EOF
+if $ROWA build "$TMPDIR_TEST/bad_eff.rowa" 2>"$TMPDIR_TEST/err3.txt"; then exit 1; fi
+grep -q "unhandled effect(s): Db" "$TMPDIR_TEST/err3.txt"
+echo "✓ Caught unhandled internal effect leak: $(cat "$TMPDIR_TEST/err3.txt")"
+
+# 4d. Array invariance (prevents TypeScript's covariant array hole!)
+cat > "$TMPDIR_TEST/bad_arr_cov.rowa" <<'EOF'
+fn readNames(xs: Array<{ name: String }>) -> String { xs[0].name }
+pub fn main() -> String { readNames([{ name: "Alice", age: 20 }]) }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/err4.txt"; then exit 1; fi
+grep -q "record field 'age'" "$TMPDIR_TEST/err4.txt"
+echo "✓ Caught covariant array unsoundness: $(cat "$TMPDIR_TEST/err4.txt")"
+
+# 4e. Forbidden `extern fn` (forces all host FFI through tracked `extern effect`)
+cat > "$TMPDIR_TEST/bad_extern_fn.rowa" <<'EOF'
+extern fn sneakFetch(url: String) -> String
+pub fn main() -> String { "x" }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_extern_fn.rowa" 2>"$TMPDIR_TEST/err5.txt"; then exit 1; fi
+grep -q "'extern fn' is forbidden" "$TMPDIR_TEST/err5.txt"
+echo "✓ Caught forbidden 'extern fn': $(cat "$TMPDIR_TEST/err5.txt")"
+
+# 4f. FFI type firewall on `extern effect` (blocks raw WasmGC structs crossing JS boundary)
+cat > "$TMPDIR_TEST/bad_ffi_ty.rowa" <<'EOF'
+extern effect BadHost {
+  fn leak(rec: { x: Int }) -> Int
+}
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_ffi_ty.rowa" 2>"$TMPDIR_TEST/err6.txt"; then exit 1; fi
+grep -q "not FFI-safe" "$TMPDIR_TEST/err6.txt"
+echo "✓ Caught non-FFI-safe extern effect type: $(cat "$TMPDIR_TEST/err6.txt")"
+
+# 4g. Branded opaque `Extern<Tag>` mismatch (`Extern<DomNode>` != `Extern<DbConn>`)
+cat > "$TMPDIR_TEST/bad_extern_brand.rowa" <<'EOF'
+extern effect Host {
+  fn openDb() -> Extern<DbConn>
+  fn mountDom(el: Extern<DomNode>) -> Unit
+}
+pub fn main() -> Unit {
+  Host.mountDom(Host.openDb())
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_extern_brand.rowa" 2>"$TMPDIR_TEST/err7.txt"; then exit 1; fi
+grep -q "opaque Extern<DbConn> cannot unify with Extern<DomNode>" "$TMPDIR_TEST/err7.txt"
+echo "✓ Caught opaque Extern<Tag> brand mismatch: $(cat "$TMPDIR_TEST/err7.txt")"
+
+# 4h. `pub effect` missing explicit closed types
+cat > "$TMPDIR_TEST/bad_pub_eff.rowa" <<'EOF'
+pub effect Leaky { fn op(x) }
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_pub_eff.rowa" 2>"$TMPDIR_TEST/err8.txt"; then exit 1; fi
+grep -q "must specify an explicit type" "$TMPDIR_TEST/err8.txt"
+echo "✓ Caught unannotated 'pub effect': $(cat "$TMPDIR_TEST/err8.txt")"
+
+# 4i. Circular `import` DAG check
+cat > "$TMPDIR_TEST/cyc_a.rowa" <<'EOF'
+import "./cyc_b.rowa"
+pub fn a() -> Int { 1 }
+EOF
+cat > "$TMPDIR_TEST/cyc_b.rowa" <<'EOF'
+import "./cyc_a.rowa"
+pub fn b() -> Int { 2 }
+EOF
+if $ROWA check "$TMPDIR_TEST/cyc_a.rowa" 2>"$TMPDIR_TEST/err9.txt"; then exit 1; fi
+grep -q "circular import detected" "$TMPDIR_TEST/err9.txt"
+echo "✓ Caught circular module import: $(cat "$TMPDIR_TEST/err9.txt")"
+
+# 4j. Private function encapsulation across modules
+cat > "$TMPDIR_TEST/priv_leak.rowa" <<EOF
+import "$(pwd)/examples/webapp/array_lib.rowa"
+pub fn main() -> Int { mapLoop([], fn(x) => x, 0, []) }
+EOF
+if $ROWA check "$TMPDIR_TEST/priv_leak.rowa" 2>"$TMPDIR_TEST/err10.txt"; then exit 1; fi
+grep -q "unbound variable 'mapLoop'" "$TMPDIR_TEST/err10.txt"
+echo "✓ Caught private module symbol access: $(cat "$TMPDIR_TEST/err10.txt")"
+
+echo "=== ALL SOUNDNESS & E2E TESTS PASSED ==="

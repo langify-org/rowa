@@ -1,0 +1,72 @@
+// Edge-case verification:
+// 1. Higher-order effect polymorphism (`applyTwice` with an effectful lambda!)
+// 2. Middleware / nested handler forwarding (inner handler delegates to outer handler!)
+// 3. Polymorphic abort effect (`fn raise(msg: String) -> a` used at both Int and String!)
+// 4. Open variant pattern match with wildcard
+
+effect Counter {
+  fn add(n: Int) -> Int
+}
+
+effect Fail {
+  fn raise(msg: String) -> a
+}
+
+fn applyTwice(f, x) {
+  f(f(x))
+}
+
+// Higher-order effectful closure passed through pure-looking `applyTwice`
+pub fn testHigherOrderEffect() -> Int {
+  let step = fn(x) {
+    let bonus = Counter.add(x)
+    x + bonus
+  }
+  handle applyTwice(step, 5) with {
+    Counter.add(n) => resume(n * 2)
+  }
+  // step(5) = 5 + 10 = 15; step(15) = 15 + 30 = 45
+}
+
+// Nested handler middleware: inner `Counter` doubles the argument and delegates to outer `Counter`!
+pub fn testMiddlewareForwarding() -> Int {
+  handle (
+    handle Counter.add(7) with {
+      Counter.add(n) => resume(Counter.add(n * 10))
+    }
+  ) with {
+    Counter.add(m) => resume(m + 3)
+  }
+  // inner intercepts 7 -> calls outer Counter.add(70) -> 73
+}
+
+// Polymorphic `Fail.raise(msg) -> a` used at BOTH `Int` and `String` in the same function!
+fn riskyCompute(flag: Int) {
+  let num : Int = if flag == 1 { Fail.raise("bad int") } else { 21 }
+  let label : String = if flag == 2 { Fail.raise("bad str") } else { "answer=" }
+  Ok(label ++ intToStr(num * 2))
+}
+
+pub fn testPolyAbort() -> String {
+  let r0 = handle riskyCompute(0) with { Fail.raise(m) => Err(m) }
+  let r1 = handle riskyCompute(1) with { Fail.raise(m) => Err(m) }
+  let r2 = handle riskyCompute(2) with { Fail.raise(m) => Err(m) }
+  let fmt = fn(r) => match r {
+    Ok(s)  => s,
+    Err(e) => "E:" ++ e
+  }
+  fmt(r0) ++ "|" ++ fmt(r1) ++ "|" ++ fmt(r2)
+}
+
+// Open variant match with wildcard (`_`)
+fn classifyEvent(ev) {
+  match ev {
+    Click(x) => x * 10,
+    _        => -1
+  }
+}
+
+pub fn testOpenVariant() -> Int {
+  classifyEvent(Click(4)) + classifyEvent(Hover("menu")) + classifyEvent(Quit)
+  // 40 + (-1) + (-1) = 38
+}

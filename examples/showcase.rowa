@@ -1,0 +1,104 @@
+// rowa showcase: Records, Variants, and Algebraic Effects unified by Row Polymorphism
+
+effect Store {
+  fn load(id: Int)
+  fn save(todo) -> Unit
+}
+
+effect Auth {
+  fn checkRole(role: String) -> Unit
+}
+
+// 1. Structural Record Row Polymorphism (zero type annotations!)
+// Inferred: fn greet(u: { name: String | r0 }) -> String / {}
+fn greet(u) {
+  "Hello, " ++ u.name ++ "!"
+}
+
+// Record update `{ ...todo, done: true }` preserves any extra fields `r`!
+// Inferred: fn complete(todo: { done: t0 | r1 }) -> { done: Bool | r1 } / {}
+fn complete(todo) {
+  { ...todo, done: true }
+}
+
+// 2. Higher-Order Effect Row Polymorphism
+// Inferred: fn applyTwice(f: (t0) -> t0 / {r0}, x: t0) -> t0 / {r0}
+fn applyTwice(f, x) {
+  f(f(x))
+}
+
+// 3. Direct-Style Effects + Structural Variants (`Some` / `None`, `Ok` / `Err`)
+// Inferred: fn markDone(role: String, id: Int) -> [ Err(String) | Ok(...) | r ] / { Auth, Store }
+fn markDone(role, id) {
+  Auth.checkRole(role)
+  match Store.load(id) {
+    Some(todo) => {
+      let updated = complete(todo)
+      Store.save(updated)
+      Ok(updated)
+    }
+    None => Err("not found")
+  }
+}
+
+// --- Exported WasmGC Entry Points ---
+
+// Demo 1: Same `greet` works on completely different structural record shapes,
+// and `complete` preserves extra fields (`priority`) it never knew about!
+pub fn demoRecords() -> String {
+  let g1 = greet({ name: "Alice", age: 20 })
+  let g2 = greet({ id: 7, active: true, name: "Bob" })
+  let task = complete({ id: 1, title: "Ship WasmGC", done: false, priority: 10 })
+  g1 ++ " / " ++ g2 ++ " / p=" ++ intToStr(task.priority)
+}
+
+// Demo 2: Direct-style `Store` + `Auth` effects with `resume(...)` continuation
+pub fn demoEffectsOk() -> String {
+  let seed = { id: 1, title: "Write rowa in Lean 4", done: false }
+  let res = handle markDone("admin", 1) with {
+    Auth.checkRole(role) =>
+      if role == "admin" {
+        resume(())
+      } else {
+        Err("forbidden: " ++ role)
+      },
+    Store.load(id) =>
+      if id == 1 { resume(Some(seed)) } else { resume(None) },
+    Store.save(_) =>
+      resume(())
+  }
+  match res {
+    Ok(t)  => if t.done { "DONE: " ++ t.title } else { "NOT DONE" },
+    Err(e) => "ERR: " ++ e
+  }
+}
+
+// Demo 3: Same `markDone` aborts early via Wasm `try_table`/`throw` when handler skips `resume`!
+pub fn demoEffectsAbort() -> String {
+  let seed = { id: 1, title: "Write rowa in Lean 4", done: false }
+  let res = handle markDone("guest", 1) with {
+    Auth.checkRole(role) =>
+      if role == "admin" {
+        resume(())
+      } else {
+        Err("forbidden: " ++ role)
+      },
+    Store.load(_) => resume(Some(seed)),
+    Store.save(_) => resume(())
+  }
+  match res {
+    Ok(t)  => "DONE: " ++ t.title,
+    Err(e) => "ABORTED => " ++ e
+  }
+}
+
+// Demo 4: Higher-order closures + recursion on WasmGC
+fn fact(n) {
+  if n <= 1 { 1 } else { n * fact(n - 1) }
+}
+
+pub fn demoClosuresAndRec() -> Int {
+  let offset = 10
+  let bump = fn(x) => x + offset
+  applyTwice(bump, fact(5))
+}
