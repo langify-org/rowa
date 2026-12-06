@@ -107,7 +107,10 @@ pub type TFnDecl = {
   params: Array<{ name: String, ty: Ty }>,
   retTy: Ty,
   effRow: Row,
-  body: TExpr
+  body: TExpr,
+  filePath: String,
+  src: String,
+  span: Span
 }
 
 pub type TProgram = {
@@ -261,7 +264,8 @@ type InferSt = {
   tySlots: Ref<Array<Ref<Opt<Ty>>>>,
   rowSlots: Ref<Array<Ref<Opt<Row>>>>,
   extraTy: Ref<Array<{ k: Int, v: Ty }>>,
-  extraRow: Ref<Array<{ k: Int, v: Row }>>
+  extraRow: Ref<Array<{ k: Int, v: Row }>>,
+  currSpan: Ref<Span>
 }
 
 type InferCtx = {
@@ -281,7 +285,8 @@ fn mkInferSt(startNextId: Int) -> InferSt {
     tySlots: refNew([]),
     rowSlots: refNew([]),
     extraTy: refNew([]),
-    extraRow: refNew([])
+    extraRow: refNew([]),
+    currSpan: refNew(emptySpan())
   }
 }
 
@@ -1030,33 +1035,30 @@ fn elaborateTyExpr(
 
 fn containsResume(e: Expr) -> Bool {
   match e {
-    ELitInt(_)          => false,
-    ELitBool(_)         => false,
-    ELitStr(_)          => false,
-    ELitUnit            => false,
-    EVar(_)             => false,
+    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) => false,
     EResume(_)          => true,
-    EUnaryNeg(x)        => containsResume(x),
-    EUnaryNot(x)        => containsResume(x),
-    EBinOp(_, l, r)     => containsResume(l) || containsResume(r),
-    ELetIn(_, v, b)     => containsResume(v) || containsResume(b),
+    ESpan(_, inner)     => containsResume(inner),
+    EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) => containsResume(x),
+    EBinOp(_, l, r) | EArrIndex(l, r) | ELetIn(_, l, r) => containsResume(l) || containsResume(r),
     EIf(c, tb, eb)      => containsResume(c) || containsResume(tb) || containsResume(eb),
     ELam(_, _)          => false,
     EApp(f, args)       => containsResume(f) || arrAny(args, containsResume),
-    EArrLit(es)         => arrAny(es, containsResume),
-    EArrIndex(tg, ix)   => containsResume(tg) || containsResume(ix),
+    EArrLit(es) | ECtor(_, _, es) | EPerform(_, _, es) => arrAny(es, containsResume),
     ERecLit(fs)         => arrAny(fs, fn(f) => containsResume(f.expr)),
     ERecUpdate(b, fs)   => containsResume(b) || arrAny(fs, fn(f) => containsResume(f.expr)),
-    EField(x, _)        => containsResume(x),
-    ECtor(_, _, args)   => arrAny(args, containsResume),
     EMatch(s, arms)     => containsResume(s) || arrAny(arms, fn(a) => containsResume(a.body)),
-    EPerform(_, _, as)  => arrAny(as, containsResume),
     EHandle(b, cs)      => containsResume(b) || arrAny(cs, fn(cl) => match cl { HClause(_, _, _, cb) => containsResume(cb) })
   }
 }
 
-fn checkTailResume(e: Expr) -> Unit {
+fn checkTailResume(st: InferSt, e: Expr) -> Unit {
   match e {
+    ESpan(sp, inner) => {
+      let prev = refGet(st.currSpan)
+      refSet(st.currSpan, sp)
+      checkTailResume(st, inner)
+      refSet(st.currSpan, prev)
+    },
     EResume(arg) => {
       if containsResume(arg) {
         fail("handler error: nested resume(...) is not allowed")
@@ -1068,22 +1070,22 @@ fn checkTailResume(e: Expr) -> Unit {
       if containsResume(val) {
         fail("handler error: resume(...) must be in tail position of the handler clause")
       } else {
-        checkTailResume(body)
+        checkTailResume(st, body)
       }
     },
     EIf(cond, tb, eb) => {
       if containsResume(cond) {
         fail("handler error: resume(...) cannot appear inside an 'if' condition")
       } else {
-        checkTailResume(tb)
-        checkTailResume(eb)
+        checkTailResume(st, tb)
+        checkTailResume(st, eb)
       }
     },
     EMatch(scr, arms) => {
       if containsResume(scr) {
         fail("handler error: resume(...) cannot appear inside a 'match' scrutinee")
       } else {
-        arrFold(arms, (), fn(_, a) => checkTailResume(a.body))
+        arrFold(arms, (), fn(_, a) => checkTailResume(st, a.body))
       }
     },
     other => {
@@ -1731,6 +1733,13 @@ fn checkExhaustiveMatrix(
   }
 }
 
+fn stripExprSpan(e: Expr) -> Expr {
+  match e {
+    ESpan(_, inner) => stripExprSpan(inner),
+    other           => other
+  }
+}
+
 fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
   match expr {
     ELitInt(n)  => TELitInt(n),
@@ -1771,29 +1780,27 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tl = inferExpr(st, ctx, lhs)
       let tr = inferExpr(st, ctx, rhs)
       match op {
-        OpAdd => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpSub => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpMul => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpDiv => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpMod => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpBitAnd => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpBitOr  => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpBitXor => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpShl    => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpShrU   => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TInt) },
-        OpLt => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TBool) },
-        OpLe => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TBool) },
-        OpGt => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TBool) },
-        OpGe => { unifyTy(st, texprTy(tl), TInt); unifyTy(st, texprTy(tr), TInt); TEBinOp(op, tl, tr, TBool) },
-        OpAnd => { unifyTy(st, texprTy(tl), TBool); unifyTy(st, texprTy(tr), TBool); TEBinOp(op, tl, tr, TBool) },
-        OpOr  => { unifyTy(st, texprTy(tl), TBool); unifyTy(st, texprTy(tr), TBool); TEBinOp(op, tl, tr, TBool) },
-        OpStrConcat => { unifyTy(st, texprTy(tl), TStr); unifyTy(st, texprTy(tr), TStr); TEBinOp(op, tl, tr, TStr) },
-        OpEq => {
-          let eqTy = zonkTy(st, texprTy(tl))
-          unifyTy(st, eqTy, texprTy(tr))
+        OpAdd | OpSub | OpMul | OpDiv | OpMod | OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShrU => {
+          unifyTy(st, texprTy(tl), TInt)
+          unifyTy(st, texprTy(tr), TInt)
+          TEBinOp(op, tl, tr, TInt)
+        },
+        OpLt | OpLe | OpGt | OpGe => {
+          unifyTy(st, texprTy(tl), TInt)
+          unifyTy(st, texprTy(tr), TInt)
           TEBinOp(op, tl, tr, TBool)
         },
-        OpNeq => {
+        OpAnd | OpOr => {
+          unifyTy(st, texprTy(tl), TBool)
+          unifyTy(st, texprTy(tr), TBool)
+          TEBinOp(op, tl, tr, TBool)
+        },
+        OpStrConcat => {
+          unifyTy(st, texprTy(tl), TStr)
+          unifyTy(st, texprTy(tr), TStr)
+          TEBinOp(op, tl, tr, TStr)
+        },
+        OpEq | OpNeq => {
           let eqTy = zonkTy(st, texprTy(tl))
           unifyTy(st, eqTy, texprTy(tr))
           TEBinOp(op, tl, tr, TBool)
@@ -1833,16 +1840,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     },
 
     EApp(fnExpr, args) => {
-      let isBuiltin = match fnExpr {
+      let isBuiltin = match stripExprSpan(fnExpr) {
         EVar(fnName) => {
           match mapGetStr(ctx.env, fnName) {
-            SomeVal(entry) => {
-              match entry {
-                EnvBuiltin(bName, arity) => SomeVal({ bName: bName, arity: arity }),
-                _                        => NoneVal
-              }
-            },
-            NoneVal => NoneVal
+            SomeVal(EnvBuiltin(bName, arity)) => SomeVal({ bName: bName, arity: arity }),
+            _                                 => NoneVal
           }
         },
         _ => NoneVal
@@ -2029,7 +2031,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           })
         })
         let _ = arrFold(clauses, (), fn(_, cl) => {
-          match cl { HClause(_, _, _, cb) => checkTailResume(cb) }
+          match cl { HClause(_, _, _, cb) => checkTailResume(st, cb) }
         })
         let outerEff = ctx.currEff
         let innerEff = arrFold(arrReverse(handledEffs), outerEff, fn(acc, eff) => RExtend(eff, TUnit, acc))
@@ -2081,6 +2083,14 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           TEResume(tArg, zonkTy(st, rc.handleRes))
         }
       }
+    },
+
+    ESpan(sp, inner) => {
+      let prev = refGet(st.currSpan)
+      refSet(st.currSpan, sp)
+      let res = inferExpr(st, ctx, inner)
+      refSet(st.currSpan, prev)
+      res
     }
   }
 }
@@ -2151,7 +2161,8 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
       arrFold(cs, acc1, fn(a, cl) => {
         match cl { HClause(_, _, ps, cb) => collectCallsExpr(arrConcat(ps, bound), cb, a) }
       })
-    }
+    },
+    ESpan(_, inner) => collectCallsExpr(bound, inner, acc)
   }
 }
 
@@ -2305,11 +2316,28 @@ fn seedBuiltins() -> Array<{ k: String, v: EnvEntry }> {
 
 pub fn inferModule(
   modPath: String,
+  src: String,
   imported: Array<ModuleInterface>,
   prog: Program,
   startNextId: Int
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
   let st = mkInferSt(startNextId)
+  handle {
+    inferModuleBody(st, modPath, src, imported, prog)
+  } with {
+    Diag.raise(msg) => {
+      fail(formatDiagnostic(modPath, src, refGet(st.currSpan), msg))
+    }
+  }
+}
+
+fn inferModuleBody(
+  st: InferSt,
+  modPath: String,
+  src: String,
+  imported: Array<ModuleInterface>,
+  prog: Program
+) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
   let aliasMapRef = refNew([])
   let enumMapRef = refNew([])
   let enumArityRef = refNew([])
@@ -2335,16 +2363,18 @@ pub fn inferModule(
 
   // 2. Register local type aliases & pre-register local `enum` arities
   let _ = arrFold(prog.typeAliases, (), fn(_, a) => {
+    refSet(st.currSpan, a.span)
     if mapHasStr(refGet(aliasMapRef), a.name) || mapHasStr(refGet(enumArityRef), a.name) {
-      fail(modPath ++ ": duplicate type '" ++ a.name ++ "'")
+      fail("duplicate type '" ++ a.name ++ "'")
     } else {
       refSet(aliasMapRef, mapSetStr(refGet(aliasMapRef), a.name, a))
     }
   })
 
   let _ = arrFold(prog.enums, (), fn(_, ed) => {
+    refSet(st.currSpan, ed.span)
     if mapHasStr(refGet(enumArityRef), ed.name) || mapHasStr(refGet(aliasMapRef), ed.name) {
-      fail(modPath ++ ": duplicate enum/type '" ++ ed.name ++ "'")
+      fail("duplicate enum/type '" ++ ed.name ++ "'")
     } else {
       refSet(enumArityRef, mapSetStr(refGet(enumArityRef), ed.name, arrLen(ed.params)))
     }
@@ -2354,6 +2384,7 @@ pub fn inferModule(
   let aliasMap = refGet(aliasMapRef)
   let enumArityMap = refGet(enumArityRef)
   let localEnumInfos = arrMap(prog.enums, fn(ed) => {
+    refSet(st.currSpan, ed.span)
     let pInit = arrFold(ed.params, { vars: [], names: [] }, fn(acc, p) => {
       let vid = freshId(st)
       { vars: arrPush(acc.vars, vid), names: mapSetStr(acc.names, p, TVar(vid)) }
@@ -2361,7 +2392,7 @@ pub fn inferModule(
     let nameEnv = mkTyNameEnv(pInit.names)
     let elabCtors = arrFold(ed.ctors, [], fn(cs, c) => {
       if arrAny(cs, fn(existing) => existing.name == c.name) {
-        fail(modPath ++ ": duplicate constructor '" ++ c.name ++ "' in enum '" ++ ed.name ++ "'")
+        fail("duplicate constructor '" ++ c.name ++ "' in enum '" ++ ed.name ++ "'")
       } else {
         let fTys = arrMap(c.fields, fn(fe) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, fe))
         arrPush(cs, { name: c.name, fields: fTys })
@@ -2374,8 +2405,9 @@ pub fn inferModule(
 
   // 4. Elaborate local `effect` declarations
   let localEffInfosRef = refNew(arrMap(prog.effects, fn(effDecl) => {
+    refSet(st.currSpan, effDecl.span)
     if mapHasStr(refGet(effMapRef), effDecl.name) {
-      fail(modPath ++ ": duplicate effect '" ++ effDecl.name ++ "'")
+      fail("duplicate effect '" ++ effDecl.name ++ "'")
     } else {
       let ops = arrMap(effDecl.ops, fn(op) => {
         let _ = if effDecl.isPub || effDecl.isExtern {
@@ -2383,12 +2415,12 @@ pub fn inferModule(
           let _ = arrFold(op.params, (), fn(_, p) => {
             match p.ty {
               SomeVal(_) => (),
-              NoneVal    => fail(modPath ++ ": " ++ kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
+              NoneVal    => fail(kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
             }
           })
           match op.retTy {
             SomeVal(_) => (),
-            NoneVal    => fail(modPath ++ ": " ++ kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
+            NoneVal    => fail(kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
           }
         } else { () }
 
@@ -2412,15 +2444,15 @@ pub fn inferModule(
 
         let _ = if effDecl.isExtern {
           if arrLen(explicitTvs) > 0 || arrLen(explicitRvs) > 0 {
-            fail(modPath ++ ": extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' cannot be polymorphic across the FFI boundary")
+            fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' cannot be polymorphic across the FFI boundary")
           } else {
             let _ = arrFold(paramTys, (), fn(_, pt) => {
               if !isFfiSafeTy(pt) {
-                fail(modPath ++ ": extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' parameter type " ++ ppTy(pt) ++ " is not FFI-safe")
+                fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' parameter type " ++ ppTy(pt) ++ " is not FFI-safe")
               } else { () }
             })
             if !isFfiSafeTy(retTy) {
-              fail(modPath ++ ": extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' return type " ++ ppTy(retTy) ++ " is not FFI-safe")
+              fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' return type " ++ ppTy(retTy) ++ " is not FFI-safe")
             } else { () }
           }
         } else { () }
@@ -2435,8 +2467,9 @@ pub fn inferModule(
 
   // 5. Check duplicate local `fn` names, then infer SCC-by-SCC
   let _ = arrFold(prog.fns, [], fn(seen, fd) => {
+    refSet(st.currSpan, fd.span)
     if mapHasStr(refGet(envRef), fd.name) || arrContainsStr(seen, fd.name) {
-      fail(modPath ++ ": duplicate function name '" ++ fd.name ++ "'")
+      fail("duplicate function name '" ++ fd.name ++ "'")
     } else {
       arrPush(seen, fd.name)
     }
@@ -2449,6 +2482,7 @@ pub fn inferModule(
   let _ = arrFold(sccs, (), fn(_, scc) => {
     let curEnv = refGet(envRef)
     let specBuild = arrFold(scc, { specs: [], sccEnv: curEnv }, fn(acc, fnDecl) => {
+      refSet(st.currSpan, fnDecl.span)
       let nameEnv = mkTyNameEnv([])
       let paramPairs = arrMap(fnDecl.params, fn(p) => {
         let pt = match p.ty {
@@ -2471,6 +2505,7 @@ pub fn inferModule(
 
     let curEffMap = refGet(effMapRef)
     let rawBodies = arrMap(specBuild.specs, fn(sp) => {
+      refSet(st.currSpan, sp.fnDecl.span)
       let bodyEnv = arrFold(sp.paramPairs, specBuild.sccEnv, fn(e, p) => mapSetStr(e, p.name, EnvLocal(p.ty)))
       let ctx = {
         env: bodyEnv,
@@ -2482,6 +2517,7 @@ pub fn inferModule(
         resumeCtx: NoneVal
       }
       let tBody = inferExpr(st, ctx, sp.fnDecl.body)
+      refSet(st.currSpan, sp.fnDecl.span)
       unifyTy(st, texprTy(tBody), sp.fnRetTy)
       { fnDecl: sp.fnDecl, paramPairs: sp.paramPairs, fnRetTy: sp.fnRetTy, fnEff: sp.fnEff, tBody: tBody }
     })
@@ -2535,7 +2571,10 @@ pub fn inferModule(
         params: finalParams,
         retTy: finalRet,
         effRow: finalEff,
-        body: finalBody
+        body: finalBody,
+        filePath: modPath,
+        src: src,
+        span: rb.fnDecl.span
       }
       refSet(tFnMapRef, mapSetStr(refGet(tFnMapRef), rb.fnDecl.name, tf))
     })
@@ -2584,5 +2623,5 @@ pub fn inferModule(
 }
 
 pub fn inferProgram(prog: Program) -> TProgram {
-  inferModule("<input>", [], prog, 0).tprog
+  inferModule("<input>", "", [], prog, 0).tprog
 }

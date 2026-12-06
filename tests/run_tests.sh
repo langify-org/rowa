@@ -49,8 +49,9 @@ fn greet(u) { u.name }
 pub fn main() -> String { greet({ age: 20 }) }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_rec.rowa" 2>"$TMPDIR_TEST/err1.txt"; then exit 1; fi
-grep -q "missing record field 'name'" "$TMPDIR_TEST/err1.txt"
-echo "✓ Caught missing record field: $(cat "$TMPDIR_TEST/err1.txt")"
+grep -q "bad_rec.rowa:2:27: type error: missing record field 'name'" "$TMPDIR_TEST/err1.txt"
+grep -q "\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^" "$TMPDIR_TEST/err1.txt"
+echo "✓ Caught missing record field with span caret: $(cat "$TMPDIR_TEST/err1.txt")"
 
 # 4b. Non-exhaustive variant match
 cat > "$TMPDIR_TEST/bad_var.rowa" <<'EOF'

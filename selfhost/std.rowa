@@ -5,6 +5,75 @@ pub enum Opt<a> {
   SomeVal(a)
 }
 
+pub type Span = {
+  line: Int,
+  col: Int,
+  endCol: Int
+}
+
+pub fn emptySpan() -> Span {
+  { line: 0, col: 0, endCol: 0 }
+}
+
+fn repeatByteLoop(ch: String, n: Int, i: Int, acc: String) -> String {
+  if i >= n { acc } else { repeatByteLoop(ch, n, i + 1, acc ++ ch) }
+}
+
+pub fn repeatChar(byteVal: Int, count: Int) -> String {
+  if count <= 0 { "" } else { repeatByteLoop(strFromByte(byteVal), count, 0, "") }
+}
+
+fn findLineEndLoop(src: String, n: Int, idx: Int) -> Int {
+  if idx >= n {
+    n
+  } else {
+    match strByteAt(src, idx) {
+      10 | 13 => idx,
+      _       => findLineEndLoop(src, n, idx + 1)
+    }
+  }
+}
+
+fn findLineStartLoop(src: String, n: Int, targetLine: Int, curLine: Int, idx: Int) -> String {
+  if curLine == targetLine {
+    let endIdx = findLineEndLoop(src, n, idx)
+    strSlice(src, idx, endIdx)
+  } else if idx >= n {
+    ""
+  } else if strByteAt(src, idx) == 10 {
+    findLineStartLoop(src, n, targetLine, curLine + 1, idx + 1)
+  } else {
+    findLineStartLoop(src, n, targetLine, curLine, idx + 1)
+  }
+}
+
+pub fn getSourceLine(src: String, lineNum: Int) -> String {
+  if lineNum <= 0 { "" } else { findLineStartLoop(src, strLen(src), lineNum, 1, 0) }
+}
+
+pub fn formatDiagnostic(filePath: String, src: String, sp: Span, msg: String) -> String {
+  let filePfx = if strLen(filePath) > 0 { filePath ++ ":" } else { "" }
+  if sp.line <= 0 {
+    if strLen(filePath) > 0 { filePath ++ ": " ++ msg } else { msg }
+  } else {
+    let locHeader = filePfx ++ intToStr(sp.line) ++ ":" ++ intToStr(sp.col) ++ ": " ++ msg
+    let lineText = getSourceLine(src, sp.line)
+    if strLen(lineText) == 0 {
+      locHeader
+    } else {
+      let lineStr = intToStr(sp.line)
+      let gutterPad = repeatChar(32, strLen(lineStr))
+      let padCols = if sp.col > 1 { sp.col - 1 } else { 0 }
+      let rawWidth = sp.endCol - sp.col
+      let caretWidth = if rawWidth > 0 { rawWidth } else { 1 }
+      let snippet =
+        "  " ++ lineStr ++ " | " ++ lineText ++ "\n" ++
+        "  " ++ gutterPad ++ " | " ++ repeatChar(32, padCols) ++ repeatChar(94, caretWidth)
+      locHeader ++ "\n" ++ snippet
+    }
+  }
+}
+
 pub effect Diag {
   fn raise(msg: String) -> Unit
 }

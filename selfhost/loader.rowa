@@ -261,7 +261,8 @@ fn renameExpr(
       })
       EHandle(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, body), cs1)
     },
-    EResume(arg) => EResume(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, arg))
+    EResume(arg)     => EResume(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, arg)),
+    ESpan(sp, inner) => ESpan(sp, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, inner))
   }
 }
 
@@ -332,6 +333,7 @@ fn manglePrivateSymbols(modIdx: Int, prog: Program) -> Program {
 pub type LoadedModule = {
   canonPath: String,
   displayPath: String,
+  src: String,
   directImports: Array<String>,
   ast: Program
 }
@@ -367,15 +369,12 @@ fn visitModule(
     loaded
   } else {
     let src = Fs.readFile(canon)
-    let ast = handle {
-      parseProgram(src)
-    } with {
-      Diag.raise(msg) => fail(reqPath ++ ": " ++ msg)
-    }
+    let ast = parseProgramAt(reqPath, src)
     let sub = visitDepsLoop(canon, ast.imports, 0, visiting, loaded, [])
     let entry = {
       canonPath: canon,
       displayPath: reqPath,
+      src: src,
       directImports: sub.deps,
       ast: ast
     }
@@ -412,7 +411,7 @@ pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgra
           NoneVal      => acc
         }
       })
-      let res = inferModule(m.displayPath, directIfaces, preppedAst, refGet(nextIdRef))
+      let res = inferModule(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef))
       refSet(nextIdRef, res.nextId)
       refSet(ifaceMapRef, mapSetStr(refGet(ifaceMapRef), m.canonPath, res.iface))
 

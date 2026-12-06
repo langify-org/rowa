@@ -16,10 +16,11 @@ fn mkTok(tag: String, text: String, intVal: Int, line: Int, col: Int) -> Token {
 }
 
 fn isKeyword(s: String) -> Bool {
-  s == "pub" || s == "fn" || s == "let" || s == "if" || s == "else" ||
-  s == "match" || s == "effect" || s == "extern" || s == "import" || s == "enum" ||
-  s == "handle" || s == "with" || s == "resume" || s == "type" ||
-  s == "true" || s == "false"
+  match s {
+    "pub" | "fn" | "let" | "if" | "else" | "match" | "effect" | "extern" |
+    "import" | "enum" | "handle" | "with" | "resume" | "type" | "true" | "false" => true,
+    _ => false
+  }
 }
 
 fn skipLineComment(src: String, n: Int, j: Int, col: Int) -> { idx: Int, col: Int } {
@@ -166,12 +167,59 @@ pub fn tokenize(src: String) {
 effect Parse {
   fn peek(offset: Int) -> Token
   fn prevLine() -> Int
+  fn prevTok() -> Token
   fn bump() -> Token
   fn splitShr() -> Unit
+  fn failAtTok(tok: Token, msg: String) -> Unit
+}
+
+fn tokDisplayLen(tok: Token) -> Int {
+  let raw = strLen(tok.text)
+  if tok.tag == "str" {
+    raw + 2
+  } else if raw > 0 {
+    raw
+  } else {
+    1
+  }
+}
+
+fn tokSpan(tok: Token) -> Span {
+  { line: tok.line, col: tok.col, endCol: tok.col + tokDisplayLen(tok) }
+}
+
+fn spanFromTok(startTok: Token) -> Span {
+  let endTok = Parse.prevTok()
+  let endCol = if endTok.line == startTok.line {
+    endTok.col + tokDisplayLen(endTok)
+  } else {
+    startTok.col + tokDisplayLen(startTok)
+  }
+  { line: startTok.line, col: startTok.col, endCol: endCol }
+}
+
+fn wrapSpanFrom(startTok: Token, e: Expr) -> Expr {
+  ESpan(spanFromTok(startTok), e)
+}
+
+fn wrapCompoundSpan(lhs: Expr, built: Expr) -> Expr {
+  match lhs {
+    ESpan(sp, _) => {
+      let endTok = Parse.prevTok()
+      let endCol = if endTok.line == sp.line {
+        endTok.col + tokDisplayLen(endTok)
+      } else {
+        sp.endCol
+      }
+      ESpan({ line: sp.line, col: sp.col, endCol: endCol }, built)
+    },
+    _ => built
+  }
 }
 
 fn failAt(tok: Token, msg: String) {
-  fail(intToStr(tok.line) ++ ":" ++ intToStr(tok.col) ++ ": " ++ msg ++ " (got '" ++ tok.tag ++ "')")
+  Parse.failAtTok(tok, msg ++ " (got '" ++ tok.tag ++ "')")
+  fail("unreachable")
 }
 
 fn expect(tag: String, desc: String) {
@@ -446,7 +494,8 @@ fn parseBinTail(lhs: Expr, minPrec: Int) -> Expr {
     } else {
       let _ = Parse.bump()
       let rhs = parseExprPrec(prec + 1)
-      parseBinTail(EBinOp(tagToBinOp(tok.tag), lhs, rhs), minPrec)
+      let combined = wrapCompoundSpan(lhs, EBinOp(tagToBinOp(tok.tag), lhs, rhs))
+      parseBinTail(combined, minPrec)
     }
   }
 }
@@ -459,10 +508,10 @@ fn parseUnary() -> Expr {
   let tok = Parse.peek(0)
   if tok.tag == "-" {
     let _ = Parse.bump()
-    EUnaryNeg(parseUnary())
+    wrapSpanFrom(tok, EUnaryNeg(parseUnary()))
   } else if tok.tag == "!" {
     let _ = Parse.bump()
-    EUnaryNot(parseUnary())
+    wrapSpanFrom(tok, EUnaryNot(parseUnary()))
   } else {
     parsePostfix()
   }
@@ -479,15 +528,15 @@ fn parsePostfixTail(e: Expr) -> Expr {
   if tok.tag == "." {
     let _ = Parse.bump()
     let lbl = expectLower("field name")
-    parsePostfixTail(EField(e, lbl))
+    parsePostfixTail(wrapCompoundSpan(e, EField(e, lbl)))
   } else if tok.tag == "(" && tok.line <= pLine {
     let args = parseArgList()
-    parsePostfixTail(EApp(e, args))
+    parsePostfixTail(wrapCompoundSpan(e, EApp(e, args)))
   } else if tok.tag == "[" && tok.line <= pLine {
     let _ = Parse.bump()
     let idx = parseExpr()
     let _ = expect("]", "']' after array index")
-    parsePostfixTail(EArrIndex(e, idx))
+    parsePostfixTail(wrapCompoundSpan(e, EArrIndex(e, idx)))
   } else {
     e
   }
@@ -529,6 +578,15 @@ fn parseArrElemsRest(acc: Array<Expr>) -> Array<Expr> {
 }
 
 fn parseAtom() -> Expr {
+  let tok = Parse.peek(0)
+  let raw = parseAtomRaw()
+  match raw {
+    ESpan(_, _) => raw,
+    _           => wrapSpanFrom(tok, raw)
+  }
+}
+
+fn parseAtomRaw() -> Expr {
   let tok = Parse.peek(0)
   if tok.tag == "int" {
     let _ = Parse.bump()
@@ -1025,14 +1083,14 @@ fn parseEnumCtorsLoop(acc: Array<EnumCtorDecl>) -> Array<EnumCtorDecl> {
   }
 }
 
-fn parseEnumDecl(isPub: Bool) -> EnumDecl {
+fn parseEnumDecl(isPub: Bool, startTok: Token) -> EnumDecl {
   let _ = expect("enum", "'enum'")
   let name = expectUpper("enum name")
   let params = parseOptTypeParams()
   let _ = expect("{", "'{'")
   let ctors = parseEnumCtorsLoop([])
   let _ = expect("}", "'}'")
-  { isPub: isPub, name: name, params: params, ctors: ctors }
+  { isPub: isPub, name: name, params: params, ctors: ctors, span: tokSpan(startTok) }
 }
 
 fn parseEffectOpsLoop(acc: Array<EffectOpDecl>) -> Array<EffectOpDecl> {
@@ -1050,23 +1108,23 @@ fn parseEffectOpsLoop(acc: Array<EffectOpDecl>) -> Array<EffectOpDecl> {
   }
 }
 
-fn parseEffectDecl(isPub: Bool, isExtern: Bool) -> EffectDecl {
+fn parseEffectDecl(isPub: Bool, isExtern: Bool, startTok: Token) -> EffectDecl {
   let _ = expect("effect", "'effect'")
   let name = expectUpper("effect name")
   let _ = expect("{", "'{'")
   let ops = parseEffectOpsLoop([])
   let _ = expect("}", "'}'")
-  { isPub: isPub, isExtern: isExtern, name: name, ops: ops }
+  { isPub: isPub, isExtern: isExtern, name: name, ops: ops, span: tokSpan(startTok) }
 }
 
-fn parseTypeAliasDecl(isPub: Bool) -> TypeAliasDecl {
+fn parseTypeAliasDecl(isPub: Bool, startTok: Token) -> TypeAliasDecl {
   let _ = expect("type", "'type'")
   let name = expectUpper("type alias name")
   let params = parseOptTypeParams()
   let _ = expect("=", "'='")
   let body = parseTyExpr()
   let _ = eat(";")
-  { isPub: isPub, name: name, params: params, body: body }
+  { isPub: isPub, name: name, params: params, body: body, span: tokSpan(startTok) }
 }
 
 fn parseOneFnPatParam() -> { pat: Pattern, ty: Opt<TyExpr> } {
@@ -1087,7 +1145,7 @@ fn parseFnPatParamsRest(acc: Array<{ pat: Pattern, ty: Opt<TyExpr> }>) -> Array<
   }
 }
 
-fn parseFnDecl(isPub: Bool) -> FnDecl {
+fn parseFnDecl(isPub: Bool, startTok: Token) -> FnDecl {
   let _ = expect("fn", "'fn'")
   let name = expectLower("function name")
   let _ = expect("(", "'('")
@@ -1110,7 +1168,7 @@ fn parseFnDecl(isPub: Bool) -> FnDecl {
   }
   let rawBody = parseBlock()
   let body = wrapDestructParamsLoop(pats, pNames, arrLen(pats) - 1, rawBody)
-  { isPub: isPub, name: name, params: params, retTy: retTy, body: body }
+  { isPub: isPub, name: name, params: params, retTy: retTy, body: body, span: tokSpan(startTok) }
 }
 
 fn zipParamAnnsLoop(names: Array<String>, patParams: Array<{ pat: Pattern, ty: Opt<TyExpr> }>, i: Int, acc: Array<ParamAnn>) -> Array<ParamAnn> {
@@ -1144,85 +1202,98 @@ fn parseDeclsLoop(
   fns: Array<FnDecl>
 ) -> Program {
   let tok = Parse.peek(0)
-  if tok.tag == "eof" {
-    { imports: imports, typeAliases: aliases, enums: enums, effects: effects, fns: fns }
-  } else if tok.tag == "import" {
-    failAt(tok, "'import' declarations must appear at the top of the module")
-  } else if tok.tag == "type" {
-    parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(false)), enums, effects, fns)
-  } else if tok.tag == "enum" {
-    parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(false)), effects, fns)
-  } else if tok.tag == "effect" {
-    parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, false)), fns)
-  } else if tok.tag == "extern" {
-    let _ = Parse.bump()
-    let nxt = Parse.peek(0)
-    if nxt.tag == "fn" {
-      failAt(nxt, "'extern fn' is forbidden to preserve effect soundness; use 'extern effect Name { ... }' instead")
-    } else {
-      parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, true)), fns)
-    }
-  } else if tok.tag == "pub" {
-    let _ = Parse.bump()
-    let nxt = Parse.peek(0)
-    if nxt.tag == "fn" {
-      parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(true)))
-    } else if nxt.tag == "type" {
-      parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(true)), enums, effects, fns)
-    } else if nxt.tag == "enum" {
-      parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(true)), effects, fns)
-    } else if nxt.tag == "effect" {
-      parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, false)), fns)
-    } else if nxt.tag == "extern" {
+  match tok.tag {
+    "eof" => { imports: imports, typeAliases: aliases, enums: enums, effects: effects, fns: fns },
+    "import" => failAt(tok, "'import' declarations must appear at the top of the module"),
+    "type" => parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(false, tok)), enums, effects, fns),
+    "enum" => parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(false, tok)), effects, fns),
+    "effect" => parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, false, tok)), fns),
+    "extern" => {
       let _ = Parse.bump()
-      let afterExt = Parse.peek(0)
-      if afterExt.tag == "fn" {
-        failAt(afterExt, "'extern fn' is forbidden to preserve effect soundness; use 'pub extern effect Name { ... }' instead")
+      let nxt = Parse.peek(0)
+      if nxt.tag == "fn" {
+        failAt(nxt, "'extern fn' is forbidden to preserve effect soundness; use 'extern effect Name { ... }' instead")
       } else {
-        parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, true)), fns)
+        parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, true, tok)), fns)
       }
-    } else {
-      failAt(nxt, "expected 'fn', 'enum', 'type', 'effect', or 'extern effect' after 'pub'")
-    }
-  } else if tok.tag == "fn" {
-    parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(false)))
-  } else {
-    failAt(tok, "expected top-level declaration")
+    },
+    "pub" => {
+      let _ = Parse.bump()
+      let nxt = Parse.peek(0)
+      match nxt.tag {
+        "fn"     => parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(true, tok))),
+        "type"   => parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(true, tok)), enums, effects, fns),
+        "enum"   => parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(true, tok)), effects, fns),
+        "effect" => parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, false, tok)), fns),
+        "extern" => {
+          let _ = Parse.bump()
+          let afterExt = Parse.peek(0)
+          if afterExt.tag == "fn" {
+            failAt(afterExt, "'extern fn' is forbidden to preserve effect soundness; use 'pub extern effect Name { ... }' instead")
+          } else {
+            parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, true, tok)), fns)
+          }
+        },
+        _ => failAt(nxt, "expected 'fn', 'enum', 'type', 'effect', or 'extern effect' after 'pub'")
+      }
+    },
+    "fn" => parseDeclsLoop(imports, aliases, enums, effects, arrPush(fns, parseFnDecl(false, tok))),
+    _    => failAt(tok, "expected top-level declaration")
   }
 }
 
-pub fn parseProgram(src: String) -> Program {
-  let toksRef = refNew(tokenize(src))
+pub fn parseProgramAt(filePath: String, src: String) -> Program {
+  let toks = handle {
+    tokenize(src)
+  } with {
+    Diag.raise(lexMsg) => {
+      let pfx = if strLen(filePath) > 0 { filePath ++ ":" } else { "" }
+      fail(pfx ++ lexMsg)
+    }
+  }
+  let toksRef = refNew(toks)
   let posRef = refNew(0)
   handle {
     let imports = parseImportsLoop([])
     parseDeclsLoop(imports, [], [], [], [])
   } with {
     Parse.peek(off) => {
-      let toks = refGet(toksRef)
+      let ts = refGet(toksRef)
       let idx = refGet(posRef) + off
-      let n = arrLen(toks)
-      resume(if idx < n { toks[idx] } else { toks[n - 1] })
+      let n = arrLen(ts)
+      resume(if idx < n { ts[idx] } else { ts[n - 1] })
     },
     Parse.prevLine() => {
-      let toks = refGet(toksRef)
+      let ts = refGet(toksRef)
       let p = refGet(posRef)
-      resume(if p > 0 { toks[p - 1].line } else { 0 })
+      resume(if p > 0 { ts[p - 1].line } else { 0 })
+    },
+    Parse.prevTok() => {
+      let ts = refGet(toksRef)
+      let p = refGet(posRef)
+      resume(if p > 0 { ts[p - 1] } else { ts[0] })
     },
     Parse.bump() => {
-      let toks = refGet(toksRef)
+      let ts = refGet(toksRef)
       let p = refGet(posRef)
-      let n = arrLen(toks)
-      let tok = if p < n { toks[p] } else { toks[n - 1] }
+      let n = arrLen(ts)
+      let tok = if p < n { ts[p] } else { ts[n - 1] }
       refSet(posRef, p + 1)
       resume(tok)
     },
     Parse.splitShr() => {
-      let toks = refGet(toksRef)
+      let ts = refGet(toksRef)
       let p = refGet(posRef)
-      let tok = toks[p]
-      refSet(toksRef, arrSet(toks, p, mkTok(">", ">", 0, tok.line, tok.col + 1)))
+      let tok = ts[p]
+      refSet(toksRef, arrSet(ts, p, mkTok(">", ">", 0, tok.line, tok.col + 1)))
       resume(())
+    },
+    Parse.failAtTok(tok, msg) => {
+      fail(formatDiagnostic(filePath, src, tokSpan(tok), msg))
     }
   }
+}
+
+pub fn parseProgram(src: String) -> Program {
+  parseProgramAt("", src)
 }
