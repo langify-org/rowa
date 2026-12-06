@@ -108,6 +108,22 @@ fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }
         substCloseTy(tm, rm, t)
       )
     },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(
+        x,
+        substAndCloseTExpr(tm, rm, v),
+        substCloseTy(tm, rm, vt),
+        substAndCloseTExpr(tm, rm, b),
+        substCloseTy(tm, rm, t)
+      )
+    },
+    TEMutVarGet(x, t) => TEMutVarGet(x, substCloseTy(tm, rm, t)),
+    TEMutAssign(x, r, vt) => {
+      TEMutAssign(x, substAndCloseTExpr(tm, rm, r), substCloseTy(tm, rm, vt))
+    },
+    TEWhile(c, b) => TEWhile(substAndCloseTExpr(tm, rm, c), substAndCloseTExpr(tm, rm, b)),
+    TEBreak(t)    => TEBreak(substCloseTy(tm, rm, t)),
+    TEContinue(t) => TEContinue(substCloseTy(tm, rm, t)),
     TEIf(c, tb, eb, t) => {
       TEIf(
         substAndCloseTExpr(tm, rm, c),
@@ -181,8 +197,12 @@ pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
   arrSortBy(dedup, fn(a, b) => strLt(a.label, b.label))
 }
 
+fn isPhantomLocalEff(name: String) -> Bool {
+  strStartsWith(name, "Local(")
+}
+
 pub fn canonEffNames(r: Row) -> Array<String> {
-  arrMap(canonRowFields(r), fn(it) => it.label)
+  arrFilter(arrMap(canonRowFields(r), fn(it) => it.label), fn(n) => !isPhantomLocalEff(n))
 }
 
 fn tyKey(t: Ty) -> String {
@@ -759,7 +779,11 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
     TELitUnit                => acc,
     TESccFnRef(_, _)         => acc,
     TETopFnRef(_, _, _, _)   => acc,
+    TEBreak(_)               => acc,
+    TEContinue(_)            => acc,
     TELocalVar(x, t)         => addFreeLocal(bound, x, t, acc),
+    TEMutVarGet(x, t)        => addFreeLocal(bound, x, t, acc),
+    TEMutAssign(x, r, t)     => collectFreeLocals(bound, r, addFreeLocal(bound, x, t, acc)),
     TEBuiltin(_, args, _)    => arrFold(args, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
     TEUnaryNeg(x)            => collectFreeLocals(bound, x, acc),
     TEUnaryNot(x)            => collectFreeLocals(bound, x, acc),
@@ -768,7 +792,9 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
     TEResume(x, _)           => collectFreeLocals(bound, x, acc),
     TEBinOp(_, l, r, _)      => collectFreeLocals(bound, r, collectFreeLocals(bound, l, acc)),
     TEArrIndex(l, r, _)      => collectFreeLocals(bound, r, collectFreeLocals(bound, l, acc)),
+    TEWhile(c, b)            => collectFreeLocals(bound, b, collectFreeLocals(bound, c, acc)),
     TELetIn(x, v, _, b, _)   => collectFreeLocals(arrPush(bound, x), b, collectFreeLocals(bound, v, acc)),
+    TELetMut(x, v, _, b, _)  => collectFreeLocals(arrPush(bound, x), b, collectFreeLocals(bound, v, acc)),
     TEIf(c, tb, eb, _)       => collectFreeLocals(bound, eb, collectFreeLocals(bound, tb, collectFreeLocals(bound, c, acc))),
     TELam(ps, b, _, _)       => collectFreeLocals(arrConcat(arrMap(ps, fn(p) => p.name), bound), b, acc),
     TEApp(f, args, _, _)     => arrFold(args, collectFreeLocals(bound, f, acc), fn(a, x) => collectFreeLocals(bound, x, a)),
@@ -795,13 +821,64 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
   }
 }
 
+fn isCapturedByClosure(varName: String, inClos: Bool, e: TExpr) -> Bool {
+  match e {
+    TELitInt(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) | TEBreak(_) | TEContinue(_) => false,
+    TELocalVar(x, _)      => inClos && x == varName,
+    TEMutVarGet(x, _)     => inClos && x == varName,
+    TEMutAssign(x, r, _)  => (inClos && x == varName) || isCapturedByClosure(varName, inClos, r),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) | TEPerform(_, _, args, _) => {
+      arrAny(args, fn(a) => isCapturedByClosure(varName, inClos, a))
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) => {
+      isCapturedByClosure(varName, inClos, x)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => {
+      isCapturedByClosure(varName, inClos, l) || isCapturedByClosure(varName, inClos, r)
+    },
+    TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
+      isCapturedByClosure(varName, inClos, v) || (if x == varName { false } else { isCapturedByClosure(varName, inClos, b) })
+    },
+    TEIf(c, tb, eb, _) => {
+      isCapturedByClosure(varName, inClos, c) || isCapturedByClosure(varName, inClos, tb) || isCapturedByClosure(varName, inClos, eb)
+    },
+    TELam(ps, b, _, _) => {
+      if arrAny(ps, fn(p) => p.name == varName) { false } else { isCapturedByClosure(varName, true, b) }
+    },
+    TEApp(f, args, _, _) => {
+      isCapturedByClosure(varName, inClos, f) || arrAny(args, fn(a) => isCapturedByClosure(varName, inClos, a))
+    },
+    TERecLit(fs, _) => arrAny(fs, fn(f) => isCapturedByClosure(varName, inClos, f.expr)),
+    TERecUpdate(base, fs, _) => {
+      isCapturedByClosure(varName, inClos, base) || arrAny(fs, fn(f) => isCapturedByClosure(varName, inClos, f.expr))
+    },
+    TEMatch(scr, arms, _) => {
+      isCapturedByClosure(varName, inClos, scr) || arrAny(arms, fn(arm) => {
+        let pvs = collectTPatBoundVars(arm.pat, [])
+        if arrAny(pvs, fn(v) => v.name == varName) { false } else { isCapturedByClosure(varName, inClos, arm.body) }
+      })
+    },
+    TEHandle(_, body, cs, _, _) => {
+      isCapturedByClosure(varName, inClos, body) || arrAny(cs, fn(cl) => {
+        match cl {
+          THClause(_, _, ps, _, cb) => {
+            if arrAny(ps, fn(p) => p.name == varName) { false } else { isCapturedByClosure(varName, true, cb) }
+          }
+        }
+      })
+    }
+  }
+}
+
 fn clauseCanAbort(e: TExpr) -> Bool {
   match e {
-    TEResume(_, _)         => false,
-    TELetIn(_, _, _, b, _) => clauseCanAbort(b),
-    TEIf(_, tb, eb, _)     => clauseCanAbort(tb) || clauseCanAbort(eb),
-    TEMatch(_, arms, _)    => arrAny(arms, fn(a) => clauseCanAbort(a.body)),
-    _                      => true
+    TEResume(_, _)          => false,
+    TELetIn(_, _, _, b, _)  => clauseCanAbort(b),
+    TELetMut(_, _, _, b, _) => clauseCanAbort(b),
+    TEIf(_, tb, eb, _)      => clauseCanAbort(tb) || clauseCanAbort(eb),
+    TEMatch(_, arms, _)     => arrAny(arms, fn(a) => clauseCanAbort(a.body)),
+    _                       => true
   }
 }
 
@@ -816,8 +893,22 @@ type FnCG = {
   numParams: Int,
   extraLocals: Ref<Array<ValType>>,
   localMap: Ref<Array<{ k: String, v: Int }>>,
+  cellMap: Ref<Array<{ k: String, v: Int }>>,
   evMap: Ref<Array<{ k: String, v: Int }>>,
-  handlerTgt: Opt<HandlerTarget>
+  handlerTgt: Opt<HandlerTarget>,
+  blockDepth: Ref<Int>,
+  loopTargets: Ref<Opt<{ breakAt: Int, contAt: Int }>>
+}
+
+fn mapRemoveStr(m: Array<{ k: String, v: Int }>, key: String) -> Array<{ k: String, v: Int }> {
+  arrFilter(m, fn(kv) => kv.k != key)
+}
+
+fn captureValType(cg: CGState, parentCells: Array<{ k: String, v: Int }>, c: { name: String, ty: Ty }) -> ValType {
+  match mapGetStr(parentCells, c.name) {
+    SomeVal(refIdx) => VTRefNull(refIdx),
+    NoneVal         => toValType(cg, c.ty)
+  }
 }
 
 fn allocTempLocal(fnSt: FnCG, vt: ValType) -> Int {
@@ -876,6 +967,7 @@ fn buildInitParamLocalsLoop(
 fn unpackClosureCapturesLoop(
   cg: CGState,
   fnSt: FnCG,
+  parentCells: Array<{ k: String, v: Int }>,
   typedEnvLocal: Int,
   closSubIdx: Int,
   captures: Array<{ name: String, ty: Ty }>,
@@ -886,11 +978,15 @@ fn unpackClosureCapturesLoop(
     accCode
   } else {
     let cap = captures[i]
-    let capVt = toValType(cg, cap.ty)
+    let capVt = captureValType(cg, parentCells, cap)
     let capLocal = allocTempLocal(fnSt, capVt)
     refSet(fnSt.localMap, mapSetStr(refGet(fnSt.localMap), cap.name, capLocal))
+    let _ = match mapGetStr(parentCells, cap.name) {
+      SomeVal(refIdx) => refSet(fnSt.cellMap, mapSetStr(refGet(fnSt.cellMap), cap.name, refIdx)),
+      NoneVal         => ()
+    }
     let step = bcatAll([insLocalGet(typedEnvLocal), insStructGet(closSubIdx, i + 1), insLocalSet(capLocal)])
-    unpackClosureCapturesLoop(cg, fnSt, typedEnvLocal, closSubIdx, captures, i + 1, bcat(accCode, step))
+    unpackClosureCapturesLoop(cg, fnSt, parentCells, typedEnvLocal, closSubIdx, captures, i + 1, bcat(accCode, step))
   }
 }
 
@@ -907,12 +1003,13 @@ fn emitLambdaClosure(
   let closLay = getClosureLayout(cg, paramTys, retTy, eff)
 
   let parentLocals = refGet(parentSt.localMap)
+  let parentCells = refGet(parentSt.cellMap)
   let rawFree = collectFreeLocals(arrMap(params, fn(p) => p.name), body, [])
   let captures = arrFilter(rawFree, fn(v) => mapHasStr(parentLocals, v.name))
 
   let capFieldTypes = arrConcat(
     [{ vt: VTRefNonNull(closLay.codeSigIdx), isMut: false }],
-    arrMap(captures, fn(c) => { vt: toValType(cg, c.ty), isMut: false })
+    arrMap(captures, fn(c) => { vt: captureValType(cg, parentCells, c), isMut: false })
   )
   let closSubIdx = addRecDef(cg, STStructSubFinal([closLay.closBaseIdx], capFieldTypes))
 
@@ -928,14 +1025,21 @@ fn emitLambdaClosure(
     numParams: totalParams,
     extraLocals: refNew([]),
     localMap: refNew(initLocals),
+    cellMap: refNew([]),
     evMap: refNew(initEv),
-    handlerTgt: NoneVal
+    handlerTgt: NoneVal,
+    blockDepth: refNew(0),
+    loopTargets: refNew(NoneVal)
   }
 
   let unpackCode = if arrLen(captures) > 0 {
     let typedEnvLocal = allocTempLocal(lamFnSt, VTRefNull(closSubIdx))
     let head = bcatAll([insLocalGet(0), insRefCastNull(closSubIdx), insLocalSet(typedEnvLocal)])
-    unpackClosureCapturesLoop(cg, lamFnSt, typedEnvLocal, closSubIdx, captures, 0, head)
+    let unpacked = unpackClosureCapturesLoop(cg, lamFnSt, parentCells, typedEnvLocal, closSubIdx, captures, 0, head)
+    let _ = arrFold(params, (), fn(_, p) => {
+      refSet(lamFnSt.cellMap, mapRemoveStr(refGet(lamFnSt.cellMap), p.name))
+    })
+    unpacked
   } else {
     BEmpty
   }
@@ -981,6 +1085,23 @@ fn getHandlerTgt(fnSt: FnCG) -> HandlerTarget {
   }
 }
 
+fn emitLetMutSetup(cg: CGState, fnSt: FnCG, x: String, val: TExpr, varTy: Ty, body: TExpr) -> ByteSeq {
+  let valCode = emitExpr(cg, fnSt, val)
+  if isCapturedByClosure(x, false, body) {
+    let refIdx = getRefLayout(cg, varTy)
+    let cellLocal = allocTempLocal(fnSt, VTRefNull(refIdx))
+    refSet(fnSt.localMap, mapSetStr(refGet(fnSt.localMap), x, cellLocal))
+    refSet(fnSt.cellMap, mapSetStr(refGet(fnSt.cellMap), x, refIdx))
+    bcatAll([valCode, insStructNew(refIdx), insLocalSet(cellLocal)])
+  } else {
+    let valVt = toValType(cg, varTy)
+    let xLocal = allocTempLocal(fnSt, valVt)
+    refSet(fnSt.localMap, mapSetStr(refGet(fnSt.localMap), x, xLocal))
+    refSet(fnSt.cellMap, mapRemoveStr(refGet(fnSt.cellMap), x))
+    bcat(valCode, insLocalSet(xLocal))
+  }
+}
+
 fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
   let tgt = getHandlerTgt(fnSt)
   match e {
@@ -994,10 +1115,22 @@ fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
       let xLocal = allocTempLocal(fnSt, valVt)
       let valCode = emitExpr(cg, fnSt, val)
       let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
       refSet(fnSt.localMap, mapSetStr(saved, x, localIdxVal(xLocal)))
+      refSet(fnSt.cellMap, mapRemoveStr(savedCells, x))
       let bodyCode = emitHandlerClauseBody(cg, fnSt, body)
       refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
       bcatAll([valCode, insLocalSet(xLocal), bodyCode])
+    },
+    TELetMut(x, val, varTy, body, _) => {
+      let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
+      let setup = emitLetMutSetup(cg, fnSt, x, val, varTy, body)
+      let bodyCode = emitHandlerClauseBody(cg, fnSt, body)
+      refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
+      bcat(setup, bodyCode)
     },
     TEIf(_, _, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
     TEMatch(_, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
@@ -1025,15 +1158,30 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
       let xLocal = allocTempLocal(fnSt, valVt)
       let valCode = emitExpr(cg, fnSt, val)
       let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
       refSet(fnSt.localMap, mapSetStr(saved, x, xLocal))
+      refSet(fnSt.cellMap, mapRemoveStr(savedCells, x))
       let bodyCode = emitHandlerClauseReturning(cg, fnSt, body)
       refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
       bcatAll([valCode, insLocalSet(xLocal), bodyCode])
+    },
+    TELetMut(x, val, varTy, body, _) => {
+      let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
+      let setup = emitLetMutSetup(cg, fnSt, x, val, varTy, body)
+      let bodyCode = emitHandlerClauseReturning(cg, fnSt, body)
+      refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
+      bcat(setup, bodyCode)
     },
     TEIf(cond, tb, eb, _) => {
       let condCode = emitExpr(cg, fnSt, cond)
+      let d0 = refGet(fnSt.blockDepth)
+      refSet(fnSt.blockDepth, d0 + 1)
       let tbCode = emitHandlerClauseReturning(cg, fnSt, tb)
       let ebCode = emitHandlerClauseReturning(cg, fnSt, eb)
+      refSet(fnSt.blockDepth, d0)
       bcatAll([condCode, insIfElse(BTEmpty, tbCode, SomeVal(ebCode)), insUnreachable()])
     },
     TEMatch(scr, arms, _) => emitMatchGen(cg, fnSt, scr, arms, NoneVal, 2),
@@ -1264,10 +1412,17 @@ fn emitMatchArmsBlocksLoop(
     })
     let testCode = emitPatTest(cg, fnSt, armVarLocals, scrLocal, arm.pat, 0)
     let saved = refGet(fnSt.localMap)
+    let savedCells = refGet(fnSt.cellMap)
     let mergedLocals = arrFold(armVarLocals, saved, fn(m, kv) => mapSetStr(m, kv.k, kv.v))
+    let cleanedCells = arrFold(armVarLocals, savedCells, fn(cm, kv) => mapRemoveStr(cm, kv.k))
     refSet(fnSt.localMap, mergedLocals)
+    refSet(fnSt.cellMap, cleanedCells)
+    let d0 = refGet(fnSt.blockDepth)
+    refSet(fnSt.blockDepth, d0 + 2)
     let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
+    refSet(fnSt.blockDepth, d0)
     refSet(fnSt.localMap, saved)
+    refSet(fnSt.cellMap, savedCells)
     let exitIns = if hasResVal { insBr(1) } else { BEmpty }
     let armBlk = insBlock(BTEmpty, bcatAll([testCode, bCode, exitIns]))
     emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, i + 1, bcat(acc, armBlk))
@@ -1383,6 +1538,28 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       match mapGetStr(refGet(fnSt.localMap), name) {
         SomeVal(idx) => insLocalGet(idx),
         NoneVal      => fail("codegen error: unbound local '" ++ name ++ "'")
+      }
+    },
+
+    TEMutVarGet(name, _) => {
+      let idx = match mapGetStr(refGet(fnSt.localMap), name) {
+        SomeVal(i) => i,
+        NoneVal    => fail("codegen error: unbound mutable local '" ++ name ++ "'")
+      }
+      match mapGetStr(refGet(fnSt.cellMap), name) {
+        SomeVal(refIdx) => bcat(insLocalGet(idx), insStructGet(refIdx, 0)),
+        NoneVal         => insLocalGet(idx)
+      }
+    },
+
+    TEMutAssign(name, rhs, _) => {
+      let idx = match mapGetStr(refGet(fnSt.localMap), name) {
+        SomeVal(i) => i,
+        NoneVal    => fail("codegen error: unbound mutable local '" ++ name ++ "'")
+      }
+      match mapGetStr(refGet(fnSt.cellMap), name) {
+        SomeVal(refIdx) => bcatAll([insLocalGet(idx), emitExpr(cg, fnSt, rhs), insStructSet(refIdx, 0), insI32Const(0)]),
+        NoneVal         => bcatAll([emitExpr(cg, fnSt, rhs), insLocalSet(idx), insI32Const(0)])
       }
     },
 
@@ -1582,12 +1759,18 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       match op {
         OpAnd => {
           let lCode = emitExpr(cg, fnSt, lhs)
+          let d0 = refGet(fnSt.blockDepth)
+          refSet(fnSt.blockDepth, d0 + 1)
           let rCode = emitExpr(cg, fnSt, rhs)
+          refSet(fnSt.blockDepth, d0)
           bcat(lCode, insIfElse(BTVal(VTI32), rCode, SomeVal(insI32Const(0))))
         },
         OpOr => {
           let lCode = emitExpr(cg, fnSt, lhs)
+          let d0 = refGet(fnSt.blockDepth)
+          refSet(fnSt.blockDepth, d0 + 1)
           let rCode = emitExpr(cg, fnSt, rhs)
+          refSet(fnSt.blockDepth, d0)
           bcat(lCode, insIfElse(BTVal(VTI32), insI32Const(1), SomeVal(rCode)))
         },
         OpStrConcat => {
@@ -1651,17 +1834,60 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       let xLocal = allocTempLocal(fnSt, valVt)
       let valCode = emitExpr(cg, fnSt, val)
       let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
       refSet(fnSt.localMap, mapSetStr(saved, x, xLocal))
+      refSet(fnSt.cellMap, mapRemoveStr(savedCells, x))
       let bodyCode = emitExprAt(cg, fnSt, inTail, body)
       refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
       bcatAll([valCode, insLocalSet(xLocal), bodyCode])
+    },
+
+    TELetMut(x, val, varTy, body, _) => {
+      let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
+      let setup = emitLetMutSetup(cg, fnSt, x, val, varTy, body)
+      let bodyCode = emitExprAt(cg, fnSt, inTail, body)
+      refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
+      bcat(setup, bodyCode)
+    },
+
+    TEWhile(cond, body) => {
+      let d0 = refGet(fnSt.blockDepth)
+      let prevTgt = refGet(fnSt.loopTargets)
+      refSet(fnSt.blockDepth, d0 + 2)
+      let condCode = emitExpr(cg, fnSt, cond)
+      refSet(fnSt.loopTargets, SomeVal({ breakAt: d0 + 1, contAt: d0 + 2 }))
+      let bodyCode = emitExpr(cg, fnSt, body)
+      refSet(fnSt.loopTargets, prevTgt)
+      refSet(fnSt.blockDepth, d0)
+      let loopBody = bcatAll([condCode, insI32Eqz(), insBrIf(1), bodyCode, insDrop(), insBr(0)])
+      bcat(insBlock(BTEmpty, insLoop(BTEmpty, loopBody)), insI32Const(0))
+    },
+
+    TEBreak(_) => {
+      match refGet(fnSt.loopTargets) {
+        SomeVal(tgt) => insBr(refGet(fnSt.blockDepth) - tgt.breakAt),
+        NoneVal      => fail("codegen error: 'break' outside loop")
+      }
+    },
+
+    TEContinue(_) => {
+      match refGet(fnSt.loopTargets) {
+        SomeVal(tgt) => insBr(refGet(fnSt.blockDepth) - tgt.contAt),
+        NoneVal      => fail("codegen error: 'continue' outside loop")
+      }
     },
 
     TEIf(cond, tb, eb, ty) => {
       let vt = toValType(cg, ty)
       let cCode = emitExpr(cg, fnSt, cond)
+      let d0 = refGet(fnSt.blockDepth)
+      refSet(fnSt.blockDepth, d0 + 1)
       let tCode = emitExprAt(cg, fnSt, inTail, tb)
       let eCode = emitExprAt(cg, fnSt, inTail, eb)
+      refSet(fnSt.blockDepth, d0)
       bcat(cCode, insIfElse(BTVal(vt), tCode, SomeVal(eCode)))
     },
 
@@ -1859,6 +2085,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       let abortTagOpt = if hasAbort { SomeVal(allocTag(cg, resVt)) } else { NoneVal }
 
       let parentLocals = refGet(fnSt.localMap)
+      let parentCells = refGet(fnSt.cellMap)
       let parentEvs = refGet(fnSt.evMap)
       let outerEffNames = canonEffNames(outerEff)
 
@@ -1881,7 +2108,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
               let closFields = arrConcat(
                 [{ vt: VTRefNonNull(opLay.closLayout.codeSigIdx), isMut: false }],
                 arrConcat(
-                  arrMap(capLocals, fn(c) => { vt: toValType(cg, c.ty), isMut: false }),
+                  arrMap(capLocals, fn(c) => { vt: captureValType(cg, parentCells, c), isMut: false }),
                   arrMap(capEvs, fn(ce) => { vt: ce.vt, isMut: false })
                 )
               )
@@ -1893,14 +2120,20 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
                 numParams: 1 + arrLen(cParams),
                 extraLocals: refNew([]),
                 localMap: refNew([]),
+                cellMap: refNew([]),
                 evMap: refNew([]),
-                handlerTgt: SomeVal({ isPolyRet: opLay.isPolyRet, abortTagIdx: abortTagOpt })
+                handlerTgt: SomeVal({ isPolyRet: opLay.isPolyRet, abortTagIdx: abortTagOpt }),
+                blockDepth: refNew(0),
+                loopTargets: refNew(NoneVal)
               }
 
               let unpackCaps = if arrLen(capLocals) > 0 || arrLen(capEvs) > 0 {
                 let typedEnv = allocTempLocal(hFnSt, VTRefNull(closSubIdx))
                 let u0 = bcatAll([insLocalGet(0), insRefCastNull(closSubIdx), insLocalSet(typedEnv)])
-                let u1 = unpackClosureCapturesLoop(cg, hFnSt, typedEnv, closSubIdx, capLocals, 0, u0)
+                let u1 = unpackClosureCapturesLoop(cg, hFnSt, parentCells, typedEnv, closSubIdx, capLocals, 0, u0)
+                let _ = arrFold(cParams, (), fn(_, cp) => {
+                  refSet(hFnSt.cellMap, mapRemoveStr(refGet(hFnSt.cellMap), cp.name))
+                })
                 unpackHandlerEvLoop(hFnSt, typedEnv, closSubIdx, 1 + arrLen(capLocals), capEvs, 0, u1)
               } else {
                 BEmpty
@@ -1928,7 +2161,10 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       })
 
       refSet(fnSt.evMap, builtEv.evBinds)
+      let d0 = refGet(fnSt.blockDepth)
+      let _ = if hasAbort { refSet(fnSt.blockDepth, d0 + 2) } else { () }
       let bodyCode = emitExpr(cg, fnSt, body)
+      refSet(fnSt.blockDepth, d0)
       refSet(fnSt.evMap, parentEvs)
 
       let wrappedBody = match abortTagOpt {
@@ -2118,8 +2354,11 @@ fn drainWorklistLoop(cg: CGState) -> Unit {
       numParams: arrLen(item.effNames) + arrLen(item.decl.params),
       extraLocals: refNew([]),
       localMap: refNew(initLocals),
+      cellMap: refNew([]),
       evMap: refNew(initEv),
-      handlerTgt: NoneVal
+      handlerTgt: NoneVal,
+      blockDepth: refNew(0),
+      loopTargets: refNew(NoneVal)
     }
     let bodyCode = emitExprAt(cg, fnSt, true, specBody)
     putCompiledFunc(cg, item.funcIdx, {

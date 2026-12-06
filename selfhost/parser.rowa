@@ -20,7 +20,8 @@ fn mkTok(tag: String, text: String, intVal: Int, line: Int, col: Int) -> Token {
 
 fn isKeyword(s: String) -> Bool {
   match s {
-    "pub" | "fn" | "let" | "if" | "else" | "match" | "effect" | "extern" |
+    "pub" | "fn" | "let" | "mut" | "while" | "break" | "continue" |
+    "if" | "else" | "match" | "effect" | "extern" |
     "import" | "enum" | "handle" | "with" | "resume" | "type" | "true" | "false" => true,
     _ => false
   }
@@ -503,8 +504,25 @@ fn parseBinTail(lhs: Expr, minPrec: Int) -> Expr {
   }
 }
 
+fn stripSpanForAssign(e: Expr) -> Expr {
+  match e {
+    ESpan(_, inner) => stripSpanForAssign(inner),
+    other           => other
+  }
+}
+
 fn parseExpr() -> Expr {
-  parseExprPrec(1)
+  let lhs = parseExprPrec(1)
+  if eat("=") {
+    let eqTok = Parse.prevTok()
+    let rhs = parseExpr()
+    match stripSpanForAssign(lhs) {
+      EVar(name) => wrapCompoundSpan(lhs, EAssign(name, rhs)),
+      _          => failAt(eqTok, "invalid assignment target (expected mutable variable name)")
+    }
+  } else {
+    lhs
+  }
 }
 
 fn parseUnary() -> Expr {
@@ -615,6 +633,17 @@ fn parseAtomRaw() -> Expr {
     }
   } else if tok.tag == "if" {
     parseIf()
+  } else if tok.tag == "while" {
+    let _ = Parse.bump()
+    let cond = parseExpr()
+    let body = parseBlock()
+    EWhile(cond, body)
+  } else if tok.tag == "break" {
+    let _ = Parse.bump()
+    EBreak
+  } else if tok.tag == "continue" {
+    let _ = Parse.bump()
+    EContinue
   } else if tok.tag == "match" {
     parseMatch()
   } else if tok.tag == "handle" {
@@ -740,20 +769,32 @@ fn parseBlock() -> Expr {
 }
 
 fn parseBlockItems() -> Expr {
+  let startTok = Parse.peek(0)
   if eat("let") {
-    let pat = parsePatAtom()
-    if eat(":") {
-      let _ = parseTyExpr()
-      ()
-    } else { () }
-    let _ = expect("=", "'='")
-    let val = parseExpr()
-    let _ = eat(";")
-    let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
-    match pat {
-      PatVar(name) => ELetIn(name, val, cont),
-      PatWild      => ELetIn("_", val, cont),
-      _            => EMatch(val, [{ pat: pat, body: cont }])
+    if eat("mut") {
+      let name = expectLower("mutable variable name")
+      let tyOpt = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+      let _ = expect("=", "'='")
+      let val = parseExpr()
+      let _ = eat(";")
+      let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
+      wrapSpanFrom(startTok, ELetMut(name, tyOpt, val, cont))
+    } else {
+      let pat = parsePatAtom()
+      if eat(":") {
+        let _ = parseTyExpr()
+        ()
+      } else { () }
+      let _ = expect("=", "'='")
+      let val = parseExpr()
+      let _ = eat(";")
+      let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
+      let built = match pat {
+        PatVar(name) => ELetIn(name, val, cont),
+        PatWild      => ELetIn("_", val, cont),
+        _            => EMatch(val, [{ pat: pat, body: cont }])
+      }
+      wrapSpanFrom(startTok, built)
     }
   } else {
     let e = parseExpr()

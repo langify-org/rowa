@@ -62,6 +62,12 @@ pub enum TExpr {
   TEUnaryNot(TExpr),
   TEBinOp(BinOp, TExpr, TExpr, Ty),
   TELetIn(String, TExpr, Ty, TExpr, Ty),
+  TELetMut(String, TExpr, Ty, TExpr, Ty),
+  TEMutVarGet(String, Ty),
+  TEMutAssign(String, TExpr, Ty),
+  TEWhile(TExpr, TExpr),
+  TEBreak(Ty),
+  TEContinue(Ty),
   TEIf(TExpr, TExpr, TExpr, Ty),
   TELam(Array<{ name: String, ty: Ty }>, TExpr, Row, Ty),
   TEApp(TExpr, Array<TExpr>, Row, Ty),
@@ -158,6 +164,12 @@ pub fn texprTy(e: TExpr) -> Ty {
     TEUnaryNot(_)             => TBool,
     TEBinOp(_, _, _, t)       => t,
     TELetIn(_, _, _, _, t)    => t,
+    TELetMut(_, _, _, _, t)   => t,
+    TEMutVarGet(_, t)         => t,
+    TEMutAssign(_, _, _)      => TUnit,
+    TEWhile(_, _)             => TUnit,
+    TEBreak(t)                => t,
+    TEContinue(t)             => t,
     TEIf(_, _, _, t)          => t,
     TELam(_, _, _, t)         => t,
     TEApp(_, _, _, t)         => t,
@@ -258,6 +270,7 @@ pub fn ppTy(t: Ty) -> String {
 
 enum EnvEntry {
   EnvLocal(Ty),
+  EnvMutLocal(Ty, String),
   EnvScc(Ty),
   EnvPoly(Scheme),
   EnvBuiltin(String, Int)
@@ -280,7 +293,8 @@ type InferCtx = {
   effects: StrMap<TEffectInfo>,
   typeAliases: StrMap<TypeAliasDecl>,
   currEff: Row,
-  resumeCtx: Opt<{ opRet: Ty, handleRes: Ty }>
+  resumeCtx: Opt<{ opRet: Ty, handleRes: Ty }>,
+  inLoop: Bool
 }
 
 fn mkInferSt(startNextId: Int) -> InferSt {
@@ -442,6 +456,14 @@ fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
     TELetIn(x, v, vt, b, t) => {
       TELetIn(x, zonkTExpr(st, v), zonkTy(st, vt), zonkTExpr(st, b), zonkTy(st, t))
     },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(x, zonkTExpr(st, v), zonkTy(st, vt), zonkTExpr(st, b), zonkTy(st, t))
+    },
+    TEMutVarGet(x, t)    => TEMutVarGet(x, zonkTy(st, t)),
+    TEMutAssign(x, r, t) => TEMutAssign(x, zonkTExpr(st, r), zonkTy(st, t)),
+    TEWhile(c, b)        => TEWhile(zonkTExpr(st, c), zonkTExpr(st, b)),
+    TEBreak(t)           => TEBreak(zonkTy(st, t)),
+    TEContinue(t)        => TEContinue(zonkTy(st, t)),
     TEIf(c, tb, eb, t) => {
       TEIf(zonkTExpr(st, c), zonkTExpr(st, tb), zonkTExpr(st, eb), zonkTy(st, t))
     },
@@ -515,6 +537,12 @@ fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExp
     TEUnaryNot(e)           => TEUnaryNot(finalizeSccRefs(tyVars, rowVars, e)),
     TEBinOp(op, l, r, t)    => TEBinOp(op, finalizeSccRefs(tyVars, rowVars, l), finalizeSccRefs(tyVars, rowVars, r), t),
     TELetIn(x, v, vt, b, t) => TELetIn(x, finalizeSccRefs(tyVars, rowVars, v), vt, finalizeSccRefs(tyVars, rowVars, b), t),
+    TELetMut(x, v, vt, b, t) => TELetMut(x, finalizeSccRefs(tyVars, rowVars, v), vt, finalizeSccRefs(tyVars, rowVars, b), t),
+    TEMutVarGet(x, t)       => TEMutVarGet(x, t),
+    TEMutAssign(x, r, vt)   => TEMutAssign(x, finalizeSccRefs(tyVars, rowVars, r), vt),
+    TEWhile(c, b)           => TEWhile(finalizeSccRefs(tyVars, rowVars, c), finalizeSccRefs(tyVars, rowVars, b)),
+    TEBreak(t)              => TEBreak(t),
+    TEContinue(t)           => TEContinue(t),
     TEIf(c, tb, eb, t)      => TEIf(finalizeSccRefs(tyVars, rowVars, c), finalizeSccRefs(tyVars, rowVars, tb), finalizeSccRefs(tyVars, rowVars, eb), t),
     TELam(ps, b, eff, t)    => TELam(ps, finalizeSccRefs(tyVars, rowVars, b), eff, t),
     TEApp(f, as, eff, t)    => TEApp(finalizeSccRefs(tyVars, rowVars, f), arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), eff, t),
@@ -591,6 +619,43 @@ fn occursRowInRow(rv: Int, r: Row) -> Bool {
     RVar(id)          => rv == id,
     RExtend(_, t, tl) => occursRowInTy(rv, t) || occursRowInRow(rv, tl)
   }
+}
+
+fn rowLblInRow(lbl: String, r: Row) -> Bool {
+  match r {
+    REmpty            => false,
+    RVar(_)           => false,
+    RExtend(l, t, tl) => l == lbl || rowLblInTy(lbl, t) || rowLblInRow(lbl, tl)
+  }
+}
+
+fn rowLblInTy(lbl: String, t: Ty) -> Bool {
+  match t {
+    TInt | TBool | TStr | TBytes | TUnit | TExtern(_) | TVar(_) => false,
+    TArray(el)        => rowLblInTy(lbl, el),
+    TRef(inn)         => rowLblInTy(lbl, inn),
+    TEnum(_, as)      => arrAny(as, fn(a) => rowLblInTy(lbl, a)),
+    TArrow(ps, r, ef) => arrAny(ps, fn(p) => rowLblInTy(lbl, p)) || rowLblInTy(lbl, r) || rowLblInRow(lbl, ef),
+    TRecord(row)      => rowLblInRow(lbl, row),
+    TVariant(row)     => rowLblInRow(lbl, row)
+  }
+}
+
+fn rowLblInEnvEntry(st: InferSt, lbl: String, ent: EnvEntry) -> Bool {
+  match ent {
+    EnvLocal(t)       => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvMutLocal(t, _) => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvScc(t)         => rowLblInTy(lbl, zonkTy(st, t)),
+    EnvPoly(_)        => false,
+    EnvBuiltin(_, _)  => false
+  }
+}
+
+fn rowLblInEffectInfo(st: InferSt, lbl: String, ei: TEffectInfo) -> Bool {
+  arrAny(ei.ops, fn(op) => {
+    arrAny(op.paramTys, fn(pt) => rowLblInTy(lbl, zonkTy(st, pt))) ||
+    rowLblInTy(lbl, zonkTy(st, op.retTy))
+  })
 }
 
 fn rowTailVar(r: Row) -> Opt<Int> {
@@ -1040,11 +1105,11 @@ fn elaborateTyExpr(
 
 fn containsResume(e: Expr) -> Bool {
   match e {
-    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) => false,
+    ELitInt(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EBreak | EContinue => false,
     EResume(_)          => true,
     ESpan(_, inner)     => containsResume(inner),
-    EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) => containsResume(x),
-    EBinOp(_, l, r) | EArrIndex(l, r) | ELetIn(_, l, r) => containsResume(l) || containsResume(r),
+    EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) | EAssign(_, x) => containsResume(x),
+    EBinOp(_, l, r) | EArrIndex(l, r) | ELetIn(_, l, r) | ELetMut(_, _, l, r) | EWhile(l, r) => containsResume(l) || containsResume(r),
     EIf(c, tb, eb)      => containsResume(c) || containsResume(tb) || containsResume(eb),
     ELam(_, _)          => false,
     EApp(f, args)       => containsResume(f) || arrAny(args, containsResume),
@@ -1072,6 +1137,13 @@ fn checkTailResume(st: InferSt, e: Expr) -> Unit {
       }
     },
     ELetIn(_, val, body) => {
+      if containsResume(val) {
+        fail("handler error: resume(...) must be in tail position of the handler clause")
+      } else {
+        checkTailResume(st, body)
+      }
+    },
+    ELetMut(_, _, val, body) => {
       if containsResume(val) {
         fail("handler error: resume(...) must be in tail position of the handler clause")
       } else {
@@ -1759,6 +1831,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         SomeVal(entry) => {
           match entry {
             EnvLocal(t) => TELocalVar(name, zonkTy(st, t)),
+            EnvMutLocal(t, effLbl) => {
+              let restEff = freshRowVar(st)
+              unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+              TEMutVarGet(name, zonkTy(st, t))
+            },
             EnvScc(t)   => TESccFnRef(name, zonkTy(st, t)),
             EnvPoly(sc) => {
               let inst = instantiateScheme(st, sc)
@@ -1823,6 +1900,71 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       TELetIn(name, tVal, valTy, tBody, zonkTy(st, texprTy(tBody)))
     },
 
+    ELetMut(name, tyOpt, val, body) => {
+      let tVal = inferExpr(st, ctx, val)
+      let _ = match tyOpt {
+        SomeVal(te) => {
+          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, mkTyNameEnv([]), te)
+          unifyTy(st, texprTy(tVal), annTy)
+        },
+        NoneVal => ()
+      }
+      let varTy = zonkTy(st, texprTy(tVal))
+      let regionId = freshId(st)
+      let effLbl = "Local(" ++ name ++ ")$" ++ intToStr(regionId)
+      let outerEff = ctx.currEff
+      let innerEff = RExtend(effLbl, TUnit, outerEff)
+      let ctxBody = { ...ctx, env: smapSet(ctx.env, name, EnvMutLocal(varTy, effLbl)), currEff: innerEff }
+      let tBody = inferExpr(st, ctxBody, body)
+      let resTy = zonkTy(st, texprTy(tBody))
+      let zOuterEff = zonkRow(st, outerEff)
+      let envEscapes = smapFold(ctx.env, false, fn(acc, _, ent) => acc || rowLblInEnvEntry(st, effLbl, ent))
+      let effEscapes = smapFold(ctx.effects, false, fn(acc, _, ei) => acc || rowLblInEffectInfo(st, effLbl, ei))
+      if rowLblInTy(effLbl, resTy) || rowLblInRow(effLbl, zOuterEff) || envEscapes || effEscapes {
+        fail("type error: local mutable variable '" ++ name ++ "' cannot escape its lexical scope")
+      } else {
+        TELetMut(name, tVal, zonkTy(st, varTy), tBody, resTy)
+      }
+    },
+
+    EAssign(name, rhs) => {
+      match smapGet(ctx.env, name) {
+        SomeVal(EnvMutLocal(varTy, effLbl)) => {
+          let tRhs = inferExpr(st, ctx, rhs)
+          unifyTy(st, texprTy(tRhs), varTy)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend(effLbl, TUnit, restEff))
+          TEMutAssign(name, tRhs, zonkTy(st, varTy))
+        },
+        SomeVal(_) => fail("type error: cannot assign to immutable binding '" ++ name ++ "' (declare with 'let mut " ++ name ++ " = ...')"),
+        NoneVal    => fail("unbound variable '" ++ name ++ "'")
+      }
+    },
+
+    EWhile(cond, body) => {
+      let tCond = inferExpr(st, ctx, cond)
+      unifyTy(st, texprTy(tCond), TBool)
+      let tBody = inferExpr(st, { ...ctx, inLoop: true }, body)
+      unifyTy(st, texprTy(tBody), TUnit)
+      TEWhile(tCond, tBody)
+    },
+
+    EBreak => {
+      if !ctx.inLoop {
+        fail("type error: 'break' can only be used inside a 'while' loop")
+      } else {
+        TEBreak(freshTyVar(st))
+      }
+    },
+
+    EContinue => {
+      if !ctx.inLoop {
+        fail("type error: 'continue' can only be used inside a 'while' loop")
+      } else {
+        TEContinue(freshTyVar(st))
+      }
+    },
+
     EIf(cond, thenBr, elseBr) => {
       let tCond = inferExpr(st, ctx, cond)
       unifyTy(st, texprTy(tCond), TBool)
@@ -1838,7 +1980,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         { pairs: arrPush(acc.pairs, { name: p, ty: pt }), env: smapSet(acc.env, p, EnvLocal(pt)) }
       })
       let lamEff = freshRowVar(st)
-      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff }, body)
+      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, inLoop: false }, body)
       let retTy = zonkTy(st, texprTy(tBody))
       let effRow = zonkRow(st, lamEff)
       let paramPairs = arrMap(built.pairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
@@ -2067,7 +2209,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   ...ctx,
                   env: pBuild.env,
                   currEff: outerEff,
-                  resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy })
+                  resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy }),
+                  inLoop: false
                 }
                 let tClauseBody = inferExpr(st, clCtx, cb)
                 unifyTy(st, texprTy(tClauseBody), resTy)
@@ -2140,14 +2283,19 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     ELitBool(_)       => acc,
     ELitStr(_)        => acc,
     ELitUnit          => acc,
+    EBreak            => acc,
+    EContinue         => acc,
     EVar(x)           => if arrContainsStr(bound, x) || arrContainsStr(acc, x) { acc } else { arrPush(acc, x) },
     EUnaryNeg(x)      => collectCallsExpr(bound, x, acc),
     EUnaryNot(x)      => collectCallsExpr(bound, x, acc),
     EField(x, _)      => collectCallsExpr(bound, x, acc),
+    EAssign(_, x)     => collectCallsExpr(bound, x, acc),
     EResume(x)        => collectCallsExpr(bound, x, acc),
     EBinOp(_, l, r)   => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
     EArrIndex(l, r)   => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
+    EWhile(c, b)      => collectCallsExpr(bound, b, collectCallsExpr(bound, c, acc)),
     ELetIn(x, v, b)   => collectCallsExpr(arrPush(bound, x), b, collectCallsExpr(bound, v, acc)),
+    ELetMut(x, _, v, b) => collectCallsExpr(arrPush(bound, x), b, collectCallsExpr(bound, v, acc)),
     EIf(c, tb, eb)    => collectCallsExpr(bound, eb, collectCallsExpr(bound, tb, collectCallsExpr(bound, c, acc))),
     ELam(ps, b)       => collectCallsExpr(arrConcat(ps, bound), b, acc),
     EApp(f, as)       => arrFold(as, collectCallsExpr(bound, f, acc), fn(a, x) => collectCallsExpr(bound, x, a)),
@@ -2509,7 +2657,8 @@ fn inferModuleBody(
         effects: curEffMap,
         typeAliases: aliasMap,
         currEff: sp.fnEff,
-        resumeCtx: NoneVal
+        resumeCtx: NoneVal,
+        inLoop: false
       }
       let tBody = inferExpr(st, ctx, sp.fnDecl.body)
       refSet(st.currSpan, sp.fnDecl.span)

@@ -38,6 +38,12 @@ echo "$OUT2C"
 grep -q 'testAvlMapsAndSets() => 198|19900|apple,banana,pear|10:20,20:40,30:60,40:80,50:100' <<<"$OUT2C"
 grep -q 'testStringsArraysAndResult() => alpha/beta/gamma|42:-1|Hi! Wasm' <<<"$OUT2C"
 
+echo "=== 2d. Scoped-Effect let mut & while / break / continue E2E ==="
+OUT2D="$($ROWA run tests/local_mut_loops.rowa)"
+echo "$OUT2D"
+grep -q 'testWhileBreakContinue() => 49:15|332' <<<"$OUT2D"
+grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -173,6 +179,58 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_nested_exh.rowa" 2>"$TMPDIR_TEST/err12.txt"; then exit 1; fi
 grep -q "missing enum case 'Box.MkBox'" "$TMPDIR_TEST/err12.txt"
 echo "✓ Caught nested non-exhaustive match: $(cat "$TMPDIR_TEST/err12.txt")"
+
+# 4m. Escaping `let mut` closure rejected by scoped-effect skolem check!
+cat > "$TMPDIR_TEST/bad_mut_escape.rowa" <<'EOF'
+fn makeCounter() {
+  let mut n = 0
+  fn() => { n = n + 1; n }
+}
+pub fn main() -> Int { makeCounter()() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_mut_escape.rowa" 2>"$TMPDIR_TEST/err13.txt"; then exit 1; fi
+grep -q "local mutable variable 'n' cannot escape its lexical scope" "$TMPDIR_TEST/err13.txt"
+echo "✓ Caught escaping 'let mut' closure: $(cat "$TMPDIR_TEST/err13.txt")"
+
+# 4n. Leaking `let mut` closure via outer `Ref` rejected!
+cat > "$TMPDIR_TEST/bad_mut_ref_leak.rowa" <<'EOF'
+pub fn main() -> Int {
+  let slot = refNew(fn() => 0)
+  let _ = {
+    let mut secret = 10
+    refSet(slot, fn() => { secret = secret + 1; secret })
+  }
+  refGet(slot)()
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_mut_ref_leak.rowa" 2>"$TMPDIR_TEST/err14.txt"; then exit 1; fi
+grep -q "local mutable variable 'secret' cannot escape its lexical scope" "$TMPDIR_TEST/err14.txt"
+echo "✓ Caught 'let mut' leak via outer Ref: $(cat "$TMPDIR_TEST/err14.txt")"
+
+# 4o. Passing `let mut` mutating closure to `/ {}` pure consumer rejected!
+cat > "$TMPDIR_TEST/bad_mut_pure_cb.rowa" <<'EOF'
+fn demandPure(f: () -> Int / {}) -> Int { f() }
+pub fn main() -> Int {
+  let mut x = 0
+  demandPure(fn() => { x = x + 1; x })
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_mut_pure_cb.rowa" 2>"$TMPDIR_TEST/err15.txt"; then exit 1; fi
+grep -q "Local(x)" "$TMPDIR_TEST/err15.txt"
+echo "✓ Caught stateful closure passed to pure '/ {}' callback: $(cat "$TMPDIR_TEST/err15.txt")"
+
+# 4p. `break` across closure boundary inside `while` rejected!
+cat > "$TMPDIR_TEST/bad_break_lam.rowa" <<'EOF'
+pub fn main() -> Unit {
+  while true {
+    let _ = fn() => { break }
+    break
+  }
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_break_lam.rowa" 2>"$TMPDIR_TEST/err16.txt"; then exit 1; fi
+grep -q "'break' can only be used inside a 'while' loop" "$TMPDIR_TEST/err16.txt"
+echo "✓ Caught 'break' across lambda boundary: $(cat "$TMPDIR_TEST/err16.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
