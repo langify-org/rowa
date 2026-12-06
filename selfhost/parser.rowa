@@ -680,7 +680,7 @@ fn parseBlock() -> Expr {
 
 fn parseBlockItems() -> Expr {
   if eat("let") {
-    let name = expectLower("variable name")
+    let pat = parsePatAtom()
     if eat(":") {
       let _ = parseTyExpr()
       ()
@@ -688,10 +688,11 @@ fn parseBlockItems() -> Expr {
     let _ = expect("=", "'='")
     let val = parseExpr()
     let _ = eat(";")
-    if Parse.peek(0).tag == "}" {
-      ELetIn(name, val, ELitUnit)
-    } else {
-      ELetIn(name, val, parseBlockItems())
+    let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
+    match pat {
+      PatVar(name) => ELetIn(name, val, cont),
+      PatWild      => ELetIn("_", val, cont),
+      _            => EMatch(val, [{ pat: pat, body: cont }])
     }
   } else {
     let e = parseExpr()
@@ -719,54 +720,102 @@ fn parseIf() -> Expr {
   }
 }
 
-fn parseLamParamsRest(acc: Array<String>) -> Array<String> {
+fn parseLamPatParamsRest(acc: Array<Pattern>) -> Array<Pattern> {
   if eat(",") {
     if Parse.peek(0).tag == ")" {
       acc
     } else {
-      let p = expectLower("parameter name")
+      let pat = parsePatAtom()
       if eat(":") { let _ = parseTyExpr(); () } else { () }
-      parseLamParamsRest(arrPush(acc, p))
+      parseLamPatParamsRest(arrPush(acc, pat))
     }
   } else {
     acc
+  }
+}
+
+fn wrapDestructParamsLoop(pats: Array<Pattern>, names: Array<String>, i: Int, body: Expr) -> Expr {
+  if i < 0 {
+    body
+  } else {
+    let p = pats[i]
+    let nextBody = match p {
+      PatVar(_) => body,
+      PatWild   => body,
+      _         => EMatch(EVar(names[i]), [{ pat: p, body: body }])
+    }
+    wrapDestructParamsLoop(pats, names, i - 1, nextBody)
+  }
+}
+
+fn buildPatParamNamesLoop(pats: Array<Pattern>, pfx: String, i: Int, acc: Array<String>) -> Array<String> {
+  if i >= arrLen(pats) {
+    acc
+  } else {
+    let nm = match pats[i] {
+      PatVar(name) => name,
+      PatWild      => pfx ++ "w" ++ intToStr(i),
+      _            => pfx ++ "p" ++ intToStr(i)
+    }
+    buildPatParamNamesLoop(pats, pfx, i + 1, arrPush(acc, nm))
   }
 }
 
 fn parseLambda() -> Expr {
   let _ = expect("fn", "'fn'")
   let _ = expect("(", "'('")
-  let params = if eat(")") {
+  let pats = if eat(")") {
     []
   } else {
-    let p0 = expectLower("parameter name")
+    let p0 = parsePatAtom()
     if eat(":") { let _ = parseTyExpr(); () } else { () }
-    let ps = parseLamParamsRest([p0])
+    let ps = parseLamPatParamsRest([p0])
     let _ = expect(")", "')'")
     ps
   }
-  if eat("=>") {
-    ELam(params, parseExpr())
-  } else {
-    ELam(params, parseBlock())
-  }
+  let paramNames = buildPatParamNamesLoop(pats, "__l", 0, [])
+  let rawBody = if eat("=>") { parseExpr() } else { parseBlock() }
+  let fullBody = wrapDestructParamsLoop(pats, paramNames, arrLen(pats) - 1, rawBody)
+  ELam(paramNames, fullBody)
 }
 
-fn parsePatBindsRest(acc: Array<Opt<String>>) -> Array<Opt<String>> {
+fn parsePatArgsRest(acc: Array<Pattern>) -> Array<Pattern> {
   if eat(",") {
     if Parse.peek(0).tag == ")" {
       acc
     } else {
-      let v = expectLower("pattern variable")
-      let bv = if v == "_" { NoneVal } else { SomeVal(v) }
-      parsePatBindsRest(arrPush(acc, bv))
+      parsePatArgsRest(arrPush(acc, parsePattern()))
     }
   } else {
     acc
   }
 }
 
-fn parsePattern() -> Pattern {
+fn parseOneRecPatField() -> { label: String, pat: Pattern } {
+  let lbl = expectLower("record pattern field")
+  if eat(":") {
+    { label: lbl, pat: parsePattern() }
+  } else {
+    { label: lbl, pat: PatVar(lbl) }
+  }
+}
+
+fn parseRecPatFieldsRest(acc: Array<{ label: String, pat: Pattern }>) -> Array<{ label: String, pat: Pattern }> {
+  if eat(",") {
+    if Parse.peek(0).tag == "}" {
+      acc
+    } else if eat("...") {
+      if Parse.peek(0).tag == "lower" { let _ = Parse.bump(); () } else { () }
+      acc
+    } else {
+      parseRecPatFieldsRest(arrPush(acc, parseOneRecPatField()))
+    }
+  } else {
+    acc
+  }
+}
+
+fn parsePatAtom() -> Pattern {
   let tok = Parse.peek(0)
   if tok.tag == "upper" {
     let _ = Parse.bump()
@@ -779,22 +828,68 @@ fn parsePattern() -> Pattern {
       if eat(")") {
         PatCtor(qc.enumOpt, qc.cName, [])
       } else {
-        let v0 = expectLower("pattern variable")
-        let bv0 = if v0 == "_" { NoneVal } else { SomeVal(v0) }
-        let binds = parsePatBindsRest([bv0])
+        let p0 = parsePattern()
+        let ps = parsePatArgsRest([p0])
         let _ = expect(")", "')'")
-        PatCtor(qc.enumOpt, qc.cName, binds)
+        PatCtor(qc.enumOpt, qc.cName, ps)
       }
     } else {
       PatCtor(qc.enumOpt, qc.cName, [])
     }
   } else if tok.tag == "lower" {
     let _ = Parse.bump()
-    let bv = if tok.text == "_" { NoneVal } else { SomeVal(tok.text) }
-    PatWild(bv)
+    if tok.text == "_" { PatWild } else { PatVar(tok.text) }
+  } else if tok.tag == "int" {
+    let _ = Parse.bump()
+    PatLitInt(tok.intVal)
+  } else if tok.tag == "-" {
+    let _ = Parse.bump()
+    let numTok = expect("int", "integer literal after '-' in pattern")
+    PatLitInt(0 - numTok.intVal)
+  } else if tok.tag == "true" {
+    let _ = Parse.bump()
+    PatLitBool(true)
+  } else if tok.tag == "false" {
+    let _ = Parse.bump()
+    PatLitBool(false)
+  } else if tok.tag == "str" {
+    let _ = Parse.bump()
+    PatLitStr(tok.text)
+  } else if tok.tag == "(" {
+    let _ = Parse.bump()
+    if eat(")") {
+      PatLitUnit
+    } else {
+      let inner = parsePattern()
+      let _ = expect(")", "')'")
+      inner
+    }
+  } else if tok.tag == "{" {
+    let _ = Parse.bump()
+    if eat("}") {
+      PatRecord([])
+    } else {
+      let f0 = parseOneRecPatField()
+      let fs = parseRecPatFieldsRest([f0])
+      let _ = expect("}", "'}'")
+      PatRecord(fs)
+    }
   } else {
     failAt(tok, "expected pattern")
   }
+}
+
+fn parsePatOrRest(lhs: Pattern) -> Pattern {
+  if eat("|") {
+    let rhs = parsePatAtom()
+    parsePatOrRest(PatOr(lhs, rhs))
+  } else {
+    lhs
+  }
+}
+
+fn parsePattern() -> Pattern {
+  parsePatOrRest(parsePatAtom())
 }
 
 fn parseMatchArmsLoop(acc: Array<{ pat: Pattern, body: Expr }>) -> Array<{ pat: Pattern, body: Expr }> {
@@ -974,10 +1069,38 @@ fn parseTypeAliasDecl(isPub: Bool) -> TypeAliasDecl {
   { isPub: isPub, name: name, params: params, body: body }
 }
 
+fn parseOneFnPatParam() -> { pat: Pattern, ty: Opt<TyExpr> } {
+  let pat = parsePatAtom()
+  let ty = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+  { pat: pat, ty: ty }
+}
+
+fn parseFnPatParamsRest(acc: Array<{ pat: Pattern, ty: Opt<TyExpr> }>) -> Array<{ pat: Pattern, ty: Opt<TyExpr> }> {
+  if eat(",") {
+    if Parse.peek(0).tag == ")" {
+      acc
+    } else {
+      parseFnPatParamsRest(arrPush(acc, parseOneFnPatParam()))
+    }
+  } else {
+    acc
+  }
+}
+
 fn parseFnDecl(isPub: Bool) -> FnDecl {
   let _ = expect("fn", "'fn'")
   let name = expectLower("function name")
-  let params = parseTypedParams()
+  let _ = expect("(", "'('")
+  let patParams = if eat(")") {
+    []
+  } else {
+    let ps = parseFnPatParamsRest([parseOneFnPatParam()])
+    let _ = expect(")", "')'")
+    ps
+  }
+  let pats = arrMap(patParams, fn(pp) => pp.pat)
+  let pNames = buildPatParamNamesLoop(pats, "__f", 0, [])
+  let params = zipParamAnnsLoop(pNames, patParams, 0, [])
   let retTy = if eat("->") {
     let t = parseTyExpr()
     let _ = parseOptEffRow()
@@ -985,8 +1108,17 @@ fn parseFnDecl(isPub: Bool) -> FnDecl {
   } else {
     NoneVal
   }
-  let body = parseBlock()
+  let rawBody = parseBlock()
+  let body = wrapDestructParamsLoop(pats, pNames, arrLen(pats) - 1, rawBody)
   { isPub: isPub, name: name, params: params, retTy: retTy, body: body }
+}
+
+fn zipParamAnnsLoop(names: Array<String>, patParams: Array<{ pat: Pattern, ty: Opt<TyExpr> }>, i: Int, acc: Array<ParamAnn>) -> Array<ParamAnn> {
+  if i >= arrLen(names) {
+    acc
+  } else {
+    zipParamAnnsLoop(names, patParams, i + 1, arrPush(acc, { name: names[i], ty: patParams[i].ty }))
+  }
 }
 
 fn parseImportsLoop(acc: Array<String>) -> Array<String> {

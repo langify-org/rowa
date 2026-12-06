@@ -147,20 +147,43 @@ fn renameTyExpr(
   }
 }
 
+fn collectPatBoundVars(pat: Pattern, acc: Array<String>) -> Array<String> {
+  match pat {
+    PatWild          => acc,
+    PatVar(v)        => pushUniqueStr(acc, v),
+    PatLitInt(_)     => acc,
+    PatLitBool(_)    => acc,
+    PatLitStr(_)     => acc,
+    PatLitUnit       => acc,
+    PatRecord(fs)    => arrFold(fs, acc, fn(a, f) => collectPatBoundVars(f.pat, a)),
+    PatCtor(_, _, ps) => arrFold(ps, acc, fn(a, p) => collectPatBoundVars(p, a)),
+    PatOr(p1, p2)    => collectPatBoundVars(p2, collectPatBoundVars(p1, acc))
+  }
+}
+
 fn renamePattern(
   tyRen: Array<{ k: String, v: String }>,
   ctorRen: Array<{ k: String, v: String }>,
   pat: Pattern
 ) -> Pattern {
   match pat {
-    PatCtor(enumOpt, cName, bvs) => {
+    PatWild          => PatWild,
+    PatVar(v)        => PatVar(v),
+    PatLitInt(n)     => PatLitInt(n),
+    PatLitBool(b)    => PatLitBool(b),
+    PatLitStr(s)     => PatLitStr(s),
+    PatLitUnit       => PatLitUnit,
+    PatRecord(fs) => {
+      PatRecord(arrMap(fs, fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }))
+    },
+    PatCtor(enumOpt, cName, ps) => {
       let eo1 = match enumOpt {
         SomeVal(en) => SomeVal(mapGetStrOr(tyRen, en, en)),
         NoneVal     => NoneVal
       }
-      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), bvs)
+      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), arrMap(ps, fn(p) => renamePattern(tyRen, ctorRen, p)))
     },
-    PatWild(bv) => PatWild(bv)
+    PatOr(p1, p2) => PatOr(renamePattern(tyRen, ctorRen, p1), renamePattern(tyRen, ctorRen, p2))
   }
 }
 
@@ -220,10 +243,7 @@ fn renameExpr(
     },
     EMatch(scr, arms) => {
       let arms1 = arrMap(arms, fn(arm) => {
-        let bVars = match arm.pat {
-          PatCtor(_, _, bs) => arrFold(bs, bound, fn(acc, bOpt) => match bOpt { SomeVal(v) => arrPush(acc, v), NoneVal => acc }),
-          PatWild(bvOpt)    => match bvOpt { SomeVal(v) => arrPush(bound, v), NoneVal => bound }
-        }
+        let bVars = collectPatBoundVars(arm.pat, bound)
         { pat: renamePattern(tyRen, ctorRen, arm.pat), body: renameExpr(fnRen, tyRen, ctorRen, effRen, bVars, arm.body) }
       })
       EMatch(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, scr), arms1)

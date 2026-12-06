@@ -25,6 +25,13 @@ grep -q 'testMiddlewareForwarding() => 73' <<<"$OUT2"
 grep -q 'testPolyAbort() => answer=42|E:bad int|E:bad str' <<<"$OUT2"
 grep -q 'testOpenVariant() => 38' <<<"$OUT2"
 
+echo "=== 2b. Rich Patterns (Nested, OR, Literal & Record Destructuring) E2E ==="
+OUT2B="$($ROWA run tests/rich_patterns.rowa)"
+echo "$OUT2B"
+grep -q 'testDestructuring() => user:alice#3|user:bob#7|x=10|35' <<<"$OUT2B"
+grep -q 'testNestedAndOrPatterns() => 27|30|special-leaf|pair-1-2or3|left-leaf:9' <<<"$OUT2B"
+grep -q 'testHandlerNestedMatch() => 125' <<<"$OUT2B"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -136,6 +143,29 @@ EOF
 if $ROWA check "$TMPDIR_TEST/priv_leak.rowa" 2>"$TMPDIR_TEST/err10.txt"; then exit 1; fi
 grep -q "unbound variable 'mapLoop'" "$TMPDIR_TEST/err10.txt"
 echo "✓ Caught private module symbol access: $(cat "$TMPDIR_TEST/err10.txt")"
+
+# 4k. Mismatched bound variables in OR-pattern
+cat > "$TMPDIR_TEST/bad_or_pat.rowa" <<'EOF'
+fn bad(x) -> Int { match x { A(a) | B(b) => 1 } }
+pub fn main() -> Int { bad(A(1)) }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_or_pat.rowa" 2>"$TMPDIR_TEST/err11.txt"; then exit 1; fi
+grep -q "OR-pattern" "$TMPDIR_TEST/err11.txt"
+echo "✓ Caught mismatched OR-pattern bindings: $(cat "$TMPDIR_TEST/err11.txt")"
+
+# 4l. Non-exhaustive nested boolean inside enum constructor
+cat > "$TMPDIR_TEST/bad_nested_exh.rowa" <<'EOF'
+enum Box<a> { MkBox(a), EmptyBox }
+pub fn main() -> Int {
+  match MkBox(true) {
+    MkBox(true) => 1,
+    EmptyBox    => 0
+  }
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_nested_exh.rowa" 2>"$TMPDIR_TEST/err12.txt"; then exit 1; fi
+grep -q "missing enum case 'Box.MkBox'" "$TMPDIR_TEST/err12.txt"
+echo "✓ Caught nested non-exhaustive match: $(cat "$TMPDIR_TEST/err12.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"

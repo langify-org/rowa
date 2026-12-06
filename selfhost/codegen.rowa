@@ -39,6 +39,36 @@ fn substCloseRow(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, r:
   closeRow(substVarsRow(tm, rm, r))
 }
 
+fn substAndCloseTPat(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, pat: TPat) -> TPat {
+  match pat {
+    TPWild(t)       => TPWild(substCloseTy(tm, rm, t)),
+    TPVar(x, t)     => TPVar(x, substCloseTy(tm, rm, t)),
+    TPLitInt(n)     => TPLitInt(n),
+    TPLitBool(b)    => TPLitBool(b),
+    TPLitStr(s)     => TPLitStr(s),
+    TPLitUnit       => TPLitUnit,
+    TPRecord(rt, fs) => {
+      let fs1 = arrMap(fs, fn(f) => {
+        label: f.label,
+        pat: substAndCloseTPat(tm, rm, f.pat),
+        fieldTy: substCloseTy(tm, rm, f.fieldTy)
+      })
+      TPRecord(substCloseTy(tm, rm, rt), fs1)
+    },
+    TPVariantTag(vt, c, sp, pt) => {
+      TPVariantTag(substCloseTy(tm, rm, vt), c, substAndCloseTPat(tm, rm, sp), substCloseTy(tm, rm, pt))
+    },
+    TPEnumCtor(et, en, c, sps) => {
+      let sps1 = arrMap(sps, fn(sp) => {
+        pat: substAndCloseTPat(tm, rm, sp.pat),
+        fieldTy: substCloseTy(tm, rm, sp.fieldTy)
+      })
+      TPEnumCtor(substCloseTy(tm, rm, et), en, c, sps1)
+    },
+    TPOr(p1, p2, t) => TPOr(substAndCloseTPat(tm, rm, p1), substAndCloseTPat(tm, rm, p2), substCloseTy(tm, rm, t))
+  }
+}
+
 fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, expr: TExpr) -> TExpr {
   match expr {
     TELitInt(n)      => TELitInt(n),
@@ -112,26 +142,12 @@ fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }
     TETag(c, p, t)      => TETag(c, substAndCloseTExpr(tm, rm, p), substCloseTy(tm, rm, t)),
     TEMatch(scr, arms, t) => {
       let arms1 = arrMap(arms, fn(arm) => {
-        let pat1 = match arm.pat {
-          TPatTag(c, bv, pt) => TPatTag(c, bv, substCloseTy(tm, rm, pt)),
-          TPatWild(bv, stT)  => TPatWild(bv, substCloseTy(tm, rm, stT))
-        }
-        { pat: pat1, body: substAndCloseTExpr(tm, rm, arm.body) }
+        { pat: substAndCloseTPat(tm, rm, arm.pat), body: substAndCloseTExpr(tm, rm, arm.body) }
       })
       TEMatch(substAndCloseTExpr(tm, rm, scr), arms1, substCloseTy(tm, rm, t))
     },
     TEEnumCtor(en, c, args, t) => {
       TEEnumCtor(en, c, arrMap(args, fn(a) => substAndCloseTExpr(tm, rm, a)), substCloseTy(tm, rm, t))
-    },
-    TEEnumMatch(en, scr, arms, t) => {
-      let arms1 = arrMap(arms, fn(arm) => {
-        let pat1 = match arm.pat {
-          TEPatCtor(c, bs)   => TEPatCtor(c, arrMap(bs, fn(b) => { bindVar: b.bindVar, ty: substCloseTy(tm, rm, b.ty) })),
-          TEPatWild(bv, stT) => TEPatWild(bv, substCloseTy(tm, rm, stT))
-        }
-        { pat: pat1, body: substAndCloseTExpr(tm, rm, arm.body) }
-      })
-      TEEnumMatch(en, substAndCloseTExpr(tm, rm, scr), arms1, substCloseTy(tm, rm, t))
     },
     TEPerform(ef, op, args, t) => {
       TEPerform(ef, op, arrMap(args, fn(a) => substAndCloseTExpr(tm, rm, a)), substCloseTy(tm, rm, t))
@@ -711,6 +727,21 @@ fn addFreeLocal(bound: Array<String>, x: String, t: Ty, acc: Array<{ name: Strin
   }
 }
 
+fn collectTPatBoundVars(pat: TPat, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
+  match pat {
+    TPWild(_)                 => acc,
+    TPVar(x, t)               => if arrAny(acc, fn(v) => v.name == x) { acc } else { arrPush(acc, { name: x, ty: t }) },
+    TPLitInt(_)               => acc,
+    TPLitBool(_)              => acc,
+    TPLitStr(_)               => acc,
+    TPLitUnit                 => acc,
+    TPRecord(_, fs)           => arrFold(fs, acc, fn(a, f) => collectTPatBoundVars(f.pat, a)),
+    TPVariantTag(_, _, sp, _) => collectTPatBoundVars(sp, acc),
+    TPEnumCtor(_, _, _, sps)  => arrFold(sps, acc, fn(a, sp) => collectTPatBoundVars(sp.pat, a)),
+    TPOr(p1, p2, _)           => collectTPatBoundVars(p2, collectTPatBoundVars(p1, acc))
+  }
+}
+
 fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
   match e {
     TELitInt(_)              => acc,
@@ -740,21 +771,8 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
     TEMatch(scr, arms, _) => {
       let acc1 = collectFreeLocals(bound, scr, acc)
       arrFold(arms, acc1, fn(a, arm) => {
-        let bVars = match arm.pat {
-          TPatTag(_, bvOpt, _) => match bvOpt { SomeVal(v) => arrPush(bound, v), NoneVal => bound },
-          TPatWild(bvOpt, _)   => match bvOpt { SomeVal(v) => arrPush(bound, v), NoneVal => bound }
-        }
-        collectFreeLocals(bVars, arm.body, a)
-      })
-    },
-    TEEnumMatch(_, scr, arms, _) => {
-      let acc1 = collectFreeLocals(bound, scr, acc)
-      arrFold(arms, acc1, fn(a, arm) => {
-        let bVars = match arm.pat {
-          TEPatCtor(_, bs)   => arrFold(bs, bound, fn(ba, b) => match b.bindVar { SomeVal(v) => arrPush(ba, v), NoneVal => ba }),
-          TEPatWild(bvOpt, _) => match bvOpt { SomeVal(v) => arrPush(bound, v), NoneVal => bound }
-        }
-        collectFreeLocals(bVars, arm.body, a)
+        let pVars = arrMap(collectTPatBoundVars(arm.pat, []), fn(v) => v.name)
+        collectFreeLocals(arrConcat(pVars, bound), arm.body, a)
       })
     },
     TEHandle(_, body, cs, _, _) => {
@@ -770,12 +788,11 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
 
 fn clauseCanAbort(e: TExpr) -> Bool {
   match e {
-    TEResume(_, _)           => false,
-    TELetIn(_, _, _, b, _)   => clauseCanAbort(b),
-    TEIf(_, tb, eb, _)       => clauseCanAbort(tb) || clauseCanAbort(eb),
-    TEMatch(_, arms, _)      => arrAny(arms, fn(a) => clauseCanAbort(a.body)),
-    TEEnumMatch(_, _, as, _) => arrAny(as, fn(a) => clauseCanAbort(a.body)),
-    _                        => true
+    TEResume(_, _)         => false,
+    TELetIn(_, _, _, b, _) => clauseCanAbort(b),
+    TEIf(_, tb, eb, _)     => clauseCanAbort(tb) || clauseCanAbort(eb),
+    TEMatch(_, arms, _)    => arrAny(arms, fn(a) => clauseCanAbort(a.body)),
+    _                      => true
   }
 }
 
@@ -973,9 +990,8 @@ fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
       refSet(fnSt.localMap, saved)
       bcatAll([valCode, insLocalSet(xLocal), bodyCode])
     },
-    TEIf(_, _, _, _)        => emitHandlerClauseReturning(cg, fnSt, e),
-    TEMatch(_, _, _)        => emitHandlerClauseReturning(cg, fnSt, e),
-    TEEnumMatch(_, _, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
+    TEIf(_, _, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
+    TEMatch(_, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
     abortExpr => {
       match tgt.abortTagIdx {
         SomeVal(tagIdx) => bcat(emitExpr(cg, fnSt, abortExpr), insThrowTag(tagIdx)),
@@ -1012,7 +1028,6 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
       bcatAll([condCode, insIfElse(BTEmpty, tbCode, SomeVal(ebCode)), insUnreachable()])
     },
     TEMatch(scr, arms, _) => emitMatchGen(cg, fnSt, scr, arms, NoneVal, 2),
-    TEEnumMatch(en, scr, arms, _) => emitEnumMatchGen(cg, fnSt, en, scr, arms, NoneVal, 2),
     abortExpr => {
       match tgt.abortTagIdx {
         SomeVal(tagIdx) => bcat(emitExpr(cg, fnSt, abortExpr), insThrowTag(tagIdx)),
@@ -1022,73 +1037,231 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
   }
 }
 
-// --- Structural Variant & Nominal Enum Pattern Match Emission ---
+// --- Unified Nested / OR / Literal / Record / Variant / Enum Pattern Compiler ---
 
-fn emitVariantArmsLoop(
+fn isTrivialWildTPat(p: TPat) -> Bool {
+  match p {
+    TPWild(_) => true,
+    _         => false
+  }
+}
+
+fn emitLitStrBytes(cg: CGState, s: String) -> ByteSeq {
+  let bArrIdx = byteArrTypeIdx()
+  let interned = internStringData(cg, s)
+  match interned.segOpt {
+    NoneVal         => bcat(insI32Const(0), insArrayNewDefault(bArrIdx)),
+    SomeVal(segIdx) => bcatAll([insI32Const(0), insI32Const(interned.byteLen), insArrayNewData(bArrIdx, segIdx)])
+  }
+}
+
+fn emitRecordPatFieldsLoop(
   cg: CGState,
   fnSt: FnCG,
-  varLay: VariantLayout,
-  scrLocal: Int,
-  tagLocal: Int,
-  bt: BlockType,
-  armMode: Int,
-  arms: Array<{ pat: TPattern, body: TExpr }>,
-  i: Int
+  armVarLocals: Array<{ k: String, v: Int }>,
+  valLocal: Int,
+  recLay: { structIdx: Int, fields: Array<{ label: String, ty: Ty }> },
+  patFields: Array<{ label: String, pat: TPat, fieldTy: Ty }>,
+  failDepth: Int,
+  i: Int,
+  acc: ByteSeq
 ) -> ByteSeq {
-  let n = arrLen(arms)
-  if i >= n {
-    insUnreachable()
+  if i >= arrLen(patFields) {
+    acc
   } else {
-    let arm = arms[i]
-    let isLast = i + 1 == n
-    match arm.pat {
-      TPatWild(bindOpt, _) => {
-        match bindOpt {
-          SomeVal(v) => {
-            let vLocal = allocTempLocal(fnSt, VTRefNull(varLay.baseTypeIdx))
-            let saved = refGet(fnSt.localMap)
-            refSet(fnSt.localMap, mapSetStr(saved, v, vLocal))
-            let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
-            refSet(fnSt.localMap, saved)
-            bcatAll([insLocalGet(scrLocal), insLocalSet(vLocal), bCode])
-          },
-          NoneVal => emitArmByMode(cg, fnSt, armMode, arm.body)
-        }
-      },
-      TPatTag(ctor, bindOpt, pTy) => {
-        let ctorIdx = arrFindIdx(varLay.cases, fn(c) => c.ctor == ctor)
-        if ctorIdx < 0 {
-          fail("codegen error: unknown variant tag '" ++ ctor ++ "'")
-        } else {
-          let subIdx = varLay.cases[ctorIdx].subIdx
-          let thenCode = match bindOpt {
-            SomeVal(v) => {
-              let pVt = toValType(cg, pTy)
-              let vLocal = allocTempLocal(fnSt, pVt)
-              let saved = refGet(fnSt.localMap)
-              refSet(fnSt.localMap, mapSetStr(saved, v, vLocal))
-              let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
-              refSet(fnSt.localMap, saved)
-              bcatAll([
-                insLocalGet(scrLocal),
-                insRefCastNonNull(subIdx),
-                insStructGet(subIdx, 1),
-                insLocalSet(vLocal),
-                bCode
-              ])
-            },
-            NoneVal => emitArmByMode(cg, fnSt, armMode, arm.body)
-          }
-          if isLast {
-            thenCode
-          } else {
-            let elseCode = emitVariantArmsLoop(cg, fnSt, varLay, scrLocal, tagLocal, bt, armMode, arms, i + 1)
-            let cond = bcatAll([insLocalGet(tagLocal), insI32Const(ctorIdx), insI32Eq()])
-            bcat(cond, insIfElse(bt, thenCode, SomeVal(elseCode)))
-          }
-        }
+    let pf = patFields[i]
+    if isTrivialWildTPat(pf.pat) {
+      emitRecordPatFieldsLoop(cg, fnSt, armVarLocals, valLocal, recLay, patFields, failDepth, i + 1, acc)
+    } else {
+      let fIdx = arrFindIdx(recLay.fields, fn(rf) => rf.label == pf.label)
+      if fIdx < 0 {
+        fail("codegen error: missing record pattern field '" ++ pf.label ++ "'")
+      } else {
+        let fLocal = allocTempLocal(fnSt, toValType(cg, pf.fieldTy))
+        let loadField = bcatAll([
+          insLocalGet(valLocal),
+          insStructGet(recLay.structIdx, fIdx),
+          insLocalSet(fLocal)
+        ])
+        let subTest = emitPatTest(cg, fnSt, armVarLocals, fLocal, pf.pat, failDepth)
+        emitRecordPatFieldsLoop(cg, fnSt, armVarLocals, valLocal, recLay, patFields, failDepth, i + 1, bcatAll([acc, loadField, subTest]))
       }
     }
+  }
+}
+
+fn emitEnumSubPatsLoop(
+  cg: CGState,
+  fnSt: FnCG,
+  armVarLocals: Array<{ k: String, v: Int }>,
+  castLocal: Int,
+  subIdx: Int,
+  subPats: Array<{ pat: TPat, fieldTy: Ty }>,
+  failDepth: Int,
+  fi: Int,
+  acc: ByteSeq
+) -> ByteSeq {
+  if fi >= arrLen(subPats) {
+    acc
+  } else {
+    let sp = subPats[fi]
+    if isTrivialWildTPat(sp.pat) {
+      emitEnumSubPatsLoop(cg, fnSt, armVarLocals, castLocal, subIdx, subPats, failDepth, fi + 1, acc)
+    } else {
+      let fLocal = allocTempLocal(fnSt, toValType(cg, sp.fieldTy))
+      let loadField = bcatAll([
+        insLocalGet(castLocal),
+        insStructGet(subIdx, 1 + fi),
+        insLocalSet(fLocal)
+      ])
+      let subTest = emitPatTest(cg, fnSt, armVarLocals, fLocal, sp.pat, failDepth)
+      emitEnumSubPatsLoop(cg, fnSt, armVarLocals, castLocal, subIdx, subPats, failDepth, fi + 1, bcatAll([acc, loadField, subTest]))
+    }
+  }
+}
+
+fn emitPatTest(
+  cg: CGState,
+  fnSt: FnCG,
+  armVarLocals: Array<{ k: String, v: Int }>,
+  valLocal: Int,
+  pat: TPat,
+  failDepth: Int
+) -> ByteSeq {
+  match pat {
+    TPWild(_) => BEmpty,
+    TPVar(name, _) => {
+      let dstLocal = mapGetStrOr(armVarLocals, name, 0)
+      bcat(insLocalGet(valLocal), insLocalSet(dstLocal))
+    },
+    TPLitInt(n) => {
+      bcatAll([insLocalGet(valLocal), insI32Const(n), insI32Ne(), insBrIf(failDepth)])
+    },
+    TPLitBool(b) => {
+      bcatAll([insLocalGet(valLocal), insI32Const(if b { 1 } else { 0 }), insI32Ne(), insBrIf(failDepth)])
+    },
+    TPLitUnit => BEmpty,
+    TPLitStr(s) => {
+      bcatAll([
+        insLocalGet(valLocal),
+        emitLitStrBytes(cg, s),
+        insCall(refGet(cg.rtEqIdx)),
+        insI32Eqz(),
+        insBrIf(failDepth)
+      ])
+    },
+    TPRecord(recTy, patFields) => {
+      let r = match recTy {
+        TRecord(row) => row,
+        other        => fail("codegen error: record pattern on non-record " ++ ppTy(other))
+      }
+      let recLay = getRecordLayout(cg, r)
+      emitRecordPatFieldsLoop(cg, fnSt, armVarLocals, valLocal, recLay, patFields, failDepth, 0, BEmpty)
+    },
+    TPVariantTag(varTy, ctor, subPat, payloadTy) => {
+      let r = match varTy {
+        TVariant(row) => row,
+        other         => fail("codegen error: variant pattern on non-variant " ++ ppTy(other))
+      }
+      let varLay = getVariantLayout(cg, r)
+      let ctorIdx = arrFindIdx(varLay.cases, fn(c) => c.ctor == ctor)
+      if ctorIdx < 0 {
+        fail("codegen error: unknown variant tag '" ++ ctor ++ "'")
+      } else {
+        let subIdx = varLay.cases[ctorIdx].subIdx
+        let tagCheck = bcatAll([
+          insLocalGet(valLocal),
+          insStructGet(varLay.baseTypeIdx, 0),
+          insI32Const(ctorIdx),
+          insI32Ne(),
+          insBrIf(failDepth)
+        ])
+        if isTrivialWildTPat(subPat) {
+          tagCheck
+        } else {
+          let pLocal = allocTempLocal(fnSt, toValType(cg, payloadTy))
+          let unpack = bcatAll([
+            insLocalGet(valLocal),
+            insRefCastNonNull(subIdx),
+            insStructGet(subIdx, 1),
+            insLocalSet(pLocal)
+          ])
+          let subTest = emitPatTest(cg, fnSt, armVarLocals, pLocal, subPat, failDepth)
+          bcatAll([tagCheck, unpack, subTest])
+        }
+      }
+    },
+    TPEnumCtor(enumTy, enumName, cName, subPats) => {
+      let tyArgs = match enumTy {
+        TEnum(_, as) => as,
+        other        => fail("codegen error: enum pattern on non-enum " ++ ppTy(other))
+      }
+      let enumLay = getEnumLayout(cg, enumName, tyArgs)
+      let ctorIdx = arrFindIdx(enumLay.ctors, fn(c) => c.ctor == cName)
+      if ctorIdx < 0 {
+        fail("codegen error: unknown constructor '" ++ enumName ++ "." ++ cName ++ "'")
+      } else {
+        let subIdx = enumLay.ctors[ctorIdx].subIdx
+        let tagCheck = bcatAll([
+          insLocalGet(valLocal),
+          insStructGet(enumLay.baseTypeIdx, 0),
+          insI32Const(ctorIdx),
+          insI32Ne(),
+          insBrIf(failDepth)
+        ])
+        if arrAll(subPats, fn(sp) => isTrivialWildTPat(sp.pat)) {
+          tagCheck
+        } else {
+          let castLocal = allocTempLocal(fnSt, VTRefNull(subIdx))
+          let castCode = bcatAll([
+            insLocalGet(valLocal),
+            insRefCastNull(subIdx),
+            insLocalSet(castLocal)
+          ])
+          let subCode = emitEnumSubPatsLoop(cg, fnSt, armVarLocals, castLocal, subIdx, subPats, failDepth, 0, BEmpty)
+          bcatAll([tagCheck, castCode, subCode])
+        }
+      }
+    },
+    TPOr(p1, p2, _) => {
+      let tryP1 = insBlock(BTEmpty, bcat(
+        emitPatTest(cg, fnSt, armVarLocals, valLocal, p1, 0),
+        insBr(1)
+      ))
+      let tryP2 = emitPatTest(cg, fnSt, armVarLocals, valLocal, p2, failDepth + 1)
+      insBlock(BTEmpty, bcat(tryP1, tryP2))
+    }
+  }
+}
+
+fn emitMatchArmsBlocksLoop(
+  cg: CGState,
+  fnSt: FnCG,
+  scrLocal: Int,
+  hasResVal: Bool,
+  armMode: Int,
+  arms: Array<{ pat: TPat, body: TExpr }>,
+  i: Int,
+  acc: ByteSeq
+) -> ByteSeq {
+  if i >= arrLen(arms) {
+    bcat(acc, insUnreachable())
+  } else {
+    let arm = arms[i]
+    let pVars = collectTPatBoundVars(arm.pat, [])
+    let armVarLocals = arrFold(pVars, [], fn(m, pv) => {
+      let vl = allocTempLocal(fnSt, toValType(cg, pv.ty))
+      mapSetStr(m, pv.name, vl)
+    })
+    let testCode = emitPatTest(cg, fnSt, armVarLocals, scrLocal, arm.pat, 0)
+    let saved = refGet(fnSt.localMap)
+    let mergedLocals = arrFold(armVarLocals, saved, fn(m, kv) => mapSetStr(m, kv.k, kv.v))
+    refSet(fnSt.localMap, mergedLocals)
+    let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
+    refSet(fnSt.localMap, saved)
+    let exitIns = if hasResVal { insBr(1) } else { BEmpty }
+    let armBlk = insBlock(BTEmpty, bcatAll([testCode, bCode, exitIns]))
+    emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, i + 1, bcat(acc, armBlk))
   }
 }
 
@@ -1096,169 +1269,24 @@ fn emitMatchGen(
   cg: CGState,
   fnSt: FnCG,
   scr: TExpr,
-  arms: Array<{ pat: TPattern, body: TExpr }>,
+  arms: Array<{ pat: TPat, body: TExpr }>,
   resVtOpt: Opt<ValType>,
   armMode: Int
 ) -> ByteSeq {
-  let varLay = match texprTy(scr) {
-    TVariant(r) => getVariantLayout(cg, r),
-    other       => fail("codegen error: match scrutinee must be variant, got " ++ ppTy(other))
-  }
-  let scrLocal = allocTempLocal(fnSt, VTRefNull(varLay.baseTypeIdx))
-  let tagLocal = allocTempLocal(fnSt, VTI32)
-  let scrCode = emitExpr(cg, fnSt, scr)
-  let setupCode = bcatAll([
-    scrCode,
-    insLocalTee(scrLocal),
-    insStructGet(varLay.baseTypeIdx, 0),
-    insLocalSet(tagLocal)
-  ])
+  let scrVt = toValType(cg, texprTy(scr))
+  let scrLocal = allocTempLocal(fnSt, scrVt)
+  let setupCode = bcat(emitExpr(cg, fnSt, scr), insLocalSet(scrLocal))
   let bt = match resVtOpt {
     SomeVal(vt) => BTVal(vt),
     NoneVal     => BTEmpty
   }
-  let armsCode = emitVariantArmsLoop(cg, fnSt, varLay, scrLocal, tagLocal, bt, armMode, arms, 0)
-  let tailUnreach = match resVtOpt {
-    SomeVal(_) => BEmpty,
-    NoneVal    => insUnreachable()
+  let hasResVal = match resVtOpt {
+    SomeVal(_) => true,
+    NoneVal    => false
   }
-  bcatAll([setupCode, armsCode, tailUnreach])
-}
-
-fn unpackEnumFieldsLoop(
-  cg: CGState,
-  fnSt: FnCG,
-  castedLocal: Int,
-  subIdx: Int,
-  binds: Array<{ bindVar: Opt<String>, ty: Ty }>,
-  fi: Int,
-  accCode: ByteSeq
-) -> ByteSeq {
-  if fi >= arrLen(binds) {
-    accCode
-  } else {
-    let b = binds[fi]
-    match b.bindVar {
-      SomeVal(vName) => {
-        let fVt = toValType(cg, b.ty)
-        let fl = allocTempLocal(fnSt, fVt)
-        refSet(fnSt.localMap, mapSetStr(refGet(fnSt.localMap), vName, fl))
-        let step = bcatAll([insLocalGet(castedLocal), insStructGet(subIdx, 1 + fi), insLocalSet(fl)])
-        unpackEnumFieldsLoop(cg, fnSt, castedLocal, subIdx, binds, fi + 1, bcat(accCode, step))
-      },
-      NoneVal => unpackEnumFieldsLoop(cg, fnSt, castedLocal, subIdx, binds, fi + 1, accCode)
-    }
-  }
-}
-
-fn unpackEnumArm(
-  cg: CGState,
-  fnSt: FnCG,
-  scrLocal: Int,
-  subIdx: Int,
-  binds: Array<{ bindVar: Opt<String>, ty: Ty }>,
-  armMode: Int,
-  body: TExpr
-) -> ByteSeq {
-  let allIgnored = arrAll(binds, fn(b) => match b.bindVar { SomeVal(_) => false, NoneVal => true })
-  if allIgnored {
-    emitArmByMode(cg, fnSt, armMode, body)
-  } else {
-    let castedLocal = allocTempLocal(fnSt, VTRefNull(subIdx))
-    let head = bcatAll([insLocalGet(scrLocal), insRefCastNull(subIdx), insLocalSet(castedLocal)])
-    let saved = refGet(fnSt.localMap)
-    let unpack = unpackEnumFieldsLoop(cg, fnSt, castedLocal, subIdx, binds, 0, head)
-    let bCode = emitArmByMode(cg, fnSt, armMode, body)
-    refSet(fnSt.localMap, saved)
-    bcat(unpack, bCode)
-  }
-}
-
-fn emitEnumArmsLoop(
-  cg: CGState,
-  fnSt: FnCG,
-  enumName: String,
-  enumLay: EnumLayout,
-  scrLocal: Int,
-  tagLocal: Int,
-  bt: BlockType,
-  armMode: Int,
-  arms: Array<{ pat: TEnumPattern, body: TExpr }>,
-  i: Int
-) -> ByteSeq {
-  let n = arrLen(arms)
-  if i >= n {
-    insUnreachable()
-  } else {
-    let arm = arms[i]
-    let isLast = i + 1 == n
-    match arm.pat {
-      TEPatWild(bindOpt, _) => {
-        match bindOpt {
-          SomeVal(v) => {
-            let vLocal = allocTempLocal(fnSt, VTRefNull(enumLay.baseTypeIdx))
-            let saved = refGet(fnSt.localMap)
-            refSet(fnSt.localMap, mapSetStr(saved, v, vLocal))
-            let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
-            refSet(fnSt.localMap, saved)
-            bcatAll([insLocalGet(scrLocal), insLocalSet(vLocal), bCode])
-          },
-          NoneVal => emitArmByMode(cg, fnSt, armMode, arm.body)
-        }
-      },
-      TEPatCtor(cName, binds) => {
-        let ctorIdx = arrFindIdx(enumLay.ctors, fn(c) => c.ctor == cName)
-        if ctorIdx < 0 {
-          fail("codegen error: unknown constructor '" ++ enumName ++ "." ++ cName ++ "'")
-        } else {
-          let subIdx = enumLay.ctors[ctorIdx].subIdx
-          let thenCode = unpackEnumArm(cg, fnSt, scrLocal, subIdx, binds, armMode, arm.body)
-          if isLast {
-            thenCode
-          } else {
-            let elseCode = emitEnumArmsLoop(cg, fnSt, enumName, enumLay, scrLocal, tagLocal, bt, armMode, arms, i + 1)
-            let cond = bcatAll([insLocalGet(tagLocal), insI32Const(ctorIdx), insI32Eq()])
-            bcat(cond, insIfElse(bt, thenCode, SomeVal(elseCode)))
-          }
-        }
-      }
-    }
-  }
-}
-
-fn emitEnumMatchGen(
-  cg: CGState,
-  fnSt: FnCG,
-  enumName: String,
-  scr: TExpr,
-  arms: Array<{ pat: TEnumPattern, body: TExpr }>,
-  resVtOpt: Opt<ValType>,
-  armMode: Int
-) -> ByteSeq {
-  let tyArgs = match texprTy(scr) {
-    TEnum(_, as) => as,
-    other        => fail("codegen error: enum match scrutinee must be enum, got " ++ ppTy(other))
-  }
-  let enumLay = getEnumLayout(cg, enumName, tyArgs)
-  let scrLocal = allocTempLocal(fnSt, VTRefNull(enumLay.baseTypeIdx))
-  let tagLocal = allocTempLocal(fnSt, VTI32)
-  let scrCode = emitExpr(cg, fnSt, scr)
-  let setupCode = bcatAll([
-    scrCode,
-    insLocalTee(scrLocal),
-    insStructGet(enumLay.baseTypeIdx, 0),
-    insLocalSet(tagLocal)
-  ])
-  let bt = match resVtOpt {
-    SomeVal(vt) => BTVal(vt),
-    NoneVal     => BTEmpty
-  }
-  let armsCode = emitEnumArmsLoop(cg, fnSt, enumName, enumLay, scrLocal, tagLocal, bt, armMode, arms, 0)
-  let tailUnreach = match resVtOpt {
-    SomeVal(_) => BEmpty,
-    NoneVal    => insUnreachable()
-  }
-  bcatAll([setupCode, armsCode, tailUnreach])
+  let bodyBlocks = emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, 0, BEmpty)
+  let tailUnreach = if hasResVal { BEmpty } else { insUnreachable() }
+  bcatAll([setupCode, insBlock(bt, bodyBlocks), tailUnreach])
 }
 
 // --- Expression Emission (`emitExprAt`) ---
@@ -1786,11 +1814,6 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         let pushArgs = arrFold(args, insI32Const(ctorIdx), fn(acc, a) => bcat(acc, emitExpr(cg, fnSt, a)))
         bcat(pushArgs, insStructNew(subIdx))
       }
-    },
-
-    TEEnumMatch(enumName, scr, arms, resTy) => {
-      let resVt = toValType(cg, resTy)
-      emitEnumMatchGen(cg, fnSt, enumName, scr, arms, SomeVal(resVt), if inTail { 1 } else { 0 })
     },
 
     TEPerform(effName, opName, args, resTy) => {

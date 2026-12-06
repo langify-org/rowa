@@ -1,0 +1,89 @@
+// tests/rich_patterns.rowa — E2E verification of nested, OR, literal, and record-destructuring patterns!
+
+enum Tree<a> {
+  Leaf(a),
+  Node(Tree<a>, Tree<a>)
+}
+
+effect Ask {
+  fn lookup(key: String) -> [Found({ score: Int, bonus: Bool }) | Missing]
+}
+
+// 1. Open row-polymorphic function & lambda parameter destructuring + `let` destructuring
+fn fullLabel({ name, meta: { level } }) {
+  let { prefix } = { prefix: "user:", extra: 99 }
+  prefix ++ name ++ "#" ++ intToStr(level)
+}
+
+pub fn testDestructuring() -> String {
+  let u1 = { name: "alice", age: 29, meta: { level: 3, active: true } }
+  let u2 = { name: "bob", meta: { level: 7 } }
+  let pairs = [{ k: "x", v: 10 }, { k: "y", v: 25 }]
+  let sum = match pairs[0] {
+    { v } => {
+      let { v: v2 } = pairs[1]
+      v + v2
+    }
+  }
+  let mapKey = fn({ k, v }) => k ++ "=" ++ intToStr(v)
+  fullLabel(u1) ++ "|" ++ fullLabel(u2) ++ "|" ++ mapKey(pairs[0]) ++ "|" ++ intToStr(sum)
+}
+
+// 2. OR-patterns (constructors with shared bindings, negative/positive ints, strings) & nested ADTs
+fn evalOp(op: String, a: Int, b: Int) -> Int {
+  match op {
+    "add" | "plus" | "+" => a + b,
+    "sub" | "-"          => a - b,
+    "mul" | "*"          => a * b,
+    _                    => 0
+  }
+}
+
+fn unwrapEither(e) -> Int {
+  match e {
+    Left(n) | Right(n) => n * 2,
+    Zero               => 0
+  }
+}
+
+fn classifyTree(t: Tree<Int>) -> String {
+  match t {
+    Leaf(0 | -1)                => "special-leaf",
+    Leaf(n)                     => "leaf:" ++ intToStr(n),
+    Node(Leaf(1), Leaf(2 | 3))  => "pair-1-2or3",
+    Node(Leaf(x), Node(_, _))   => "left-leaf:" ++ intToStr(x),
+    Node(_, _)                  => "deep-node"
+  }
+}
+
+pub fn testNestedAndOrPatterns() -> String {
+  let a = evalOp("plus", 10, 5) + evalOp("*", 3, 4) + evalOp("unknown", 1, 2)
+  let b = unwrapEither(Left(7)) + unwrapEither(Right(8)) + unwrapEither(Zero)
+  let c1 = classifyTree(Leaf(-1))
+  let c2 = classifyTree(Node(Leaf(1), Leaf(3)))
+  let c3 = classifyTree(Node(Leaf(9), Node(Leaf(4), Leaf(5))))
+  intToStr(a) ++ "|" ++ intToStr(b) ++ "|" ++ c1 ++ "|" ++ c2 ++ "|" ++ c3
+}
+
+// 3. Nested/OR pattern matching inside algebraic effect handler clauses with `resume(...)`
+pub fn testHandlerNestedMatch() -> Int {
+  handle {
+    let r1 = match Ask.lookup("vip") {
+      Found({ score, bonus: true })  => score * 10,
+      Found({ score, bonus: false }) => score,
+      Missing                        => -1
+    }
+    let r2 = match Ask.lookup("guest") {
+      Found({ score }) => score,
+      Missing          => 5
+    }
+    r1 + r2
+  } with {
+    Ask.lookup(k) => {
+      match k {
+        "vip" | "admin" => resume(Found({ score: 12, bonus: true })),
+        _               => resume(Missing)
+      }
+    }
+  }
+}
