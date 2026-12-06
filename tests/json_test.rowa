@@ -1,0 +1,60 @@
+import "std/traits"
+import "std/option"
+import "std/result"
+import "std/array"
+import "std/json"
+
+pub fn testJsonParseQueryAndRoundtrip() -> String / {} {
+  let raw = "{
+    \"project\": \"rowa\",
+    \"version\": 3,
+    \"pi\": 3.14,
+    \"small\": 2.5e-3,
+    \"active\": true,
+    \"note\": null,
+    \"greeting\": \"Hi\\n\\\"Wasm\\\" \\u2605 \\uD83D\\uDE80\",
+    \"tags\": [\"gc\", \"effects\", \"traits\"]
+  }"
+
+  match jsonParse(raw) {
+    ErrVal(err) => "ERR:" ++ err,
+    OkVal(doc) => {
+      let proj = doc.get("project").andThen(fn(v) => v.asStr()).unwrapOr("?")
+      let ver = doc.get("version").andThen(fn(v) => v.asInt()).unwrapOr(-1)
+      let pi = doc.get("pi").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
+      let small = doc.get("small").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
+      let active = doc.get("active").andThen(fn(v) => v.asBool()).unwrapOr(false)
+      let noteNull = doc.get("note").map(fn(v) => v.isNull()).unwrapOr(false)
+      let greet = doc.get("greeting").andThen(fn(v) => v.asStr()).unwrapOr("")
+      let tag1 = doc.get("tags").andThen(fn(v) => v.at(1)).andThen(fn(v) => v.asStr()).unwrapOr("?")
+
+      let updated = doc.setField("version", JInt(ver + 1))
+      let compact = updated.stringify()
+      let reparsedOk = match jsonParse(compact) {
+        OkVal(doc2) => doc2.eq(updated),
+        ErrVal(_)   => false
+      }
+
+      proj ++ "#" ++ ver.show() ++ "|" ++ (pi + small).show() ++ "|" ++
+      active.show() ++ "," ++ noteNull.show() ++ "|" ++ tag1 ++ "|" ++
+      strLen(greet).show() ++ "|" ++ reparsedOk.show()
+    }
+  }
+}
+
+pub fn testJsonStrictErrors() -> String / {} {
+  let cases = [
+    "{\"a\": 01}",
+    "[1, 2, ]",
+    "\"unterminated",
+    "true false",
+    "{\"bad\": \"\\q\"}"
+  ]
+  let results = cases.map(fn(src) => {
+    match jsonParse(src) {
+      OkVal(_)  => "OK",
+      ErrVal(_) => "ERR"
+    }
+  })
+  results.show()
+}

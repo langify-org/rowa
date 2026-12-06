@@ -59,6 +59,12 @@ grep -q 'testFloatOpsAndTraits() => 5.0|19.625|10.25|-3:3|20.0|\[-1.25, 0.0, 0.0
 grep -q 'testDirectInt64() => 7000000000042L' <<<"$OUT2F"
 grep -q 'testDirectFloat() => 6.25' <<<"$OUT2F"
 
+echo "=== 2g. Official std/json RFC 8259 Parser & Serializer E2E ==="
+OUT2G="$($ROWA run tests/json_test.rowa)"
+echo "$OUT2G"
+grep -q 'testJsonParseQueryAndRoundtrip() => rowa#3|3.1425|true,true|effects|18|true' <<<"$OUT2G"
+grep -q 'testJsonStrictErrors() => \["ERR", "ERR", "ERR", "ERR", "ERR"\]' <<<"$OUT2G"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
