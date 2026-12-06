@@ -95,20 +95,29 @@ fn parentDir(p: String) -> String {
   }
 }
 
-pub fn resolveImportPath(fromFile: String, impStr: String) -> String {
-  let withExt = if hasExtension(impStr) { impStr } else { impStr ++ ".rowa" }
-  if strLen(withExt) > 0 && strByteAt(withExt, 0) == 47 {
-    normalizePath(withExt)
+pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String {
+  if strLen(impStr) > 4 && strSlice(impStr, 0, 4) == "std/" {
+    let rel = strSlice(impStr, 4, strLen(impStr))
+    let withExt = if hasExtension(rel) { rel } else { rel ++ ".rowa" }
+    let root = if strLen(stdRoot) > 0 { stdRoot } else { "std" }
+    normalizePath(root ++ "/" ++ withExt)
   } else {
-    let dir = parentDir(fromFile)
-    if dir == "." {
+    let withExt = if hasExtension(impStr) { impStr } else { impStr ++ ".rowa" }
+    if strLen(withExt) > 0 && strByteAt(withExt, 0) == 47 {
       normalizePath(withExt)
-    } else if dir == "/" {
-      normalizePath("/" ++ withExt)
     } else {
-      normalizePath(dir ++ "/" ++ withExt)
+      let dir = parentDir(fromFile)
+      match dir {
+        "." => normalizePath(withExt),
+        "/" => normalizePath("/" ++ withExt),
+        _   => normalizePath(dir ++ "/" ++ withExt)
+      }
     }
   }
+}
+
+pub fn resolveImportPath(fromFile: String, impStr: String) -> String {
+  resolveImportPathWithStd("std", fromFile, impStr)
 }
 
 // --- Private Symbol Hygiene for Imported Modules ---
@@ -339,6 +348,7 @@ pub type LoadedModule = {
 }
 
 fn visitDepsLoop(
+  stdRoot: String,
   canon: String,
   imps: Array<String>,
   i: Int,
@@ -349,14 +359,15 @@ fn visitDepsLoop(
   if i >= arrLen(imps) {
     { loaded: curLoaded, deps: resolvedDeps }
   } else {
-    let depPath = resolveImportPath(canon, imps[i])
-    let nextLoaded = visitModule(depPath, arrPush(visiting, canon), curLoaded)
+    let depPath = resolveImportPathWithStd(stdRoot, canon, imps[i])
+    let nextLoaded = visitModule(stdRoot, depPath, arrPush(visiting, canon), curLoaded)
     let nextDeps = pushUniqueStr(resolvedDeps, depPath)
-    visitDepsLoop(canon, imps, i + 1, visiting, nextLoaded, nextDeps)
+    visitDepsLoop(stdRoot, canon, imps, i + 1, visiting, nextLoaded, nextDeps)
   }
 }
 
 fn visitModule(
+  stdRoot: String,
   reqPath: String,
   visiting: Array<String>,
   loaded: Array<LoadedModule>
@@ -370,7 +381,7 @@ fn visitModule(
   } else {
     let src = Fs.readFile(canon)
     let ast = parseProgramAt(reqPath, src)
-    let sub = visitDepsLoop(canon, ast.imports, 0, visiting, loaded, [])
+    let sub = visitDepsLoop(stdRoot, canon, ast.imports, 0, visiting, loaded, [])
     let entry = {
       canonPath: canon,
       displayPath: reqPath,
@@ -382,12 +393,16 @@ fn visitModule(
   }
 }
 
-pub fn loadModuleDAG(entryPath: String) -> Array<LoadedModule> {
-  visitModule(entryPath, [], [])
+pub fn loadModuleDAGWithStd(stdRoot: String, entryPath: String) -> Array<LoadedModule> {
+  visitModule(stdRoot, entryPath, [], [])
 }
 
-pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgram } {
-  let mods = loadModuleDAG(entryPath)
+pub fn loadModuleDAG(entryPath: String) -> Array<LoadedModule> {
+  loadModuleDAGWithStd("std", entryPath)
+}
+
+pub fn loadAndInferEntryWithStd(stdRoot: String, entryPath: String) -> { linked: TProgram, root: TProgram } {
+  let mods = loadModuleDAGWithStd(stdRoot, entryPath)
   let total = arrLen(mods)
   if total == 0 {
     fail("module error: empty module graph")
@@ -448,4 +463,8 @@ pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgra
       root: refGet(rootRef)
     }
   }
+}
+
+pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgram } {
+  loadAndInferEntryWithStd("std", entryPath)
 }

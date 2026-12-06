@@ -32,6 +32,12 @@ grep -q 'testDestructuring() => user:alice#3|user:bob#7|x=10|35' <<<"$OUT2B"
 grep -q 'testNestedAndOrPatterns() => 27|30|special-leaf|pair-1-2or3|left-leaf:9' <<<"$OUT2B"
 grep -q 'testHandlerNestedMatch() => 125' <<<"$OUT2B"
 
+echo "=== 2c. Official std/ Library (AVL Map/Set, Result, String, Array, Bytes) E2E ==="
+OUT2C="$($ROWA run tests/std_lib.rowa)"
+echo "$OUT2C"
+grep -q 'testAvlMapsAndSets() => 198|19900|apple,banana,pear|10:20,20:40,30:60,40:80,50:100' <<<"$OUT2C"
+grep -q 'testStringsArraysAndResult() => alpha/beta/gamma|42:-1|Hi! Wasm' <<<"$OUT2C"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"

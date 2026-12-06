@@ -3,11 +3,19 @@
 // Zero non-standard WebAssembly flags (`new WebAssembly.Module(wasmBytes)`).
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const defaultStdDir = process.env.ROWA_STD_DIR || path.resolve(__dirname, '..', 'std');
 
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 
-export function runRowacWasm(compilerWasmBytes, { mode, inputPath, outputPath = '', silent = false }) {
+export function runRowacWasm(
+  compilerWasmBytes,
+  { mode, inputPath, outputPath = '', stdDir = defaultStdDir, silent = false }
+) {
   const mod = new WebAssembly.Module(compilerWasmBytes);
   let inst;
 
@@ -35,6 +43,7 @@ export function runRowacWasm(compilerWasmBytes, { mode, inputPath, outputPath = 
       mode: () => writeStr(mode),
       inputPath: () => writeStr(inputPath),
       outputPath: () => writeStr(outputPath),
+      stdDir: () => writeStr(stdDir),
     },
     'effect:Fs': {
       readFile: (pathRef) => {
@@ -71,7 +80,7 @@ export function runRowacWasm(compilerWasmBytes, { mode, inputPath, outputPath = 
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
-  let wasmPath = process.env.ROWAC_WASM || 'build/rowac.wasm';
+  let wasmPath = process.env.ROWAC_WASM || path.resolve(__dirname, '..', 'bootstrap', 'rowac.wasm');
   let idx = 0;
   if (args[0] === '--wasm') {
     wasmPath = args[1];

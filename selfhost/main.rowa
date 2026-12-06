@@ -11,7 +11,8 @@ import "./codegen.rowa"
 pub extern effect Cli {
   fn mode() -> String,
   fn inputPath() -> String,
-  fn outputPath() -> String
+  fn outputPath() -> String,
+  fn stdDir() -> String
 }
 
 pub extern effect Console {
@@ -65,9 +66,9 @@ fn formatRootDecls(root: TProgram) -> String {
   strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
 }
 
-pub fn compileFile(inPath: String, outPath: String) -> Int {
+pub fn compileFileWithStd(stdRoot: String, inPath: String, outPath: String) -> Int {
   let outcome = handle {
-    let res = loadAndInferEntry(inPath)
+    let res = loadAndInferEntryWithStd(stdRoot, inPath)
     let wasmBytes = compileProgramToWasm(res.linked)
     Fs.writeBytes(outPath, wasmBytes)
     let pubNames = arrMap(arrFilter(res.linked.fns, fn(f) => f.isPub), fn(f) => f.name)
@@ -85,6 +86,10 @@ pub fn compileFile(inPath: String, outPath: String) -> Int {
       1
     }
   }
+}
+
+pub fn compileFile(inPath: String, outPath: String) -> Int {
+  compileFileWithStd("std", inPath, outPath)
 }
 
 fn tyAbiKind(t: Ty) -> String {
@@ -122,8 +127,8 @@ fn formatAbiJson(linked: TProgram) -> String {
   "{\"exports\":[" ++ strJoin(expEntries, ",") ++ "],\"effects\":{" ++ strJoin(effEntries, ",") ++ "}}"
 }
 
-fn compileWithAbi(inPath: String, outPath: String) -> String {
-  let res = loadAndInferEntry(inPath)
+fn compileWithAbi(stdRoot: String, inPath: String, outPath: String) -> String {
+  let res = loadAndInferEntryWithStd(stdRoot, inPath)
   let wasmBytes = compileProgramToWasm(res.linked)
   Fs.writeBytes(outPath, wasmBytes)
   formatAbiJson(res.linked)
@@ -132,43 +137,35 @@ fn compileWithAbi(inPath: String, outPath: String) -> String {
 pub fn main() -> Int {
   let mode = Cli.mode()
   let inPath = Cli.inputPath()
-  if mode == "check" {
-    let outcome = handle {
-      let res = loadAndInferEntry(inPath)
-      Ok(formatRootDecls(res.root))
-    } with {
-      Diag.raise(msg) => Err(msg)
-    }
-    match outcome {
-      Ok(summary) => {
-        Console.log(summary)
-        0
-      },
-      Err(err) => {
-        Console.error("✗ " ++ err)
-        1
+  let stdRoot = Cli.stdDir()
+  match mode {
+    "check" => {
+      let outcome = handle {
+        let res = loadAndInferEntryWithStd(stdRoot, inPath)
+        Ok(formatRootDecls(res.root))
+      } with {
+        Diag.raise(msg) => Err(msg)
       }
-    }
-  } else if mode == "build" {
-    compileFile(inPath, Cli.outputPath())
-  } else if mode == "build-abi" {
-    let outcome = handle {
-      Ok(compileWithAbi(inPath, Cli.outputPath()))
-    } with {
-      Diag.raise(msg) => Err(msg)
-    }
-    match outcome {
-      Ok(abiJson) => {
-        Console.log(abiJson)
-        0
-      },
-      Err(err) => {
-        Console.error("✗ " ++ err)
-        1
+      match outcome {
+        Ok(summary) => { Console.log(summary); 0 },
+        Err(err)    => { Console.error("✗ " ++ err); 1 }
       }
+    },
+    "build" => compileFileWithStd(stdRoot, inPath, Cli.outputPath()),
+    "build-abi" => {
+      let outcome = handle {
+        Ok(compileWithAbi(stdRoot, inPath, Cli.outputPath()))
+      } with {
+        Diag.raise(msg) => Err(msg)
+      }
+      match outcome {
+        Ok(abiJson) => { Console.log(abiJson); 0 },
+        Err(err)    => { Console.error("✗ " ++ err); 1 }
+      }
+    },
+    _ => {
+      Console.error("✗ unknown mode '" ++ mode ++ "' (expected 'check', 'build', or 'build-abi')")
+      1
     }
-  } else {
-    Console.error("✗ unknown mode '" ++ mode ++ "' (expected 'check', 'build', or 'build-abi')")
-    1
   }
 }

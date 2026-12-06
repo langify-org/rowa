@@ -1,0 +1,302 @@
+import "./option.rowa"
+import "./cmp.rowa"
+
+// std/map.rowa — Deterministic O(log N) persistent AVL maps (`StrMap<v>` & `IntMap<v>`)!
+// Iteration order is strictly sorted by key, guaranteeing 100% deterministic builds.
+
+pub enum StrMap<v> {
+  SMEmpty,
+  SMNode(Int, String, v, StrMap<v>, StrMap<v>)
+}
+
+pub fn smapEmpty() -> StrMap<v> {
+  SMEmpty
+}
+
+fn smHeight(m: StrMap<v>) -> Int {
+  match m {
+    SMEmpty               => 0,
+    SMNode(h, _, _, _, _) => h
+  }
+}
+
+fn mkSMNode(k: String, v: v, l: StrMap<v>, r: StrMap<v>) -> StrMap<v> {
+  SMNode(1 + maxInt(smHeight(l), smHeight(r)), k, v, l, r)
+}
+
+fn rotRightSM(node: StrMap<v>) -> StrMap<v> {
+  match node {
+    SMNode(_, k, v, SMNode(_, lk, lv, ll, lr), r) => mkSMNode(lk, lv, ll, mkSMNode(k, v, lr, r)),
+    other                                         => other
+  }
+}
+
+fn rotLeftSM(node: StrMap<v>) -> StrMap<v> {
+  match node {
+    SMNode(_, k, v, l, SMNode(_, rk, rv, rl, rr)) => mkSMNode(rk, rv, mkSMNode(k, v, l, rl), rr),
+    other                                         => other
+  }
+}
+
+fn balanceSM(k: String, v: v, l: StrMap<v>, r: StrMap<v>) -> StrMap<v> {
+  let bf = smHeight(l) - smHeight(r)
+  if bf > 1 {
+    match l {
+      SMNode(_, _, _, ll, lr) => {
+        if smHeight(ll) >= smHeight(lr) {
+          rotRightSM(mkSMNode(k, v, l, r))
+        } else {
+          rotRightSM(mkSMNode(k, v, rotLeftSM(l), r))
+        }
+      },
+      SMEmpty => mkSMNode(k, v, l, r)
+    }
+  } else if bf < -1 {
+    match r {
+      SMNode(_, _, _, rl, rr) => {
+        if smHeight(rr) >= smHeight(rl) {
+          rotLeftSM(mkSMNode(k, v, l, r))
+        } else {
+          rotLeftSM(mkSMNode(k, v, l, rotRightSM(r)))
+        }
+      },
+      SMEmpty => mkSMNode(k, v, l, r)
+    }
+  } else {
+    mkSMNode(k, v, l, r)
+  }
+}
+
+pub fn smapGet(m: StrMap<v>, key: String) -> Opt<v> {
+  match m {
+    SMEmpty => NoneVal,
+    SMNode(_, k, v, l, r) => {
+      let c = cmpStr(key, k)
+      if c == 0 {
+        SomeVal(v)
+      } else if c < 0 {
+        smapGet(l, key)
+      } else {
+        smapGet(r, key)
+      }
+    }
+  }
+}
+
+pub fn smapGetOr(m: StrMap<v>, key: String, fallback: v) -> v {
+  match smapGet(m, key) {
+    SomeVal(v) => v,
+    NoneVal    => fallback
+  }
+}
+
+pub fn smapHas(m: StrMap<v>, key: String) -> Bool {
+  match smapGet(m, key) {
+    SomeVal(_) => true,
+    NoneVal    => false
+  }
+}
+
+pub fn smapSet(m: StrMap<v>, key: String, val: v) -> StrMap<v> {
+  match m {
+    SMEmpty => SMNode(1, key, val, SMEmpty, SMEmpty),
+    SMNode(_, k, v, l, r) => {
+      let c = cmpStr(key, k)
+      if c == 0 {
+        mkSMNode(key, val, l, r)
+      } else if c < 0 {
+        balanceSM(k, v, smapSet(l, key, val), r)
+      } else {
+        balanceSM(k, v, l, smapSet(r, key, val))
+      }
+    }
+  }
+}
+
+fn smExtractMin(m: StrMap<v>) -> { minK: String, minV: v, rest: StrMap<v> } {
+  match m {
+    SMNode(_, k, v, SMEmpty, r) => { minK: k, minV: v, rest: r },
+    SMNode(_, k, v, l, r) => {
+      let sub = smExtractMin(l)
+      { minK: sub.minK, minV: sub.minV, rest: balanceSM(k, v, sub.rest, r) }
+    },
+    SMEmpty => smExtractMin(m)
+  }
+}
+
+pub fn smapRemove(m: StrMap<v>, key: String) -> StrMap<v> {
+  match m {
+    SMEmpty => SMEmpty,
+    SMNode(_, k, v, l, r) => {
+      let c = cmpStr(key, k)
+      if c < 0 {
+        balanceSM(k, v, smapRemove(l, key), r)
+      } else if c > 0 {
+        balanceSM(k, v, l, smapRemove(r, key))
+      } else {
+        match r {
+          SMEmpty => l,
+          _ => {
+            let { minK, minV, rest } = smExtractMin(r)
+            balanceSM(minK, minV, l, rest)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn smapFold(m: StrMap<v>, init, f) {
+  match m {
+    SMEmpty => init,
+    SMNode(_, k, v, l, r) => {
+      let acc1 = smapFold(l, init, f)
+      let acc2 = f(acc1, k, v)
+      smapFold(r, acc2, f)
+    }
+  }
+}
+
+pub fn smapSize(m: StrMap<v>) -> Int {
+  smapFold(m, 0, fn(n, _, _) => n + 1)
+}
+
+pub fn smapKeys(m: StrMap<v>) -> Array<String> {
+  smapFold(m, [], fn(acc, k, _) => arrPush(acc, k))
+}
+
+pub fn smapValues(m: StrMap<v>) -> Array<v> {
+  smapFold(m, [], fn(acc, _, v) => arrPush(acc, v))
+}
+
+pub fn smapEntries(m: StrMap<v>) -> Array<{ k: String, v: v }> {
+  smapFold(m, [], fn(acc, k, v) => arrPush(acc, { k: k, v: v }))
+}
+
+// --- Integer-Keyed O(log N) Persistent AVL Map (`IntMap<v>`) ---
+
+pub enum IntMap<v> {
+  IMEmpty,
+  IMNode(Int, Int, v, IntMap<v>, IntMap<v>)
+}
+
+pub fn imapEmpty() -> IntMap<v> {
+  IMEmpty
+}
+
+fn imHeight(m: IntMap<v>) -> Int {
+  match m {
+    IMEmpty               => 0,
+    IMNode(h, _, _, _, _) => h
+  }
+}
+
+fn mkIMNode(k: Int, v: v, l: IntMap<v>, r: IntMap<v>) -> IntMap<v> {
+  IMNode(1 + maxInt(imHeight(l), imHeight(r)), k, v, l, r)
+}
+
+fn rotRightIM(node: IntMap<v>) -> IntMap<v> {
+  match node {
+    IMNode(_, k, v, IMNode(_, lk, lv, ll, lr), r) => mkIMNode(lk, lv, ll, mkIMNode(k, v, lr, r)),
+    other                                         => other
+  }
+}
+
+fn rotLeftIM(node: IntMap<v>) -> IntMap<v> {
+  match node {
+    IMNode(_, k, v, l, IMNode(_, rk, rv, rl, rr)) => mkIMNode(rk, rv, mkIMNode(k, v, l, rl), rr),
+    other                                         => other
+  }
+}
+
+fn balanceIM(k: Int, v: v, l: IntMap<v>, r: IntMap<v>) -> IntMap<v> {
+  let bf = imHeight(l) - imHeight(r)
+  if bf > 1 {
+    match l {
+      IMNode(_, _, _, ll, lr) => {
+        if imHeight(ll) >= imHeight(lr) {
+          rotRightIM(mkIMNode(k, v, l, r))
+        } else {
+          rotRightIM(mkIMNode(k, v, rotLeftIM(l), r))
+        }
+      },
+      IMEmpty => mkIMNode(k, v, l, r)
+    }
+  } else if bf < -1 {
+    match r {
+      IMNode(_, _, _, rl, rr) => {
+        if imHeight(rr) >= imHeight(rl) {
+          rotLeftIM(mkIMNode(k, v, l, r))
+        } else {
+          rotLeftIM(mkIMNode(k, v, l, rotRightIM(r)))
+        }
+      },
+      IMEmpty => mkIMNode(k, v, l, r)
+    }
+  } else {
+    mkIMNode(k, v, l, r)
+  }
+}
+
+pub fn imapGet(m: IntMap<v>, key: Int) -> Opt<v> {
+  match m {
+    IMEmpty => NoneVal,
+    IMNode(_, k, v, l, r) => {
+      if key == k {
+        SomeVal(v)
+      } else if key < k {
+        imapGet(l, key)
+      } else {
+        imapGet(r, key)
+      }
+    }
+  }
+}
+
+pub fn imapGetOr(m: IntMap<v>, key: Int, fallback: v) -> v {
+  match imapGet(m, key) {
+    SomeVal(v) => v,
+    NoneVal    => fallback
+  }
+}
+
+pub fn imapHas(m: IntMap<v>, key: Int) -> Bool {
+  match imapGet(m, key) {
+    SomeVal(_) => true,
+    NoneVal    => false
+  }
+}
+
+pub fn imapSet(m: IntMap<v>, key: Int, val: v) -> IntMap<v> {
+  match m {
+    IMEmpty => IMNode(1, key, val, IMEmpty, IMEmpty),
+    IMNode(_, k, v, l, r) => {
+      if key == k {
+        mkIMNode(key, val, l, r)
+      } else if key < k {
+        balanceIM(k, v, imapSet(l, key, val), r)
+      } else {
+        balanceIM(k, v, l, imapSet(r, key, val))
+      }
+    }
+  }
+}
+
+pub fn imapFold(m: IntMap<v>, init, f) {
+  match m {
+    IMEmpty => init,
+    IMNode(_, k, v, l, r) => {
+      let acc1 = imapFold(l, init, f)
+      let acc2 = f(acc1, k, v)
+      imapFold(r, acc2, f)
+    }
+  }
+}
+
+pub fn imapSize(m: IntMap<v>) -> Int {
+  imapFold(m, 0, fn(n, _, _) => n + 1)
+}
+
+pub fn imapEntries(m: IntMap<v>) -> Array<{ k: Int, v: v }> {
+  imapFold(m, [], fn(acc, k, v) => arrPush(acc, { k: k, v: v }))
+}
