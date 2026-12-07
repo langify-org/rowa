@@ -34,8 +34,16 @@ import {
 import { inferPat, checkExhaustiveMatrix } from "./exhaustiveness.rowa"
 import { CallableSummary, SpawnSoundnessRes, spawnSchemeMetaEq, analyzeSpawnSoundnessExpr } from "./spawn_check.rowa"
 
-// src/infer/infer.rowa — Unified Scoped Row-Polymorphic Expression, Trait, SCC & Module Inferencer!
-// --- Expression Type & Effect Inference ---
+// src/infer/infer.rowa — Scoped Row-Polymorphic Expression, Trait, Rank-2 Region & SCC Inferencer
+//
+// Specification Invariants (mechanized in `Rowa/Soundness.lean`: `progress_with_effects`, `effect_soundness`,
+// `asyncScope_region_non_escape`):
+// 1. Rank-2 Skolem Region Isolation (`runSt` & `asyncScope`):
+//    - `runSt : (forall h. () -> a / { St<h> | r }) -> a / r` isolates heap `Ref<h, T>` cells.
+//    - `asyncScope : (forall h. (AsyncScope<h>) -> a / { AsyncScope<h> | r }) -> a / r` isolates `AsyncScope<h>`
+//      and `Task<h, T>` handles so child tasks never outlive their structured nursery (`subtask.cancel async`).
+// 2. Lexical Mutability (`let mut x`) tracks scoped `Local(x)$frame` effects so mutating closures cannot escape
+//    their defining stack frame or masquerade as `/ {}` pure callbacks.
 
 fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkExpr: Expr) -> TExpr {
   match thunkExpr {

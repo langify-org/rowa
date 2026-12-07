@@ -8,7 +8,18 @@ import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, m
 import { TyExpr, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat } from "../frontend/syntax.rowa"
 import { containsTResume, isTailResumptiveClause, mapTypesTPat, mapChildrenTExpr, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum, TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend, TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr, TExpr, TELitInt, TELitInt64, TELitFloat, TELitBool, TELitStr, TELitUnit, TELocalVar, TESccFnRef, TETopFnRef, TEBuiltin, TEUnaryNeg, TEUnaryNot, TEBinOp, TELetIn, TELetMut, TEMutVarGet, TEMutAssign, TEWhile, TEBreak, TEContinue, TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField, TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume, THandlerClause, THClause } from "../infer/types.rowa"
 
-// src/codegen/cps.rowa — Row Slack Elimination, Deep-Effect Escape Analysis & Selective CPS / Prompt Lowering!
+// src/codegen/cps.rowa — Leijen Slack Elimination & Three-Tier Selective CPS / Prompt Lowering
+//
+// Specification Invariants:
+// 1. Leijen's Slack Elimination (`stripSlackRowVarsProgram`):
+//    Generalized row variables `r` absent from parameter types, return type, and SCC arrow signatures are
+//    isomorphic to `REmpty` (`(forall r. A -> B / { E | r }) ~= (A -> B / { E })`), preventing caller ambient
+//    effects (such as `Async` or `Amb`) from polluting pure callees.
+// 2. Three-Tier Algebraic Effect Compilation:
+//    - Tier 1 (1-shot tail-resumptive): lowered in `codegen.rowa` to direct WasmGC evidence structs (`call_ref`).
+//    - Tier 2 (0-shot aborting outside CPS): lowered in `codegen.rowa` to Core Wasm 3.0 `tag` + `throw` + `try_table`.
+//    - Tier 3 (non-tail / multi-shot `resume` & WASI 0.3 `async` suspension): lowered here via selective CPS
+//      (`exprCanPerformDeep`) and Danvy-Filinski mutable prompt cells (`__prompt : Ref<KClos>`).
 
 pub fn closeTy(t: Ty) -> Ty {
   match t {

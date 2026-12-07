@@ -19,8 +19,22 @@ import {
   containsTResume, isStrictlyTailResumptiveClause, collectTPatNames
 } from "./types.rowa"
 
-// src/infer/spawn_check.rowa — Static 1-Shot vs. Multi-Shot / Delegated `spawn` Fiber-Linearity Checker!
-// --- Static 1-Shot vs Multi-Shot / Non-Tail-Resumptive `spawn` Fiber Soundness ---
+// src/infer/spawn_check.rowa — Two-Layer Effect Flow & Static 1-Shot `spawn` Fiber-Linearity Checker
+//
+// Specification Invariants (mechanized in `Rowa/Soundness.lean`: `control_effect_never_crosses_spawn`, `SpawnSafe.append`):
+// 1. Two-Layer Effect Semantics:
+//    - Layer 1 (HM `effRow: Row` on `TArrow`) is a May-Accept upper bound containing ambient open-row slack
+//      (e.g., `parMap([1, 2], fn(x) => x + 1)` inside an outer `Amb` handler unifies `Amb` into `fn`'s slack tail).
+//    - Layer 2 (`CallableSummary` + `Scheme.{ spawnEffs, spawnParamIdxs, forbidSpawnArgs }`) computes the
+//      exact Actually-Performs lower bound & higher-order call flow, avoiding false positives on pure lambdas
+//      while catching cross-module combinators (`tryResult(fn() => parMap(..., fn(_) => Fail.fail(...)))`).
+// 2. Fiber Continuation Split & Second-Order Delegation:
+//    - `s.spawn(thunk)` splits the child fiber's one-shot completion continuation `k_task_done` from `k_parent`.
+//    - Only strictly 1-shot tail-resumptive handlers (`isStrictlyTailResumptiveClause`) may intercept an effect
+//      across `spawn`. 0-shot aborting (`Fail`), non-tail wrapping, and multi-shot (`Amb`) handlers must be
+//      discharged inside the spawned task.
+//    - If a 1-shot handler intercepts an effect across `spawn`, its clause runs on the child fiber's continuation,
+//      so `directEffectsOfBody(clause)` are propagated to prevent second-order multi-shot/abort smuggling.
 
 pub type CallableSummary = {
   effs: Array<String>,
