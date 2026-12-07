@@ -3870,50 +3870,6 @@ fn cpsLowerExpr(cg: CGState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
   }
 }
 
-fn buildHostEvOpsLoop(
-  cg: CGState,
-  en: String,
-  hostOpFuncIdxMap: Array<{ k: String, v: Int }>,
-  opsInfo: Array<TEffectOpInfo>,
-  opsLay: Array<EvOpLayout>,
-  i: Int,
-  accCode: ByteSeq
-) -> ByteSeq {
-  if i >= arrLen(opsInfo) {
-    accCode
-  } else {
-    let opInfo = opsInfo[i]
-    let opLay = opsLay[i]
-    let hostIdx = mapGetStrOr(hostOpFuncIdxMap, en ++ "." ++ opInfo.name, 0)
-    let closSubIdx = addRecDef(cg, STStructSubFinal([opLay.closLayout.closBaseIdx], [{ vt: VTRefNonNull(opLay.closLayout.codeSigIdx), isMut: false }]))
-    let wrapFuncIdx = allocFuncIdx(cg)
-    declareRefFunc(cg, wrapFuncIdx)
-    let nParams = arrLen(opInfo.paramTys)
-    let forwardCode = if arrContainsStr(cg.deepEffs, en) {
-      let kLocal = 1 + nParams
-      let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
-      bcatAll([
-        insLocalGet(kLocal),
-        emitForwardParamsLoop(nParams, 1, 0, BEmpty),
-        insCall(hostIdx),
-        boxToAnyRef(cg, closeTy(opInfo.retTy)),
-        insLocalGet(kLocal),
-        insStructGet(kLay.closBaseIdx, 0),
-        insReturnCallRef(kLay.codeSigIdx)
-      ])
-    } else {
-      bcat(emitForwardParamsLoop(nParams, 1, 0, BEmpty), insCall(hostIdx))
-    }
-    putCompiledFunc(cg, wrapFuncIdx, {
-      typeIdx: opLay.closLayout.codeSigIdx,
-      locals: [],
-      code: forwardCode
-    })
-    let step = bcat(insRefFunc(wrapFuncIdx), insStructNew(closSubIdx))
-    buildHostEvOpsLoop(cg, en, hostOpFuncIdxMap, opsInfo, opsLay, i + 1, bcat(accCode, step))
-  }
-}
-
 fn drainWorklist(cg: CGState) -> Unit {
   while refGet(cg.workHead) < arrLen(refGet(cg.worklist)) {
     let head = refGet(cg.workHead)
@@ -4001,8 +3957,8 @@ pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
   runSt(fn() => {
     let cg = mkCGState(tprog)
 
-    // 1. Register host `extern effect` imports BEFORE starting `recDefs`!
-    let neededExternEffs = arrFold(pubFns, [], fn(acc, pf) => {
+    // 1. Verify every exported `pub fn` in a world-less Core Wasm 3.0 module is 100% effect-pure!
+    arrEach(pubFns, fn(pf) => {
       let defaultRowArgs = arrMap(pf.rowVars, fn(_) => REmpty)
       let rm0 = zipSubstRowLoop(pf.rowVars, defaultRowArgs, 0, [])
       let closedEffRow = closeRow(substVarsRow([], rm0, pf.effRow))
@@ -4010,101 +3966,34 @@ pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
         fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled state effect 'St' (wrap in 'runSt(fn() => ...)')"))
       }
       let effNames = canonEffNames(closedEffRow)
-      arrFold(effNames, acc, fn(eAcc, en) => {
-        let effInfo = match arrFind(tprog.effects, fn(e) => e.name == en) {
-          SomeVal(info) => info,
-          NoneVal       => fail("codegen error: unknown effect '" ++ en ++ "' on 'pub fn " ++ pf.name ++ "'")
-        }
-        if !effInfo.isExtern {
-          fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled effect(s): " ++ en))
-        } else {
-          pushUniqueStr(eAcc, en)
-        }
-      })
+      if arrLen(effNames) > 0 {
+        fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled effect(s): " ++ strJoin(effNames, ", ") ++ " (handle them with 'handle' or declare 'world \"...\"' at the top of the component root)"))
+      } else { () }
     })
 
-    let impBuild = arrFold(neededExternEffs, { imports: [], opMap: [], nextIdx: 0 }, fn(acc, en) => {
-      let effInfo = match arrFind(tprog.effects, fn(e) => e.name == en) {
-        SomeVal(info) => info,
-        NoneVal       => fail("unknown effect '" ++ en ++ "'")
-      }
-      arrFold(effInfo.ops, acc, fn(iAcc, op) => {
-        let pVts = arrMap(op.paramTys, ffiValType)
-        let rVt = ffiValType(op.retTy)
-        let hostSigIdx = internHostFuncSig(cg, pVts, [rVt])
-        let entry = { modName: "effect:" ++ en, itemName: op.name, funcTypeIdx: hostSigIdx }
-        {
-          imports: arrPush(iAcc.imports, entry),
-          opMap: mapSetStr(iAcc.opMap, en ++ "." ++ op.name, iAcc.nextIdx),
-          nextIdx: iAcc.nextIdx + 1
-        }
-      })
-    })
-
-    // 2. Reserve the 10 pure-Wasm runtime + ABI helper functions
-    let rtBase = impBuild.nextIdx
-    refSet(cg.rtBaseFuncIdx, rtBase)
-    refSet(cg.rtConcatIdx, rtBase + 0)
-    refSet(cg.rtEqIdx, rtBase + 1)
-    refSet(cg.rtSliceIdx, rtBase + 2)
-    refSet(cg.rtFromByteIdx, rtBase + 3)
-    refSet(cg.rtIntToStrIdx, rtBase + 4)
-    refSet(cg.rtInt64ToStrIdx, rtBase + 5)
-    refSet(cg.nextFuncIdx, rtBase + 10)
+    // 2. Reserve the 10 pure-Wasm runtime helpers at index 0..9
+    refSet(cg.rtBaseFuncIdx, 0)
+    refSet(cg.rtConcatIdx, 0)
+    refSet(cg.rtEqIdx, 1)
+    refSet(cg.rtSliceIdx, 2)
+    refSet(cg.rtFromByteIdx, 3)
+    refSet(cg.rtIntToStrIdx, 4)
+    refSet(cg.rtInt64ToStrIdx, 5)
+    refSet(cg.nextFuncIdx, 10)
     emitRuntimeHelpers(cg)
 
-    // 3. Synthesize `$mkHostEv_<Eff>` builders for needed `extern effect`s
-    let hostEvBuilderMap = arrFold(neededExternEffs, [], fn(bMap, en) => {
-      let effInfo = match arrFind(tprog.effects, fn(e) => e.name == en) {
-        SomeVal(info) => info,
-        NoneVal       => fail("unknown effect '" ++ en ++ "'")
-      }
-      let evLay = getEvStructLayout(cg, en)
-      let pushClosures = buildHostEvOpsLoop(cg, en, impBuild.opMap, effInfo.ops, evLay.ops, 0, BEmpty)
-      let builderFuncIdx = allocFuncIdx(cg)
-      let builderSigIdx = internFuncSig(cg, [], [VTRefNull(evLay.structTypeIdx)])
-      putCompiledFunc(cg, builderFuncIdx, {
-        typeIdx: builderSigIdx,
-        locals: [],
-        code: bcat(pushClosures, insStructNew(evLay.structTypeIdx))
-      })
-      mapSetStr(bMap, en, builderFuncIdx)
-    })
-
-    // 4. Enqueue `pub fn` exports
+    // 3. Enqueue `pub fn` exports
     arrEach(pubFns, fn(pf) => {
       let defaultTyArgs = arrMap(pf.tyVars, fn(_) => TUnit)
       let defaultRowArgs = arrMap(pf.rowVars, fn(_) => REmpty)
       let mono = ensureMonoFn(cg, pf.name, defaultTyArgs, defaultRowArgs)
-      if arrLen(mono.effNames) == 0 {
-        refSet(cg.exports, arrPush(refGet(cg.exports), { name: pf.name, funcIdx: mono.funcIdx }))
-      } else {
-        let tm0 = zipSubstTyLoop(pf.tyVars, defaultTyArgs, 0, [])
-        let rm0 = zipSubstRowLoop(pf.rowVars, defaultRowArgs, 0, [])
-        let closedParams = arrMap(pf.params, fn(p) => closeTy(substVarsTy(tm0, rm0, p.ty)))
-        let closedRet = closeTy(substVarsTy(tm0, rm0, pf.retTy))
-        let pVts = arrMap(closedParams, fn(pt) => toValType(cg, pt))
-        let rVt = toValType(cg, closedRet)
-        let exportSigIdx = internFuncSig(cg, pVts, [rVt])
-        let exportWrapperIdx = allocFuncIdx(cg)
-        let evPush = arrFold(mono.effNames, BEmpty, fn(code, en) => {
-          bcat(code, insCall(mapGetStrOr(hostEvBuilderMap, en, 0)))
-        })
-        let argPush = emitForwardParamsLoop(arrLen(pVts), 0, 0, evPush)
-        let wrapCode = bcat(argPush, insCall(mono.funcIdx))
-        putCompiledFunc(cg, exportWrapperIdx, {
-          typeIdx: exportSigIdx,
-          locals: [],
-          code: wrapCode
-        })
-        refSet(cg.exports, arrPush(refGet(cg.exports), { name: pf.name, funcIdx: exportWrapperIdx }))
-      }
+      refSet(cg.exports, arrPush(refGet(cg.exports), { name: pf.name, funcIdx: mono.funcIdx }))
     })
 
-    // 5. Drain monomorphization worklist
+    // 4. Drain monomorphization worklist
     drainWorklist(cg)
 
-    // 6. Assemble pure Core Wasm 3.0 `WasmModule`
+    // 5. Assemble pure Core Wasm 3.0 `WasmModule` (zero host imports!)
     let preGroups = arrMap(refGet(cg.preSingleTypes), fn(sd) => TGSingle(sd))
     let recSlots = refGet(cg.recDefs)
     let recGroupList = if arrLen(recSlots) == 0 {
@@ -4119,7 +4008,7 @@ pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
     )
     encodeModule({
       typeGroups: arrConcat(preGroups, recGroupList),
-      imports: impBuild.imports,
+      imports: [],
       tags: refGet(cg.tags),
       exports: refGet(cg.exports),
       declaredFuncs: refGet(cg.declaredFuncs),

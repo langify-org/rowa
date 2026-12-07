@@ -1,37 +1,12 @@
-import { arrayMap, arrayFold } from "./array_lib.rowa"
-import { Fetch, Dom } from "./dom_ffi.rowa"
+world "./dom.wit"
 
-// Direct-style async fetch over an immutable `Array<String>` — NO `async/await`, NO `Promise.all`!
-// Inferred: fn fetchItems(paths: Array<String>) -> Array<String> / { Fetch | r }
-fn fetchItems(paths) {
-  arrayMap(paths, fn(p) => Fetch.get("/items/" ++ p))
-}
+import { App } from "./dom.wit"
+import { renderLiveFlow } from "./app_lib.rowa"
 
-// Build a DOM tree using opaque `Extern<DomNode>` handles
-// Inferred: fn buildList(items: Array<String>) -> Extern<DomNode> / { Dom | r }
-fn buildList(items) {
-  let ul = Dom.create("ul")
-  let _ = arrayMap(items, fn(txt) {
-    let li = Dom.create("li")
-    Dom.setText(li, txt)
-    Dom.append(ul, li)
-  })
-  ul
-}
-
-// 1. Live Web/Host Entry Point: leaves `Dom` & `Fetch` to the JS host (runs async via V8 JSPI!)
-pub fn renderLive() -> String {
-  let raw = fetchItems(["wasm", "lean", "rowa"])
-  let updated = arrSet(raw, 2, raw[2] ++ " ★")
-  let root = buildList(updated)
-  Dom.renderHtml(root)
-}
-
-// 2. Pure Unit-Test Entry Point in the SAME module:
-//    Intercepts `Fetch` with an in-Wasm `handle` mock — zero network or JS host needed!
-pub fn testOfflineMock() -> String {
-  let items = handle fetchItems(["alpha", "beta"]) with {
-    Fetch.get(url) => resume("mock:" ++ url)
+// Live WebAssembly Component root (`world "./dom.wit"` + `pub impl App`):
+// Lowers `Fetch` (`async func`) and `DomNode` (`resource`) via the Component Model Canonical ABI!
+pub impl App {
+  fn renderLive() -> String {
+    renderLiveFlow()
   }
-  arrayFold(items, "", fn(acc, s) => if acc == "" { s } else { acc ++ ", " ++ s })
 }

@@ -84,9 +84,12 @@ grep -q 'testWitDisjointErrorEnums() => fs:no-entry|cli:io,fs:io|cli:pipe' <<<"$
 grep -q 'testWitHttpAndClocksMock() => https-post:57' <<<"$OUT2I"
 grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|OkVal(42)' <<<"$OUT2I"
 
-echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
-$ROWA check examples/webapp/app.rowa
-OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
+echo "=== 3. Multi-Module WIT Component + Resource Handle + Async Mock E2E ==="
+TMP_WEBAPP_WASM="$(mktemp "${TMPDIR:-/tmp}/rowa-webapp-XXXXXX.wasm")"
+$ROWA build examples/webapp/app.rowa -o "$TMP_WEBAPP_WASM"
+wasm-tools validate --features all "$TMP_WEBAPP_WASM"
+rm -f "$TMP_WEBAPP_WASM"
+OUT3="$($ROWA run examples/webapp/app_test.rowa)"
 echo "$OUT3"
 grep -q 'renderLive() => <ul><li>\[WASM\]</li><li>\[LEAN\]</li><li>\[ROWA\] ★</li></ul>' <<<"$OUT3"
 grep -q 'testOfflineMock() => mock:/items/alpha, mock:/items/beta' <<<"$OUT3"
@@ -132,7 +135,7 @@ if $ROWA check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/err4.txt"; then e
 grep -q "record field 'age'" "$TMPDIR_TEST/err4.txt"
 echo "✓ Caught covariant array unsoundness: $(cat "$TMPDIR_TEST/err4.txt")"
 
-# 4e. Forbidden `extern fn` (forces all host FFI through tracked `extern effect`)
+# 4e. Forbidden `extern fn` (Law 2 of PHILOSOPHY.md)
 cat > "$TMPDIR_TEST/bad_extern_fn.rowa" <<'EOF'
 extern fn sneakFetch(url: String) -> String
 pub fn main() -> String { "x" }
@@ -141,30 +144,24 @@ if $ROWA check "$TMPDIR_TEST/bad_extern_fn.rowa" 2>"$TMPDIR_TEST/err5.txt"; then
 grep -q "'extern fn' is forbidden" "$TMPDIR_TEST/err5.txt"
 echo "✓ Caught forbidden 'extern fn': $(cat "$TMPDIR_TEST/err5.txt")"
 
-# 4f. FFI type firewall on `extern effect` (blocks raw WasmGC structs crossing JS boundary)
-cat > "$TMPDIR_TEST/bad_ffi_ty.rowa" <<'EOF'
+# 4f. Abolished `extern effect` (Law 2 of PHILOSOPHY.md — all host boundaries must use WIT)
+cat > "$TMPDIR_TEST/bad_extern_eff.rowa" <<'EOF'
 extern effect BadHost {
-  fn leak(rec: { x: Int }) -> Int
+  fn leak(x: Int) -> Int
 }
 pub fn main() -> Int { 0 }
 EOF
-if $ROWA check "$TMPDIR_TEST/bad_ffi_ty.rowa" 2>"$TMPDIR_TEST/err6.txt"; then exit 1; fi
-grep -q "not FFI-safe" "$TMPDIR_TEST/err6.txt"
-echo "✓ Caught non-FFI-safe extern effect type: $(cat "$TMPDIR_TEST/err6.txt")"
+if $ROWA check "$TMPDIR_TEST/bad_extern_eff.rowa" 2>"$TMPDIR_TEST/err6.txt"; then exit 1; fi
+grep -q "'extern effect' has been abolished" "$TMPDIR_TEST/err6.txt"
+echo "✓ Caught abolished 'extern effect': $(cat "$TMPDIR_TEST/err6.txt")"
 
-# 4g. Branded opaque `Extern<Tag>` mismatch (`Extern<DomNode>` != `Extern<DbConn>`)
-cat > "$TMPDIR_TEST/bad_extern_brand.rowa" <<'EOF'
-extern effect Host {
-  fn openDb() -> Extern<DbConn>
-  fn mountDom(el: Extern<DomNode>) -> Unit
-}
-pub fn main() -> Unit {
-  Host.mountDom(Host.openDb())
-}
+# 4g. Abolished `Extern<Tag>` & WIT world capability firewall (Laws 2 & 6 of PHILOSOPHY.md)
+cat > "$TMPDIR_TEST/bad_extern_ty.rowa" <<'EOF'
+pub fn bad(x: Extern<DomNode>) -> Unit { () }
 EOF
-if $ROWA check "$TMPDIR_TEST/bad_extern_brand.rowa" 2>"$TMPDIR_TEST/err7.txt"; then exit 1; fi
-grep -q "opaque Extern<DomNode> cannot unify with Extern<DbConn>" "$TMPDIR_TEST/err7.txt"
-echo "✓ Caught opaque Extern<Tag> brand mismatch: $(cat "$TMPDIR_TEST/err7.txt")"
+if $ROWA check "$TMPDIR_TEST/bad_extern_ty.rowa" 2>"$TMPDIR_TEST/err7.txt"; then exit 1; fi
+grep -q "'Extern<Tag>' has been abolished" "$TMPDIR_TEST/err7.txt"
+echo "✓ Caught abolished 'Extern<Tag>': $(cat "$TMPDIR_TEST/err7.txt")"
 
 # 4h. `pub effect` missing explicit closed types
 cat > "$TMPDIR_TEST/bad_pub_eff.rowa" <<'EOF'
@@ -449,16 +446,16 @@ echo "✓ Caught component world missing exported interface impl: $(cat "$TMPDIR
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
-node selfhost/bootstrap_verify.mjs "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
+./selfhost/bootstrap_verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
 
 # Verify self-hosted compiler rejects unsound programs identically
-if node selfhost/rowac.mjs --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/sh_err1.txt"; then exit 1; fi
+if $ROWA --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/sh_err1.txt"; then exit 1; fi
 grep -q "record field 'age'" "$TMPDIR_TEST/sh_err1.txt"
 echo "✓ Self-hosted compiler caught covariant array unsoundness: $(cat "$TMPDIR_TEST/sh_err1.txt")"
 
-if node selfhost/rowac.mjs --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_ffi_ty.rowa" 2>"$TMPDIR_TEST/sh_err2.txt"; then exit 1; fi
-grep -q "not FFI-safe" "$TMPDIR_TEST/sh_err2.txt"
-echo "✓ Self-hosted compiler caught non-FFI-safe extern effect: $(cat "$TMPDIR_TEST/sh_err2.txt")"
+if $ROWA --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_extern_eff.rowa" 2>"$TMPDIR_TEST/sh_err2.txt"; then exit 1; fi
+grep -q "'extern effect' has been abolished" "$TMPDIR_TEST/sh_err2.txt"
+echo "✓ Self-hosted compiler caught abolished 'extern effect': $(cat "$TMPDIR_TEST/sh_err2.txt")"
 
 echo "=== 6. Standalone Non-JS Native Wasmtime Execution (Zero V8 / Zero JS Runtime!) ==="
 if command -v wasmtime >/dev/null 2>&1; then

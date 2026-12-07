@@ -1,0 +1,87 @@
+import { arrFold, arrMap } from "std/array"
+import { Fetch } from "./dom.wit"
+import { DomNode, MockDomNode } from "./dom.wit#dom"
+import { fetchItems, renderLiveFlow, joinItems } from "./app_lib.rowa"
+
+fn upperAscii(s: String) -> String {
+  let n = strLen(s)
+  let mut i = 0
+  let mut out = ""
+  while i < n {
+    let b = strByteAt(s, i)
+    let u = if b >= 97 && b <= 122 { b - 32 } else { b }
+    out = out ++ strFromByte(u)
+    i = i + 1
+  }
+  out
+}
+
+fn nodeId(n: DomNode) -> Int {
+  match n {
+    MockDomNode(id) => id,
+    _               => 0
+  }
+}
+
+fn renderMockTree(
+  tags: Array<{ k: Int, v: String }>,
+  texts: Array<{ k: Int, v: String }>,
+  kids: Array<{ k: Int, v: Array<Int> }>,
+  id: Int
+) -> String {
+  let findStr = fn(xs: Array<{ k: Int, v: String }>, k: Int, def: String) => {
+    arrFold(xs, def, fn(acc, kv) => if kv.k == k { kv.v } else { acc })
+  }
+  let findKids = fn(xs: Array<{ k: Int, v: Array<Int> }>, k: Int) => {
+    arrFold(xs, [], fn(acc, kv) => if kv.k == k { kv.v } else { acc })
+  }
+  let tag = findStr(tags, id, "div")
+  let txt = findStr(texts, id, "")
+  let ch = findKids(kids, id)
+  let inner = arrFold(arrMap(ch, fn(cid) => renderMockTree(tags, texts, kids, cid)), txt, fn(a, b) => a ++ b)
+  "<" ++ tag ++ ">" ++ inner ++ "</" ++ tag ++ ">"
+}
+
+pub fn renderLive() -> String {
+  let mut nextId = 1
+  let mut tags: Array<{ k: Int, v: String }> = []
+  let mut texts: Array<{ k: Int, v: String }> = []
+  let mut kids: Array<{ k: Int, v: Array<Int> }> = []
+
+  handle {
+    renderLiveFlow()
+  } with {
+    Fetch.get(url) => {
+      let seg = strSlice(url, 7, strLen(url))
+      resume("[" ++ upperAscii(seg) ++ "]")
+    },
+    DomNode.create(tag) => {
+      let id = nextId
+      nextId = nextId + 1
+      tags = arrPush(tags, { k: id, v: tag })
+      resume(MockDomNode(id))
+    },
+    DomNode.setText(self, txt) => {
+      texts = arrPush(texts, { k: nodeId(self), v: txt })
+      resume(())
+    },
+    DomNode.append(parent, child) => {
+      let pid = nodeId(parent)
+      let cid = nodeId(child)
+      let prev = arrFold(kids, [], fn(acc, kv) => if kv.k == pid { kv.v } else { acc })
+      kids = arrPush(kids, { k: pid, v: arrPush(prev, cid) })
+      resume(())
+    },
+    DomNode.renderHtml(self) => {
+      resume(renderMockTree(tags, texts, kids, nodeId(self)))
+    },
+    DomNode.drop(_) => resume(())
+  }
+}
+
+pub fn testOfflineMock() -> String {
+  let items = handle fetchItems(["alpha", "beta"]) with {
+    Fetch.get(url) => resume("mock:" ++ url)
+  }
+  joinItems(items)
+}
