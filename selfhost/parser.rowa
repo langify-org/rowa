@@ -345,16 +345,27 @@ fn parseTyExpr() -> TyExpr {
   }
 }
 
-fn parseEffNamesRest(acc: Array<String>) {
+fn parseOneEffItem() -> EffItemExpr {
+  let eName = expectUpper("effect name")
+  let args = if eat("<") {
+    let as = parseTyArgsRest([parseTyExpr()])
+    expectTypeGt()
+    as
+  } else {
+    []
+  }
+  { name: eName, args: args }
+}
+
+fn parseEffItemsRest(acc: Array<EffItemExpr>) -> Array<EffItemExpr> {
   if eat(",") {
-    let e = expectUpper("effect name")
-    parseEffNamesRest(arrPush(acc, e))
+    parseEffItemsRest(arrPush(acc, parseOneEffItem()))
   } else {
     acc
   }
 }
 
-fn parseOptEffRow() -> Opt<{ effs: Array<String>, rest: Opt<String> }> {
+fn parseOptEffRow() -> Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }> {
   if eat("/") {
     let _ = expect("{", "'{' for effect row")
     if eat("}") {
@@ -366,8 +377,8 @@ fn parseOptEffRow() -> Opt<{ effs: Array<String>, rest: Opt<String> }> {
         let _ = expect("}", "'}'")
         SomeVal({ effs: [], rest: SomeVal(first.text) })
       } else {
-        let e0 = expectUpper("effect name")
-        let effs = parseEffNamesRest([e0])
+        let e0 = parseOneEffItem()
+        let effs = parseEffItemsRest([e0])
         let rest = if eat("|") { SomeVal(expectLower("effect row variable")) } else { NoneVal }
         let _ = expect("}", "'}'")
         SomeVal({ effs: effs, rest: rest })
@@ -1274,10 +1285,11 @@ fn parseEffectOpsLoop(acc: Array<EffectOpDecl>) -> Array<EffectOpDecl> {
 fn parseEffectDecl(isPub: Bool, isExtern: Bool, startTok: Token) -> EffectDecl {
   let _ = expect("effect", "'effect'")
   let name = expectUpper("effect name")
+  let params = parseOptTypeParams()
   let _ = expect("{", "'{'")
   let ops = parseEffectOpsLoop([])
   let _ = expect("}", "'}'")
-  { isPub: isPub, isExtern: isExtern, name: name, ops: ops, span: tokSpan(startTok) }
+  { isPub: isPub, isExtern: isExtern, name: name, params: params, ops: ops, span: tokSpan(startTok) }
 }
 
 fn parseTypeAliasDecl(isPub: Bool, startTok: Token) -> TypeAliasDecl {

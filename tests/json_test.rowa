@@ -4,6 +4,29 @@ import "std/result"
 import "std/array"
 import "std/json"
 
+enum ConfigErr {
+  BadPort(Int),
+  MissingHost
+}
+
+impl Show for ConfigErr {
+  fn show(self) -> String {
+    match self {
+      BadPort(p)  => "BadPort(" ++ p.show() ++ ")",
+      MissingHost => "MissingHost"
+    }
+  }
+}
+
+fn validatePort(optHost: Opt<String>, port: Int) -> String {
+  let host = optHost.orFail(MissingHost)
+  if port <= 0 || port > 65535 {
+    Fail.fail(BadPort(port))
+  } else {
+    host ++ ":" ++ port.show()
+  }
+}
+
 pub fn testJsonParseQueryAndRoundtrip() -> String / {} {
   let raw = "{
     \"project\": \"rowa\",
@@ -16,30 +39,49 @@ pub fn testJsonParseQueryAndRoundtrip() -> String / {} {
     \"tags\": [\"gc\", \"effects\", \"traits\"]
   }"
 
-  match jsonParse(raw) {
-    ErrVal(err) => "ERR:" ++ err,
-    OkVal(doc) => {
-      let proj = doc.get("project").andThen(fn(v) => v.asStr()).unwrapOr("?")
-      let ver = doc.get("version").andThen(fn(v) => v.asInt()).unwrapOr(-1)
-      let pi = doc.get("pi").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
-      let small = doc.get("small").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
-      let active = doc.get("active").andThen(fn(v) => v.asBool()).unwrapOr(false)
-      let noteNull = doc.get("note").map(fn(v) => v.isNull()).unwrapOr(false)
-      let greet = doc.get("greeting").andThen(fn(v) => v.asStr()).unwrapOr("")
-      let tag1 = doc.get("tags").andThen(fn(v) => v.at(1)).andThen(fn(v) => v.asStr()).unwrapOr("?")
+  let outcome = tryResult(fn() => {
+    let doc = jsonParse(raw).orFail()
+    let proj = doc.field("project").str()
+    let ver = doc.field("version").int()
+    let pi = doc.field("pi").float()
+    let small = doc.field("small").float()
+    let active = doc.field("active").bool()
+    let noteNull = doc.field("note").isNull()
+    let greet = doc.field("greeting").str()
+    let tag1 = doc.field("tags").index(1).str()
 
-      let updated = doc.setField("version", JInt(ver + 1))
-      let compact = updated.stringify()
-      let reparsedOk = match jsonParse(compact) {
-        OkVal(doc2) => doc2.eq(updated),
-        ErrVal(_)   => false
-      }
+    let updated = doc.setField("version", JInt(ver + 1))
+    let doc2 = jsonParse(updated.stringify()).orFail()
+    let reparsedOk = doc2.eq(updated)
 
-      proj ++ "#" ++ ver.show() ++ "|" ++ (pi + small).show() ++ "|" ++
-      active.show() ++ "," ++ noteNull.show() ++ "|" ++ tag1 ++ "|" ++
-      strLen(greet).show() ++ "|" ++ reparsedOk.show()
-    }
-  }
+    proj ++ "#" ++ ver.show() ++ "|" ++ (pi + small).show() ++ "|" ++
+    active.show() ++ "," ++ noteNull.show() ++ "|" ++ tag1 ++ "|" ++
+    strLen(greet).show() ++ "|" ++ reparsedOk.show()
+  })
+
+  outcome.unwrapOrElse(fn(err) => "ERR:" ++ err)
+}
+
+pub fn testParameterizedFailEffect() -> String / {} {
+  // 1. `Fail<Unit>` handled as `Opt<a>` via `tryOpt`
+  let hitOpt = tryOpt(fn() => {
+    let a = SomeVal(20).orAbort()
+    let b = SomeVal(22).orAbort()
+    a + b
+  })
+  let missOpt = tryOpt(fn() => {
+    let a = SomeVal(10).orAbort()
+    let n: Opt<Int> = NoneVal
+    a + n.orAbort()
+  })
+
+  // 2. `Fail<ConfigErr>` handled as `Result<String, ConfigErr>` via `tryResult`
+  let okCfg = tryResult(fn() => validatePort(SomeVal("localhost"), 8080))
+  let badPortCfg = tryResult(fn() => validatePort(SomeVal("localhost"), 99999))
+  let noHostCfg = tryResult(fn() => validatePort(NoneVal, 8080))
+
+  hitOpt.show() ++ "|" ++ missOpt.show() ++ "|" ++
+  okCfg.show() ++ "|" ++ badPortCfg.show() ++ "|" ++ noHostCfg.show()
 }
 
 pub fn testJsonStrictErrors() -> String / {} {
@@ -60,34 +102,29 @@ pub fn testJsonStrictErrors() -> String / {} {
 }
 
 // Standalone Pure Core Wasm 3.0 entrypoint returning `Int` so non-JS runtimes (`wasmtime`)
-// can execute the full Rowa stack (UTF-8 strings, `std/json`, `Float`, `Int64`, `Map`, `let mut`, `runSt`, traits) natively!
+// can execute the full Rowa stack (UTF-8 strings, `std/json`, `Fail<e>`, `Float`, `Int64`, `let mut`, `runSt`, traits) natively!
 pub fn testWasmtimeNativeChecksum() -> Int / {} {
   let payload = "{\"items\":[10,20,30],\"scale\":2.5,\"ok\":true,\"title\":\"rowa\\u2605\"}"
-  match jsonParse(payload) {
-    ErrVal(_) => -1,
-    OkVal(doc) => {
-      let scale = doc.get("scale").andThen(fn(v) => v.asFloat()).unwrapOr(0.0)
-      let ok = doc.get("ok").andThen(fn(v) => v.asBool()).unwrapOr(false)
-      let xs = doc.get("items").andThen(fn(v) => v.asArr()).unwrapOr([])
-      let mut sum = 0
-      xs.each(fn(it) => {
-        sum = sum + it.asInt().unwrapOr(0)
-      })
-      let bonus = runSt(fn() => {
-        let r = refNew(7)
-        refSet(r, refGet(r) * 2)
-        refGet(r)
-      })
-      let roundtripOk = match jsonParse(doc.stringify()) {
-        OkVal(d2) => d2.eq(doc),
-        ErrVal(_) => false
-      }
-      if ok && roundtripOk {
-        // (60 * 2.5 = 150) + 14 = 164
-        (sum.toFloat() * scale).toInt() + bonus
-      } else {
-        -2
-      }
+  let computed = tryResult(fn() => {
+    let doc = jsonParse(payload).orFail()
+    let scale = doc.field("scale").float()
+    let ok = doc.field("ok").bool()
+    let xs = doc.field("items").arr()
+    let mut sum = 0
+    xs.each(fn(it) => {
+      sum = sum + it.int()
+    })
+    let bonus = runSt(fn() => {
+      let r = refNew(7)
+      refSet(r, refGet(r) * 2)
+      refGet(r)
+    })
+    let d2 = jsonParse(doc.stringify()).orFail()
+    if ok && d2.eq(doc) {
+      (sum.toFloat() * scale).toInt() + bonus
+    } else {
+      -2
     }
-  }
+  })
+  computed.unwrapOr(-1)
 }

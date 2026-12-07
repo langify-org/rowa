@@ -119,6 +119,7 @@ pub type TEffectInfo = {
   isPub: Bool,
   isExtern: Bool,
   name: String,
+  tyParams: Array<Int>,
   ops: Array<TEffectOpInfo>
 }
 
@@ -271,7 +272,14 @@ pub fn ppEffRow(r: Row) -> String {
   let names = arrMap(flat.items, fn(it) => {
     match it.ty {
       TUnit => it.label,
-      t     => it.label ++ "<" ++ ppTy(t) ++ ">"
+      TEnum(en, as) => {
+        if en == "$args" {
+          it.label ++ "<" ++ strJoin(arrMap(as, ppTy), ", ") ++ ">"
+        } else {
+          it.label ++ "<" ++ ppTy(it.ty) ++ ">"
+        }
+      },
+      t => it.label ++ "<" ++ ppTy(t) ++ ">"
     }
   })
   let empty = arrLen(names) == 0
@@ -303,7 +311,9 @@ pub fn ppTy(t: Ty) -> String {
     TArray(elem)   => "Array<" ++ ppTy(elem) ++ ">",
     TRef(h, inner) => "Ref<" ++ ppTy(h) ++ ", " ++ ppTy(inner) ++ ">",
     TEnum(name, args) => {
-      if arrLen(args) == 0 {
+      if name == "$args" {
+        "<" ++ strJoin(arrMap(args, ppTy), ", ") ++ ">"
+      } else if arrLen(args) == 0 {
         name
       } else {
         name ++ "<" ++ strJoin(arrMap(args, ppTy), ", ") ++ ">"
@@ -1165,6 +1175,23 @@ fn resolveNamedRowVar(st: InferSt, nameEnv: TyNameEnv, rv: String) -> Row {
   }
 }
 
+fn elaborateEffItem(
+  st: InferSt,
+  aliasMap: StrMap<TypeAliasDecl>,
+  enumArityMap: StrMap<Int>,
+  nameEnv: TyNameEnv,
+  it: EffItemExpr,
+  acc: Row
+) -> Row {
+  if it.name == "St" && arrLen(it.args) == 1 {
+    RExtend("St", elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, it.args[0]), acc)
+  } else if arrLen(it.args) == 0 {
+    RExtend(it.name, TUnit, acc)
+  } else {
+    let elabArgs = arrMap(it.args, fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a))
+    RExtend(it.name, TEnum("$args", elabArgs), acc)
+  }
+}
 fn bindAliasParamsLoop(m: Array<{ k: String, v: Ty }>, ps: Array<String>, args: Array<Ty>, i: Int) -> Array<{ k: String, v: Ty }> {
   if i >= arrLen(ps) {
     m
@@ -1322,7 +1349,7 @@ fn elaborateTyExpr(
             NoneVal     => REmpty,
             SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
           }
-          arrFold(arrReverse(er.effs), tail, fn(acc, en) => RExtend(en, TUnit, acc))
+          arrFold(arrReverse(er.effs), tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
         }
       }
       TArrow(pts, rt, effRow)
@@ -2229,7 +2256,7 @@ fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, 
   let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
   let _ = arrFold(keptItems, (), fn(_, it) => {
     let rest = freshRowVar(st)
-    unifyRow(st, "effect", currEff, RExtend(it.label, TUnit, rest))
+    unifyRow(st, "effect", currEff, RExtend(it.label, it.ty, rest))
   })
   match flat.tail {
     SomeVal(rv) => {
@@ -2780,13 +2807,22 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           if arrLen(args) != arrLen(opInfo.paramTys) {
             fail("effect operation '" ++ effName ++ "." ++ opName ++ "' expects " ++ intToStr(arrLen(opInfo.paramTys)) ++ " argument(s), got " ++ intToStr(arrLen(args)))
           } else {
-            let tm = arrFold(opInfo.tyVars, [], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
+            let effInst = arrFold(effInfo.tyParams, { tm: [], tys: [] }, fn(acc, tv) => {
+              let ft = freshTyVar(st)
+              { tm: mapSetInt(acc.tm, tv, ft), tys: arrPush(acc.tys, ft) }
+            })
+            let tm = arrFold(opInfo.tyVars, effInst.tm, fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
             let rm = arrFold(opInfo.rowVars, [], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
             let instParams = arrMap(opInfo.paramTys, fn(pt) => substVarsTy(tm, rm, pt))
             let instRet = substVarsTy(tm, rm, opInfo.retTy)
             let tArgs = inferArgsWithHintsLoop(st, ctx, args, instParams, 0, [])
             let restEff = freshRowVar(st)
-            unifyRow(st, "effect", ctx.currEff, RExtend(effName, TUnit, restEff))
+            let effPayload = if arrLen(effInst.tys) == 0 {
+              TUnit
+            } else {
+              TEnum("$args", arrMap(effInst.tys, fn(t) => zonkTy(st, t)))
+            }
+            unifyRow(st, "effect", ctx.currEff, RExtend(effName, effPayload, restEff))
             TEPerform(effName, opName, tArgs, zonkTy(st, instRet))
           }
         },
@@ -2841,7 +2877,19 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           match cl { HClause(_, _, _, cb) => checkTailResume(st, cb) }
         })
         let outerEff = ctx.currEff
-        let innerEff = arrFold(arrReverse(handledEffs), outerEff, fn(acc, eff) => RExtend(eff, TUnit, acc))
+        let effSetup = arrFold(arrReverse(handledEffs), { row: outerEff, instMaps: smapEmpty() }, fn(acc, eff) => {
+          let eInfo = match smapGet(ctx.effects, eff) {
+            SomeVal(info) => info,
+            NoneVal       => fail("unknown effect '" ++ eff ++ "'")
+          }
+          let inst = arrFold(eInfo.tyParams, { tm: [], tys: [] }, fn(ia, tv) => {
+            let ft = freshTyVar(st)
+            { tm: mapSetInt(ia.tm, tv, ft), tys: arrPush(ia.tys, ft) }
+          })
+          let payload = if arrLen(inst.tys) == 0 { TUnit } else { TEnum("$args", inst.tys) }
+          { row: RExtend(eff, payload, acc.row), instMaps: smapSet(acc.instMaps, eff, inst.tm) }
+        })
+        let innerEff = effSetup.row
         let tBody = inferExpr(st, { ...ctx, currEff: innerEff }, body)
         let resTy = zonkTy(st, texprTy(tBody))
         let tClauses = arrMap(clauses, fn(cl) => {
@@ -2858,7 +2906,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               if arrLen(pNames) != arrLen(opInfo.paramTys) {
                 fail("handler clause '" ++ en ++ "." ++ on ++ "' expects " ++ intToStr(arrLen(opInfo.paramTys)) ++ " parameter(s), got " ++ intToStr(arrLen(pNames)))
               } else {
-                let tm = arrFold(opInfo.tyVars, [], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
+                let baseTm = smapGetOr(effSetup.instMaps, en, [])
+                let tm = arrFold(opInfo.tyVars, baseTm, fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
                 let rm = arrFold(opInfo.rowVars, [], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
                 let instParams = arrMap(opInfo.paramTys, fn(pt) => substVarsTy(tm, rm, pt))
                 let instRet = substVarsTy(tm, rm, opInfo.retTy)
@@ -3357,6 +3406,13 @@ fn inferModuleBody(
     if smapHas(effMap, effDecl.name) || smapHas(traitMap, effDecl.name) {
       fail("duplicate effect/trait '" ++ effDecl.name ++ "'")
     } else {
+      if effDecl.isExtern && arrLen(effDecl.params) > 0 {
+        fail("extern effect '" ++ effDecl.name ++ "' cannot have type parameters across the FFI boundary")
+      }
+      let effParamInit = arrFold(effDecl.params, { vars: [], names: [] }, fn(acc, p) => {
+        let vid = freshId(st)
+        { vars: arrPush(acc.vars, vid), names: mapSetStr(acc.names, p, TVar(vid)) }
+      })
       let ops = arrMap(effDecl.ops, fn(op) => {
         if effDecl.isPub || effDecl.isExtern {
           let kind = if effDecl.isExtern { "extern effect" } else { "pub effect" }
@@ -3372,7 +3428,7 @@ fn inferModuleBody(
           }
         }
 
-        let nameEnv = mkTyNameEnv([])
+        let nameEnv = mkTyNameEnv(effParamInit.names)
         let paramTys = arrMap(op.params, fn(p) => {
           match p.ty {
             SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
@@ -3384,7 +3440,10 @@ fn inferModuleBody(
           NoneVal     => freshTyVar(st)
         }
         let explicitTvs = arrFold(refGet(nameEnv.tyNames), [], fn(acc, kv) => {
-          match kv.v { TVar(id) => arrPush(acc, id), _ => acc }
+          match kv.v {
+            TVar(id) => if arrContainsInt(effParamInit.vars, id) || arrContainsInt(acc, id) { acc } else { arrPush(acc, id) },
+            _        => acc
+          }
         })
         let explicitRvs = arrFold(refGet(nameEnv.rowNames), [], fn(acc, kv) => {
           match kv.v { RVar(id) => arrPush(acc, id), _ => acc }
@@ -3406,7 +3465,7 @@ fn inferModuleBody(
 
         { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
       })
-      let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, ops: ops }
+      let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, tyParams: effParamInit.vars, ops: ops }
       effMap = smapSet(effMap, effDecl.name, info)
       info
     }
@@ -3458,7 +3517,7 @@ fn inferModuleBody(
                 NoneVal     => REmpty,
                 SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
               }
-              arrFold(arrReverse(er.effs), tail, fn(acc, en) => RExtend(en, TUnit, acc))
+              arrFold(arrReverse(er.effs), tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
             }
           }
           let allExTvs = arrFold(refGet(nameEnv.tyNames), exInit.exVars, fn(acc, kv) => {
@@ -3798,7 +3857,7 @@ fn inferModuleBody(
       arrFold(ei.ops, acc, fn(a, o) => {
         let ov = collectVarsTy(TArrow(o.paramTys, o.retTy, REmpty), { tvs: [], rvs: [] })
         let tvs1 = arrFold(ov.tvs, a.tvs, fn(ts, v) => {
-          if !arrContainsInt(o.tyVars, v) && !arrContainsInt(ts, v) { arrPush(ts, v) } else { ts }
+          if !arrContainsInt(o.tyVars, v) && !arrContainsInt(ei.tyParams, v) && !arrContainsInt(ts, v) { arrPush(ts, v) } else { ts }
         })
         let rvs1 = arrFold(ov.rvs, a.rvs, fn(rs, rv) => {
           if !arrContainsInt(o.rowVars, rv) && !arrContainsInt(rs, rv) { arrPush(rs, rv) } else { rs }
@@ -3938,6 +3997,7 @@ fn inferModuleBody(
 
   let allKnownAliases = smapValues(aliasMap)
   let allKnownEnums = smapValues(enumMap)
+  let allKnownEffects = smapValues(effMap)
   let allKnownTraits = smapValues(traitMap)
   let allKnownImpls = smapValues(implMap)
   let allKnownInherents = smapValues(inhMap)
@@ -3945,7 +4005,7 @@ fn inferModuleBody(
     modPath: modPath,
     pubAliases: arrFilter(allKnownAliases, fn(a) => a.isPub),
     pubEnums: arrFilter(allKnownEnums, fn(e) => e.isPub),
-    pubEffects: arrFilter(zonedEffs, fn(e) => e.isPub),
+    pubEffects: arrFilter(allKnownEffects, fn(e) => e.isPub),
     pubTraits: arrFilter(allKnownTraits, fn(t) => t.isPub),
     pubImpls: arrFilter(allKnownImpls, fn(i) => i.isPub),
     pubInherents: arrFilter(allKnownInherents, fn(inh) => inh.isPub),

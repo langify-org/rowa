@@ -63,6 +63,7 @@ echo "=== 2g. Official std/json RFC 8259 Parser & Serializer E2E ==="
 OUT2G="$($ROWA run tests/json_test.rowa)"
 echo "$OUT2G"
 grep -q 'testJsonParseQueryAndRoundtrip() => rowa#3|3.1425|true,true|effects|18|true' <<<"$OUT2G"
+grep -q 'testParameterizedFailEffect() => SomeVal(42)|NoneVal|OkVal("localhost:8080")|ErrVal(BadPort(99999))|ErrVal(MissingHost)' <<<"$OUT2G"
 grep -q 'testJsonStrictErrors() => \["ERR", "ERR", "ERR", "ERR", "ERR"\]' <<<"$OUT2G"
 
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
@@ -344,6 +345,20 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_float_mod.rowa" 2>"$TMPDIR_TEST/err24.txt"; then exit 1; fi
 grep -q "integer/bitwise operator is not supported on Float" "$TMPDIR_TEST/err24.txt"
 echo "✓ Caught invalid modulo on Float: $(cat "$TMPDIR_TEST/err24.txt")"
+
+# 4y. Parameterized effect type mismatch (`Fail<Int>` vs `Fail<String>`) rejected!
+cat > "$TMPDIR_TEST/bad_fail_ty_mismatch.rowa" <<'EOF'
+import "std/result"
+pub fn main() -> Result<Int, String> {
+  tryResult(fn() => {
+    let _ = Fail.fail("boom")
+    Fail.fail(404)
+  })
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_fail_ty_mismatch.rowa" 2>"$TMPDIR_TEST/err25.txt"; then exit 1; fi
+grep -q "cannot unify String with Int" "$TMPDIR_TEST/err25.txt"
+echo "✓ Caught parameterized Fail<e> type mismatch: $(cat "$TMPDIR_TEST/err25.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"

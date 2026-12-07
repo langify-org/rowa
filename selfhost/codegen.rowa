@@ -640,10 +640,12 @@ fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> Closur
   }
 }
 
-fn normEvOpTy(opTvs: Array<Int>, t: Ty) -> Ty {
-  match t {
-    TVar(id) => if arrContainsInt(opTvs, id) { TVar(id) } else { closeTy(t) },
-    other    => closeTy(other)
+fn normEvOpTy(polyTvs: Array<Int>, t: Ty) -> Ty {
+  let vars = collectVarsTy(t, { tvs: [], rvs: [] }).tvs
+  if arrAny(vars, fn(v) => arrContainsInt(polyTvs, v)) {
+    TVar(-1)
+  } else {
+    closeTy(t)
   }
 }
 
@@ -663,8 +665,9 @@ fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
         NoneVal       => fail("codegen error: unknown effect '" ++ effName ++ "'")
       }
       let built = arrFold(effInfo.ops, { ops: [], fields: [] }, fn(acc, op) => {
-        let normPs = arrMap(op.paramTys, fn(pt) => normEvOpTy(op.tyVars, pt))
-        let normR = normEvOpTy(op.tyVars, op.retTy)
+        let allPoly = arrConcat(effInfo.tyParams, op.tyVars)
+        let normPs = arrMap(op.paramTys, fn(pt) => normEvOpTy(allPoly, pt))
+        let normR = normEvOpTy(allPoly, op.retTy)
         let isPolyPs = arrMap(normPs, isTVar)
         let isPolyR = isTVar(normR)
         let closLay = getClosureLayout(cg, normPs, normR, REmpty)
