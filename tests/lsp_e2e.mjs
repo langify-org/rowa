@@ -16,7 +16,7 @@ function encodeFrame(obj) {
 }
 
 async function main() {
-  const proc = spawn(process.execPath, [rowacBin, 'lsp'], {
+  const proc = spawn(rowacBin, ['lsp'], {
     cwd: repoRoot,
     stdio: ['pipe', 'pipe', 'pipe'],
   });

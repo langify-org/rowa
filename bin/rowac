@@ -1,447 +1,225 @@
-#!/usr/bin/env node
-// bin/rowac — Standalone CLI for the self-hosted Pure Core Wasm 3.0 Rowa compiler (`bootstrap/rowac.wasm`).
-// Supports `check`, `build`, `run`, `test`, and `lsp` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
+#!/usr/bin/env bash
+# bin/rowac — Standalone WASI 0.3 CLI for the self-hosted Rowa Component Compiler (`bootstrap/rowac.wasm`).
+# Executes 100% natively on `wasmtime` (`-S p3=y`) with parallel AOT `.cwasm` caching and zero JS runtime!
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runRowacWasm } from '../selfhost/rowac.mjs';
+set -euo pipefail
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
-const defaultSeedPath = path.join(repoRoot, 'bootstrap', 'rowac.wasm');
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROWAC_WASM="${ROWAC_WASM:-$REPO_ROOT/bootstrap/rowac.wasm}"
+ROWA_STD_DIR="${ROWA_STD_DIR:-$REPO_ROOT/std}"
 
-const dec = new TextDecoder();
-const enc = new TextEncoder();
+if [[ "${1:-}" == "--wasm" ]]; then
+  if [[ $# -lt 2 ]]; then
+    echo "✗ '--wasm' requires a path to a rowac WASI 0.3 component .wasm" >&2
+    exit 1
+  fi
+  ROWAC_WASM="$2"
+  shift 2
+fi
 
-async function instantiateCompiledWasm(wasmBytes, abi, { hostPath = '' } = {}) {
-  const mod = new WebAssembly.Module(wasmBytes);
-  const userHandlers = hostPath
-    ? (await import(pathToFileURL(path.resolve(hostPath)).href)).default || {}
-    : {};
-  const defaultHandlers = {
-    Console: {
-      log: (msg) => { console.log(msg); },
-      error: (msg) => { console.error(msg); },
-    },
-    Fs: {
-      readFile: (p) => fs.readFileSync(p, 'utf8'),
-      writeBytes: (p, bytes) => { fs.writeFileSync(p, bytes); },
-    },
-  };
+WT_WASM_FLAGS=(-W component-model-async=y,gc=y,function-references=y,tail-call=y,exceptions=y)
+WT_P3_COMPILE=(-C parallel-compilation=y -S p3=y "${WT_WASM_FLAGS[@]}")
+WT_P3_RUN=(-S p3=y "${WT_WASM_FLAGS[@]}")
 
-  let inst;
-  const readBytes = (ref) => {
-    const len = inst.exports.__rowa_bytes_len(ref);
-    const out = new Uint8Array(len);
-    for (let i = 0; i < len; i++) out[i] = inst.exports.__rowa_bytes_get(ref, i);
-    return out;
-  };
-  const writeBytes = (u8) => {
-    const ref = inst.exports.__rowa_bytes_new(u8.length);
-    for (let i = 0; i < u8.length; i++) inst.exports.__rowa_bytes_set(ref, i, u8[i]);
-    return ref;
-  };
-
-  const fromWasm = (val, kind) => {
-    if (kind === 'str') return dec.decode(readBytes(val));
-    if (kind === 'bytes') return readBytes(val);
-    if (kind === 'bool') return val !== 0;
-    if (kind === 'unit') return undefined;
-    return val;
-  };
-
-  const toWasm = (val, kind) => {
-    if (kind === 'str') return writeBytes(enc.encode(String(val)));
-    if (kind === 'bytes') return writeBytes(val instanceof Uint8Array ? val : new Uint8Array(val));
-    if (kind === 'bool') return val ? 1 : 0;
-    if (kind === 'int64') return typeof val === 'bigint' ? val : BigInt(val);
-    if (kind === 'float') return Number(val);
-    if (kind === 'unit' || val === undefined || val === null) return 0;
-    return val;
-  };
-
-  const formatResult = (raw, kind) => {
-    if (kind === 'str') return fromWasm(raw, 'str');
-    if (kind === 'bytes') return `<Bytes ${readBytes(raw).length}B>`;
-    if (kind === 'bool') return raw !== 0 ? 'true' : 'false';
-    if (kind === 'unit') return '()';
-    if (kind === 'int') return String(raw);
-    if (kind === 'int64') return `${String(raw)}L`;
-    if (kind === 'float') return Number.isInteger(raw) ? `${raw}.0` : String(raw);
-    return '<wasm-gc-value>';
-  };
-
-  const imports = {};
-  for (const imp of WebAssembly.Module.imports(mod)) {
-    if (imp.module.startsWith('effect:')) {
-      const effName = imp.module.slice('effect:'.length);
-      const grp = userHandlers[effName] || defaultHandlers[effName];
-      const impl = grp && grp[imp.name] ? grp[imp.name].bind(grp) : null;
-      if (!impl) {
-        throw new Error(`Missing host handler for extern effect '${effName}.${imp.name}'`);
-      }
-      const [pKinds, rKind] = abi.effects[`${effName}.${imp.name}`] || [[], 'int'];
-      if (!imports[imp.module]) imports[imp.module] = {};
-      imports[imp.module][imp.name] = new WebAssembly.Suspending(async (...rawArgs) => {
-        const jsArgs = rawArgs.map((a, idx) => fromWasm(a, pKinds[idx] || 'int'));
-        const res = await impl(...jsArgs);
-        return toWasm(res, rKind);
-      });
-    }
-  }
-
-  inst = new WebAssembly.Instance(mod, imports);
-  return { inst, fromWasm, formatResult };
+ensure_cwasm() {
+  local wasm_path="$1"
+  local cache_dir="${XDG_CACHE_HOME:-/tmp}/rowa-cwasm"
+  mkdir -p "$cache_dir"
+  local wt_ver
+  wt_ver="$(wasmtime --version | tr ' ' '_')"
+  local sha
+  sha="$(sha256sum "$wasm_path" | cut -d' ' -f1)"
+  local cwasm="$cache_dir/${wt_ver}-${sha}.cwasm"
+  if [[ ! -f "$cwasm" ]]; then
+    local tmp_cwasm="${cwasm}.tmp.$$"
+    wasmtime compile "${WT_P3_COMPILE[@]}" "$wasm_path" -o "$tmp_cwasm"
+    mv -f "$tmp_cwasm" "$cwasm"
+  fi
+  printf '%s\n' "$cwasm"
 }
 
-async function runCompiledWasm(wasmBytes, abi, { hostPath = '', targetFn = '' }) {
-  const { inst, formatResult } = await instantiateCompiledWasm(wasmBytes, abi, { hostPath });
-  const selected = targetFn
-    ? abi.exports.filter(([name]) => name === targetFn)
-    : abi.exports;
-  if (targetFn && selected.length === 0) {
-    throw new Error(`No exported 'pub fn ${targetFn}' found`);
-  }
-  for (const [fnName, kind, isAsync] of selected) {
-    const callable = isAsync
-      ? WebAssembly.promising(inst.exports[fnName])
-      : inst.exports[fnName];
-    const raw = await callable();
-    console.log(`${fnName}() => ${formatResult(raw, kind)}`);
-  }
+invoke_compiler() {
+  local cwasm
+  cwasm="$(ensure_cwasm "$ROWAC_WASM")"
+  wasmtime run --allow-precompiled "${WT_P3_RUN[@]}" \
+    -S "cwd=$(pwd)" \
+    --dir=. --dir=/ \
+    --env "ROWA_STD_DIR=$ROWA_STD_DIR" \
+    "$cwasm" "$@"
 }
 
-function collectRowaFiles(targets) {
-  const out = [];
-  const visit = (p) => {
-    const st = fs.statSync(p);
-    if (st.isDirectory()) {
-      const entries = fs.readdirSync(p).sort();
-      for (const e of entries) {
-        const full = path.join(p, e);
-        const est = fs.statSync(full);
-        if (est.isDirectory() && !e.startsWith('.')) {
-          visit(full);
-        } else if (est.isFile() && e.endsWith('.rowa')) {
-          out.push(full);
-        }
-      }
-    } else if (st.isFile() && p.endsWith('.rowa')) {
-      out.push(p);
-    }
-  };
-  for (const t of targets) visit(t);
-  return out;
+usage() {
+  cat >&2 <<'EOF'
+rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler
+
+Usage:
+  rowac check <file.rowa>
+  rowac build <file.rowa> [-o out.wasm]
+  rowac run   <file.rowa> [fnName | args...]
+  rowac test  [files_or_dirs...] [--filter substr]
+  rowac lsp   [--stdio]
+EOF
 }
 
-async function runTestSuite(compilerBytes, targets, { hostPath = '', filter = '' }) {
-  const files = collectRowaFiles(targets);
-  if (files.length === 0) {
-    console.error('✗ No .rowa test files found');
-    return 1;
-  }
-  const t0 = Date.now();
-  let passed = 0;
-  let failed = 0;
-  let testedFiles = 0;
+CMD="${1:-}"
+if [[ -z "$CMD" ]]; then
+  usage
+  exit 1
+fi
+shift
 
-  for (const file of files) {
-    const rel = path.relative(process.cwd(), file) || file;
-    const tmpOut = path.join(os.tmpdir(), `rowac-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.wasm`);
-    try {
-      const { code, logs, errors } = runRowacWasm(compilerBytes, {
-        mode: 'build-abi',
-        inputPath: file,
-        outputPath: tmpOut,
-        silent: true,
-      });
-      if (code !== 0) {
-        console.error(`✗ ${rel} (compile error)`);
-        for (const e of errors) console.error(`  ${e}`);
-        failed++;
-        continue;
-      }
-      const abi = JSON.parse(logs[logs.length - 1]);
-      const testExports = abi.exports.filter(([name]) => {
-        if (!name.startsWith('test')) return false;
-        if (filter && !name.includes(filter) && !rel.includes(filter)) return false;
-        return true;
-      });
-      if (testExports.length === 0) continue;
-      testedFiles++;
+case "$CMD" in
+  check|build|lsp|compile-run|compile-test)
+    exec bash -c '
+      set -euo pipefail
+      cwasm="$1"; std_dir="$2"; shift 2
+      exec wasmtime run --allow-precompiled \
+        -S p3=y -S "cwd=$(pwd)" \
+        -W component-model-async=y,gc=y,function-references=y,tail-call=y,exceptions=y \
+        --dir=. --dir=/ \
+        --env "ROWA_STD_DIR=$std_dir" \
+        "$cwasm" "$@"
+    ' _ "$(ensure_cwasm "$ROWAC_WASM")" "$ROWA_STD_DIR" "$CMD" "$@"
+    ;;
 
-      const wasmBytes = fs.readFileSync(tmpOut);
-      const { inst, formatResult } = await instantiateCompiledWasm(wasmBytes, abi, { hostPath });
+  run)
+    if [[ $# -lt 1 ]]; then
+      usage
+      exit 1
+    fi
+    IN_PATH="$1"
+    shift
+    TMP_WASM="$(mktemp "${TMPDIR:-/tmp}/rowac-run-XXXXXX.wasm")"
+    trap 'rm -f "$TMP_WASM"' EXIT
+    FN_ARGS=()
+    if [[ $# -eq 1 && "${1:0:1}" != "-" ]]; then
+      FN_ARGS=(--fn "$1")
+    fi
+    KIND="$(invoke_compiler compile-run "$IN_PATH" -o "$TMP_WASM" "${FN_ARGS[@]}")"
+    if [[ "$KIND" == "COMPONENT" ]]; then
+      wasmtime run -C parallel-compilation=y "${WT_P3_RUN[@]}" \
+        -S inherit-env=y -S "cwd=$(pwd)" \
+        --dir=. --dir=/ \
+        "$TMP_WASM" "$@"
+    else
+      wasmtime run -C parallel-compilation=y "${WT_P3_RUN[@]}" \
+        -S inherit-env=y -S "cwd=$(pwd)" \
+        --dir=. --dir=/ \
+        "$TMP_WASM"
+    fi
+    ;;
 
-      for (const [fnName, kind, isAsync] of testExports) {
-        try {
-          const callable = isAsync
-            ? WebAssembly.promising(inst.exports[fnName])
-            : inst.exports[fnName];
-          const raw = await callable();
-          const fmt = formatResult(raw, kind);
-          if (kind === 'bool' && raw === 0) {
-            console.error(`  ✗ ${rel}::${fnName} — returned false`);
-            failed++;
-          } else if (kind === 'str' && (fmt.startsWith('FAIL:') || fmt.startsWith('ERR:'))) {
-            console.error(`  ✗ ${rel}::${fnName} — ${fmt}`);
-            failed++;
-          } else {
-            console.log(`  ✓ ${rel}::${fnName} => ${fmt}`);
-            passed++;
-          }
-        } catch (err) {
-          console.error(`  ✗ ${rel}::${fnName} — trapped: ${err.message || err}`);
-          failed++;
-        }
-      }
-    } finally {
-      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
-    }
-  }
+  test)
+    FILTER=""
+    TARGETS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --filter|-k)
+          FILTER="${2:-}"
+          shift 2
+          ;;
+        *)
+          TARGETS+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [[ ${#TARGETS[@]} -eq 0 ]]; then
+      if [[ -d "tests" ]]; then
+        TARGETS=("tests")
+      else
+        TARGETS=(".")
+      fi
+    fi
 
-  const elapsed = Date.now() - t0;
-  if (failed === 0) {
-    console.log(`\n✓ ${passed} passed, 0 failed across ${testedFiles} file(s) (${elapsed} ms)`);
-    return 0;
-  } else {
-    console.error(`\n✗ ${passed} passed, ${failed} failed across ${testedFiles} file(s) (${elapsed} ms)`);
-    return 1;
-  }
-}
+    FILES=()
+    for t in "${TARGETS[@]}"; do
+      if [[ -d "$t" ]]; then
+        while IFS= read -r f; do
+          FILES+=("$f")
+        done < <(find "$t" -name '.*' -prune -o -type f -name '*.rowa' -print | LC_ALL=C sort)
+      elif [[ -f "$t" && "$t" == *.rowa ]]; then
+        FILES+=("$t")
+      fi
+    done
 
-async function runLspServer(compilerBytes) {
-  const stdDir = process.env.ROWA_STD_DIR || path.join(repoRoot, 'std');
-  const mod = new WebAssembly.Module(compilerBytes);
-  let inst;
+    if [[ ${#FILES[@]} -eq 0 ]]; then
+      echo "✗ No .rowa test files found" >&2
+      exit 1
+    fi
 
-  const readBytes = (ref) => {
-    const len = inst.exports.__rowa_bytes_len(ref);
-    const out = new Uint8Array(len);
-    for (let i = 0; i < len; i++) out[i] = inst.exports.__rowa_bytes_get(ref, i);
-    return out;
-  };
-  const writeBytes = (u8) => {
-    const ref = inst.exports.__rowa_bytes_new(u8.length);
-    for (let i = 0; i < u8.length; i++) inst.exports.__rowa_bytes_set(ref, i, u8[i]);
-    return ref;
-  };
-  const readStr = (ref) => dec.decode(readBytes(ref));
-  const writeStr = (s) => writeBytes(enc.encode(String(s)));
+    T0_MS="$(date +%s%3N)"
+    TOTAL_PASSED=0
+    TOTAL_FAILED=0
+    TESTED_FILES=0
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rowac-test-XXXXXX")"
+    trap 'rm -rf "$TMP_DIR"' EXIT
 
-  inst = new WebAssembly.Instance(mod, {
-    'effect:Cli': {
-      mode: () => writeStr('lsp'),
-      inputPath: () => writeStr(''),
-      outputPath: () => writeStr(''),
-      stdDir: () => writeStr(stdDir),
-    },
-    'effect:Fs': {
-      readFile: (pathRef) => {
-        const p = readStr(pathRef);
-        if (!fs.existsSync(p)) {
-          throw new Error(`file not found: ${p}`);
-        }
-        return writeStr(fs.readFileSync(p, 'utf8'));
-      },
-      writeBytes: (pathRef, bytesRef) => {
-        fs.writeFileSync(readStr(pathRef), readBytes(bytesRef));
-        return 0;
-      },
-    },
-    'effect:Console': {
-      log: () => 0,
-      error: (msgRef) => {
-        process.stderr.write(`${readStr(msgRef)}\n`);
-        return 0;
-      },
-    },
-  });
+    IDX=0
+    CWD_PFX="$(pwd)/"
+    for file in "${FILES[@]}"; do
+      REL="${file#./}"
+      REL="${REL#"$CWD_PFX"}"
+      IDX=$((IDX + 1))
+      TMP_WASM="$TMP_DIR/t_${IDX}.wasm"
+      COMP_ERR="$TMP_DIR/c_${IDX}.err"
 
-  const stdDirRef = writeStr(stdDir);
-  let stateJson = '{}';
+      if ! KIND="$(invoke_compiler compile-test "$file" -o "$TMP_WASM" --label "$REL" --filter "$FILTER" 2>"$COMP_ERR")"; then
+        echo "✗ $REL (compile error)" >&2
+        sed 's/^/  /' "$COMP_ERR" >&2
+        TOTAL_FAILED=$((TOTAL_FAILED + 1))
+        continue
+      fi
 
-  const sendFrame = (payloadObj) => {
-    const body = Buffer.from(JSON.stringify(payloadObj), 'utf8');
-    process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
-    process.stdout.write(body);
-  };
+      if [[ "$KIND" == "SKIP" ]]; then
+        continue
+      fi
 
-  const handleOneJsonRpc = (msgText) => {
-    try {
-      const resRef = inst.exports.lspProcessMessage(stdDirRef, writeStr(stateJson), writeStr(msgText));
-      const env = JSON.parse(readStr(resRef));
-      stateJson = JSON.stringify(env.state || {});
-      for (const outMsg of env.out || []) {
-        sendFrame(outMsg);
-      }
-      if (env.exit) {
-        process.exit(env.state && env.state.shutdown ? 0 : 1);
-      }
-    } catch (err) {
-      // Host-level fallback (e.g. missing imported file on disk) so the LSP session never drops
-      try {
-        const req = JSON.parse(msgText);
-        if (req.method === 'textDocument/didOpen' || req.method === 'textDocument/didChange' || req.method === 'textDocument/didSave') {
-          const uri = req.params?.textDocument?.uri || '';
-          const text = req.method === 'textDocument/didOpen'
-            ? req.params?.textDocument?.text
-            : req.params?.contentChanges?.at(-1)?.text;
-          if (uri && typeof text === 'string') {
-            const st = JSON.parse(stateJson || '{}');
-            const docs = Array.isArray(st.docs) ? st.docs.filter((d) => d.uri !== uri) : [];
-            const p = uri.startsWith('file://') ? decodeURIComponent(uri.slice(7)) : uri;
-            docs.push({ path: p, uri, src: text });
-            stateJson = JSON.stringify({ ...st, docs });
-          }
-          if (uri) {
-            sendFrame({
-              jsonrpc: '2.0',
-              method: 'textDocument/publishDiagnostics',
-              params: {
-                uri,
-                diagnostics: [{
-                  range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-                  severity: 1,
-                  source: 'rowac',
-                  message: String(err.message || err),
-                }],
-              },
-            });
-          }
-        } else if ('id' in req) {
-          sendFrame({ jsonrpc: '2.0', id: req.id, result: null });
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    }
-  };
+      TESTED_FILES=$((TESTED_FILES + 1))
+      RUN_OUT="$TMP_DIR/r_${IDX}.out"
+      set +e
+      wasmtime run -C parallel-compilation=y "${WT_P3_RUN[@]}" \
+        -S inherit-env=y -S "cwd=$(pwd)" \
+        --dir=. --dir=/ \
+        "$TMP_WASM" >"$RUN_OUT"
+      RUN_RC=$?
+      set -e
 
-  let buf = Buffer.alloc(0);
-  await new Promise((resolve) => {
-    process.stdin.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      while (true) {
-        const sepIdx = buf.indexOf('\r\n\r\n');
-        const altIdx = sepIdx < 0 ? buf.indexOf('\n\n') : -1;
-        const headerEnd = sepIdx >= 0 ? sepIdx : altIdx;
-        const sepLen = sepIdx >= 0 ? 4 : 2;
-        if (headerEnd < 0) break;
-        const headerStr = buf.subarray(0, headerEnd).toString('ascii');
-        const m = /Content-Length:\s*(\d+)/i.exec(headerStr);
-        if (!m) {
-          buf = buf.subarray(headerEnd + sepLen);
-          continue;
-        }
-        const contentLen = Number(m[1]);
-        const bodyStart = headerEnd + sepLen;
-        if (buf.length < bodyStart + contentLen) break;
-        const msgText = buf.subarray(bodyStart, bodyStart + contentLen).toString('utf8');
-        buf = buf.subarray(bodyStart + contentLen);
-        handleOneJsonRpc(msgText);
-      }
-    });
-    process.stdin.on('end', resolve);
-  });
-}
+      SAW_COUNTS=0
+      while IFS= read -r line; do
+        if [[ "$line" == __ROWA_TEST_COUNTS__:* ]]; then
+          REST="${line#__ROWA_TEST_COUNTS__:}"
+          P="${REST%%:*}"
+          F="${REST#*:}"
+          TOTAL_PASSED=$((TOTAL_PASSED + P))
+          TOTAL_FAILED=$((TOTAL_FAILED + F))
+          SAW_COUNTS=1
+        else
+          printf '%s\n' "$line"
+        fi
+      done <"$RUN_OUT"
 
-async function main() {
-  const args = process.argv.slice(2);
-  let wasmPath = process.env.ROWAC_WASM || defaultSeedPath;
-  let i = 0;
-  if (args[i] === '--wasm') {
-    wasmPath = args[i + 1];
-    i += 2;
-  }
-  const cmd = args[i];
-  const inputPath = args[i + 1];
-  if (!cmd || (cmd !== 'test' && cmd !== 'lsp' && !inputPath)) {
-    console.log(
-      'rowac — Self-Hosted Pure Core Wasm 3.0 Compiler\n\n' +
-      'Usage:\n' +
-      '  rowac check <file.rowa>\n' +
-      '  rowac build <file.rowa> [-o out.wasm]\n' +
-      '  rowac run   <file.rowa> [--host h.mjs] [fnName]\n' +
-      '  rowac test  [files_or_dirs...] [--filter substr] [--host h.mjs]\n' +
-      '  rowac lsp   [--stdio]'
-    );
-    process.exit(1);
-  }
+      if [[ $SAW_COUNTS -eq 0 && $RUN_RC -ne 0 ]]; then
+        echo "  ✗ $REL — trapped (exit $RUN_RC)" >&2
+        TOTAL_FAILED=$((TOTAL_FAILED + 1))
+      fi
+    done
 
-  const compilerBytes = fs.readFileSync(wasmPath);
-  if (cmd === 'lsp') {
-    await runLspServer(compilerBytes);
-    process.exit(0);
-  } else if (cmd === 'check') {
-    const { code } = runRowacWasm(compilerBytes, { mode: 'check', inputPath });
-    process.exit(code);
-  } else if (cmd === 'build') {
-    const outputPath = args[i + 2] === '-o' ? args[i + 3] : inputPath.replace(/\.rowa$/, '.wasm');
-    const { code } = runRowacWasm(compilerBytes, { mode: 'build', inputPath, outputPath });
-    process.exit(code);
-  } else if (cmd === 'test') {
-    let hostPath = '';
-    let filter = '';
-    const targets = [];
-    let j = i + 1;
-    while (j < args.length) {
-      if (args[j] === '--host') {
-        hostPath = args[j + 1] || '';
-        j += 2;
-      } else if (args[j] === '--filter' || args[j] === '-k') {
-        filter = args[j + 1] || '';
-        j += 2;
-      } else {
-        targets.push(args[j]);
-        j += 1;
-      }
-    }
-    if (targets.length === 0) {
-      targets.push(fs.existsSync('tests') ? 'tests' : '.');
-    }
-    const exitCode = await runTestSuite(compilerBytes, targets, { hostPath, filter });
-    process.exit(exitCode);
-  } else if (cmd === 'run') {
-    let hostPath = '';
-    let targetFn = '';
-    let j = i + 2;
-    while (j < args.length) {
-      if (args[j] === '--host') {
-        hostPath = args[j + 1] || '';
-        j += 2;
-      } else {
-        targetFn = args[j];
-        j += 1;
-      }
-    }
-    const tmpOut = path.join(os.tmpdir(), `rowac-run-${process.pid}-${Date.now()}.wasm`);
-    try {
-      const { code, logs, errors } = runRowacWasm(compilerBytes, {
-        mode: 'build-abi',
-        inputPath,
-        outputPath: tmpOut,
-        silent: true,
-      });
-      if (code !== 0) {
-        for (const e of errors) console.error(e);
-        process.exit(code);
-      }
-      const abi = JSON.parse(logs[logs.length - 1]);
-      const appBytes = fs.readFileSync(tmpOut);
-      await runCompiledWasm(appBytes, abi, { hostPath, targetFn });
-    } finally {
-      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
-    }
-  } else {
-    console.error(`Unknown command '${cmd}'`);
-    process.exit(1);
-  }
-}
+    T1_MS="$(date +%s%3N)"
+    ELAPSED=$((T1_MS - T0_MS))
+    if [[ $TOTAL_FAILED -eq 0 ]]; then
+      printf '\n✓ %d passed, 0 failed across %d file(s) (%d ms)\n' "$TOTAL_PASSED" "$TESTED_FILES" "$ELAPSED"
+      exit 0
+    else
+      printf '\n✗ %d passed, %d failed across %d file(s) (%d ms)\n' "$TOTAL_PASSED" "$TOTAL_FAILED" "$TESTED_FILES" "$ELAPSED" >&2
+      exit 1
+    fi
+    ;;
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+  *)
+    echo "✗ Unknown command '$CMD'" >&2
+    usage
+    exit 1
+    ;;
+esac

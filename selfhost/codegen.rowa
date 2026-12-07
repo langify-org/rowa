@@ -230,6 +230,327 @@ fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }
   }
 }
 
+type FnSlackInfo = {
+  origTyVars: Array<Int>,
+  origRowVars: Array<Int>,
+  keepMask: Array<Bool>,
+  keptRowVars: Array<Int>,
+  slackRm: Array<{ k: Int, v: Row }>,
+  newEffRow: Row
+}
+
+fn collectSccIoRowVars(e: TExpr, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TETopFnRef(_, _, _, _) |
+    TEBreak(_) | TEContinue(_) => acc,
+    TESccFnRef(_, t) => {
+      match t {
+        TArrow(ps, ret, _) => collectVarsTy(TArrow(ps, ret, REmpty), acc),
+        _                  => acc
+      }
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => collectSccIoRowVars(x, acc),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => collectSccIoRowVars(r, collectSccIoRowVars(l, acc)),
+    TEIf(c, tb, eb, _) => collectSccIoRowVars(eb, collectSccIoRowVars(tb, collectSccIoRowVars(c, acc))),
+    TEApp(f, args, _, _) => arrFold(args, collectSccIoRowVars(f, acc), fn(a, x) => collectSccIoRowVars(x, a)),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => arrFold(args, acc, fn(a, x) => collectSccIoRowVars(x, a)),
+    TERecLit(fs, _) => arrFold(fs, acc, fn(a, f) => collectSccIoRowVars(f.expr, a)),
+    TERecUpdate(b, fs, _) => arrFold(fs, collectSccIoRowVars(b, acc), fn(a, f) => collectSccIoRowVars(f.expr, a)),
+    TEMatch(s, arms, _) => {
+      let a1 = collectSccIoRowVars(s, acc)
+      arrFold(arms, a1, fn(a, arm) => {
+        let a2 = match arm.guard { SomeVal(g) => collectSccIoRowVars(g, a), NoneVal => a }
+        collectSccIoRowVars(arm.body, a2)
+      })
+    },
+    TEHandle(_, body, cs, _, _) => {
+      let a1 = collectSccIoRowVars(body, acc)
+      arrFold(cs, a1, fn(a, cl) => match cl { THClause(_, _, _, _, cb) => collectSccIoRowVars(cb, a) })
+    }
+  }
+}
+
+fn substSlackInTPat(rm: Array<{ k: Int, v: Row }>, pat: TPat) -> TPat {
+  match pat {
+    TPWild(t)       => TPWild(substVarsTy([], rm, t)),
+    TPVar(x, t)     => TPVar(x, substVarsTy([], rm, t)),
+    TPLitInt(n)     => TPLitInt(n),
+    TPLitBool(b)    => TPLitBool(b),
+    TPLitStr(s)     => TPLitStr(s),
+    TPLitUnit       => TPLitUnit,
+    TPRecord(rt, fs) => {
+      let fs1 = arrMap(fs, fn(f) => {
+        label: f.label,
+        pat: substSlackInTPat(rm, f.pat),
+        fieldTy: substVarsTy([], rm, f.fieldTy)
+      })
+      TPRecord(substVarsTy([], rm, rt), fs1)
+    },
+    TPVariantTag(vt, c, sp, pt) => {
+      TPVariantTag(substVarsTy([], rm, vt), c, substSlackInTPat(rm, sp), substVarsTy([], rm, pt))
+    },
+    TPEnumCtor(et, en, c, sps) => {
+      let sps1 = arrMap(sps, fn(sp) => {
+        pat: substSlackInTPat(rm, sp.pat),
+        fieldTy: substVarsTy([], rm, sp.fieldTy)
+      })
+      TPEnumCtor(substVarsTy([], rm, et), en, c, sps1)
+    },
+    TPOr(p1, p2, t) => TPOr(substSlackInTPat(rm, p1), substSlackInTPat(rm, p2), substVarsTy([], rm, t))
+  }
+}
+
+fn rewriteDirectSccRef(infoMap: StrMap<FnSlackInfo>, rm: Array<{ k: Int, v: Row }>, f: String, t: Ty) -> TExpr {
+  let t1 = substVarsTy([], rm, t)
+  match smapGet(infoMap, f) {
+    SomeVal(inf) => {
+      let t2 = match t1 {
+        TArrow(ps, ret, eff) => TArrow(ps, ret, substVarsRow([], inf.slackRm, eff)),
+        other                => other
+      }
+      TESccFnRef(f, t2)
+    },
+    NoneVal => TESccFnRef(f, t1)
+  }
+}
+
+fn rewriteDirectTopFnRef(
+  infoMap: StrMap<FnSlackInfo>,
+  rm: Array<{ k: Int, v: Row }>,
+  f: String,
+  ts: Array<Ty>,
+  rs: Array<Row>,
+  t: Ty
+) -> TExpr {
+  let ts1 = arrMap(ts, fn(x) => substVarsTy([], rm, x))
+  let rs1 = arrMap(rs, fn(r) => substVarsRow([], rm, r))
+  let t1 = substVarsTy([], rm, t)
+  match smapGet(infoMap, f) {
+    SomeVal(inf) => {
+      if arrLen(rs1) == arrLen(inf.keepMask) {
+        let mut keptRs: Array<Row> = []
+        let mut ki = 0
+        while ki < arrLen(rs1) {
+          if inf.keepMask[ki] { keptRs = arrPush(keptRs, rs1[ki]) } else { () }
+          ki = ki + 1
+        }
+        let t2 = match t1 {
+          TArrow(ps, ret, _) => {
+            let tmCall = zipSubstTyLoop(inf.origTyVars, ts1, 0, [])
+            let rmCall = zipSubstRowLoop(inf.keptRowVars, keptRs, 0, [])
+            TArrow(ps, ret, substVarsRow(tmCall, rmCall, inf.newEffRow))
+          },
+          other => other
+        }
+        TETopFnRef(f, ts1, keptRs, t2)
+      } else {
+        TETopFnRef(f, ts1, rs1, t1)
+      }
+    },
+    NoneVal => TETopFnRef(f, ts1, rs1, t1)
+  }
+}
+
+fn etaWrapIfEffChanged(innerRef: TExpr, outerArrow: Ty) -> TExpr {
+  let innerTy = texprTy(innerRef)
+  match (innerTy, outerArrow) {
+    (TArrow(ps, ret, innerEff), TArrow(_, _, outerEff)) => {
+      let paramPairs = arrMapIdx(ps, fn(i, pt) => { name: "__eta" ++ intToStr(i), ty: pt })
+      let argRefs = arrMap(paramPairs, fn(p) => TELocalVar(p.name, p.ty))
+      TELam(paramPairs, TEApp(innerRef, argRefs, innerEff, ret), outerEff, outerArrow)
+    },
+    _ => innerRef
+  }
+}
+
+fn substSlackInTExpr(infoMap: StrMap<FnSlackInfo>, rm: Array<{ k: Int, v: Row }>, expr: TExpr) -> TExpr {
+  match expr {
+    TELitInt(n)      => TELitInt(n),
+    TELitInt64(s)    => TELitInt64(s),
+    TELitFloat(s)    => TELitFloat(s),
+    TELitBool(b)     => TELitBool(b),
+    TELitStr(s)      => TELitStr(s),
+    TELitUnit        => TELitUnit,
+    TELocalVar(x, t) => TELocalVar(x, substVarsTy([], rm, t)),
+    TEMutVarGet(x, t) => TEMutVarGet(x, substVarsTy([], rm, t)),
+    TEBreak(t)       => TEBreak(substVarsTy([], rm, t)),
+    TEContinue(t)    => TEContinue(substVarsTy([], rm, t)),
+    TESccFnRef(f, t) => {
+      let outerArrow = substVarsTy([], rm, t)
+      let innerRef = rewriteDirectSccRef(infoMap, rm, f, t)
+      etaWrapIfEffChanged(innerRef, outerArrow)
+    },
+    TETopFnRef(f, ts, rs, t) => {
+      let outerArrow = substVarsTy([], rm, t)
+      let innerRef = rewriteDirectTopFnRef(infoMap, rm, f, ts, rs, t)
+      etaWrapIfEffChanged(innerRef, outerArrow)
+    },
+    TEBuiltin(b, args, t) => {
+      TEBuiltin(b, arrMap(args, fn(a) => substSlackInTExpr(infoMap, rm, a)), substVarsTy([], rm, t))
+    },
+    TEUnaryNeg(x) => TEUnaryNeg(substSlackInTExpr(infoMap, rm, x)),
+    TEUnaryNot(x) => TEUnaryNot(substSlackInTExpr(infoMap, rm, x)),
+    TEBinOp(op, l, r, t) => {
+      TEBinOp(op, substSlackInTExpr(infoMap, rm, l), substSlackInTExpr(infoMap, rm, r), substVarsTy([], rm, t))
+    },
+    TELetIn(x, v, vt, b, t) => {
+      TELetIn(
+        x,
+        substSlackInTExpr(infoMap, rm, v),
+        substVarsTy([], rm, vt),
+        substSlackInTExpr(infoMap, rm, b),
+        substVarsTy([], rm, t)
+      )
+    },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(
+        x,
+        substSlackInTExpr(infoMap, rm, v),
+        substVarsTy([], rm, vt),
+        substSlackInTExpr(infoMap, rm, b),
+        substVarsTy([], rm, t)
+      )
+    },
+    TEMutAssign(x, r, vt) => {
+      TEMutAssign(x, substSlackInTExpr(infoMap, rm, r), substVarsTy([], rm, vt))
+    },
+    TEWhile(c, b) => TEWhile(substSlackInTExpr(infoMap, rm, c), substSlackInTExpr(infoMap, rm, b)),
+    TEIf(c, tb, eb, t) => {
+      TEIf(
+        substSlackInTExpr(infoMap, rm, c),
+        substSlackInTExpr(infoMap, rm, tb),
+        substSlackInTExpr(infoMap, rm, eb),
+        substVarsTy([], rm, t)
+      )
+    },
+    TELam(ps, b, eff, t) => {
+      let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: substVarsTy([], rm, p.ty) })
+      TELam(ps1, substSlackInTExpr(infoMap, rm, b), substVarsRow([], rm, eff), substVarsTy([], rm, t))
+    },
+    TEApp(f, args, eff, t) => {
+      let f1 = match f {
+        TETopFnRef(fnNm, ts, rs, ft) => rewriteDirectTopFnRef(infoMap, rm, fnNm, ts, rs, ft),
+        TESccFnRef(fnNm, ft)         => rewriteDirectSccRef(infoMap, rm, fnNm, ft),
+        other                        => substSlackInTExpr(infoMap, rm, other)
+      }
+      let args1 = arrMap(args, fn(a) => substSlackInTExpr(infoMap, rm, a))
+      let eff1 = match f1 {
+        TETopFnRef(_, _, _, TArrow(_, _, exactEff)) => exactEff,
+        TESccFnRef(_, TArrow(_, _, exactEff))       => exactEff,
+        _                                           => substVarsRow([], rm, eff)
+      }
+      TEApp(f1, args1, eff1, substVarsTy([], rm, t))
+    },
+    TEArrLit(es, et, t) => {
+      TEArrLit(arrMap(es, fn(x) => substSlackInTExpr(infoMap, rm, x)), substVarsTy([], rm, et), substVarsTy([], rm, t))
+    },
+    TEArrIndex(tg, ix, t) => {
+      TEArrIndex(substSlackInTExpr(infoMap, rm, tg), substSlackInTExpr(infoMap, rm, ix), substVarsTy([], rm, t))
+    },
+    TERecLit(fs, t) => {
+      TERecLit(arrMap(fs, fn(f) => { label: f.label, expr: substSlackInTExpr(infoMap, rm, f.expr) }), substVarsTy([], rm, t))
+    },
+    TERecUpdate(base, fs, t) => {
+      TERecUpdate(
+        substSlackInTExpr(infoMap, rm, base),
+        arrMap(fs, fn(f) => { label: f.label, expr: substSlackInTExpr(infoMap, rm, f.expr) }),
+        substVarsTy([], rm, t)
+      )
+    },
+    TEField(tg, lbl, t) => TEField(substSlackInTExpr(infoMap, rm, tg), lbl, substVarsTy([], rm, t)),
+    TETag(c, p, t)      => TETag(c, substSlackInTExpr(infoMap, rm, p), substVarsTy([], rm, t)),
+    TEMatch(scr, arms, t) => {
+      let arms1 = arrMap(arms, fn(arm) => {
+        let g1 = match arm.guard {
+          SomeVal(ge) => SomeVal(substSlackInTExpr(infoMap, rm, ge)),
+          NoneVal     => NoneVal
+        }
+        { pat: substSlackInTPat(rm, arm.pat), guard: g1, body: substSlackInTExpr(infoMap, rm, arm.body) }
+      })
+      TEMatch(substSlackInTExpr(infoMap, rm, scr), arms1, substVarsTy([], rm, t))
+    },
+    TEEnumCtor(en, c, args, t) => {
+      TEEnumCtor(en, c, arrMap(args, fn(a) => substSlackInTExpr(infoMap, rm, a)), substVarsTy([], rm, t))
+    },
+    TETraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => {
+      TETraitCall(
+        tr,
+        mn,
+        substVarsTy([], rm, stTy),
+        arrMap(exTys, fn(x) => substVarsTy([], rm, x)),
+        arrMap(rArgs, fn(r) => substVarsRow([], rm, r)),
+        arrMap(args, fn(a) => substSlackInTExpr(infoMap, rm, a)),
+        substVarsRow([], rm, ef),
+        substVarsTy([], rm, t)
+      )
+    },
+    TEPerform(ef, op, args, t) => {
+      TEPerform(ef, op, arrMap(args, fn(a) => substSlackInTExpr(infoMap, rm, a)), substVarsTy([], rm, t))
+    },
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = arrMap(cs, fn(cl) => {
+        match cl {
+          THClause(en, on, ps, ort, b) => {
+            let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: substVarsTy([], rm, p.ty) })
+            THClause(en, on, ps1, substVarsTy([], rm, ort), substSlackInTExpr(infoMap, rm, b))
+          }
+        }
+      })
+      TEHandle(efs, substSlackInTExpr(infoMap, rm, body), cs1, substVarsRow([], rm, outEff), substVarsTy([], rm, t))
+    },
+    TEResume(arg, t) => TEResume(substSlackInTExpr(infoMap, rm, arg), substVarsTy([], rm, t))
+  }
+}
+
+// Leijen's Row-Polymorphic Slack Elimination:
+// Any generalized row variable `rv` in `decl.rowVars` that does NOT occur in `decl.params`, `decl.retTy`,
+// or mutually-recursive SCC signatures is pure HM ambient-unification slack (`forall r. A -> B / { E | r } ~= A -> B / { E }`).
+// Closing slack `rv -> REmpty` prevents caller ambient effects (like `Async`) from polluting pure callees!
+fn stripSlackRowVarsProgram(tprog: TProgram) -> TProgram {
+  let infoMap = arrFold(tprog.fns, smapEmpty(), fn(m, decl) => {
+    let keepAll = strStartsWith(decl.name, "__impl$")
+    let ioVars = if keepAll {
+      { tvs: [], rvs: decl.rowVars }
+    } else {
+      let v0 = collectVarsTy(TArrow(arrMap(decl.params, fn(p) => p.ty), decl.retTy, REmpty), { tvs: [], rvs: [] })
+      collectSccIoRowVars(decl.body, v0)
+    }
+    let keepMask = arrMap(decl.rowVars, fn(rv) => keepAll || arrContainsInt(ioVars.rvs, rv))
+    let keptRvs = arrFilter(decl.rowVars, fn(rv) => keepAll || arrContainsInt(ioVars.rvs, rv))
+    let slackRm = arrFold(decl.rowVars, [], fn(rmAcc, rv) => {
+      if keepAll || arrContainsInt(ioVars.rvs, rv) { rmAcc } else { mapSetInt(rmAcc, rv, REmpty) }
+    })
+    let newEff = substVarsRow([], slackRm, decl.effRow)
+    smapSet(m, decl.name, {
+      origTyVars: decl.tyVars,
+      origRowVars: decl.rowVars,
+      keepMask: keepMask,
+      keptRowVars: keptRvs,
+      slackRm: slackRm,
+      newEffRow: newEff
+    })
+  })
+
+  let newFns = arrMap(tprog.fns, fn(decl) => {
+    match smapGet(infoMap, decl.name) {
+      NoneVal => decl,
+      SomeVal(inf) => {
+        {
+          ...decl,
+          rowVars: inf.keptRowVars,
+          effRow: inf.newEffRow,
+          body: substSlackInTExpr(infoMap, inf.slackRm, decl.body)
+        }
+      }
+    }
+  })
+  { ...tprog, fns: newFns }
+}
+
 pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
   let flat = flattenRow(r)
   let dedup = arrFold(flat.items, [], fn(acc, it) => {
@@ -468,10 +789,58 @@ fn collectDeepSeedExpr(e: TExpr, acc: Array<String>) -> Array<String> {
   }
 }
 
-fn rowMentionsDeepOrOpen(deep: Array<String>, r: Row) -> Bool {
-  let flat = flattenRow(r)
-  let hasOpen = match flat.tail { SomeVal(_) => true, NoneVal => false }
-  hasOpen || arrAny(flat.items, fn(it) => arrContainsStr(deep, it.label))
+fn exprHasOpenClosureCall(e: TExpr) -> Bool {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
+    TEBreak(_) | TEContinue(_) | TELam(_, _, _, _) => false,
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) => exprHasOpenClosureCall(x),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => exprHasOpenClosureCall(l) || exprHasOpenClosureCall(r),
+    TEIf(c, tb, eb, _) => exprHasOpenClosureCall(c) || exprHasOpenClosureCall(tb) || exprHasOpenClosureCall(eb),
+    TEApp(f, args, callEff, _) => {
+      let isStaticFn = match f {
+        TETopFnRef(_, _, _, _) | TESccFnRef(_, _) => true,
+        _                                         => false
+      }
+      let callHasOpen = match flattenRow(callEff).tail { SomeVal(_) => true, NoneVal => false }
+      (!isStaticFn && callHasOpen) || exprHasOpenClosureCall(f) || arrAny(args, exprHasOpenClosureCall)
+    },
+    TEBuiltin(bNm, args, _) => {
+      if bNm == "runSt" && arrLen(args) == 1 {
+        match args[0] {
+          TELam(_, b, _, _) => exprHasOpenClosureCall(b),
+          other             => exprHasOpenClosureCall(other)
+        }
+      } else {
+        arrAny(args, exprHasOpenClosureCall)
+      }
+    },
+    TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => arrAny(args, exprHasOpenClosureCall),
+    TERecLit(fs, _) => arrAny(fs, fn(f) => exprHasOpenClosureCall(f.expr)),
+    TERecUpdate(b, fs, _) => exprHasOpenClosureCall(b) || arrAny(fs, fn(f) => exprHasOpenClosureCall(f.expr)),
+    TEMatch(s, arms, _) => {
+      exprHasOpenClosureCall(s) || arrAny(arms, fn(a) => {
+        let gOpen = match a.guard { SomeVal(g) => exprHasOpenClosureCall(g), NoneVal => false }
+        gOpen || exprHasOpenClosureCall(a.body)
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      exprHasOpenClosureCall(b) || arrAny(cs, fn(cl) => match cl { THClause(_, _, _, _, cb) => exprHasOpenClosureCall(cb) })
+    }
+  }
+}
+
+fn handleNeedsDeepPromotion(deep: Array<String>, body: TExpr, cs: Array<THandlerClause>, outerEff: Row) -> Bool {
+  let flat = flattenRow(outerEff)
+  if arrAny(flat.items, fn(it) => arrContainsStr(deep, it.label)) {
+    true
+  } else {
+    let hasOpen = match flat.tail { SomeVal(_) => true, NoneVal => false }
+    hasOpen && (exprHasOpenClosureCall(body) || arrAny(cs, fn(cl) => match cl { THClause(_, _, _, _, cb) => exprHasOpenClosureCall(cb) }))
+  }
 }
 
 fn expandDeepHandlesExpr(e: TExpr, deep: Array<String>) -> Array<String> {
@@ -498,7 +867,7 @@ fn expandDeepHandlesExpr(e: TExpr, deep: Array<String>) -> Array<String> {
     },
     TEHandle(handledEffs, body, cs, outerEff, _) => {
       let mut d = deep
-      if arrAny(handledEffs, fn(en) => arrContainsStr(d, en)) || rowMentionsDeepOrOpen(d, outerEff) {
+      if arrAny(handledEffs, fn(en) => arrContainsStr(d, en)) || handleNeedsDeepPromotion(d, body, cs, outerEff) {
         d = arrFold(handledEffs, d, pushUniqueStr)
       }
       let d1 = expandDeepHandlesExpr(body, d)
@@ -507,15 +876,15 @@ fn expandDeepHandlesExpr(e: TExpr, deep: Array<String>) -> Array<String> {
   }
 }
 
-fn computeDeepEffsWithExtra(tprog: TProgram, extraSeeds: Array<String>) -> Array<String> {
-  let seed0 = arrFold(tprog.fns, extraSeeds, fn(acc, f) => collectDeepSeedExpr(f.body, acc))
+fn computeDeepEffsOverExprs(exprs: Array<TExpr>, extraSeeds: Array<String>) -> Array<String> {
+  let seed0 = arrFold(exprs, extraSeeds, fn(acc, e) => collectDeepSeedExpr(e, acc))
   if arrLen(seed0) == 0 {
     []
   } else {
     let mut cur = seed0
     let mut changed = true
     while changed {
-      let next = arrFold(tprog.fns, cur, fn(acc, f) => expandDeepHandlesExpr(f.body, acc))
+      let next = arrFold(exprs, cur, fn(acc, e) => expandDeepHandlesExpr(e, acc))
       if arrLen(next) == arrLen(cur) {
         changed = false
       } else {
@@ -526,11 +895,15 @@ fn computeDeepEffsWithExtra(tprog: TProgram, extraSeeds: Array<String>) -> Array
   }
 }
 
+fn computeDeepEffsWithExtra(tprog: TProgram, extraSeeds: Array<String>) -> Array<String> {
+  computeDeepEffsOverExprs(arrMap(tprog.fns, fn(f) => f.body), extraSeeds)
+}
+
 fn computeDeepEffs(tprog: TProgram) -> Array<String> {
   computeDeepEffsWithExtra(tprog, [])
 }
 
-fn mkCGStateWithExtraDeep(tprog: TProgram, extraSeeds: Array<String>) -> CGState {
+fn mkCGStateWithExactDeep(tprog: TProgram, exactDeepEffs: Array<String>) -> CGState {
   let fMap = arrFold(tprog.fns, smapEmpty(), fn(m, f) => smapSet(m, f.name, f))
   let iMap = arrFold(tprog.impls, smapEmpty(), fn(m, imp) => smapSet(m, imp.traitName ++ "$" ++ imp.headKey, imp))
   {
@@ -567,10 +940,14 @@ fn mkCGStateWithExtraDeep(tprog: TProgram, extraSeeds: Array<String>) -> CGState
     monoCache: refNew(smapEmpty()),
     worklist: refNew([]),
     workHead: refNew(0),
-    deepEffs: computeDeepEffsWithExtra(tprog, extraSeeds),
+    deepEffs: exactDeepEffs,
     nextCpsId: refNew(0),
     compRtOpt: refNew(NoneVal)
   }
+}
+
+fn mkCGStateWithExtraDeep(tprog: TProgram, extraSeeds: Array<String>) -> CGState {
+  mkCGStateWithExactDeep(tprog, computeDeepEffsWithExtra(tprog, extraSeeds))
 }
 
 fn mkCGState(tprog: TProgram) -> CGState {
@@ -3615,7 +3992,8 @@ pub fn isExportablePubFn(f: TFnDecl) -> Bool {
   f.isPub && arrLen(f.constraints) == 0
 }
 
-pub fn compileProgramToWasm(tprog: TProgram) -> Bytes {
+pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
+  let tprog = stripSlackRowVarsProgram(tprogRaw)
   let pubFns = arrFilter(tprog.fns, isExportablePubFn)
   if arrLen(pubFns) == 0 {
     fail("no 'pub fn' found to export — mark at least one entry function with 'pub fn'")
@@ -5447,7 +5825,8 @@ fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: Int) -
 type CompReachResult = {
   usedEffOps: Array<{ effName: String, opName: String }>,
   usesStreamU8: Bool,
-  futSpecs: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>
+  futSpecs: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
+  specBodies: Array<TExpr>
 }
 
 fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) -> CompReachResult {
@@ -5455,12 +5834,22 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
   let iMap = arrFold(tprog.impls, smapEmpty(), fn(m, imp) => smapSet(m, imp.traitName ++ "$" ++ imp.headKey, imp))
 
   let mut visited: StrMap<Bool> = smapEmpty()
-  let mut queue: Array<{ fnName: String, tyArgs: Array<Ty> }> = arrMap(rootExportFnNames, fn(nm) => { fnName: nm, tyArgs: [] })
+  let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row> }> = arrMap(rootExportFnNames, fn(nm) => {
+    match smapGet(fMap, nm) {
+      SomeVal(d) => {
+        fnName: nm,
+        tyArgs: arrMap(d.tyVars, fn(_) => TUnit),
+        rowArgs: arrMap(d.rowVars, fn(_) => REmpty)
+      },
+      NoneVal => { fnName: nm, tyArgs: [], rowArgs: [] }
+    }
+  })
   let mut qHead = 0
 
   let mut usedOps: Array<{ effName: String, opName: String }> = []
   let mut usesStream = false
   let mut futList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }> = []
+  let mut specBodies: Array<TExpr> = []
 
   let touchFut = fn(
     curList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
@@ -5496,35 +5885,37 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
     let item = queue[qHead]
     qHead = qHead + 1
     let closedTAs = arrMap(item.tyArgs, closeTy)
-    let vKey = item.fnName ++ "<" ++ strJoin(arrMap(closedTAs, tyKey), ",") ++ ">"
+    let closedRAs = arrMap(item.rowArgs, closeRow)
+    let keyParts = arrConcat(arrMap(closedTAs, tyKey), arrMap(closedRAs, rowKey))
+    let vKey = item.fnName ++ "<" ++ strJoin(keyParts, ",") ++ ">"
     if !smapHas(visited, vKey) {
       visited = smapSet(visited, vKey, true)
       match smapGet(fMap, item.fnName) {
         NoneVal => (),
         SomeVal(decl) => {
           let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
-          let specBody = substAndCloseTExpr(tm, [], decl.body)
+          let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
+          let specBody = substAndCloseTExpr(tm, rm, decl.body)
+          specBodies = arrPush(specBodies, specBody)
           let mut exprWork: Array<TExpr> = [specBody]
           let mut ei = 0
           while ei < arrLen(exprWork) {
             match exprWork[ei] {
               TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
               TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TEBreak(_) | TEContinue(_) => (),
-              TETopFnRef(fnNm, tAs, _, _) => {
-                queue = arrPush(queue, { fnName: fnNm, tyArgs: tAs })
+              TETopFnRef(fnNm, tAs, rAs, _) => {
+                queue = arrPush(queue, { fnName: fnNm, tyArgs: tAs, rowArgs: rAs })
               },
-              TETraitCall(tr, mn, stTy, exTys, _, args, _, _) => {
-                let hk = match tyHeadKeyOpt(stTy) { SomeVal(k) => k, NoneVal => "" }
+              TETraitCall(tr, mn, stTy, exTys, rAs, args, _, _) => {
+                let closedSelf = closeTy(stTy)
+                let hk = match tyHeadKeyOpt(closedSelf) { SomeVal(k) => k, NoneVal => "" }
                 match smapGet(iMap, tr ++ "$" ++ hk) {
                   SomeVal(impInfo) => {
                     match arrFind(impInfo.methods, fn(m) => m.methodName == mn) {
                       SomeVal(mm) => {
-                        let headArgs = match stTy {
-                          TArray(el)     => [el],
-                          TEnum(_, eAs)  => eAs,
-                          _              => []
-                        }
-                        queue = arrPush(queue, { fnName: mm.implFnName, tyArgs: arrConcat(headArgs, exTys) })
+                        let tmImp = matchTargetTyVars(impInfo.targetTy, closedSelf, [])
+                        let implTyArgs = arrMap(impInfo.tyVars, fn(tv) => mapGetIntOr(tmImp, tv, TUnit))
+                        queue = arrPush(queue, { fnName: mm.implFnName, tyArgs: arrConcat(implTyArgs, exTys), rowArgs: rAs })
                       },
                       NoneVal => ()
                     }
@@ -5612,7 +6003,7 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
     } else { () }
   }
 
-  { usedEffOps: usedOps, usesStreamU8: usesStream, futSpecs: futList }
+  { usedEffOps: usedOps, usesStreamU8: usesStream, futSpecs: futList, specBodies: specBodies }
 }
 
 fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impName: String) -> Opt<UsedWitImportItem> {
@@ -5657,7 +6048,8 @@ fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impN
   foundOpt
 }
 
-pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprog: TProgram) -> Bytes {
+pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRaw: TProgram) -> Bytes {
+  let tprog = stripSlackRowVarsProgram(tprogRaw)
   let mut rootExpFnNames: Array<String> = []
   let mut wi = 0
   while wi < arrLen(world.exports) {
@@ -5692,26 +6084,44 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprog: 
     exi0 = exi0 + 1
   }
 
+  let fnMap0 = arrFold(tprog.fns, smapEmpty(), fn(m, f) => smapSet(m, f.name, f))
+  let mut rootUnhandledEffs: Array<String> = []
+  let mut rfi = 0
+  while rfi < arrLen(rootExpFnNames) {
+    match smapGet(fnMap0, rootExpFnNames[rfi]) {
+      SomeVal(fDecl) => {
+        let defaultRAs = arrMap(fDecl.rowVars, fn(_) => REmpty)
+        let rm0 = zipSubstRowLoop(fDecl.rowVars, defaultRAs, 0, [])
+        let closedEff = closeRow(substVarsRow([], rm0, fDecl.effRow))
+        arrEach(canonEffNames(closedEff), fn(en) => { rootUnhandledEffs = pushUniqueStr(rootUnhandledEffs, en) })
+      },
+      NoneVal => ()
+    }
+    rfi = rfi + 1
+  }
+
   let mut anyAsyncImport = false
   let mut uoi = 0
   while uoi < arrLen(reach.usedEffOps) {
     let uo = reach.usedEffOps[uoi]
-    let impName = "imp_" ++ intToStr(arrLen(usedWitItems))
-    match findWitImportForEffOp(reg, uo.effName, uo.opName, impName) {
-      SomeVal(wItem) => {
-        usedWitItems = arrPush(usedWitItems, { effName: uo.effName, opName: uo.opName, item: wItem })
-        match wItem {
-          UWIFunc(_, wf, _) => {
-            if wf.isAsync {
-              anyAsyncImport = true
-              extraDeepSeeds = pushUniqueStr(extraDeepSeeds, uo.effName)
-            } else { () }
-          },
-          UWIResDrop(_, _, _) => ()
-        }
-      },
-      NoneVal => ()
-    }
+    if arrContainsStr(rootUnhandledEffs, uo.effName) {
+      let impName = "imp_" ++ intToStr(arrLen(usedWitItems))
+      match findWitImportForEffOp(reg, uo.effName, uo.opName, impName) {
+        SomeVal(wItem) => {
+          usedWitItems = arrPush(usedWitItems, { effName: uo.effName, opName: uo.opName, item: wItem })
+          match wItem {
+            UWIFunc(_, wf, _) => {
+              if wf.isAsync {
+                anyAsyncImport = true
+                extraDeepSeeds = pushUniqueStr(extraDeepSeeds, uo.effName)
+              } else { () }
+            },
+            UWIResDrop(_, _, _) => ()
+          }
+        },
+        NoneVal => ()
+      }
+    } else { () }
     uoi = uoi + 1
   }
 
@@ -5720,8 +6130,10 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprog: 
     extraDeepSeeds = pushUniqueStr(extraDeepSeeds, "Async")
   } else { () }
 
+  let compDeepEffs = computeDeepEffsOverExprs(reach.specBodies, extraDeepSeeds)
+
   runSt(fn() => {
-    let cg = mkCGStateWithExtraDeep(tprog, extraDeepSeeds)
+    let cg = mkCGStateWithExactDeep(tprog, compDeepEffs)
 
     // 1. Register ALL Core Module 1 imports & export `STFunc` types in `preSingleTypes` BEFORE starting `recDefs`!
     let mut coreImports: Array<ImportEntry> = []

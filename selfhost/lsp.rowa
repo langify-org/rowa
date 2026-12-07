@@ -7,6 +7,7 @@ import { Span, Diag } from "./std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "./syntax.rowa"
 import { parseProgramAt } from "./parser.rowa"
 import { ppEffRow, ppTy, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, REmpty, RVar } from "./infer.rowa"
+import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./wit.rowa"
 import { normalizePath, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "./loader.rowa"
 
 // selfhost/lsp.rowa — Self-Hosted Language Server Protocol (LSP 3.17) Engine in Pure Rowa!
@@ -151,10 +152,9 @@ fn docSourceOrFs(docs: Array<OpenDoc>, canonPath: String) -> Opt<String> {
   match findOpenDoc(docs, canonPath) {
     SomeVal(d) => SomeVal(d.src),
     NoneVal => {
-      handle {
-        SomeVal(Fs.readFile(canonPath))
-      } with {
-        Diag.raise(_) => NoneVal
+      match Fs.tryReadFile(canonPath) {
+        OkVal(s)  => SomeVal(s),
+        ErrVal(_) => NoneVal
       }
     }
   }
@@ -166,17 +166,17 @@ fn analyzeWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPath: String)
     handle {
       OkVal(analyzeEntryForLsp(stdRoot, targetPath))
     } with {
-      Diag.raise(msg) => ErrVal(msg)
+      Fs.tryReadFile(p) => {
+        let canon = normalizePath(p)
+        match findOpenDoc(docs, canon) {
+          SomeVal(d) => resume(OkVal(d.src)),
+          NoneVal    => resume(Fs.tryReadFile(canon))
+        }
+      },
+      Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
     }
   } with {
-    Fs.readFile(p) => {
-      let canon = normalizePath(p)
-      match findOpenDoc(docs, canon) {
-        SomeVal(d) => resume(d.src),
-        NoneVal    => resume(Fs.readFile(canon))
-      }
-    },
-    Fs.writeBytes(p, b) => resume(Fs.writeBytes(p, b))
+    Diag.raise(msg) => ErrVal(msg)
   }
 }
 
@@ -747,17 +747,17 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                 handle {
                   SomeVal(loadModuleDAGWithStd(stdRoot, targetPath))
                 } with {
-                  Diag.raise(_) => NoneVal
+                  Fs.tryReadFile(p) => {
+                    let canon = normalizePath(p)
+                    match findOpenDoc(docs, canon) {
+                      SomeVal(d) => resume(OkVal(d.src)),
+                      NoneVal    => resume(Fs.tryReadFile(canon))
+                    }
+                  },
+                  Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
                 }
               } with {
-                Fs.readFile(p) => {
-                  let canon = normalizePath(p)
-                  match findOpenDoc(docs, canon) {
-                    SomeVal(d) => resume(d.src),
-                    NoneVal    => resume(Fs.readFile(canon))
-                  }
-                },
-                Fs.writeBytes(p, b) => resume(Fs.writeBytes(p, b))
+                Diag.raise(_) => NoneVal
               }
 
               let mods = match modsOpt {
@@ -894,8 +894,11 @@ fn jsonRpcError(reqId: Json, code: Int, message: String) -> Json {
   ])
 }
 
-pub fn lspStep(stdRoot: String, stateJson: String, msgJson: String) -> String {
-  let st = decodeState(stateJson)
+pub fn lspInitialState() -> LspState {
+  { docs: [], shutdown: false }
+}
+
+pub fn lspStepDirect(stdRoot: String, st: LspState, msgJson: String) -> { state: LspState, out: Array<Json>, exit: Bool } {
   let stepRes = tryResult(fn() => {
     let req = jsonParse(msgJson).orFail()
     let method = req.field("method").str()
@@ -997,10 +1000,15 @@ pub fn lspStep(stdRoot: String, stateJson: String, msgJson: String) -> String {
     OkVal(triple) => triple,
     ErrVal(errMsg) => (st, [jsonRpcError(JNull, -32700, errMsg)], false)
   }
+  { state: finalSt, out: outMsgs, exit: shouldExit }
+}
 
+pub fn lspStep(stdRoot: String, stateJson: String, msgJson: String) -> String {
+  let st = decodeState(stateJson)
+  let r = lspStepDirect(stdRoot, st, msgJson)
   jsonStringify(jobj([
-    ("state", encodeState(finalSt)),
-    ("out", JArr(outMsgs)),
-    ("exit", JBool(shouldExit))
+    ("state", encodeState(r.state)),
+    ("out", JArr(r.out)),
+    ("exit", JBool(r.exit))
   ]))
 }

@@ -1,4 +1,5 @@
 import { Opt, NoneVal, SomeVal } from "std/option"
+import { Result, OkVal, ErrVal } from "std/result"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsStr, pushUniqueStr } from "std/array"
 import { strJoin } from "std/string"
 import { smapEmpty, smapGet, smapSet, mapEmpty, StrMap, Map } from "std/map"
@@ -10,9 +11,23 @@ import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, looku
 
 // selfhost/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
 
-pub extern effect Fs {
-  fn readFile(path: String) -> String,
-  fn writeBytes(path: String, data: Bytes) -> Unit
+pub effect Fs {
+  fn tryReadFile(path: String) -> Result<String, String>,
+  fn tryWriteBytes(path: String, data: Bytes) -> Result<Unit, String>
+}
+
+pub fn fsReadOrFail(path: String) -> String {
+  match Fs.tryReadFile(path) {
+    OkVal(s)  => s,
+    ErrVal(e) => fail(e)
+  }
+}
+
+pub fn fsWriteOrFail(path: String, data: Bytes) -> Unit {
+  match Fs.tryWriteBytes(path, data) {
+    OkVal(_)  => (),
+    ErrVal(e) => fail(e)
+  }
 }
 
 // --- Pure Path Normalization & Relative Import Resolution ---
@@ -688,11 +703,13 @@ fn loadWasiWitRegistry(stdRoot: String) -> WitRegistry {
   let depsDir = witDepsDirForStd(stdRoot)
   let files = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
   let mut reg = emptyWitRegistry()
-  files.each(fn(f) => {
-    let full = normalizePath(depsDir ++ "/" ++ f)
-    let src = Fs.readFile(full)
+  let mut i = 0
+  while i < arrLen(files) {
+    let full = normalizePath(depsDir ++ "/" ++ files[i])
+    let src = fsReadOrFail(full)
     reg = registerWitPackages(reg, parseWitFile(full, src))
-  })
+    i = i + 1
+  }
   reg
 }
 
@@ -702,7 +719,7 @@ fn ensureWitFileInRegistry(reg: WitRegistry, witFilePath: String) -> { reg: WitR
   if arrLen(existing) > 0 {
     { reg: reg, pkgs: existing }
   } else {
-    let src = Fs.readFile(canon)
+    let src = fsReadOrFail(canon)
     let pkgs = parseWitFile(canon, src)
     { reg: registerWitPackages(reg, pkgs), pkgs: pkgs }
   }
@@ -1301,7 +1318,7 @@ fn visitModule(
   } else if arrAny(loaded, fn(m) => m.canonPath == canon) {
     loaded
   } else {
-    let src = Fs.readFile(canon)
+    let src = fsReadOrFail(canon)
     let ast = parseProgramAt(reqPath, src)
     let usesWit = ast.worldOpt.isSome() || arrAny(ast.importDecls, fn(id) => isWitSpec(id.fromSpec))
     let inStd = isStdModulePath(stdRoot, canon)
