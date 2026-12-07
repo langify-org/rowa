@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/lsp_e2e.sh — Pure Bash 5 `coproc` stdio JSON-RPC 2.0 E2E test for `./bin/rowac lsp` (`src/lsp.rowa`).
+# tests/lsp_e2e.sh — Pure Bash 5 `coproc` stdio JSON-RPC 2.0 E2E test for `./bin/rowac lsp` (`src/tools/lsp.rowa`).
 # Zero Node.js, Python, or external JSON tool dependencies!
 
 set -euo pipefail

@@ -104,7 +104,7 @@ Rowa は（廃止予定の `wasi:io/poll` を持つ WASI 0.2 を飛び越え）*
 
 ## 第 7 原則 — 決定論的セルフホスティング不動点と機械検証された健全性
 
-- Rowa のコンパイラ・コンポーネントリンカ（`rowac compose`）・フォーマッタ（`rowac fmt`）・Language Server（`rowac lsp`）はすべて `src/*.rowa` にて 100% Rowa 自身で記述され、WASI 0.3 ネイティブコンポーネントとして動作します。
+- Rowa のコンパイラ・コンポーネントリンカ（`rowac compose`）・フォーマッタ（`rowac fmt`）・Language Server（`rowac lsp`）はすべて `src/**/*.rowa` にて 100% Rowa 自身で記述され、WASI 0.3 ネイティブコンポーネントとして動作します。
 - すべての変更は以下の 3 条件を常に満たさなければなりません：
   1. **3-Stage 決定論的不動点**: `stage2.wasm == stage3.wasm`（SHA-256 ビット完全一致）。
   2. **Lean 4 形式証明の無欠性**: `Rowa/Soundness.lean` が `sorry` ゼロで `lake build Rowa.Soundness` を通過すること。

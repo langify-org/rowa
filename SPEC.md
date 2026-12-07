@@ -2,7 +2,7 @@
 
 > 日本語版はこちら: [`SPEC.ja.md`](./SPEC.ja.md) | Architectural Constitution: [`PHILOSOPHY.md`](./PHILOSOPHY.md) / [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md)
 
-This specification documents the core type-theoretic, runtime, and binary-encoding mechanisms of the self-hosted **Rowa** compiler (`src/*.rowa`) and its mechanized Lean 4 formalization (`Rowa/Soundness.lean`).
+This specification documents the core type-theoretic, runtime, and binary-encoding mechanisms of the self-hosted **Rowa** compiler (`src/**/*.rowa`) and its mechanized Lean 4 formalization (`Rowa/Soundness.lean`).
 
 ---
 
@@ -128,7 +128,7 @@ Core WasmGC `(array (mut T))` arrays have fixed length and do not natively suppo
 
 In the WebAssembly Component Model (`\0asm\x0d\0\x01\0`), resources such as `wasi:http/types@0.3.0.request` and `response` are generative nominal types. When composing an upstream component (`middleware.wasm`) with a downstream component (`server.wasm`):
 1. Every Rowa-built component re-exports its `use`d WIT types and resource aliases (`sort = 0x03`) alongside lifted functions (`sort = 0x01`) inside its exported interface instances (Section 5).
-2. `rowac compose` (`src/compose.rowa`) scans Sections 6, 7, 10, and 11 of both binaries, computes the **minimal union of actually imported WIT functions** per host interface, emits a single shared set of host WASI imports, embeds both child components in Section 4, instantiates downstream first, aliases its exported `wasi:http/handler@0.3.0` instance in Section 6, and wires it into upstream's `wasi:http/handler@0.3.0` import in Section 5.
+2. `rowac compose` (`src/codegen/compose.rowa`) scans Sections 6, 7, 10, and 11 of both binaries, computes the **minimal union of actually imported WIT functions** per host interface, emits a single shared set of host WASI imports, embeds both child components in Section 4, instantiates downstream first, aliases its exported `wasi:http/handler@0.3.0` instance in Section 6, and wires it into upstream's `wasi:http/handler@0.3.0` import in Section 5.
 3. Because both components receive the exact same host `wasi:http/types@0.3.0` instance, `(export "response" (type (eq $response)))` validates cleanly under `wasm-tools validate --features all` and executes natively on `wasmtime serve -S p3=y`.
 
 ### 6.2 Zero-Copy Streaming HTTP Middleware
@@ -141,8 +141,8 @@ Because WASI 0.3 separates headers (`Fields`) from body streams (`Stream<u8>`) a
 
 | Compiler Guarantee | Implementation Module | Lean 4 Theorem (`Rowa/Soundness.lean`, `0 sorry`) |
 |---|---|---|
-| Type & Row Preservation under 1-shot, 0-shot, 2-shot handlers + `asyncScope`/`spawn`/`await` | `src/types.rowa`, `src/infer.rowa` | `preservation`, `steps_preservation` |
-| Progress with Exact Unhandled Effect Row Tracking | `src/infer.rowa` | `progress_with_effects`, `pure_effect_safety` |
-| Multi-Step Pure (`/ {}`) Effect Safety | `src/infer.rowa` | `effect_soundness` |
-| Non-Linear Control Effects (`Fail`, `Amb`) Never Cross `spawn` | `src/spawn_check.rowa` | `control_effect_never_crosses_spawn` |
-| Rank-2 `AsyncScope<h>` & `Task<h, τ>` Handles Never Escape `asyncScope` | `src/infer.rowa` | `asyncScope_region_non_escape` |
+| Type & Row Preservation under 1-shot, 0-shot, 2-shot handlers + `asyncScope`/`spawn`/`await` | `src/infer/types.rowa`, `src/infer/infer.rowa` | `preservation`, `steps_preservation` |
+| Progress with Exact Unhandled Effect Row Tracking | `src/infer/infer.rowa` | `progress_with_effects`, `pure_effect_safety` |
+| Multi-Step Pure (`/ {}`) Effect Safety | `src/infer/infer.rowa` | `effect_soundness` |
+| Non-Linear Control Effects (`Fail`, `Amb`) Never Cross `spawn` | `src/infer/spawn_check.rowa` | `control_effect_never_crosses_spawn` |
+| Rank-2 `AsyncScope<h>` & `Task<h, τ>` Handles Never Escape `asyncScope` | `src/infer/infer.rowa` | `asyncScope_region_non_escape` |

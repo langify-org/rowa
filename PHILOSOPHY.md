@@ -104,7 +104,7 @@ Rowa targets **WASI 0.3 (`@0.3.0`)** directly (skipping WASI 0.2's deprecated `w
 
 ## Law 7 — Deterministic Self-Hosting Fixed Point & Mechanized Soundness
 
-- The Rowa compiler, component linker (`rowac compose`), formatter (`rowac fmt`), and Language Server (`rowac lsp`) in `src/*.rowa` are written 100% in Rowa and target WASI 0.3 natively (`wasmtime run -S p3=y`).
+- The Rowa compiler, component linker (`rowac compose`), formatter (`rowac fmt`), and Language Server (`rowac lsp`) in `src/**/*.rowa` are written 100% in Rowa and target WASI 0.3 natively (`wasmtime run -S p3=y`).
 - Every compiler change must preserve:
   1. The **3-stage deterministic fixed point**: `stage2.wasm == stage3.wasm` (exact SHA-256 bit-for-bit equality),
   2. Complete, zero-`sorry` Lean 4 proofs in `Rowa/Soundness.lean` (`lake build Rowa.Soundness`), and

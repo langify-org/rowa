@@ -4,7 +4,7 @@
 
 ## Core Design Thesis
 
-Instead of piling on ad-hoc syntax, **rowa** unifies three orthogonal axes under **Scoped Row Polymorphism** (`src/infer.rowa`, formalized in `Rowa/Soundness.lean`) and maps WebAssembly Interface Types (**WIT**) 1-to-1 onto Rowa types and algebraic effects:
+Instead of piling on ad-hoc syntax, **rowa** unifies three orthogonal axes under **Scoped Row Polymorphism** (`src/infer/`, formalized in `Rowa/Soundness.lean`) and maps WebAssembly Interface Types (**WIT**) 1-to-1 onto Rowa types and algebraic effects:
 
 | Axis | Surface Construct | Underlying Row / WIT Mapping | Wasm 3.0 & Component Representation |
 |---|---|---|---|
@@ -20,7 +20,7 @@ Instead of piling on ad-hoc syntax, **rowa** unifies three orthogonal axes under
    - WIT `resource` handles carry a pure `Mock<Resource>(Int)` branch so every WIT interface and resource can be unit-tested in pure Wasm via `handle { ... } with { ... }` with zero host runtime.
 2. **One Unified Explicit Import Syntax (`PHILOSOPHY.md` Law 5)**:
    - Every Rowa module and WIT package uses the single explicit form `import { A, B as C } from "<spec>"` (wildcard and implicit namespace imports are forbidden).
-3. **Pure Rowa WIT Frontend, Component Model Binary Encoder & Component Linker (`src/wit.rowa`, `src/component.rowa`)**:
+3. **Pure Rowa WIT Frontend, Component Model Binary Encoder & Component Linker (`src/wit/wit.rowa`, `src/codegen/component.rowa`, `src/codegen/compose.rowa`)**:
    - Parses multi-file `.wit` packages (`interface`, `world`, `resource`, `record`, `variant`, `enum`, `flags`, `result`, `option`, `tuple`, `list`, `stream`, `future`, `async func`, `use`, `include`) directly in Rowa with zero external Rust/`wasm-tools` build dependency.
    - Emits valid Component Model `\0asm\x0d\0\x01\0` binaries with Canonical ABI linear-memory lift/lower (`cabi_realloc`) and stackless WASI 0.3 `async` (`canon lower ... async`, `canon lift ... async (callback ...)`, `task.return`, `waitable-set`, `stream<u8>`, `future<T>`, `resource.drop`).
    - Built-in Pure Rowa Component Linker (`./bin/rowac compose <middleware.wasm> <service.wasm> -o <composed.wasm>`) composes upstream/downstream WebAssembly Components (such as `wasi:http/middleware@0.3.0` + `wasi:http/service@0.3.0`) directly in Rowa with zero `wac` or external Rust linker dependency.
@@ -35,7 +35,7 @@ Instead of piling on ad-hoc syntax, **rowa** unifies three orthogonal axes under
 6. **Rust-Style `trait` / `impl`, 64-Bit Primitives (`Int64`, `Float`) & Rich Pattern Matching**:
    - Static monomorphized traits (`Eq`, `Ord`, `Show`), dot-method chaining, OR-patterns, pattern guards, tuples, and caret-span diagnostics.
 7. **Self-Hosted WASI 0.3 Compiler, Component Linker, Formatter & LSP Server (`bootstrap/rowac.wasm`)**:
-   - The compiler, component linker (`rowac compose`), comment-preserving formatter (`rowac fmt`), and LSP 3.17 language server (`publishDiagnostics`, `hover`, `definition`, `documentSymbol`, and type-driven `completion`) are written 100% in Rowa (`src/*.rowa`) with Persistent Append-Owning Slice WasmGC arrays, compiling into a single WASI 0.3 WebAssembly Component (`bootstrap/rowac.wasm`) running natively on **Wasmtime** (`wasmtime run -S p3=y`) with zero Node.js or V8 dependency.
+   - The compiler, component linker (`rowac compose`), comment-preserving formatter (`rowac fmt`), and LSP 3.17 language server (`publishDiagnostics`, `hover`, `definition`, `documentSymbol`, and type-driven `completion`) are written 100% in Rowa (`src/**/*.rowa`) with Persistent Append-Owning Slice WasmGC arrays, compiling into a single WASI 0.3 WebAssembly Component (`bootstrap/rowac.wasm`) running natively on **Wasmtime** (`wasmtime run -S p3=y`) with zero Node.js or V8 dependency.
    - Verified 3-stage self-hosting fixed point: **`stage2.wasm == stage3.wasm`** (bit-for-bit SHA-256 identity).
 8. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**:
    - Zero-`sorry` Lean 4 proof (1,509 lines) of **Preservation**, **Progress with Exact Row-Effect Tracking**, **Multi-Step Pure Effect Safety** (`effect_soundness`), **Rank-2 Region Non-Escape** (`asyncScope_region_non_escape`), and **Static `SpawnSafe` Fiber Linearity** (`control_effect_never_crosses_spawn`) across 1-shot, 0-shot aborting, and 2-shot multi-shot handlers + structured concurrency.
@@ -57,7 +57,7 @@ nix develop
 ./bin/rowac test tests
 ./bin/rowac lsp
 
-# After editing `src/*.rowa` or `std/*.rowa`, verify Stage 1 -> 2 -> 3 fixed point & promote seed
+# After editing `src/**/*.rowa` or `std/*.rowa`, verify Stage 1 -> 2 -> 3 fixed point & promote seed
 ./bootstrap/bump_seed.sh
 
 # Run full E2E, WIT/WASI 0.3, std/, negative soundness, LSP & self-hosting bootstrap suite
@@ -75,14 +75,34 @@ lake build Rowa.Soundness
 - `wit/deps/*.wit` — Vendored WASI 0.3 (`@0.3.0`) WIT package definitions (`wasi:cli`, `wasi:filesystem`, `wasi:clocks`, `wasi:random`, `wasi:sockets`, `wasi:http`)
 - `bin/rowac` — Standalone `wasmtime` WASI 0.3 CLI (`check`, `build`, `compose`, `fmt`, `run`, `test`, `lsp`) with parallel AOT `.cwasm` caching
 - `bootstrap/rowac.wasm`, `bootstrap/bump_seed.sh` & `bootstrap/verify.sh` — Checked-in WASI 0.3 compiler seed & 3-stage fixed-point verifier (`stage2 == stage3`)
-- `src/cli.rowa` — `world "wasi:cli/command@0.3.0"` + `pub impl Run` entrypoint for `rowac` & native async stdio LSP
-- `src/std.rowa`, `src/syntax.rowa`, `src/parser.rowa` — Span/diagnostic primitives, surface AST & algebraic-effect recursive-descent parser
-- `src/types.rowa`, `src/exhaustiveness.rowa`, `src/spawn_check.rowa`, `src/infer.rowa` — Core typed AST, $O(1)$ Union-Find row/type unifier, Maranget pattern-matrix exhaustiveness, static 1-shot `spawn` fiber-linearity checker & scoped row-polymorphic HM inferencer
-- `src/wit.rowa`, `src/loader.rowa` — Pure Rowa WIT lexer/parser/synthesizer & acyclic module/WIT DAG loader
-- `src/wasm.rowa`, `src/component.rowa`, `src/compose.rowa` — Pure Core Wasm 3.0 encoder, Component Model Canonical ABI encoder & Pure Rowa `rowac compose` binary linker
-- `src/cps.rowa`, `src/cg_layout.rowa`, `src/codegen_wasi.rowa`, `src/codegen.rowa` — Leijen slack-row eliminator, selective CPS + Danvy-Filinski prompt lowerer, Persistent Append-Owning Slice WasmGC layouts, WASI 0.3 `waitable-set` async Canonical ABI engine & Core Wasm 3.0 compiler
-- `src/lsp.rowa` — Self-hosted LSP 3.17 engine (`publishDiagnostics`, `hover`, `definition`, `documentSymbol`, type-driven `completion`) over algebraic `Fs` overlay
-- `src/fmt.rowa` — Comment-preserving, idempotent, AST-verified Rowa source formatter (`rowac fmt`)
+
+```text
+src/                              # Strict Acyclic Layered Compiler DAG (Layer 0 -> Layer 6)
+├── std.rowa                      # Layer 0: Span, Diag effect & small map primitives
+├── frontend/                     # Layer 1: Surface AST & Algebraic-Effect Parser
+│   ├── syntax.rowa
+│   └── parser.rowa
+├── infer/                        # Layer 2: Scoped Row-Polymorphic Type & Effect System
+│   ├── types.rowa                #   Ty / Row / TExpr, O(1) Union-Find unifier & type elaboration
+│   ├── exhaustiveness.rowa       #   Rich pattern inference & Maranget pattern-matrix exhaustiveness
+│   ├── spawn_check.rowa          #   Static 1-shot vs. multi-shot / delegated `spawn` fiber linearity
+│   └── infer.rowa                #   Expression, trait, Tarjan SCC & module inferencer
+├── wit/                          # Layer 3: WIT Frontend & Acyclic Module/WIT DAG Loader
+│   ├── wit.rowa
+│   └── loader.rowa
+├── codegen/                      # Layer 4: CPS, WasmGC, WASI 0.3 & Component Binary Engine
+│   ├── wasm.rowa                 #   Pure Core WebAssembly 3.0 binary encoder
+│   ├── component.rowa            #   Component Model Canonical ABI & Section 7/10/11 encoder
+│   ├── compose.rowa              #   Pure Rowa `rowac compose` component binary scanner & linker
+│   ├── cps.rowa                  #   Leijen slack-row eliminator & selective CPS + prompt lowerer
+│   ├── layout.rowa               #   Persistent Append-Owning Slice WasmGC layouts & string runtime
+│   ├── wasi.rowa                 #   WASI 0.3 `waitable-set` async scheduler & Canonical ABI lift/lower
+│   └── codegen.rowa              #   Core Wasm 3.0 expression compiler & top-level driver
+├── tools/                        # Layer 5: Developer Tooling
+│   ├── fmt.rowa                  #   Comment-preserving, idempotent, AST-verified formatter (`rowac fmt`)
+│   └── lsp.rowa                  #   LSP 3.17 engine (diagnostics, hover, definition, symbols, completion)
+└── cli.rowa                      # Layer 6: `world "wasi:cli/command@0.3.0"` root entrypoint
+```
 
 ### Official Standard Library (`std/` — 100% Pure Rowa)
 - `std/async.rowa` — Function-color-free structured concurrency (`AsyncScope<h>.spawn`, `Task<h, a>.await`/`.cancel`, `Stream`/`Future` methods, and `both`, `both3`, `all`, `parMap`, `race`, `raceEither`)

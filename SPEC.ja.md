@@ -2,7 +2,7 @@
 
 > English edition: [`SPEC.md`](./SPEC.md) | 言語設計憲法（7 原則）: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) / [`PHILOSOPHY.md`](./PHILOSOPHY.md)
 
-本書は、100% Rowa 自身で書かれたセルフホストコンパイラ（`src/*.rowa`）と、Lean 4 による機械検証証明（`Rowa/Soundness.lean`）の内部仕様・理論的仕組みを、具体例とともに体系的に解説した技術仕様書です。
+本書は、100% Rowa 自身で書かれたセルフホストコンパイラ（`src/**/*.rowa`）と、Lean 4 による機械検証証明（`Rowa/Soundness.lean`）の内部仕様・理論的仕組みを、具体例とともに体系的に解説した技術仕様書です。
 
 ---
 
@@ -31,7 +31,7 @@ Rémy 流の行単一化（`rewriteRow`）により、異なるラベル同士�
 ### 1.2 Leijen のスラック行変数除去（Slack Elimination）
 
 Hindley-Milner（HM）行推論の素朴な一般化では、注釈なしの純粋関数 `fn add(x: Int, y: Int) { x + y }` にも一旦 `∀ r. (Int, Int) -> Int / r` という「使われていない行変数 `r`（スラック）」が付きます。
-Rowa はコード生成の前段（`src/cps.rowa`）で **Leijen のスラック除去**を実行します：
+Rowa はコード生成の前段（`src/codegen/cps.rowa`）で **Leijen のスラック除去**を実行します：
 - 引数型にも戻り値型にも相互再帰 SCC にも現れない行変数 `r` は数学的に `REmpty` と同型（`(∀ r. A -> B / { E | r }) ≅ (A -> B / { E })`）であるため、すべて `REmpty` に閉じます。
 - これにより、呼び出し元が `Async` や multi-shot エフェクトを持っていても、呼び出される純粋関数には一切伝染せず、オーバーヘッドゼロの通常 Wasm 関数になります。
 
@@ -61,7 +61,7 @@ handle {
 
 ところが第 1 層（HM 単一化後の型）だけを見ると、`handle` ブロック内の現在のエフェクト行に `Amb` が入っているため、双方向単一化によって `fn(x) => ...` の開放スラック末尾にも `Amb` が流し込まれ、見かけ上の型が `(Int) -> Int / { Amb, ... }` になってしまいます。第 1 層だけで `spawn` 検査を行うと、この健全なコードを誤ってエラーにしてしまいます。
 
-そこで Rowa の第 2 層（`src/spawn_check.rowa`）は、型付き AST から **実際に `perform` される操作と高階引数呼び出しの要約** を関数 `Scheme` ごとに計算します：
+そこで Rowa の第 2 層（`src/infer/spawn_check.rowa`）は、型付き AST から **実際に `perform` される操作と高階引数呼び出しの要約** を関数 `Scheme` ごとに計算します：
 - `parMap(xs, f)` の要約：`spawnParamIdxs = [1]`（「第 1 引数 `f` を別ファイバに `spawn` して実行する関数である」）
 - `tryResult(f)` の要約：`forbidSpawnArgs = [{ paramIdx: 0, effs: ["Fail"] }]`（「第 0 引数 `f` を非線形な `Fail` ハンドラで囲んで実行する関数である」）
 
@@ -114,7 +114,7 @@ Rowa は、たった 1 つの構文 `handle { body } with { ... }` を、ハン�
 
 ## 5. Persistent Append-Owning Slice（WasmGC 配列の $O(1)$ 永続スライス表現）
 
-WasmGC の生配列 `(array (mut T))` は固定長でスライス機能を持ちません。Rowa は **100% 純粋な不変配列セマンティクス（エイリアス分岐および multi-shot 継続での複数回再開に対する安全性）** を一切妥協せず `arrPush` を $O(1)$ 償却にするため、`Array<T>` を次の 3 構造体で表現します（`src/cg_layout.rowa`）：
+WasmGC の生配列 `(array (mut T))` は固定長でスライス機能を持ちません。Rowa は **100% 純粋な不変配列セマンティクス（エイリアス分岐および multi-shot 継続での複数回再開に対する安全性）** を一切妥協せず `arrPush` を $O(1)$ 償却にするため、`Array<T>` を次の 3 構造体で表現します（`src/codegen/layout.rowa`）：
 
 ```wasm
 (type $RawArr<T>  (array (mut <elemVt>)))
@@ -135,7 +135,7 @@ WasmGC の生配列 `(array (mut T))` は固定長でスライス機能を持ち
 
 WebAssembly Component Model（`\0asm\x0d\0\x01\0`）では、`request` や `response` といった WIT `resource` は名目型（生成元が同じでないと別型扱い）です。`middleware.wasm`（上流）と `server.wasm`（下流）を合成するとき：
 1. Rowa がビルドする全コンポーネントは、エクスポートするインターフェースインスタンス（Section 5）に、関数（`sort = 0x01`）だけでなく `use` している WIT リソース・型（`sort = 0x03`）も再エクスポートします。
-2. `rowac compose`（`src/compose.rowa`）は両バイナリの Section 6/7/10/11 を直接走査し、**両コンポーネントが実際に使っている WIT 関数名の最小合併（union）** だけを持つ共有ホストインポートを生成します。その単一のホスト `wasi:http/types@0.3.0` インスタンスを下流・上流の双方に注入してから、下流の `wasi:http/handler@0.3.0` を上流のインポートへ結線します。
+2. `rowac compose`（`src/codegen/compose.rowa`）は両バイナリの Section 6/7/10/11 を直接走査し、**両コンポーネントが実際に使っている WIT 関数名の最小合併（union）** だけを持つ共有ホストインポートを生成します。その単一のホスト `wasi:http/types@0.3.0` インスタンスを下流・上流の双方に注入してから、下流の `wasi:http/handler@0.3.0` を上流のインポートへ結線します。
 3. これにより、`server` と `middleware` の間で `request` / `response` リソースの同一性 `(type (eq ...))` が完全に証明され、`wasm-tools validate --features all` と `wasmtime serve -S p3=y` をそのまま通過します。
 
 ### 6.2 ゼロコピー・ストリーミング HTTP ミドルウェア
@@ -146,7 +146,7 @@ WASI 0.3 の `Response` はヘッダ（`Fields`）とボディストリーム（
 
 ## 7. 代数的エフェクトによる LSP 型駆動補完アーキテクチャ
 
-Rowa コンパイラ自身が「ファイル読み込み＝`Fs` エフェクト」「型・構文エラー報告＝`Diag` エフェクト」「推論状態・Span 型記録＝`St` エフェクト」として設計されているため、LSP サーバ（`src/lsp.rowa`）は専用パーサや別系統の IDE 用型推論器を持ちません：
+Rowa コンパイラ自身が「ファイル読み込み＝`Fs` エフェクト」「型・構文エラー報告＝`Diag` エフェクト」「推論状態・Span 型記録＝`St` エフェクト」として設計されているため、LSP サーバ（`src/tools/lsp.rowa`）は専用パーサや別系統の IDE 用型推論器を持ちません：
 1. エディタ上の未保存バッファを `Fs.tryReadFile` ハンドラでインメモリ差し替え。
 2. 入力途中の `u.` や `Emit.` の末尾ドットを一時的に空白 / `()` でパッチして構文を通す。
 3. 関数の戻り値型がまだ合っていなくても、`u` の推論完了直後に飛ぶ `Diag.raise` をハンドラで捕捉し、その時点までに `st.spanTypes` に蓄積された全式の推論型を `zonk` して回収することで、壊れたバッファ上でも正確なドット補完を実現します。
@@ -157,8 +157,8 @@ Rowa コンパイラ自身が「ファイル読み込み＝`Fs` エフェクト�
 
 | コンパイラの保証 | 実装モジュール | Lean 4 機械検証定理（1,509 行・`0 sorry`） |
 |---|---|---|
-| 1-shot / 0-shot / 2-shot ハンドラと `asyncScope`/`spawn`/`await` の型・エフェクト保存 | `src/types.rowa`, `src/infer.rowa` | `preservation`, `steps_preservation` |
-| 未処理エフェクト行の厳密追跡つき進行定理 | `src/infer.rowa` | `progress_with_effects`, `pure_effect_safety` |
-| 純粋プログラム（`/ {}`）の多ステップ無停止・エフェクト安全性 | `src/infer.rowa` | `effect_soundness` |
-| 非線形エフェクト（`Fail`, `Amb`, 第 2 階委譲）が `spawn` 境界を絶対に跨がないこと | `src/spawn_check.rowa` | `control_effect_never_crosses_spawn` |
-| Rank-2 `AsyncScope<h>` / `Task<h, τ>` ハンドルが `asyncScope` 外へ絶対に漏洩しないこと | `src/infer.rowa` | `asyncScope_region_non_escape` |
+| 1-shot / 0-shot / 2-shot ハンドラと `asyncScope`/`spawn`/`await` の型・エフェクト保存 | `src/infer/types.rowa`, `src/infer/infer.rowa` | `preservation`, `steps_preservation` |
+| 未処理エフェクト行の厳密追跡つき進行定理 | `src/infer/infer.rowa` | `progress_with_effects`, `pure_effect_safety` |
+| 純粋プログラム（`/ {}`）の多ステップ無停止・エフェクト安全性 | `src/infer/infer.rowa` | `effect_soundness` |
+| 非線形エフェクト（`Fail`, `Amb`, 第 2 階委譲）が `spawn` 境界を絶対に跨がないこと | `src/infer/spawn_check.rowa` | `control_effect_never_crosses_spawn` |
+| Rank-2 `AsyncScope<h>` / `Task<h, τ>` ハンドルが `asyncScope` 外へ絶対に漏洩しないこと | `src/infer/infer.rowa` | `asyncScope_region_non_escape` |
