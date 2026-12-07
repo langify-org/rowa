@@ -169,7 +169,11 @@ fn substAndCloseTExpr(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }
     TETag(c, p, t)      => TETag(c, substAndCloseTExpr(tm, rm, p), substCloseTy(tm, rm, t)),
     TEMatch(scr, arms, t) => {
       let arms1 = arrMap(arms, fn(arm) => {
-        { pat: substAndCloseTPat(tm, rm, arm.pat), body: substAndCloseTExpr(tm, rm, arm.body) }
+        let g1 = match arm.guard {
+          SomeVal(ge) => SomeVal(substAndCloseTExpr(tm, rm, ge)),
+          NoneVal     => NoneVal
+        }
+        { pat: substAndCloseTPat(tm, rm, arm.pat), guard: g1, body: substAndCloseTExpr(tm, rm, arm.body) }
       })
       TEMatch(substAndCloseTExpr(tm, rm, scr), arms1, substCloseTy(tm, rm, t))
     },
@@ -859,7 +863,12 @@ fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, 
       let acc1 = collectFreeLocals(bound, scr, acc)
       arrFold(arms, acc1, fn(a, arm) => {
         let pVars = arrMap(collectTPatBoundVars(arm.pat, []), fn(v) => v.name)
-        collectFreeLocals(arrConcat(pVars, bound), arm.body, a)
+        let bnd = arrConcat(pVars, bound)
+        let a2 = match arm.guard {
+          SomeVal(ge) => collectFreeLocals(bnd, ge, a),
+          NoneVal     => a
+        }
+        collectFreeLocals(bnd, arm.body, a2)
       })
     },
     TEHandle(_, body, cs, _, _) => {
@@ -909,7 +918,15 @@ fn isCapturedByClosure(varName: String, inClos: Bool, e: TExpr) -> Bool {
     TEMatch(scr, arms, _) => {
       isCapturedByClosure(varName, inClos, scr) || arrAny(arms, fn(arm) => {
         let pvs = collectTPatBoundVars(arm.pat, [])
-        if arrAny(pvs, fn(v) => v.name == varName) { false } else { isCapturedByClosure(varName, inClos, arm.body) }
+        if arrAny(pvs, fn(v) => v.name == varName) {
+          false
+        } else {
+          let gCap = match arm.guard {
+            SomeVal(ge) => isCapturedByClosure(varName, inClos, ge),
+            NoneVal     => false
+          }
+          gCap || isCapturedByClosure(varName, inClos, arm.body)
+        }
       })
     },
     TEHandle(_, body, cs, _, _) => {
@@ -1450,7 +1467,7 @@ fn emitMatchArmsBlocksLoop(
   scrLocal: Int,
   hasResVal: Bool,
   armMode: Int,
-  arms: Array<{ pat: TPat, body: TExpr }>,
+  arms: Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>,
   i: Int,
   acc: ByteSeq
 ) -> ByteSeq {
@@ -1472,12 +1489,16 @@ fn emitMatchArmsBlocksLoop(
     refSet(fnSt.cellMap, cleanedCells)
     let d0 = refGet(fnSt.blockDepth)
     refSet(fnSt.blockDepth, d0 + 2)
+    let guardCode = match arm.guard {
+      SomeVal(ge) => bcatAll([emitExpr(cg, fnSt, ge), insI32Eqz(), insBrIf(0)]),
+      NoneVal     => BEmpty
+    }
     let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
     refSet(fnSt.blockDepth, d0)
     refSet(fnSt.localMap, saved)
     refSet(fnSt.cellMap, savedCells)
     let exitIns = if hasResVal { insBr(1) } else { BEmpty }
-    let armBlk = insBlock(BTEmpty, bcatAll([testCode, bCode, exitIns]))
+    let armBlk = insBlock(BTEmpty, bcatAll([testCode, guardCode, bCode, exitIns]))
     emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, i + 1, bcat(acc, armBlk))
   }
 }
@@ -1486,7 +1507,7 @@ fn emitMatchGen(
   cg: CGState,
   fnSt: FnCG,
   scr: TExpr,
-  arms: Array<{ pat: TPat, body: TExpr }>,
+  arms: Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>,
   resVtOpt: Opt<ValType>,
   armMode: Int
 ) -> ByteSeq {

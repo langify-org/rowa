@@ -88,7 +88,7 @@ pub enum TExpr {
   TERecUpdate(TExpr, Array<{ label: String, expr: TExpr }>, Ty),
   TEField(TExpr, String, Ty),
   TETag(String, TExpr, Ty),
-  TEMatch(TExpr, Array<{ pat: TPat, body: TExpr }>, Ty),
+  TEMatch(TExpr, Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>, Ty),
   TEEnumCtor(String, String, Array<TExpr>, Ty),
   TETraitCall(String, String, Ty, Array<Ty>, Array<Row>, Array<TExpr>, Row, Ty),
   TEPerform(String, String, Array<TExpr>, Ty),
@@ -325,12 +325,50 @@ pub fn ppTy(t: Ty) -> String {
     },
     TRecord(r) => {
       let flat = flattenRow(r)
-      let fs = arrMap(flat.items, fn(it) => it.label ++ ": " ++ ppTy(it.ty))
-      let tailStr = match flat.tail {
-        NoneVal     => "",
-        SomeVal(rv) => if arrLen(fs) == 0 { "r" ++ intToStr(rv) } else { " | r" ++ intToStr(rv) }
+      let n = arrLen(flat.items)
+      let isTuple = match flat.tail {
+        SomeVal(_) => false,
+        NoneVal => {
+          if n == 0 {
+            false
+          } else {
+            let mut idx = 0
+            let mut ok = true
+            while idx < n && ok {
+              let want = "_" ++ intToStr(idx)
+              if !arrAny(flat.items, fn(it) => it.label == want) {
+                ok = false
+              }
+              idx = idx + 1
+            }
+            ok
+          }
+        }
       }
-      "{ " ++ strJoin(fs, ", ") ++ tailStr ++ " }"
+      if isTuple {
+        let mut idx = 0
+        let mut elemStrs = []
+        while idx < n {
+          let want = "_" ++ intToStr(idx)
+          match arrFind(flat.items, fn(it) => it.label == want) {
+            SomeVal(it) => { elemStrs = arrPush(elemStrs, ppTy(it.ty)) },
+            NoneVal     => ()
+          }
+          idx = idx + 1
+        }
+        if n == 1 {
+          "(" ++ elemStrs[0] ++ ",)"
+        } else {
+          "(" ++ strJoin(elemStrs, ", ") ++ ")"
+        }
+      } else {
+        let fs = arrMap(flat.items, fn(it) => it.label ++ ": " ++ ppTy(it.ty))
+        let tailStr = match flat.tail {
+          NoneVal     => "",
+          SomeVal(rv) => if arrLen(fs) == 0 { "r" ++ intToStr(rv) } else { " | r" ++ intToStr(rv) }
+        }
+        "{ " ++ strJoin(fs, ", ") ++ tailStr ++ " }"
+      }
     },
     TVariant(r) => {
       let flat = flattenRow(r)
@@ -623,7 +661,11 @@ fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
     },
     TEMatch(scr, arms, t) => {
       let arms1 = arrMap(arms, fn(arm) => {
-        { pat: zonkTPat(st, arm.pat), body: zonkTExpr(st, arm.body) }
+        let g1 = match arm.guard {
+          SomeVal(ge) => SomeVal(zonkTExpr(st, ge)),
+          NoneVal     => NoneVal
+        }
+        { pat: zonkTPat(st, arm.pat), guard: g1, body: zonkTExpr(st, arm.body) }
       })
       TEMatch(zonkTExpr(st, scr), arms1, zonkTy(st, t))
     },
@@ -695,7 +737,16 @@ fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExp
     TERecUpdate(b, fs, t)   => TERecUpdate(finalizeSccRefs(tyVars, rowVars, b), arrMap(fs, fn(f) => { label: f.label, expr: finalizeSccRefs(tyVars, rowVars, f.expr) }), t),
     TEField(tg, l, t)       => TEField(finalizeSccRefs(tyVars, rowVars, tg), l, t),
     TETag(c, p, t)          => TETag(c, finalizeSccRefs(tyVars, rowVars, p), t),
-    TEMatch(s, arms, t)     => TEMatch(finalizeSccRefs(tyVars, rowVars, s), arrMap(arms, fn(arm) => { pat: arm.pat, body: finalizeSccRefs(tyVars, rowVars, arm.body) }), t),
+    TEMatch(s, arms, t) => {
+      let arms1 = arrMap(arms, fn(arm) => {
+        let g1 = match arm.guard {
+          SomeVal(ge) => SomeVal(finalizeSccRefs(tyVars, rowVars, ge)),
+          NoneVal     => NoneVal
+        }
+        { pat: arm.pat, guard: g1, body: finalizeSccRefs(tyVars, rowVars, arm.body) }
+      })
+      TEMatch(finalizeSccRefs(tyVars, rowVars, s), arms1, t)
+    },
     TEEnumCtor(en, c, as, t) => TEEnumCtor(en, c, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
     TETraitCall(tr, mn, stTy, exTys, rArgs, as, ef, t) => {
       TETraitCall(tr, mn, stTy, exTys, rArgs, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), ef, t)
@@ -1372,7 +1423,12 @@ fn containsResume(e: Expr) -> Bool {
     EArrLit(es) | ECtor(_, _, es) | EPerform(_, _, es) => arrAny(es, containsResume),
     ERecLit(fs)         => arrAny(fs, fn(f) => containsResume(f.expr)),
     ERecUpdate(b, fs)   => containsResume(b) || arrAny(fs, fn(f) => containsResume(f.expr)),
-    EMatch(s, arms)     => containsResume(s) || arrAny(arms, fn(a) => containsResume(a.body)),
+    EMatch(s, arms) => {
+      containsResume(s) || arrAny(arms, fn(a) => {
+        let gHas = match a.guard { SomeVal(ge) => containsResume(ge), NoneVal => false }
+        gHas || containsResume(a.body)
+      })
+    },
     EHandle(b, cs)      => containsResume(b) || arrAny(cs, fn(cl) => match cl { HClause(_, _, _, cb) => containsResume(cb) })
   }
 }
@@ -1418,7 +1474,13 @@ fn checkTailResume(st: InferSt, e: Expr) -> Unit {
       if containsResume(scr) {
         fail("handler error: resume(...) cannot appear inside a 'match' scrutinee")
       } else {
-        arrFold(arms, (), fn(_, a) => checkTailResume(st, a.body))
+        arrFold(arms, (), fn(_, a) => {
+          match a.guard {
+            SomeVal(ge) => if containsResume(ge) { fail("handler error: resume(...) cannot appear inside a 'match' guard") } else { () },
+            NoneVal     => ()
+          }
+          checkTailResume(st, a.body)
+        })
       }
     },
     other => {
@@ -2782,17 +2844,31 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let tArms = arrMap(arms, fn(arm) => {
           let pRes = inferPat(st, ctx, scrTy, arm.pat)
           let armEnv = arrFold(pRes.binds, ctx.env, fn(e, b) => smapSet(e, b.name, EnvLocal(zonkTy(st, b.ty))))
-          let tBody = inferExpr(st, { ...ctx, env: armEnv }, arm.body)
+          let armCtx = { ...ctx, env: armEnv }
+          let tGuard = match arm.guard {
+            SomeVal(ge) => {
+              let tg = inferExpr(st, armCtx, ge)
+              unifyTy(st, texprTy(tg), TBool)
+              SomeVal(tg)
+            },
+            NoneVal => NoneVal
+          }
+          let tBody = inferExpr(st, armCtx, arm.body)
           unifyTy(st, texprTy(tBody), resTy)
-          { pat: zonkTPat(st, pRes.tpat), body: tBody }
+          { pat: zonkTPat(st, pRes.tpat), guard: tGuard, body: tBody }
         })
-        let patMatrix = arrMap(tArms, fn(ta) => [zonkTPat(st, ta.pat)])
+        // Guarded arms may evaluate to false at runtime, so exhaustiveness must hold over unguarded arms alone
+        let unguardedArms = arrFilter(tArms, fn(ta) => ta.guard.isNone())
+        let patMatrix = arrMap(unguardedArms, fn(ta) => [zonkTPat(st, ta.pat)])
         match checkExhaustiveMatrix(st, ctx.enums, patMatrix, [zonkTy(st, scrTy)]) {
           SomeVal(errMsg) => fail("type error: " ++ errMsg),
           NoneVal         => ()
         }
         let zScr = zonkTExpr(st, tScr)
-        let zArms = arrMap(tArms, fn(ta) => { pat: zonkTPat(st, ta.pat), body: zonkTExpr(st, ta.body) })
+        let zArms = arrMap(tArms, fn(ta) => {
+          let zg = match ta.guard { SomeVal(ge) => SomeVal(zonkTExpr(st, ge)), NoneVal => NoneVal }
+          { pat: zonkTPat(st, ta.pat), guard: zg, body: zonkTExpr(st, ta.body) }
+        })
         TEMatch(zScr, zArms, zonkTy(st, resTy))
       }
     },
@@ -3022,7 +3098,11 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
       let acc1 = collectCallsExpr(bound, s, acc)
       arrFold(arms, acc1, fn(a, arm) => {
         let bvs = collectPatVarsForScc(arm.pat, bound)
-        collectCallsExpr(bvs, arm.body, a)
+        let a2 = match arm.guard {
+          SomeVal(ge) => collectCallsExpr(bvs, ge, a),
+          NoneVal     => a
+        }
+        collectCallsExpr(bvs, arm.body, a2)
       })
     },
     EHandle(b, cs) => {

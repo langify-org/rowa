@@ -31,6 +31,7 @@ echo "$OUT2B"
 grep -q 'testDestructuring() => user:alice#3|user:bob#7|x=10|35' <<<"$OUT2B"
 grep -q 'testNestedAndOrPatterns() => 27|30|special-leaf|pair-1-2or3|left-leaf:9' <<<"$OUT2B"
 grep -q 'testHandlerNestedMatch() => 125' <<<"$OUT2B"
+grep -q 'testTuplesAndPatternGuards() => rowa:99:ok#42|origin,diag:7,big:12,neg-x,other:25' <<<"$OUT2B"
 
 echo "=== 2c. Official std/ Library (AVL Map/Set, Result, String, Array, Bytes) E2E ==="
 OUT2C="$($ROWA run tests/std_lib.rowa)"
@@ -359,6 +360,20 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_fail_ty_mismatch.rowa" 2>"$TMPDIR_TEST/err25.txt"; then exit 1; fi
 grep -q "cannot unify String with Int" "$TMPDIR_TEST/err25.txt"
 echo "✓ Caught parameterized Fail<e> type mismatch: $(cat "$TMPDIR_TEST/err25.txt")"
+
+# 4z. Guarded match arm without unguarded catch-all rejected by Maranget exhaustiveness!
+cat > "$TMPDIR_TEST/bad_guard_exh.rowa" <<'EOF'
+pub fn main() -> Int {
+  let x = true
+  match x {
+    true if 1 > 2 => 10,
+    false         => 0
+  }
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_guard_exh.rowa" 2>"$TMPDIR_TEST/err26.txt"; then exit 1; fi
+grep -q "missing boolean case 'true'" "$TMPDIR_TEST/err26.txt"
+echo "✓ Caught non-exhaustive guarded match: $(cat "$TMPDIR_TEST/err26.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
