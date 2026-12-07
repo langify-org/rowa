@@ -15,7 +15,8 @@ import {
   TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField,
   TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume,
   THandlerClause, THClause,
-  flattenRow, collectVarsTy
+  flattenRow, collectVarsTy,
+  containsTResume, isStrictlyTailResumptiveClause, collectTPatNames
 } from "./types.rowa"
 
 // src/infer/spawn_check.rowa — Static 1-Shot vs. Multi-Shot / Delegated `spawn` Fiber-Linearity Checker!
@@ -126,59 +127,6 @@ fn dischargedEffsOnSchemeArg(sch: Scheme, argIdx: Int) -> Array<String> {
       }
     },
     _ => []
-  }
-}
-
-fn containsTResumeInInfer(e: TExpr) -> Bool {
-  match e {
-    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => false,
-    TEResume(_, _) => true,
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) => containsTResumeInInfer(x),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => containsTResumeInInfer(l) || containsTResumeInInfer(r),
-    TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => containsTResumeInInfer(v) || containsTResumeInInfer(b),
-    TEIf(c, tb, eb, _) => containsTResumeInInfer(c) || containsTResumeInInfer(tb) || containsTResumeInInfer(eb),
-    TELam(_, b, _, _) => containsTResumeInInfer(b),
-    TEApp(f, args, _, _) => containsTResumeInInfer(f) || arrAny(args, containsTResumeInInfer),
-    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
-    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => arrAny(args, containsTResumeInInfer),
-    TERecLit(fs, _) => arrAny(fs, fn(f) => containsTResumeInInfer(f.expr)),
-    TERecUpdate(b, fs, _) => containsTResumeInInfer(b) || arrAny(fs, fn(f) => containsTResumeInInfer(f.expr)),
-    TEMatch(s, arms, _) => {
-      containsTResumeInInfer(s) || arrAny(arms, fn(a) => {
-          let gh = match a.guard { SomeVal(g) => containsTResumeInInfer(g), NoneVal => false }
-          gh || containsTResumeInInfer(a.body)
-      })
-    },
-    TEHandle(_, b, _, _, _) => containsTResumeInInfer(b)
-  }
-}
-
-fn isStrictlyTailResumptiveClause(e: TExpr) -> Bool {
-  match e {
-    TEResume(arg, _) => !containsTResumeInInfer(arg),
-    TELetIn(_, v, _, b, _) => !containsTResumeInInfer(v) && isStrictlyTailResumptiveClause(b),
-    TELetMut(_, v, _, b, _) => !containsTResumeInInfer(v) && isStrictlyTailResumptiveClause(b),
-    TEIf(c, tb, eb, _) => !containsTResumeInInfer(c) && isStrictlyTailResumptiveClause(tb) && isStrictlyTailResumptiveClause(eb),
-    TEMatch(s, arms, _) => {
-      !containsTResumeInInfer(s) && arrLen(arms) > 0 && arrAll(arms, fn(a) => {
-          let gOk = match a.guard { SomeVal(g) => !containsTResumeInInfer(g), NoneVal => true }
-          gOk && isStrictlyTailResumptiveClause(a.body)
-      })
-    },
-    _ => false
-  }
-}
-
-fn collectTPatNames(pat: TPat, acc: Array<String>) -> Array<String> {
-  match pat {
-    TPWild(_) | TPLitInt(_) | TPLitBool(_) | TPLitStr(_) | TPLitUnit => acc,
-    TPVar(x, _) => pushUniqueStr(acc, x),
-    TPRecord(_, fs) => arrFold(fs, acc, fn(a, f) => collectTPatNames(f.pat, a)),
-    TPVariantTag(_, _, sp, _) => collectTPatNames(sp, acc),
-    TPEnumCtor(_, _, _, sps) => arrFold(sps, acc, fn(a, sp) => collectTPatNames(sp.pat, a)),
-    TPOr(p1, p2, _) => collectTPatNames(p2, collectTPatNames(p1, acc))
   }
 }
 

@@ -11,7 +11,7 @@ import {
 } from "../wit/wit.rowa"
 import {
   bytesToByteSeq, witExportFuncName,
-  collectWitIfaceOuterTypeRefs, encodeWitIfaceInstanceType
+  topoSortWitIfaces, HostWitImportsInit, encodeHostWitImportSections
 } from "./component.rowa"
 
 // src/codegen/compose.rowa — Pure Rowa WebAssembly Component Binary Scanner & Linker (`rowac compose`)
@@ -637,49 +637,7 @@ fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<
     si0 = si0 + 1
   }
 
-  let mut order: Array<WitInterface> = []
-  let mut seen: StrMap<Bool> = smapEmpty()
-  let mut stack: Array<{ ifc: WitInterface, expanded: Bool }> = []
-  let mut si = arrLen(seeds) - 1
-  while si >= 0 {
-    stack = arrPush(stack, { ifc: seeds[si], expanded: false })
-    si = si - 1
-  }
-  while arrLen(stack) > 0 {
-    let topIdx = arrLen(stack) - 1
-    let top = stack[topIdx]
-    let mut popped: Array<{ ifc: WitInterface, expanded: Bool }> = []
-    let mut k = 0
-    while k < topIdx {
-      popped = arrPush(popped, stack[k])
-      k = k + 1
-    }
-    stack = popped
-    if smapHas(seen, top.ifc.canonId) {
-      ()
-    } else if top.expanded {
-      seen = smapSet(seen, top.ifc.canonId, true)
-      order = arrPush(order, top.ifc)
-    } else {
-      stack = arrPush(stack, { ifc: top.ifc, expanded: true })
-      let mut ti = arrLen(top.ifc.types) - 1
-      while ti >= 0 {
-        match top.ifc.types[ti].kind {
-          WTDUse(srcSpec, _) => {
-            if !smapHas(seen, srcSpec) {
-              match lookupWitInterface(reg, srcSpec) {
-                SomeVal(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
-                NoneVal => fail("compose error: unknown transitive WIT interface '" ++ srcSpec ++ "'")
-              }
-            } else { () }
-          },
-          _ => ()
-        }
-        ti = ti - 1
-      }
-    }
-  }
-  order
+  topoSortWitIfaces(reg, seeds, true)
 }
 
 fn mergeUsedFnsOpt(a: Opt<Array<String>>, b: Opt<Array<String>>) -> Opt<Array<String>> / {} {
@@ -745,83 +703,32 @@ pub fn composeComponentBytes(
 
   let hostIfaces = collectComposedHostIfaces(reg, seedIds)
   let finalUsedFnsMap = usedFnsByIface
+  let initHost = encodeHostWitImportSections(reg, hostIfaces, fn(ifc) => {
+      let filterOpt = match smapGet(finalUsedFnsMap, ifc.canonId) {
+        SomeVal(fo) => fo,
+        NoneVal => SomeVal([])
+      }
+      let allIfcFuncs = arrFold(ifc.types, [], fn(acc, td) => {
+          match td.kind {
+            WTDResource(res) => arrConcat(acc, res.methods),
+            _ => acc
+          }
+      }).concat(ifc.funcs)
+      arrFilter(allIfcFuncs, fn(wf) => {
+          let expFnName = witExportFuncName(ifc, wf)
+          match filterOpt {
+            SomeVal(names) => arrContainsStr(names, expFnName),
+            NoneVal => true
+          }
+      })
+  })
 
   let outBytes = runSt(fn() => {
-      let sectionsRef: Ref<Array<ByteSeq>> = refNew([])
-      let nextCompTypeIdx = refNew(0)
-      let nextCompInstIdx = refNew(0)
-      let hostInstByIfaceRef: Ref<StrMap<Int>> = refNew(smapEmpty())
-      let aliasedTypeCacheRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+      let sectionsRef: Ref<Array<ByteSeq>> = refNew(initHost.sections)
+      let nextCompInstIdx = refNew(initHost.nextCompInstIdx)
 
       let pushSection = fn(secId: Int, payload: ByteSeq) => {
         refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
-      }
-
-      let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
-        let key = ifcId ++ "#" ++ witTypeName
-        match smapGet(refGet(aliasedTypeCacheRef), key) {
-          SomeVal(tIdx) => tIdx,
-          NoneVal => {
-            let instIdx = match smapGet(refGet(hostInstByIfaceRef), ifcId) {
-              SomeVal(ii) => ii,
-              NoneVal => fail("compose encoder error: WIT interface '" ++ ifcId ++ "' was not imported before aliasing '" ++ witTypeName ++ "'")
-            }
-            let aliasBytes = bcatAll([bone(3), bone(0), uleb128(instIdx), encodeName(witTypeName)])
-            pushSection(6, encodeVec([aliasBytes], fn(x) => x))
-            let tIdx = refGet(nextCompTypeIdx)
-            refSet(nextCompTypeIdx, tIdx + 1)
-            refSet(aliasedTypeCacheRef, smapSet(refGet(aliasedTypeCacheRef), key, tIdx))
-            tIdx
-          }
-        }
-      }
-
-      // 1. Emit shared host WIT imports (`hostIfaces`) via shared `encodeWitIfaceInstanceType`!
-      let mut hi = 0
-      while hi < arrLen(hostIfaces) {
-        let ifc = hostIfaces[hi]
-        let outerRefs = collectWitIfaceOuterTypeRefs(reg, ifc)
-        let mut outerAliases: StrMap<Int> = smapEmpty()
-        let mut oi = 0
-        while oi < arrLen(outerRefs) {
-          let r = outerRefs[oi]
-          let outIdx = ensureAliasedIfaceType(r.srcSpec, r.srcWitName)
-          outerAliases = smapSet(outerAliases, r.rowaName, outIdx)
-          oi = oi + 1
-        }
-
-        let filterOpt = match smapGet(finalUsedFnsMap, ifc.canonId) {
-          SomeVal(fo) => fo,
-          NoneVal => SomeVal([])
-        }
-
-        let allIfcFuncs = arrFold(ifc.types, [], fn(acc, td) => {
-            match td.kind {
-              WTDResource(res) => arrConcat(acc, res.methods),
-              _ => acc
-            }
-        }).concat(ifc.funcs)
-
-        let funcsToExport = arrFilter(allIfcFuncs, fn(wf) => {
-            let expFnName = witExportFuncName(ifc, wf)
-            match filterOpt {
-              SomeVal(names) => arrContainsStr(names, expFnName),
-              NoneVal => true
-            }
-        })
-
-        let instTypeBytes = encodeWitIfaceInstanceType(reg, ifc, outerAliases, funcsToExport)
-        pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
-        let instTypeIdx = refGet(nextCompTypeIdx)
-        refSet(nextCompTypeIdx, instTypeIdx + 1)
-
-        let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
-        pushSection(10, encodeVec([impBytes], fn(x) => x))
-        let compInstIdx = refGet(nextCompInstIdx)
-        refSet(nextCompInstIdx, compInstIdx + 1)
-        refSet(hostInstByIfaceRef, smapSet(refGet(hostInstByIfaceRef), ifc.canonId, compInstIdx))
-
-        hi = hi + 1
       }
 
       // 2. Embed downstream (`compIdx = 0`) and upstream (`compIdx = 1`) components in Section 4!
@@ -829,7 +736,7 @@ pub fn composeComponentBytes(
       pushSection(4, bytesToByteSeq(outerBytes))
 
       // 3. Instantiate downstream component (`compIdx = 0`) in Section 5!
-      let hostMap = refGet(hostInstByIfaceRef)
+      let hostMap = initHost.instByIface
       let innerArgs = arrMap(innerInfo.imports, fn(imp) => {
           let idx = match smapGet(hostMap, imp.ifcId) {
             SomeVal(ii) => ii,

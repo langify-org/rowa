@@ -6,7 +6,7 @@ import { jsonStringify, jsonParse, Json, JNull, JBool, JInt, JStr, JArr, JObj } 
 import { Span, Diag } from "../std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
-import { ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, TRecord, REmpty, RVar } from "../infer/types.rowa"
+import { occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature, ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, TRecord, REmpty, RVar } from "../infer/types.rowa"
 import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/wit.rowa"
 import { normalizePath, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "../wit/loader.rowa"
 
@@ -407,30 +407,6 @@ fn extractImportOnLine(src: String, line1: Int, col1: Int) -> Opt<String> {
 
 // --- Pretty-Printing Signatures for Hover ---
 
-fn occursRvInTy(rv: Int, t: Ty) -> Bool {
-  arrContainsInt(collectVarsTy(t, { tvs: [], rvs: [] }).rvs, rv)
-}
-
-fn formatTFnSignature(f: TFnDecl) -> String {
-  let paramTys = arrMap(f.params, fn(p) => p.ty)
-  let displayEff = match f.effRow {
-    RVar(rv) => {
-      let used = arrAny(paramTys, fn(pt) => occursRvInTy(rv, pt)) || occursRvInTy(rv, f.retTy)
-      if used { f.effRow } else { REmpty }
-    },
-    other => other
-  }
-  let cParts = arrMap(f.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
-  let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
-  let psStr = strJoin(arrMap(f.params, fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
-  let pubPfx = if f.isPub { "pub " } else { "" }
-  let effSuffix = match displayEff {
-    REmpty => " / {}",
-    r => ppEffRow(r)
-  }
-  pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
-}
-
 fn formatSchemeSignature(name: String, sc: Scheme) -> String {
   let cParts = arrMap(sc.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
   let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
@@ -438,7 +414,7 @@ fn formatSchemeSignature(name: String, sc: Scheme) -> String {
     TArrow(ps, ret, eff) => {
       let displayEff = match eff {
         RVar(rv) => {
-          let used = arrAny(ps, fn(pt) => occursRvInTy(rv, pt)) || occursRvInTy(rv, ret)
+          let used = arrAny(ps, fn(pt) => occursRowVarInTy(rv, pt)) || occursRowVarInTy(rv, ret)
           if used { eff } else { REmpty }
         },
         other => other
@@ -451,32 +427,6 @@ fn formatSchemeSignature(name: String, sc: Scheme) -> String {
     },
     other => "pub fn " ++ name ++ cPfx ++ ": " ++ ppTy(other)
   }
-}
-
-fn formatEnumSignature(en: TEnumInfo) -> String {
-  let pfx = if en.isPub { "pub " } else { "" }
-  let tps = if arrLen(en.tyVars) > 0 {
-    "<" ++ strJoin(arrMap(en.tyVars, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
-  } else { "" }
-  let cs = arrMap(en.ctors, fn(c) => {
-      if arrLen(c.fields) == 0 {
-        "  " ++ c.name
-      } else {
-        "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
-      }
-  })
-  pfx ++ "enum " ++ en.name ++ tps ++ " {\n" ++ strJoin(cs, ",\n") ++ "\n}"
-}
-
-fn formatEffectSignature(ef: TEffectInfo) -> String {
-  let pfx = if ef.isPub { "pub " } else { "" }
-  let tps = if arrLen(ef.tyParams) > 0 {
-    "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
-  } else { "" }
-  let ops = arrMap(ef.ops, fn(op) => {
-      "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
-  })
-  pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
 }
 
 fn formatTraitSignature(tr: TTraitInfo) -> String {
@@ -523,7 +473,7 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
               } else { "" }
               SomeVal("effect " ++ ef.localName ++ tps ++ "\nfn " ++ ef.localName ++ "." ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy))
             },
-            NoneVal => SomeVal(formatEffectSignature(ef))
+            NoneVal => SomeVal(formatTEffectSignature(ef))
           }
         },
         NoneVal => {
@@ -553,10 +503,10 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
             impFnOpt
           } else {
             match arrFind(allEnums, fn(en) => en.name == cw.word || arrAny(en.ctors, fn(c) => c.name == cw.word)) {
-              SomeVal(en) => SomeVal(formatEnumSignature(en)),
+              SomeVal(en) => SomeVal(formatTEnumSignature(en)),
               NoneVal => {
                 match arrFind(allEffects, fn(ef) => ef.localName == cw.word || ef.name == cw.word) {
-                  SomeVal(ef) => SomeVal(formatEffectSignature(ef)),
+                  SomeVal(ef) => SomeVal(formatTEffectSignature(ef)),
                   NoneVal => {
                     match arrFind(allTraits, fn(tr) => tr.name == cw.word) {
                       SomeVal(tr) => SomeVal(formatTraitSignature(tr)),

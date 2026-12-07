@@ -4,7 +4,7 @@ import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, 
 import { strJoin, strStartsWith, strSplit } from "std/string"
 import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapRemove, smapFold, smapValues, StrMap, Map } from "std/map"
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
-import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "../frontend/syntax.rowa"
+import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "../frontend/syntax.rowa"
 
 import {
   Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum,
@@ -1267,20 +1267,6 @@ fn bindClauseParamsLoop(
 
 // --- Tarjan's SCC for Mutually Recursive Top-Level `fn`s ---
 
-fn collectPatVarsForScc(pat: Pattern, acc: Array<String>) -> Array<String> {
-  match pat {
-    PatWild => acc,
-    PatVar(v) => pushUniqueStr(acc, v),
-    PatLitInt(_) => acc,
-    PatLitBool(_) => acc,
-    PatLitStr(_) => acc,
-    PatLitUnit => acc,
-    PatRecord(fs) => arrFold(fs, acc, fn(a, f) => collectPatVarsForScc(f.pat, a)),
-    PatCtor(_, _, ps) => arrFold(ps, acc, fn(a, p) => collectPatVarsForScc(p, a)),
-    PatOr(p1, p2) => collectPatVarsForScc(p2, collectPatVarsForScc(p1, acc))
-  }
-}
-
 fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<String> {
   match e {
     ELitInt(_) => acc,
@@ -1318,7 +1304,7 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     EMatch(s, arms) => {
       let acc1 = collectCallsExpr(bound, s, acc)
       arrFold(arms, acc1, fn(a, arm) => {
-          let bvs = collectPatVarsForScc(arm.pat, bound)
+          let bvs = collectPatBoundVars(arm.pat, bound)
           let a2 = match arm.guard {
             SomeVal(ge) => collectCallsExpr(bvs, ge, a),
             NoneVal => a

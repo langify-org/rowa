@@ -783,8 +783,6 @@ fn encodeCanonOpts(hasUtf8: Bool, memOpt: Opt<Int>, reallocOpt: Opt<Int>, isAsyn
 }
 
 fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Array<WitInterface> {
-  let mut order: Array<WitInterface> = []
-  let mut seen: StrMap<Bool> = smapEmpty()
   let mut seeds: Array<WitInterface> = []
 
   let addSeedIfaceId = fn(ifcId: String, cur: Array<WitInterface>) => {
@@ -860,6 +858,12 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
     ei = ei + 1
   }
 
+  topoSortWitIfaces(reg, seeds, false)
+}
+
+pub fn topoSortWitIfaces(reg: WitRegistry, seeds: Array<WitInterface>, strictDeps: Bool) -> Array<WitInterface> / { Diag } {
+  let mut order: Array<WitInterface> = []
+  let mut seen: StrMap<Bool> = smapEmpty()
   let mut stack: Array<{ ifc: WitInterface, expanded: Bool }> = []
   let mut si = arrLen(seeds) - 1
   while si >= 0 {
@@ -890,7 +894,11 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
             if !smapHas(seen, srcSpec) {
               match lookupWitInterface(reg, srcSpec) {
                 SomeVal(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
-                NoneVal => ()
+                NoneVal => {
+                  if strictDeps {
+                    fail("compose error: unknown transitive WIT interface '" ++ srcSpec ++ "'")
+                  } else { () }
+                }
               }
             } else { () }
           },
@@ -1153,18 +1161,108 @@ pub fn encodeWitIfaceInstanceType(
   })
 }
 
-pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
+pub type HostWitImportsInit = {
+  sections: Array<ByteSeq>,
+  nextCompTypeIdx: Int,
+  nextCompInstIdx: Int,
+  instByIface: StrMap<Int>,
+  aliasedTypeCache: StrMap<Int>
+}
+
+pub fn encodeHostWitImportSections(
+  reg: WitRegistry,
+  ifaces: Array<WitInterface>,
+  funcsForIface: (WitInterface) -> Array<WitFunc> / {}
+) -> HostWitImportsInit / { Diag } {
   runSt(fn() => {
       let sectionsRef: Ref<Array<ByteSeq>> = refNew([])
       let nextCompTypeIdx = refNew(0)
       let nextCompInstIdx = refNew(0)
+      let instByIfaceRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+      let aliasedTypeCacheRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+
+      let pushSection = fn(secId: Int, payload: ByteSeq) => {
+        refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
+      }
+
+      let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
+        let key = ifcId ++ "#" ++ witTypeName
+        match smapGet(refGet(aliasedTypeCacheRef), key) {
+          SomeVal(tIdx) => tIdx,
+          NoneVal => {
+            let instIdx = match smapGet(refGet(instByIfaceRef), ifcId) {
+              SomeVal(ii) => ii,
+              NoneVal => fail("component encoder error: WIT interface '" ++ ifcId ++ "' was not imported before aliasing '" ++ witTypeName ++ "'")
+            }
+            let aliasBytes = bcatAll([bone(3), bone(0), uleb128(instIdx), encodeName(witTypeName)])
+            pushSection(6, encodeVec([aliasBytes], fn(x) => x))
+            let tIdx = refGet(nextCompTypeIdx)
+            refSet(nextCompTypeIdx, tIdx + 1)
+            refSet(aliasedTypeCacheRef, smapSet(refGet(aliasedTypeCacheRef), key, tIdx))
+            tIdx
+          }
+        }
+      }
+
+      let mut ii = 0
+      while ii < arrLen(ifaces) {
+        let ifc = ifaces[ii]
+        let outerRefs = collectWitIfaceOuterTypeRefs(reg, ifc)
+        let mut outerAliases: StrMap<Int> = smapEmpty()
+        let mut oi = 0
+        while oi < arrLen(outerRefs) {
+          let r = outerRefs[oi]
+          let outIdx = ensureAliasedIfaceType(r.srcSpec, r.srcWitName)
+          outerAliases = smapSet(outerAliases, r.rowaName, outIdx)
+          oi = oi + 1
+        }
+
+        let funcsToExport = funcsForIface(ifc)
+        let instTypeBytes = encodeWitIfaceInstanceType(reg, ifc, outerAliases, funcsToExport)
+        pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
+        let instTypeIdx = refGet(nextCompTypeIdx)
+        refSet(nextCompTypeIdx, instTypeIdx + 1)
+
+        let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
+        pushSection(10, encodeVec([impBytes], fn(x) => x))
+        let compInstIdx = refGet(nextCompInstIdx)
+        refSet(nextCompInstIdx, compInstIdx + 1)
+        refSet(instByIfaceRef, smapSet(refGet(instByIfaceRef), ifc.canonId, compInstIdx))
+
+        ii = ii + 1
+      }
+
+      {
+        sections: refGet(sectionsRef),
+        nextCompTypeIdx: refGet(nextCompTypeIdx),
+        nextCompInstIdx: refGet(nextCompInstIdx),
+        instByIface: refGet(instByIfaceRef),
+        aliasedTypeCache: refGet(aliasedTypeCacheRef)
+      }
+  })
+}
+
+pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
+  let importIfaces = collectNeededImportIfaces(spec.reg, spec)
+  let initHost = encodeHostWitImportSections(spec.reg, importIfaces, fn(ifc) => {
+      arrFold(spec.usedWitImports, [], fn(acc, uwi) => {
+          match uwi {
+            UWIFunc(uIfc, wf, _) => if uIfc.canonId == ifc.canonId { arrPush(acc, wf) } else { acc },
+            UWIResDrop(_, _, _) => acc
+          }
+      })
+  })
+  runSt(fn() => {
+      let sectionsRef: Ref<Array<ByteSeq>> = refNew(initHost.sections)
+      let nextCompTypeIdx = refNew(initHost.nextCompTypeIdx)
+      let nextCompInstIdx = refNew(initHost.nextCompInstIdx)
       let nextCompFuncIdx = refNew(0)
       let nextCoreMemIdx = refNew(0)
       let nextCoreFuncIdx = refNew(0)
       let nextCoreInstIdx = refNew(0)
 
-      let compInstByIfaceRef: Ref<StrMap<Int>> = refNew(smapEmpty())
-      let aliasedTypeCacheRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+      let compInstByIfaceRef: Ref<StrMap<Int>> = refNew(initHost.instByIface)
+      let aliasedTypeCacheRef: Ref<StrMap<Int>> = refNew(initHost.aliasedTypeCache)
       let compTypeCacheRef: Ref<StrMap<Int>> = refNew(smapEmpty())
 
       let pushSection = fn(secId: Int, payload: ByteSeq) => {
@@ -1188,43 +1286,6 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
             tIdx
           }
         }
-      }
-
-      // 1. Emit Component Types & Imports for all needed WIT interfaces!
-      let importIfaces = collectNeededImportIfaces(spec.reg, spec)
-      let mut ii = 0
-      while ii < arrLen(importIfaces) {
-        let ifc = importIfaces[ii]
-
-        let outerRefs = collectWitIfaceOuterTypeRefs(spec.reg, ifc)
-        let mut outerAliases: StrMap<Int> = smapEmpty()
-        let mut oi = 0
-        while oi < arrLen(outerRefs) {
-          let r = outerRefs[oi]
-          let outIdx = ensureAliasedIfaceType(r.srcSpec, r.srcWitName)
-          outerAliases = smapSet(outerAliases, r.rowaName, outIdx)
-          oi = oi + 1
-        }
-
-        let funcsToExport = arrFold(spec.usedWitImports, [], fn(acc, uwi) => {
-            match uwi {
-              UWIFunc(uIfc, wf, _) => if uIfc.canonId == ifc.canonId { arrPush(acc, wf) } else { acc },
-              UWIResDrop(_, _, _) => acc
-            }
-        })
-
-        let instTypeBytes = encodeWitIfaceInstanceType(spec.reg, ifc, outerAliases, funcsToExport)
-        pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
-        let instTypeIdx = refGet(nextCompTypeIdx)
-        refSet(nextCompTypeIdx, instTypeIdx + 1)
-
-        let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
-        pushSection(10, encodeVec([impBytes], fn(x) => x))
-        let compInstIdx = refGet(nextCompInstIdx)
-        refSet(nextCompInstIdx, compInstIdx + 1)
-        refSet(compInstByIfaceRef, smapSet(refGet(compInstByIfaceRef), ifc.canonId, compInstIdx))
-
-        ii = ii + 1
       }
 
       let pushCompDefType = fn(key: String, defBytes: ByteSeq) => {

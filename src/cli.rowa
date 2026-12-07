@@ -20,6 +20,7 @@ import {
 } from "./frontend/syntax.rowa"
 import { parseProgramAt } from "./frontend/parser.rowa"
 import {
+  occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature,
   ppEffRow, ppTy, collectVarsTy, substVarsRow,
   TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo,
   TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram,
@@ -175,57 +176,13 @@ fn cacheLookupRead(cache: StrMap<Result<String, String>>, rawPath: String) -> Re
   }
 }
 
-fn occursRowVarInTy(rv: Int, t: Ty) -> Bool {
-  let vars = collectVarsTy(t, { tvs: [], rvs: [] })
-  arrContainsInt(vars.rvs, rv)
-}
-
-fn formatFnSig(f: TFnDecl) -> String {
-  let paramTys = arrMap(f.params, fn(p) => p.ty)
-  let displayEff = match f.effRow {
-    RVar(rv) => {
-      let used = arrAny(paramTys, fn(pt) => occursRowVarInTy(rv, pt)) || occursRowVarInTy(rv, f.retTy)
-      if used { f.effRow } else { REmpty }
-    },
-    other => other
-  }
-  let cParts = arrMap(f.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
-  let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
-  let psStr = strJoin(arrMap(f.params, fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
-  let pubPfx = if f.isPub { "pub " } else { "" }
-  let effSuffix = match displayEff {
-    REmpty => " / {}",
-    r => ppEffRow(r)
-  }
-  pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
-}
-
 fn formatRootDecls(root: TProgram) -> String {
   let visibleEnums = arrFilter(root.enums, fn(en) => arrLen(en.ctors) == 0 || !strStartsWith(en.ctors[0].name, "__"))
-  let enumLines = arrMap(visibleEnums, fn(en) => {
-      let pfx = if en.isPub { "pub " } else { "" }
-      let cs = arrMap(en.ctors, fn(c) => {
-          if arrLen(c.fields) == 0 {
-            "  " ++ c.name
-          } else {
-            "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
-          }
-      })
-      pfx ++ "enum " ++ en.name ++ " {\n" ++ strJoin(cs, "\n") ++ "\n}"
-  })
+  let enumLines = arrMap(visibleEnums, formatTEnumSignature)
   let visibleEffs = arrFilter(root.effects, fn(ef) => ef.name != "Async")
-  let effLines = arrMap(visibleEffs, fn(ef) => {
-      let pfx = if ef.isPub { "pub " } else { "" }
-      let tps = if arrLen(ef.tyParams) > 0 {
-        "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
-      } else { "" }
-      let ops = arrMap(ef.ops, fn(op) => {
-          "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
-      })
-      pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
-  })
+  let effLines = arrMap(visibleEffs, formatTEffectSignature)
   let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$") && !strStartsWith(f.name, "__wit_exp$"))
-  let fnLines = arrMap(visibleFns, formatFnSig)
+  let fnLines = arrMap(visibleFns, formatTFnSignature)
   strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
 }
 

@@ -380,6 +380,178 @@ pub fn ppTy(t: Ty) -> String {
   }
 }
 
+pub fn collectTPatBoundVars(pat: TPat, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> / {} {
+  match pat {
+    TPWild(_) | TPLitInt(_) | TPLitBool(_) | TPLitStr(_) | TPLitUnit => acc,
+    TPVar(x, t) => if arrAny(acc, fn(v) => v.name == x) { acc } else { arrPush(acc, { name: x, ty: t }) },
+    TPRecord(_, fs) => arrFold(fs, acc, fn(a, f) => collectTPatBoundVars(f.pat, a)),
+    TPVariantTag(_, _, sp, _) => collectTPatBoundVars(sp, acc),
+    TPEnumCtor(_, _, _, sps) => arrFold(sps, acc, fn(a, sp) => collectTPatBoundVars(sp.pat, a)),
+    TPOr(p1, p2, _) => collectTPatBoundVars(p2, collectTPatBoundVars(p1, acc))
+  }
+}
+
+pub fn collectTPatNames(pat: TPat, acc: Array<String>) -> Array<String> / {} {
+  arrFold(collectTPatBoundVars(pat, []), acc, fn(a, v) => pushUniqueStr(a, v.name))
+}
+
+pub fn containsTResume(e: TExpr) -> Bool / {} {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
+    TEBreak(_) | TEContinue(_) => false,
+    TEResume(_, _) => true,
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) => containsTResume(x),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => containsTResume(l) || containsTResume(r),
+    TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => containsTResume(v) || containsTResume(b),
+    TEIf(c, tb, eb, _) => containsTResume(c) || containsTResume(tb) || containsTResume(eb),
+    TELam(_, b, _, _) => containsTResume(b),
+    TEApp(f, args, _, _) => containsTResume(f) || arrAny(args, containsTResume),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => arrAny(args, containsTResume),
+    TERecLit(fs, _) => arrAny(fs, fn(f) => containsTResume(f.expr)),
+    TERecUpdate(b, fs, _) => containsTResume(b) || arrAny(fs, fn(f) => containsTResume(f.expr)),
+    TEMatch(s, arms, _) => {
+      containsTResume(s) || arrAny(arms, fn(a) => {
+          let gh = match a.guard { SomeVal(g) => containsTResume(g), NoneVal => false }
+          gh || containsTResume(a.body)
+      })
+    },
+    TEHandle(_, b, _, _, _) => containsTResume(b)
+  }
+}
+
+// Strictly 1-shot tail-resumptive: EVERY execution path ends in `resume(v)` (`SpawnSafe` across fiber boundaries).
+pub fn isStrictlyTailResumptiveClause(e: TExpr) -> Bool / {} {
+  match e {
+    TEResume(arg, _) => !containsTResume(arg),
+    TELetIn(_, v, _, b, _) => !containsTResume(v) && isStrictlyTailResumptiveClause(b),
+    TELetMut(_, v, _, b, _) => !containsTResume(v) && isStrictlyTailResumptiveClause(b),
+    TEIf(c, tb, eb, _) => !containsTResume(c) && isStrictlyTailResumptiveClause(tb) && isStrictlyTailResumptiveClause(eb),
+    TEMatch(s, arms, _) => {
+      !containsTResume(s) && arrLen(arms) > 0 && arrAll(arms, fn(a) => {
+          let gOk = match a.guard { SomeVal(g) => !containsTResume(g), NoneVal => true }
+          gOk && isStrictlyTailResumptiveClause(a.body)
+      })
+    },
+    _ => false
+  }
+}
+
+// Non-CPS handler clause: either 0-shot aborting (`!containsTResume`) or 1-shot tail-resumptive (`TEMatch` with empty arms allowed).
+pub fn isTailResumptiveClause(e: TExpr) -> Bool / {} {
+  if !containsTResume(e) {
+    true
+  } else {
+    match e {
+      TEMatch(s, arms, _) => {
+        !containsTResume(s) && arrAll(arms, fn(a) => {
+            let gOk = match a.guard { SomeVal(g) => !containsTResume(g), NoneVal => true }
+            gOk && isTailResumptiveClause(a.body)
+        })
+      },
+      TELetIn(_, v, _, b, _) => !containsTResume(v) && isTailResumptiveClause(b),
+      TELetMut(_, v, _, b, _) => !containsTResume(v) && isTailResumptiveClause(b),
+      TEIf(c, tb, eb, _) => !containsTResume(c) && isTailResumptiveClause(tb) && isTailResumptiveClause(eb),
+      TEResume(arg, _) => !containsTResume(arg),
+      _ => false
+    }
+  }
+}
+
+pub fn mapTypesTPat(fTy: (Ty) -> Ty, pat: TPat) -> TPat {
+  match pat {
+    TPWild(t) => TPWild(fTy(t)),
+    TPVar(x, t) => TPVar(x, fTy(t)),
+    TPLitInt(n) => TPLitInt(n),
+    TPLitBool(b) => TPLitBool(b),
+    TPLitStr(s) => TPLitStr(s),
+    TPLitUnit => TPLitUnit,
+    TPRecord(rt, fs) => {
+      let fs1 = arrMap(fs, fn(f) => { label: f.label, pat: mapTypesTPat(fTy, f.pat), fieldTy: fTy(f.fieldTy) })
+      TPRecord(fTy(rt), fs1)
+    },
+    TPVariantTag(vt, c, sp, pt) => TPVariantTag(fTy(vt), c, mapTypesTPat(fTy, sp), fTy(pt)),
+    TPEnumCtor(et, en, c, sps) => {
+      let sps1 = arrMap(sps, fn(sp) => { pat: mapTypesTPat(fTy, sp.pat), fieldTy: fTy(sp.fieldTy) })
+      TPEnumCtor(fTy(et), en, c, sps1)
+    },
+    TPOr(p1, p2, t) => TPOr(mapTypesTPat(fTy, p1), mapTypesTPat(fTy, p2), fTy(t))
+  }
+}
+
+pub fn mapChildrenTExpr(
+  fExpr: (TExpr) -> TExpr,
+  fPat: (TPat) -> TPat,
+  fTy: (Ty) -> Ty,
+  fRow: (Row) -> Row,
+  expr: TExpr
+) -> TExpr {
+  match expr {
+    TELitInt(n) => TELitInt(n),
+    TELitInt64(s) => TELitInt64(s),
+    TELitFloat(s) => TELitFloat(s),
+    TELitBool(b) => TELitBool(b),
+    TELitStr(s) => TELitStr(s),
+    TELitUnit => TELitUnit,
+    TELocalVar(x, t) => TELocalVar(x, fTy(t)),
+    TESccFnRef(f, t) => TESccFnRef(f, fTy(t)),
+    TETopFnRef(f, ts, rs, t) => TETopFnRef(f, arrMap(ts, fTy), arrMap(rs, fRow), fTy(t)),
+    TEBuiltin(b, args, t) => TEBuiltin(b, arrMap(args, fExpr), fTy(t)),
+    TEUnaryNeg(x) => TEUnaryNeg(fExpr(x)),
+    TEUnaryNot(x) => TEUnaryNot(fExpr(x)),
+    TEBinOp(op, l, r, t) => TEBinOp(op, fExpr(l), fExpr(r), fTy(t)),
+    TELetIn(x, v, vt, b, t) => TELetIn(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    TELetMut(x, v, vt, b, t) => TELetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    TEMutVarGet(x, t) => TEMutVarGet(x, fTy(t)),
+    TEMutAssign(x, r, vt) => TEMutAssign(x, fExpr(r), fTy(vt)),
+    TEWhile(c, b) => TEWhile(fExpr(c), fExpr(b)),
+    TEBreak(t) => TEBreak(fTy(t)),
+    TEContinue(t) => TEContinue(fTy(t)),
+    TEIf(c, tb, eb, t) => TEIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),
+    TELam(ps, b, eff, t) => {
+      let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: fTy(p.ty) })
+      TELam(ps1, fExpr(b), fRow(eff), fTy(t))
+    },
+    TEApp(f, args, eff, t) => TEApp(fExpr(f), arrMap(args, fExpr), fRow(eff), fTy(t)),
+    TEArrLit(es, et, t) => TEArrLit(arrMap(es, fExpr), fTy(et), fTy(t)),
+    TEArrIndex(tg, ix, t) => TEArrIndex(fExpr(tg), fExpr(ix), fTy(t)),
+    TERecLit(fs, t) => TERecLit(arrMap(fs, fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t)),
+    TERecUpdate(base, fs, t) => {
+      TERecUpdate(fExpr(base), arrMap(fs, fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t))
+    },
+    TEField(tg, lbl, t) => TEField(fExpr(tg), lbl, fTy(t)),
+    TETag(c, p, t) => TETag(c, fExpr(p), fTy(t)),
+    TEMatch(scr, arms, t) => {
+      let arms1 = arrMap(arms, fn(arm) => {
+          let g1 = match arm.guard {
+            SomeVal(ge) => SomeVal(fExpr(ge)),
+            NoneVal => NoneVal
+          }
+          { pat: fPat(arm.pat), guard: g1, body: fExpr(arm.body) }
+      })
+      TEMatch(fExpr(scr), arms1, fTy(t))
+    },
+    TEEnumCtor(en, c, args, t) => TEEnumCtor(en, c, arrMap(args, fExpr), fTy(t)),
+    TETraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => {
+      TETraitCall(tr, mn, fTy(stTy), arrMap(exTys, fTy), arrMap(rArgs, fRow), arrMap(args, fExpr), fRow(ef), fTy(t))
+    },
+    TEPerform(ef, op, args, t) => TEPerform(ef, op, arrMap(args, fExpr), fTy(t)),
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = arrMap(cs, fn(cl) => {
+          match cl {
+            THClause(en, on, ps, ort, b) => {
+              let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: fTy(p.ty) })
+              THClause(en, on, ps1, fTy(ort), fExpr(b))
+            }
+          }
+      })
+      TEHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
+    },
+    TEResume(arg, t) => TEResume(fExpr(arg), fTy(t))
+  }
+}
+
 // --- O(1) Union-Find Substitution State ---
 
 pub enum EnvEntry {
@@ -580,190 +752,33 @@ pub fn zonkRow(st: InferSt, r: Row) -> Row {
 }
 
 pub fn zonkTPat(st: InferSt, pat: TPat) -> TPat {
-  match pat {
-    TPWild(t) => TPWild(zonkTy(st, t)),
-    TPVar(x, t) => TPVar(x, zonkTy(st, t)),
-    TPLitInt(n) => TPLitInt(n),
-    TPLitBool(b) => TPLitBool(b),
-    TPLitStr(s) => TPLitStr(s),
-    TPLitUnit => TPLitUnit,
-    TPRecord(rt, fs) => {
-      let fs1 = arrMap(fs, fn(f) => { label: f.label, pat: zonkTPat(st, f.pat), fieldTy: zonkTy(st, f.fieldTy) })
-      TPRecord(zonkTy(st, rt), fs1)
-    },
-    TPVariantTag(vt, c, sp, pt) => {
-      TPVariantTag(zonkTy(st, vt), c, zonkTPat(st, sp), zonkTy(st, pt))
-    },
-    TPEnumCtor(et, en, c, sps) => {
-      let sps1 = arrMap(sps, fn(sp) => { pat: zonkTPat(st, sp.pat), fieldTy: zonkTy(st, sp.fieldTy) })
-      TPEnumCtor(zonkTy(st, et), en, c, sps1)
-    },
-    TPOr(p1, p2, t) => TPOr(zonkTPat(st, p1), zonkTPat(st, p2), zonkTy(st, t))
-  }
+  mapTypesTPat(fn(t) => zonkTy(st, t), pat)
 }
 
 pub fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
-  match expr {
-    TELitInt(n) => TELitInt(n),
-    TELitInt64(s) => TELitInt64(s),
-    TELitFloat(s) => TELitFloat(s),
-    TELitBool(b) => TELitBool(b),
-    TELitStr(s) => TELitStr(s),
-    TELitUnit => TELitUnit,
-    TELocalVar(x, t) => TELocalVar(x, zonkTy(st, t)),
-    TESccFnRef(f, t) => TESccFnRef(f, zonkTy(st, t)),
-    TETopFnRef(f, ts, rs, t) => {
-      TETopFnRef(f, arrMap(ts, fn(x) => zonkTy(st, x)), arrMap(rs, fn(x) => zonkRow(st, x)), zonkTy(st, t))
-    },
-    TEBuiltin(b, args, t) => {
-      TEBuiltin(b, arrMap(args, fn(a) => zonkTExpr(st, a)), zonkTy(st, t))
-    },
-    TEUnaryNeg(e) => TEUnaryNeg(zonkTExpr(st, e)),
-    TEUnaryNot(e) => TEUnaryNot(zonkTExpr(st, e)),
-    TEBinOp(op, l, r, t) => {
-      TEBinOp(op, zonkTExpr(st, l), zonkTExpr(st, r), zonkTy(st, t))
-    },
-    TELetIn(x, v, vt, b, t) => {
-      TELetIn(x, zonkTExpr(st, v), zonkTy(st, vt), zonkTExpr(st, b), zonkTy(st, t))
-    },
-    TELetMut(x, v, vt, b, t) => {
-      TELetMut(x, zonkTExpr(st, v), zonkTy(st, vt), zonkTExpr(st, b), zonkTy(st, t))
-    },
-    TEMutVarGet(x, t) => TEMutVarGet(x, zonkTy(st, t)),
-    TEMutAssign(x, r, t) => TEMutAssign(x, zonkTExpr(st, r), zonkTy(st, t)),
-    TEWhile(c, b) => TEWhile(zonkTExpr(st, c), zonkTExpr(st, b)),
-    TEBreak(t) => TEBreak(zonkTy(st, t)),
-    TEContinue(t) => TEContinue(zonkTy(st, t)),
-    TEIf(c, tb, eb, t) => {
-      TEIf(zonkTExpr(st, c), zonkTExpr(st, tb), zonkTExpr(st, eb), zonkTy(st, t))
-    },
-    TELam(ps, b, eff, t) => {
-      let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-      TELam(ps1, zonkTExpr(st, b), zonkRow(st, eff), zonkTy(st, t))
-    },
-    TEApp(f, args, eff, t) => {
-      TEApp(zonkTExpr(st, f), arrMap(args, fn(a) => zonkTExpr(st, a)), zonkRow(st, eff), zonkTy(st, t))
-    },
-    TEArrLit(es, et, t) => {
-      TEArrLit(arrMap(es, fn(e) => zonkTExpr(st, e)), zonkTy(st, et), zonkTy(st, t))
-    },
-    TEArrIndex(tgt, idx, t) => {
-      TEArrIndex(zonkTExpr(st, tgt), zonkTExpr(st, idx), zonkTy(st, t))
-    },
-    TERecLit(fs, t) => {
-      TERecLit(arrMap(fs, fn(f) => { label: f.label, expr: zonkTExpr(st, f.expr) }), zonkTy(st, t))
-    },
-    TERecUpdate(base, fs, t) => {
-      TERecUpdate(zonkTExpr(st, base), arrMap(fs, fn(f) => { label: f.label, expr: zonkTExpr(st, f.expr) }), zonkTy(st, t))
-    },
-    TEField(tgt, lbl, t) => {
-      TEField(zonkTExpr(st, tgt), lbl, zonkTy(st, t))
-    },
-    TETag(ctor, p, t) => {
-      TETag(ctor, zonkTExpr(st, p), zonkTy(st, t))
-    },
-    TEMatch(scr, arms, t) => {
-      let arms1 = arrMap(arms, fn(arm) => {
-          let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(zonkTExpr(st, ge)),
-            NoneVal => NoneVal
-          }
-          { pat: zonkTPat(st, arm.pat), guard: g1, body: zonkTExpr(st, arm.body) }
-      })
-      TEMatch(zonkTExpr(st, scr), arms1, zonkTy(st, t))
-    },
-    TEEnumCtor(en, ctor, args, t) => {
-      TEEnumCtor(en, ctor, arrMap(args, fn(a) => zonkTExpr(st, a)), zonkTy(st, t))
-    },
-    TETraitCall(tr, mn, stTy, exTys, rArgs, args, eff, t) => {
-      TETraitCall(
-        tr,
-        mn,
-        zonkTy(st, stTy),
-        arrMap(exTys, fn(x) => zonkTy(st, x)),
-        arrMap(rArgs, fn(r) => zonkRow(st, r)),
-        arrMap(args, fn(a) => zonkTExpr(st, a)),
-        zonkRow(st, eff),
-        zonkTy(st, t)
-      )
-    },
-    TEPerform(eff, op, args, t) => {
-      TEPerform(eff, op, arrMap(args, fn(a) => zonkTExpr(st, a)), zonkTy(st, t))
-    },
-    TEHandle(effs, body, cs, outEff, t) => {
-      let cs1 = arrMap(cs, fn(cl) => {
-          match cl {
-            THClause(en, on, ps, ort, b) => {
-              let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-              THClause(en, on, ps1, zonkTy(st, ort), zonkTExpr(st, b))
-            }
-          }
-      })
-      TEHandle(effs, zonkTExpr(st, body), cs1, zonkRow(st, outEff), zonkTy(st, t))
-    },
-    TEResume(arg, t) => {
-      TEResume(zonkTExpr(st, arg), zonkTy(st, t))
-    }
-  }
+  mapChildrenTExpr(
+    fn(x) => zonkTExpr(st, x),
+    fn(p) => zonkTPat(st, p),
+    fn(t) => zonkTy(st, t),
+    fn(r) => zonkRow(st, r),
+    expr
+  )
 }
 
-pub fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExpr {
+pub fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> TExpr / {} {
   match expr {
     TESccFnRef(f, t) => {
       TETopFnRef(f, arrMap(tyVars, fn(v) => TVar(v)), arrMap(rowVars, fn(rv) => RVar(rv)), t)
     },
-    TELitInt(n) => TELitInt(n),
-    TELitInt64(s) => TELitInt64(s),
-    TELitFloat(s) => TELitFloat(s),
-    TELitBool(b) => TELitBool(b),
-    TELitStr(s) => TELitStr(s),
-    TELitUnit => TELitUnit,
-    TELocalVar(x, t) => TELocalVar(x, t),
-    TETopFnRef(f, ts, rs, t) => TETopFnRef(f, ts, rs, t),
-    TEBuiltin(b, as, t) => TEBuiltin(b, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
-    TEUnaryNeg(e) => TEUnaryNeg(finalizeSccRefs(tyVars, rowVars, e)),
-    TEUnaryNot(e) => TEUnaryNot(finalizeSccRefs(tyVars, rowVars, e)),
-    TEBinOp(op, l, r, t) => TEBinOp(op, finalizeSccRefs(tyVars, rowVars, l), finalizeSccRefs(tyVars, rowVars, r), t),
-    TELetIn(x, v, vt, b, t) => TELetIn(x, finalizeSccRefs(tyVars, rowVars, v), vt, finalizeSccRefs(tyVars, rowVars, b), t),
-    TELetMut(x, v, vt, b, t) => TELetMut(x, finalizeSccRefs(tyVars, rowVars, v), vt, finalizeSccRefs(tyVars, rowVars, b), t),
-    TEMutVarGet(x, t) => TEMutVarGet(x, t),
-    TEMutAssign(x, r, vt) => TEMutAssign(x, finalizeSccRefs(tyVars, rowVars, r), vt),
-    TEWhile(c, b) => TEWhile(finalizeSccRefs(tyVars, rowVars, c), finalizeSccRefs(tyVars, rowVars, b)),
-    TEBreak(t) => TEBreak(t),
-    TEContinue(t) => TEContinue(t),
-    TEIf(c, tb, eb, t) => TEIf(finalizeSccRefs(tyVars, rowVars, c), finalizeSccRefs(tyVars, rowVars, tb), finalizeSccRefs(tyVars, rowVars, eb), t),
-    TELam(ps, b, eff, t) => TELam(ps, finalizeSccRefs(tyVars, rowVars, b), eff, t),
-    TEApp(f, as, eff, t) => TEApp(finalizeSccRefs(tyVars, rowVars, f), arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), eff, t),
-    TEArrLit(es, et, t) => TEArrLit(arrMap(es, fn(e) => finalizeSccRefs(tyVars, rowVars, e)), et, t),
-    TEArrIndex(tg, ix, t) => TEArrIndex(finalizeSccRefs(tyVars, rowVars, tg), finalizeSccRefs(tyVars, rowVars, ix), t),
-    TERecLit(fs, t) => TERecLit(arrMap(fs, fn(f) => { label: f.label, expr: finalizeSccRefs(tyVars, rowVars, f.expr) }), t),
-    TERecUpdate(b, fs, t) => TERecUpdate(finalizeSccRefs(tyVars, rowVars, b), arrMap(fs, fn(f) => { label: f.label, expr: finalizeSccRefs(tyVars, rowVars, f.expr) }), t),
-    TEField(tg, l, t) => TEField(finalizeSccRefs(tyVars, rowVars, tg), l, t),
-    TETag(c, p, t) => TETag(c, finalizeSccRefs(tyVars, rowVars, p), t),
-    TEMatch(s, arms, t) => {
-      let arms1 = arrMap(arms, fn(arm) => {
-          let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(finalizeSccRefs(tyVars, rowVars, ge)),
-            NoneVal => NoneVal
-          }
-          { pat: arm.pat, guard: g1, body: finalizeSccRefs(tyVars, rowVars, arm.body) }
-      })
-      TEMatch(finalizeSccRefs(tyVars, rowVars, s), arms1, t)
-    },
-    TEEnumCtor(en, c, as, t) => TEEnumCtor(en, c, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
-    TETraitCall(tr, mn, stTy, exTys, rArgs, as, ef, t) => {
-      TETraitCall(tr, mn, stTy, exTys, rArgs, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), ef, t)
-    },
-    TEPerform(ef, op, as, t) => TEPerform(ef, op, arrMap(as, fn(a) => finalizeSccRefs(tyVars, rowVars, a)), t),
-    TEHandle(efs, b, cs, oe, t) => {
-      let cs1 = arrMap(cs, fn(cl) => {
-          match cl {
-            THClause(en, on, ps, ort, cb) => THClause(en, on, ps, ort, finalizeSccRefs(tyVars, rowVars, cb))
-          }
-      })
-      TEHandle(efs, finalizeSccRefs(tyVars, rowVars, b), cs1, oe, t)
-    },
-    TEResume(arg, t) => TEResume(finalizeSccRefs(tyVars, rowVars, arg), t)
+    other => {
+      mapChildrenTExpr(
+        fn(x) => finalizeSccRefs(tyVars, rowVars, x),
+        fn(p) => p,
+        fn(t) => t,
+        fn(r) => r,
+        other
+      )
+    }
   }
 }
 
@@ -1446,4 +1461,56 @@ pub fn findEnumByCtor(
       }
     }
   }
+}
+
+// --- Shared Signature & Declaration Pretty-Printers (`rowac check` & `rowac lsp`) ---
+
+pub fn occursRowVarInTy(rv: Int, t: Ty) -> Bool / {} {
+  arrContainsInt(collectVarsTy(t, { tvs: [], rvs: [] }).rvs, rv)
+}
+
+pub fn formatTFnSignature(f: TFnDecl) -> String / {} {
+  let paramTys = arrMap(f.params, fn(p) => p.ty)
+  let displayEff = match f.effRow {
+    RVar(rv) => {
+      let used = arrAny(paramTys, fn(pt) => occursRowVarInTy(rv, pt)) || occursRowVarInTy(rv, f.retTy)
+      if used { f.effRow } else { REmpty }
+    },
+    other => other
+  }
+  let cParts = arrMap(f.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
+  let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
+  let psStr = strJoin(arrMap(f.params, fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
+  let pubPfx = if f.isPub { "pub " } else { "" }
+  let effSuffix = match displayEff {
+    REmpty => " / {}",
+    r => ppEffRow(r)
+  }
+  pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
+}
+
+pub fn formatTEnumSignature(en: TEnumInfo) -> String / {} {
+  let pfx = if en.isPub { "pub " } else { "" }
+  let tps = if arrLen(en.tyVars) > 0 {
+    "<" ++ strJoin(arrMap(en.tyVars, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
+  } else { "" }
+  let cs = arrMap(en.ctors, fn(c) => {
+      if arrLen(c.fields) == 0 {
+        "  " ++ c.name
+      } else {
+        "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
+      }
+  })
+  pfx ++ "enum " ++ en.name ++ tps ++ " {\n" ++ strJoin(cs, ",\n") ++ "\n}"
+}
+
+pub fn formatTEffectSignature(ef: TEffectInfo) -> String / {} {
+  let pfx = if ef.isPub { "pub " } else { "" }
+  let tps = if arrLen(ef.tyParams) > 0 {
+    "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
+  } else { "" }
+  let ops = arrMap(ef.ops, fn(op) => {
+      "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+  })
+  pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
 }

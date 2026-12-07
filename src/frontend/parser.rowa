@@ -2,7 +2,7 @@ import { Opt, NoneVal, SomeVal } from "std/option"
 import { arrMap, arrMapIdx } from "std/array"
 import { isDigit, isUpper, isIdentStart, isIdentCont, parseDecimalInt } from "std/string"
 import { formatDiagnostic, fail, Span, Diag } from "../std.rowa"
-import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
+import { matchRowaTwoSym, isRowaSingleSym, scanRowaNumberLiteral, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
 
 // src/frontend/parser.rowa — Complete Rowa Lexer & Recursive-Descent Parser written in Rowa!
 
@@ -25,29 +25,6 @@ fn isKeyword(s: String) -> Bool {
     "import" | "enum" | "handle" | "with" | "resume" | "type" | "true" | "false" => true,
     _ => false
   }
-}
-
-fn matchTwoCharSym(b0: Int, b1: Int) -> String {
-  if b0 == 43 && b1 == 43 { "++" }
-  else if b0 == 61 && b1 == 61 { "==" }
-  else if b0 == 33 && b1 == 61 { "!=" }
-  else if b0 == 60 && b1 == 61 { "<=" }
-  else if b0 == 62 && b1 == 61 { ">=" }
-  else if b0 == 60 && b1 == 60 { "<<" }
-  else if b0 == 62 && b1 == 62 { ">>" }
-  else if b0 == 38 && b1 == 38 { "&&" }
-  else if b0 == 124 && b1 == 124 { "||" }
-  else if b0 == 45 && b1 == 62 { "->" }
-  else if b0 == 61 && b1 == 62 { "=>" }
-  else { "" }
-}
-
-fn isSingleSymByte(b: Int) -> Bool {
-  b == 43 || b == 45 || b == 42 || b == 47 || b == 37 ||
-  b == 38 || b == 124 || b == 94 ||
-  b == 60 || b == 62 || b == 61 || b == 33 ||
-  b == 58 || b == 44 || b == 59 || b == 46 ||
-  b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93
 }
 
 pub fn tokenize(src: String) -> Array<Token> {
@@ -142,52 +119,21 @@ pub fn tokenize(src: String) -> Array<Token> {
       }
       acc = arrPush(acc, mkTok("str", text, 0, sLine, sCol))
     } else if isDigit(b) {
-      let mut j = i + 1
-      while j < n && isDigit(strByteAt(src, j)) {
-        j = j + 1
-      }
-      if j < n && strByteAt(src, j) == 76 {
-        let numStr = strSlice(src, i, j)
+      let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].tag == "."
+      let numRes = scanRowaNumberLiteral(src, i, prevIsDot)
+      if numRes.kind == "int64" {
+        let numStr = strSlice(src, i, numRes.endIdx - 1)
         acc = arrPush(acc, mkTok("int64", numStr, 0, line, col))
-        col = col + (j + 1 - i)
-        i = j + 1
+      } else if numRes.kind == "float" {
+        let fltStr = strSlice(src, i, numRes.endIdx)
+        acc = arrPush(acc, mkTok("float", fltStr, 0, line, col))
       } else {
-        let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].tag == "."
-        let mut k = j
-        let mut isFlt = false
-        if !prevIsDot && k + 1 < n && strByteAt(src, k) == 46 && isDigit(strByteAt(src, k + 1)) {
-          isFlt = true
-          k = k + 2
-          while k < n && isDigit(strByteAt(src, k)) {
-            k = k + 1
-          }
-        }
-        if !prevIsDot && k < n && (strByteAt(src, k) == 101 || strByteAt(src, k) == 69) {
-          let mut ep = k + 1
-          if ep < n && (strByteAt(src, ep) == 43 || strByteAt(src, ep) == 45) {
-            ep = ep + 1
-          }
-          if ep < n && isDigit(strByteAt(src, ep)) {
-            isFlt = true
-            k = ep + 1
-            while k < n && isDigit(strByteAt(src, k)) {
-              k = k + 1
-            }
-          }
-        }
-        if isFlt {
-          let fltStr = strSlice(src, i, k)
-          acc = arrPush(acc, mkTok("float", fltStr, 0, line, col))
-          col = col + (k - i)
-          i = k
-        } else {
-          let numStr = strSlice(src, i, j)
-          let numVal = parseDecimalInt(numStr)
-          acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
-          col = col + (j - i)
-          i = j
-        }
+        let numStr = strSlice(src, i, numRes.endIdx)
+        let numVal = parseDecimalInt(numStr)
+        acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
       }
+      col = col + (numRes.endIdx - i)
+      i = numRes.endIdx
     } else if isIdentStart(b) {
       let mut j = i + 1
       while j < n && isIdentCont(strByteAt(src, j)) {
@@ -206,12 +152,12 @@ pub fn tokenize(src: String) -> Array<Token> {
       i = i + 3
       col = col + 3
     } else {
-      let twoSym = if i + 1 < n { matchTwoCharSym(b, strByteAt(src, i + 1)) } else { "" }
+      let twoSym = if i + 1 < n { matchRowaTwoSym(b, strByteAt(src, i + 1)) } else { "" }
       if twoSym != "" {
         acc = arrPush(acc, mkTok(twoSym, twoSym, 0, line, col))
         i = i + 2
         col = col + 2
-      } else if isSingleSymByte(b) {
+      } else if isRowaSingleSym(b) {
         let sym = strFromByte(b)
         acc = arrPush(acc, mkTok(sym, sym, 0, line, col))
         i = i + 1

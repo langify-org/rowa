@@ -1,4 +1,6 @@
 import { Opt } from "std/option"
+import { arrFold, pushUniqueStr } from "std/array"
+import { isDigit } from "std/string"
 import { Span } from "../std.rowa"
 
 // src/frontend/syntax.rowa — Complete Rowa Surface AST defined in Rowa itself!
@@ -196,4 +198,80 @@ pub type Program = {
   traits: Array<TraitDecl>,
   impls: Array<ImplDecl>,
   fns: Array<FnDecl>
+}
+
+pub fn matchRowaTwoSym(b0: Int, b1: Int) -> String / {} {
+  if b0 == 43 && b1 == 43 { "++" }
+  else if b0 == 61 && b1 == 61 { "==" }
+  else if b0 == 33 && b1 == 61 { "!=" }
+  else if b0 == 60 && b1 == 61 { "<=" }
+  else if b0 == 62 && b1 == 61 { ">=" }
+  else if b0 == 60 && b1 == 60 { "<<" }
+  else if b0 == 62 && b1 == 62 { ">>" }
+  else if b0 == 38 && b1 == 38 { "&&" }
+  else if b0 == 124 && b1 == 124 { "||" }
+  else if b0 == 45 && b1 == 62 { "->" }
+  else if b0 == 61 && b1 == 62 { "=>" }
+  else { "" }
+}
+
+pub fn isRowaSingleSym(b: Int) -> Bool / {} {
+  b == 43 || b == 45 || b == 42 || b == 47 || b == 37 ||
+  b == 38 || b == 124 || b == 94 ||
+  b == 60 || b == 62 || b == 61 || b == 33 ||
+  b == 58 || b == 44 || b == 59 || b == 46 ||
+  b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93
+}
+
+pub fn scanRowaNumberLiteral(src: String, start: Int, prevIsDot: Bool) -> { kind: String, endIdx: Int } / {} {
+  let n = strLen(src)
+  let mut j = start + 1
+  while j < n && isDigit(strByteAt(src, j)) {
+    j = j + 1
+  }
+  if j < n && strByteAt(src, j) == 76 {
+    { kind: "int64", endIdx: j + 1 }
+  } else {
+    let mut k = j
+    let mut isFlt = false
+    if !prevIsDot && k + 1 < n && strByteAt(src, k) == 46 && isDigit(strByteAt(src, k + 1)) {
+      isFlt = true
+      k = k + 2
+      while k < n && isDigit(strByteAt(src, k)) {
+        k = k + 1
+      }
+    }
+    if !prevIsDot && k < n && (strByteAt(src, k) == 101 || strByteAt(src, k) == 69) {
+      let mut ep = k + 1
+      if ep < n && (strByteAt(src, ep) == 43 || strByteAt(src, ep) == 45) {
+        ep = ep + 1
+      }
+      if ep < n && isDigit(strByteAt(src, ep)) {
+        isFlt = true
+        k = ep + 1
+        while k < n && isDigit(strByteAt(src, k)) {
+          k = k + 1
+        }
+      }
+    }
+    if isFlt {
+      { kind: "float", endIdx: k }
+    } else {
+      { kind: "int", endIdx: j }
+    }
+  }
+}
+
+pub fn collectPatBoundVars(pat: Pattern, acc: Array<String>) -> Array<String> / {} {
+  match pat {
+    PatWild => acc,
+    PatVar(v) => pushUniqueStr(acc, v),
+    PatLitInt(_) => acc,
+    PatLitBool(_) => acc,
+    PatLitStr(_) => acc,
+    PatLitUnit => acc,
+    PatRecord(fs) => arrFold(fs, acc, fn(a, f) => collectPatBoundVars(f.pat, a)),
+    PatCtor(_, _, ps) => arrFold(ps, acc, fn(a, p) => collectPatBoundVars(p, a)),
+    PatOr(p1, p2) => collectPatBoundVars(p2, collectPatBoundVars(p1, acc))
+  }
 }
