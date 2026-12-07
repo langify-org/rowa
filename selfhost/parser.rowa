@@ -1,8 +1,8 @@
-import "std/option"
-import "std/array"
-import "std/string"
-import "./std.rowa"
-import "./syntax.rowa"
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { arrMap, arrMapIdx } from "std/array"
+import { isDigit, isUpper, isIdentStart, isIdentCont, parseDecimalInt } from "std/string"
+import { formatDiagnostic, fail, Span, Diag } from "./std.rowa"
+import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
 
 // selfhost/parser.rowa — Complete Rowa Lexer & Recursive-Descent Parser written in Rowa!
 
@@ -1484,15 +1484,78 @@ fn zipParamAnnsLoop(names: Array<String>, patParams: Array<{ pat: Pattern, ty: O
   }
 }
 
-fn parseImportsLoop(acc: Array<String>) -> Array<String> {
-  if eat("import") {
-    let tok = Parse.peek(0)
-    if tok.tag == "str" {
+fn parseOptWorldHeader() -> Opt<WorldDecl> {
+  let tok = Parse.peek(0)
+  if tok.tag == "lower" && tok.text == "world" {
+    let _ = Parse.bump()
+    let sTok = Parse.peek(0)
+    if sTok.tag == "str" {
       let _ = Parse.bump()
       let _ = eat(";")
-      parseImportsLoop(arrPush(acc, tok.text))
+      SomeVal({ spec: sTok.text, span: tokSpan(tok) })
     } else {
-      failAt(tok, "expected module path string after 'import'")
+      failAt(sTok, "expected WIT world specification string after 'world'")
+    }
+  } else {
+    NoneVal
+  }
+}
+
+fn expectAnyIdent(desc: String) -> Token {
+  let tok = Parse.peek(0)
+  if tok.tag == "upper" || tok.tag == "lower" {
+    Parse.bump()
+  } else {
+    failAt(tok, "expected " ++ desc)
+  }
+}
+
+fn parseImportItemsLoop(acc: Array<ImportItem>) -> Array<ImportItem> {
+  if Parse.peek(0).tag == "}" || Parse.peek(0).tag == "eof" {
+    acc
+  } else {
+    let remTok = expectAnyIdent("imported symbol name")
+    let locTok = if Parse.peek(0).tag == "lower" && Parse.peek(0).text == "as" {
+      let _ = Parse.bump()
+      expectAnyIdent("local alias name after 'as'")
+    } else {
+      remTok
+    }
+    let nextAcc = arrPush(acc, { remote: remTok.text, local: locTok.text, span: tokSpan(locTok) })
+    if eat(",") {
+      parseImportItemsLoop(nextAcc)
+    } else {
+      nextAcc
+    }
+  }
+}
+
+fn parseImportsLoop(acc: Array<ImportDecl>) -> Array<ImportDecl> {
+  let impTok = Parse.peek(0)
+  if eat("import") {
+    let tok = Parse.peek(0)
+    if eat("{") {
+      let items = parseImportItemsLoop([])
+      let _ = expect("}", "'}' after imported symbols")
+      if arrLen(items) == 0 {
+        failAt(impTok, "'import { ... } from \"...\"' must specify at least one symbol")
+      }
+      let fromTok = Parse.peek(0)
+      if fromTok.tag == "lower" && fromTok.text == "from" {
+        let _ = Parse.bump()
+      } else {
+        failAt(fromTok, "expected 'from' after 'import { ... }'")
+      }
+      let strTok = Parse.peek(0)
+      if strTok.tag == "str" {
+        let _ = Parse.bump()
+        let _ = eat(";")
+        parseImportsLoop(arrPush(acc, { items: items, isWildcardLegacy: false, fromSpec: strTok.text, span: tokSpan(impTok) }))
+      } else {
+        failAt(strTok, "expected module or WIT specifier string after 'from'")
+      }
+    } else {
+      failAt(tok, "wildcard and namespace imports are forbidden; use explicit 'import { Symbol } from \"...\"'")
     }
   } else {
     acc
@@ -1500,6 +1563,8 @@ fn parseImportsLoop(acc: Array<String>) -> Array<String> {
 }
 
 fn parseDeclsLoop(
+  worldOpt: Opt<WorldDecl>,
+  importDecls: Array<ImportDecl>,
   imports: Array<String>,
   aliases: Array<TypeAliasDecl>,
   enums: Array<EnumDecl>,
@@ -1510,46 +1575,52 @@ fn parseDeclsLoop(
 ) -> Program {
   let tok = Parse.peek(0)
   match tok.tag {
-    "eof" => { imports: imports, typeAliases: aliases, enums: enums, effects: effects, traits: traits, impls: impls, fns: fns },
+    "eof" => { worldOpt: worldOpt, importDecls: importDecls, imports: imports, typeAliases: aliases, enums: enums, effects: effects, traits: traits, impls: impls, fns: fns },
     "import" => failAt(tok, "'import' declarations must appear at the top of the module"),
-    "type" => parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(false, tok)), enums, effects, traits, impls, fns),
-    "enum" => parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(false, tok)), effects, traits, impls, fns),
-    "effect" => parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, false, tok)), traits, impls, fns),
-    "trait" => parseDeclsLoop(imports, aliases, enums, effects, arrPush(traits, parseTraitDecl(false, tok)), impls, fns),
-    "impl" => parseDeclsLoop(imports, aliases, enums, effects, traits, arrPush(impls, parseImplDecl(false, tok)), fns),
+    "type" => parseDeclsLoop(worldOpt, importDecls, imports, arrPush(aliases, parseTypeAliasDecl(false, tok)), enums, effects, traits, impls, fns),
+    "enum" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, arrPush(enums, parseEnumDecl(false, tok)), effects, traits, impls, fns),
+    "effect" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, arrPush(effects, parseEffectDecl(false, false, tok)), traits, impls, fns),
+    "trait" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, arrPush(traits, parseTraitDecl(false, tok)), impls, fns),
+    "impl" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, traits, arrPush(impls, parseImplDecl(false, tok)), fns),
     "extern" => {
       let _ = Parse.bump()
       let nxt = Parse.peek(0)
       if nxt.tag == "fn" {
         failAt(nxt, "'extern fn' is forbidden to preserve effect soundness; use 'extern effect Name { ... }' instead")
       } else {
-        parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(false, true, tok)), traits, impls, fns)
+        parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, arrPush(effects, parseEffectDecl(false, true, tok)), traits, impls, fns)
       }
     },
     "pub" => {
       let _ = Parse.bump()
       let nxt = Parse.peek(0)
       match nxt.tag {
-        "fn"     => parseDeclsLoop(imports, aliases, enums, effects, traits, impls, arrPush(fns, parseFnDecl(true, tok))),
-        "type"   => parseDeclsLoop(imports, arrPush(aliases, parseTypeAliasDecl(true, tok)), enums, effects, traits, impls, fns),
-        "enum"   => parseDeclsLoop(imports, aliases, arrPush(enums, parseEnumDecl(true, tok)), effects, traits, impls, fns),
-        "effect" => parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, false, tok)), traits, impls, fns),
-        "trait"  => parseDeclsLoop(imports, aliases, enums, effects, arrPush(traits, parseTraitDecl(true, tok)), impls, fns),
-        "impl"   => parseDeclsLoop(imports, aliases, enums, effects, traits, arrPush(impls, parseImplDecl(true, tok)), fns),
+        "fn"     => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, traits, impls, arrPush(fns, parseFnDecl(true, tok))),
+        "type"   => parseDeclsLoop(worldOpt, importDecls, imports, arrPush(aliases, parseTypeAliasDecl(true, tok)), enums, effects, traits, impls, fns),
+        "enum"   => parseDeclsLoop(worldOpt, importDecls, imports, aliases, arrPush(enums, parseEnumDecl(true, tok)), effects, traits, impls, fns),
+        "effect" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, arrPush(effects, parseEffectDecl(true, false, tok)), traits, impls, fns),
+        "trait"  => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, arrPush(traits, parseTraitDecl(true, tok)), impls, fns),
+        "impl"   => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, traits, arrPush(impls, parseImplDecl(true, tok)), fns),
         "extern" => {
           let _ = Parse.bump()
           let afterExt = Parse.peek(0)
           if afterExt.tag == "fn" {
             failAt(afterExt, "'extern fn' is forbidden to preserve effect soundness; use 'pub extern effect Name { ... }' instead")
           } else {
-            parseDeclsLoop(imports, aliases, enums, arrPush(effects, parseEffectDecl(true, true, tok)), traits, impls, fns)
+            parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, arrPush(effects, parseEffectDecl(true, true, tok)), traits, impls, fns)
           }
         },
         _ => failAt(nxt, "expected 'fn', 'enum', 'type', 'trait', 'impl', 'effect', or 'extern effect' after 'pub'")
       }
     },
-    "fn" => parseDeclsLoop(imports, aliases, enums, effects, traits, impls, arrPush(fns, parseFnDecl(false, tok))),
-    _    => failAt(tok, "expected top-level declaration")
+    "fn" => parseDeclsLoop(worldOpt, importDecls, imports, aliases, enums, effects, traits, impls, arrPush(fns, parseFnDecl(false, tok))),
+    _ => {
+      if tok.tag == "lower" && tok.text == "world" {
+        failAt(tok, "'world' declaration must appear at the very top of the file before 'import's")
+      } else {
+        failAt(tok, "expected top-level declaration")
+      }
+    }
   }
 }
 
@@ -1565,8 +1636,10 @@ pub fn parseProgramAt(filePath: String, src: String) -> Program {
   let mut curToks = toks
   let mut pos = 0
   handle {
-    let imports = parseImportsLoop([])
-    parseDeclsLoop(imports, [], [], [], [], [], [])
+    let worldOpt = parseOptWorldHeader()
+    let importDecls = parseImportsLoop([])
+    let rawSpecs = arrMap(importDecls, fn(id) => id.fromSpec)
+    parseDeclsLoop(worldOpt, importDecls, rawSpecs, [], [], [], [], [], [])
   } with {
     Parse.peek(off) => {
       let idx = pos + off

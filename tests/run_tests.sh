@@ -77,6 +77,13 @@ grep -q 'testNestedDeepAndFail() => \[11, 12, 21, 22\] | ErrVal("boom")' <<<"$OU
 grep -q 'testFirstClassCont() => 92' <<<"$OUT2H"
 grep -q 'testWasmtimeDeepEffects() => 42' <<<"$OUT2H"
 
+echo "=== 2i. Pure Rowa WIT Frontend & WASI 0.3 World/Interface/Resource E2E ==="
+OUT2I="$($ROWA run tests/wit_frontend.rowa)"
+echo "$OUT2I"
+grep -q 'testWitDisjointErrorEnums() => fs:no-entry|cli:io,fs:io|cli:pipe' <<<"$OUT2I"
+grep -q 'testWitHttpAndClocksMock() => https-post:57' <<<"$OUT2I"
+grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|OkVal(42)' <<<"$OUT2I"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -170,12 +177,12 @@ echo "✓ Caught unannotated 'pub effect': $(cat "$TMPDIR_TEST/err8.txt")"
 
 # 4i. Circular `import` DAG check
 cat > "$TMPDIR_TEST/cyc_a.rowa" <<'EOF'
-import "./cyc_b.rowa"
-pub fn a() -> Int { 1 }
+import { b } from "./cyc_b.rowa"
+pub fn a() -> Int { b() }
 EOF
 cat > "$TMPDIR_TEST/cyc_b.rowa" <<'EOF'
-import "./cyc_a.rowa"
-pub fn b() -> Int { 2 }
+import { a } from "./cyc_a.rowa"
+pub fn b() -> Int { a() }
 EOF
 if $ROWA check "$TMPDIR_TEST/cyc_a.rowa" 2>"$TMPDIR_TEST/err9.txt"; then exit 1; fi
 grep -q "circular import detected" "$TMPDIR_TEST/err9.txt"
@@ -183,7 +190,7 @@ echo "✓ Caught circular module import: $(cat "$TMPDIR_TEST/err9.txt")"
 
 # 4j. Private function encapsulation across modules
 cat > "$TMPDIR_TEST/priv_leak.rowa" <<EOF
-import "$(pwd)/examples/webapp/array_lib.rowa"
+import { arrayMap } from "$(pwd)/examples/webapp/array_lib.rowa"
 pub fn main() -> Int { mapLoop([], fn(x) => x, 0, []) }
 EOF
 if $ROWA check "$TMPDIR_TEST/priv_leak.rowa" 2>"$TMPDIR_TEST/err10.txt"; then exit 1; fi
@@ -269,7 +276,7 @@ echo "✓ Caught 'break' across lambda boundary: $(cat "$TMPDIR_TEST/err16.txt")
 
 # 4q. Missing trait implementation rejected with call-site span caret!
 cat > "$TMPDIR_TEST/bad_missing_trait.rowa" <<'EOF'
-import "std/traits"
+import { Show } from "std/traits"
 enum Opaque { MkOpaque }
 pub fn main() -> String { MkOpaque.show() }
 EOF
@@ -279,7 +286,7 @@ echo "✓ Caught missing trait implementation: $(cat "$TMPDIR_TEST/err17.txt")"
 
 # 4r. Duplicate conflicting trait impl rejected by coherence check!
 cat > "$TMPDIR_TEST/bad_dup_impl.rowa" <<'EOF'
-import "std/traits"
+import { Show } from "std/traits"
 enum Color { Red }
 impl Show for Color { fn show(self) -> String { "r1" } }
 impl Show for Color { fn show(self) -> String { "r2" } }
@@ -291,7 +298,7 @@ echo "✓ Caught duplicate conflicting trait impl: $(cat "$TMPDIR_TEST/err18.txt
 
 # 4s. Undeclared trait bound inside generic `impl` rejected!
 cat > "$TMPDIR_TEST/bad_impl_bound.rowa" <<'EOF'
-import "std/traits"
+import { Show } from "std/traits"
 enum Wrap<a> { MkWrap(a) }
 impl<a> Show for Wrap<a> {
   fn show(self) -> String {
@@ -359,7 +366,8 @@ echo "✓ Caught invalid modulo on Float: $(cat "$TMPDIR_TEST/err24.txt")"
 
 # 4y. Parameterized effect type mismatch (`Fail<Int>` vs `Fail<String>`) rejected!
 cat > "$TMPDIR_TEST/bad_fail_ty_mismatch.rowa" <<'EOF'
-import "std/result"
+import { Fail } from "std/option"
+import { Result, tryResult } from "std/result"
 pub fn main() -> Result<Int, String> {
   tryResult(fn() => {
     let _ = Fail.fail("boom")
@@ -421,6 +429,24 @@ if $ROWA check "$TMPDIR_TEST/bad_reify_eff.rowa" 2>"$TMPDIR_TEST/err28.txt"; the
 grep -q "unexpected effect 'Log'" "$TMPDIR_TEST/err28.txt"
 echo "✓ Caught reified continuation hiding outer effect row: $(cat "$TMPDIR_TEST/err28.txt")"
 
+# 4zc. Wildcard / namespace imports forbidden (Law 5 of PHILOSOPHY.md)!
+cat > "$TMPDIR_TEST/bad_wildcard_import.rowa" <<'EOF'
+import "std/option"
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_wildcard_import.rowa" 2>"$TMPDIR_TEST/err29.txt"; then exit 1; fi
+grep -q "wildcard and namespace imports are forbidden" "$TMPDIR_TEST/err29.txt"
+echo "✓ Caught forbidden wildcard import: $(cat "$TMPDIR_TEST/err29.txt")"
+
+# 4zd. Component world missing required exported interface `pub impl` rejected (Law 6 of PHILOSOPHY.md)!
+cat > "$TMPDIR_TEST/bad_world_missing_impl.rowa" <<EOF
+world "$(pwd)/tests/wit_demo.wit"
+pub fn helper() -> Int { 1 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_world_missing_impl.rowa" 2>"$TMPDIR_TEST/err30.txt"; then exit 1; fi
+grep -q "requires 'pub impl Worker'" "$TMPDIR_TEST/err30.txt"
+echo "✓ Caught component world missing exported interface impl: $(cat "$TMPDIR_TEST/err30.txt")"
+
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
 node selfhost/bootstrap_verify.mjs "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
@@ -464,7 +490,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "0 failed across 8 file(s)" <<<"$TEST_OUT"
+grep -q "0 failed across 9 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }

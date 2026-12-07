@@ -92,7 +92,7 @@ async function main() {
   const virtualPath = path.join(repoRoot, 'tests', '__virtual_unsaved_lsp_doc.rowa');
   const virtualUri = `file://${virtualPath}`;
   const brokenSrc = [
-    'import "std/result"',
+    'import { Result } from "std/result"',
     'fn greet(u) -> String { u.name }',
     'pub fn demo() -> String {',
     '  greet({ age: 20 })',
@@ -112,8 +112,8 @@ async function main() {
 
   // 3. didChange fixing the buffer in memory with effects, tuples & std/result
   const validSrc = [
-    'import "std/option"',
-    'import "std/result"',
+    'import { Opt } from "std/option"',
+    'import { Result, tryResult } from "std/result"',
     'effect Emit {',
     '  fn emit(v: Int) -> Unit',
     '}',
@@ -196,7 +196,7 @@ async function main() {
     jsonrpc: '2.0',
     id: 7,
     method: 'textDocument/definition',
-    params: { textDocument: { uri: virtualUri }, position: { line: 0, character: 10 } },
+    params: { textDocument: { uri: virtualUri }, position: { line: 0, character: 24 } },
   });
   const defImport = await waitFor((m) => m.id === 7, 'definition import std/option');
   assert.equal(defImport.result.uri, `file://${path.join(repoRoot, 'std', 'option.rowa')}`);

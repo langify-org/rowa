@@ -1,14 +1,13 @@
-import "std/traits"
-import "std/option"
-import "std/result"
-import "std/array"
-import "std/string"
-import "std/json"
-import "./std.rowa"
-import "./syntax.rowa"
-import "./parser.rowa"
-import "./infer.rowa"
-import "./loader.rowa"
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { tryResult, Result, OkVal, ErrVal } from "std/result"
+import { arrMap, arrFilter, arrFold, arrConcat, arrTake, arrAny, arrFindIdx, arrFind, arrContainsInt } from "std/array"
+import { strJoin, isDigit, isUpper, isIdentStart, isIdentCont, parseDecimalInt, getSourceLine } from "std/string"
+import { jsonStringify, jsonParse, Json, JNull, JBool, JInt, JStr, JArr, JObj } from "std/json"
+import { Span, Diag } from "./std.rowa"
+import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "./syntax.rowa"
+import { parseProgramAt } from "./parser.rowa"
+import { ppEffRow, ppTy, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, REmpty, RVar } from "./infer.rowa"
+import { normalizePath, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "./loader.rowa"
 
 // selfhost/lsp.rowa — Self-Hosted Language Server Protocol (LSP 3.17) Engine in Pure Rowa!
 // Provides real-time JSON-RPC 2.0 diagnostics (`publishDiagnostics`), inferred type + effect row
@@ -365,14 +364,16 @@ fn extractWordAt(src: String, line1: Int, col1: Int) -> Opt<CursorWord> {
   }
 }
 
-fn extractImportOnLine(src: String, line1: Int) -> Opt<String> {
-  let trimmed = getSourceLine(src, line1).trim()
-  if trimmed.startsWith("import ") {
-    let q1 = trimmed.indexOf("\"")
+fn extractImportOnLine(src: String, line1: Int, col1: Int) -> Opt<String> {
+  let rawLine = getSourceLine(src, line1)
+  let trimmed = rawLine.trim()
+  if trimmed.startsWith("import ") || trimmed.startsWith("world ") {
+    let q1 = rawLine.indexOf("\"")
     if q1 >= 0 {
-      let rest = trimmed.slice(q1 + 1, trimmed.len())
+      let rest = rawLine.slice(q1 + 1, rawLine.len())
       let q2 = rest.indexOf("\"")
-      if q2 >= 0 {
+      // Trigger file jump when cursor is on `"..."` or on `world "..."`
+      if q2 >= 0 && (trimmed.startsWith("world ") || col1 >= q1 + 1) {
         SomeVal(rest.slice(0, q2))
       } else {
         NoneVal
@@ -494,14 +495,14 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
 
   match cw.qualOpt {
     SomeVal(qName) => {
-      match arrFind(allEffects, fn(ef) => ef.name == qName) {
+      match arrFind(allEffects, fn(ef) => ef.localName == qName || ef.name == qName) {
         SomeVal(ef) => {
           match arrFind(ef.ops, fn(o) => o.name == cw.word) {
             SomeVal(op) => {
               let tps = if arrLen(ef.tyParams) > 0 {
                 "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
               } else { "" }
-              SomeVal("effect " ++ ef.name ++ tps ++ "\nfn " ++ ef.name ++ "." ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy))
+              SomeVal("effect " ++ ef.localName ++ tps ++ "\nfn " ++ ef.localName ++ "." ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy))
             },
             NoneVal => SomeVal(formatEffectSignature(ef))
           }
@@ -535,7 +536,7 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
             match arrFind(allEnums, fn(en) => en.name == cw.word || arrAny(en.ctors, fn(c) => c.name == cw.word)) {
               SomeVal(en) => SomeVal(formatEnumSignature(en)),
               NoneVal => {
-                match arrFind(allEffects, fn(ef) => ef.name == cw.word) {
+                match arrFind(allEffects, fn(ef) => ef.localName == cw.word || ef.name == cw.word) {
                   SomeVal(ef) => SomeVal(formatEffectSignature(ef)),
                   NoneVal => {
                     match arrFind(allTraits, fn(tr) => tr.name == cw.word) {
@@ -729,10 +730,10 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
   match docSourceOrFs(docs, targetPath) {
     NoneVal => JNull,
     SomeVal(rootSrc) => {
-      // 1. Clicking on `import "..."` jumps straight to the resolved module!
-      match extractImportOnLine(rootSrc, line1) {
+      // 1. Clicking on `"..."` in `import` or `world` jumps straight to the resolved `.rowa` or `.wit` file!
+      match extractImportOnLine(rootSrc, line1, col1) {
         SomeVal(impStr) => {
-          let depCanon = resolveImportPathWithStd(stdRoot, targetPath, impStr)
+          let depCanon = resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
           jobj([
             ("uri", JStr(pathToUri(depCanon))),
             ("range", lspRange(0, 0, 0, 0))
@@ -769,7 +770,7 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                     Diag.raise(_) => NoneVal
                   }
                   match singleOpt {
-                    SomeVal(ast) => [{ canonPath: targetPath, displayPath: targetPath, src: rootSrc, directImports: [], ast: ast }],
+                    SomeVal(ast) => [{ canonPath: targetPath, displayPath: targetPath, src: rootSrc, directImports: [], preludeDeps: [], ast: ast }],
                     NoneVal      => []
                   }
                 }

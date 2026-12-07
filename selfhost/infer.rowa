@@ -1,10 +1,10 @@
-import "std/option"
-import "std/cmp"
-import "std/array"
-import "std/string"
-import "std/map"
-import "./std.rowa"
-import "./syntax.rowa"
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { minInt } from "std/cmp"
+import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
+import { strJoin, strStartsWith, strSplit } from "std/string"
+import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapFold, smapValues, StrMap, Map } from "std/map"
+import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "./std.rowa"
+import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
 
 // selfhost/infer.rowa — Unified Scoped Row-Polymorphic Type & Effect Inferencer in Rowa!
 
@@ -119,6 +119,7 @@ pub type TEffectInfo = {
   isPub: Bool,
   isExtern: Bool,
   name: String,
+  localName: String,
   tyParams: Array<Int>,
   ops: Array<TEffectOpInfo>
 }
@@ -196,7 +197,8 @@ pub type ModuleInterface = {
   pubTraits: Array<TTraitInfo>,
   pubImpls: Array<TImplInfo>,
   pubInherents: Array<TInherentInfo>,
-  pubFns: Array<{ name: String, scheme: Scheme }>
+  pubFns: Array<{ name: String, canonName: String, scheme: Scheme }>,
+  unqualCtors: Array<{ ctor: String, enumName: String }>
 }
 
 pub fn isFfiSafeTy(t: Ty) -> Bool {
@@ -393,7 +395,7 @@ enum EnvEntry {
   EnvLocal(Ty),
   EnvMutLocal(Ty, String, Int),
   EnvScc(Ty),
-  EnvPoly(Scheme),
+  EnvPoly(String, Scheme),
   EnvBuiltin(String, Int)
 }
 
@@ -412,6 +414,7 @@ type InferSt = {
   extraRow: Ref<Array<{ k: Int, v: Row }>>,
   wanted: Ref<Array<WantedConstraint>>,
   currSpan: Ref<Span>,
+  effAliases: Ref<StrMap<String>>,
   recordSpans: Bool,
   spanTypes: Ref<Array<{ span: Span, ty: Ty }>>
 }
@@ -420,6 +423,7 @@ type InferCtx = {
   env: StrMap<EnvEntry>,
   enums: StrMap<TEnumInfo>,
   enumArities: StrMap<Int>,
+  unqualCtors: StrMap<String>,
   effects: StrMap<TEffectInfo>,
   traits: StrMap<TTraitInfo>,
   inherents: StrMap<TInherentInfo>,
@@ -442,6 +446,7 @@ fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {
     extraRow: refNew([]),
     wanted: refNew([]),
     currSpan: refNew(emptySpan()),
+    effAliases: refNew(smapEmpty()),
     recordSpans: recordSpans,
     spanTypes: refNew([])
   }
@@ -879,7 +884,7 @@ fn regionInEnvEntry(st: InferSt, regId: Int, ent: EnvEntry) -> Bool {
     EnvLocal(t)          => regionInTy(regId, zonkTy(st, t)),
     EnvMutLocal(t, _, _) => regionInTy(regId, zonkTy(st, t)),
     EnvScc(t)            => regionInTy(regId, zonkTy(st, t)),
-    EnvPoly(_)           => false,
+    EnvPoly(_, _)        => false,
     EnvBuiltin(_, _)     => false
   }
 }
@@ -896,7 +901,7 @@ fn rowLblInEnvEntry(st: InferSt, lbl: String, ent: EnvEntry) -> Bool {
     EnvLocal(t)          => rowLblInTy(lbl, zonkTy(st, t)),
     EnvMutLocal(t, _, _) => rowLblInTy(lbl, zonkTy(st, t)),
     EnvScc(t)            => rowLblInTy(lbl, zonkTy(st, t)),
-    EnvPoly(_)           => false,
+    EnvPoly(_, _)        => false,
     EnvBuiltin(_, _)     => false
   }
 }
@@ -1243,13 +1248,14 @@ fn elaborateEffItem(
   it: EffItemExpr,
   acc: Row
 ) -> Row {
-  if it.name == "St" && arrLen(it.args) == 1 {
+  let canonEff = smapGetOr(refGet(st.effAliases), it.name, it.name)
+  if canonEff == "St" && arrLen(it.args) == 1 {
     RExtend("St", elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, it.args[0]), acc)
   } else if arrLen(it.args) == 0 {
-    RExtend(it.name, TUnit, acc)
+    RExtend(canonEff, TUnit, acc)
   } else {
     let elabArgs = arrMap(it.args, fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a))
-    RExtend(it.name, TEnum("$args", elabArgs), acc)
+    RExtend(canonEff, TEnum("$args", elabArgs), acc)
   }
 }
 fn bindAliasParamsLoop(m: Array<{ k: String, v: Ty }>, ps: Array<String>, args: Array<Ty>, i: Int) -> Array<{ k: String, v: Ty }> {
@@ -1421,12 +1427,29 @@ fn elaborateTyExpr(
 
 fn findEnumByCtor(
   enums: StrMap<TEnumInfo>,
+  aliases: StrMap<TypeAliasDecl>,
+  unqualCtors: StrMap<String>,
   enumOpt: Opt<String>,
   ctorName: String
 ) -> Opt<TEnumInfo> {
   match enumOpt {
     SomeVal(eName) => {
-      match smapGet(enums, eName) {
+      let resolvedName = match smapGet(enums, eName) {
+        SomeVal(_) => eName,
+        NoneVal => {
+          match smapGet(aliases, eName) {
+            SomeVal(ta) => {
+              match ta.body {
+                TyCon(cn)    => cn,
+                TyApp(cn, _) => cn,
+                _            => eName
+              }
+            },
+            NoneVal => eName
+          }
+        }
+      }
+      match smapGet(enums, resolvedName) {
         SomeVal(info) => {
           if arrAny(info.ctors, fn(c) => c.name == ctorName) {
             SomeVal(info)
@@ -1438,17 +1461,18 @@ fn findEnumByCtor(
       }
     },
     NoneVal => {
-      let hits = smapFold(enums, [], fn(acc, _, info) => {
-        if arrAny(info.ctors, fn(c) => c.name == ctorName) { arrPush(acc, info) } else { acc }
-      })
-      if arrLen(hits) == 0 {
-        NoneVal
-      } else if arrLen(hits) == 1 {
-        SomeVal(hits[0])
-      } else {
-        let n1 = hits[0].name
-        let n2 = hits[1].name
-        fail("ambiguous constructor '" ++ ctorName ++ "' (defined in both '" ++ n1 ++ "' and '" ++ n2 ++ "'; qualify as '" ++ n1 ++ "." ++ ctorName ++ "')")
+      match smapGet(unqualCtors, ctorName) {
+        SomeVal(marker) => {
+          if strStartsWith(marker, "$AMBIG$") {
+            let parts = strSplit(strSlice(marker, 7, strLen(marker)), "$")
+            let n1 = if arrLen(parts) > 0 { parts[0] } else { "?" }
+            let n2 = if arrLen(parts) > 1 { parts[1] } else { "?" }
+            fail("ambiguous constructor '" ++ ctorName ++ "' (defined in both '" ++ n1 ++ "' and '" ++ n2 ++ "'; qualify as '" ++ n1 ++ "." ++ ctorName ++ "')")
+          } else {
+            smapGet(enums, marker)
+          }
+        },
+        NoneVal => NoneVal
       }
     }
   }
@@ -1614,6 +1638,67 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
       let restEff = freshRowVar(st)
       unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
       TEBuiltin("refSet", tArgs, TUnit)
+    } else if bName == "streamNew" {
+      let elTy = freshTyVar(st)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      let pairTy = TRecord(RExtend("_0", TEnum("Stream", [elTy]), RExtend("_1", TEnum("StreamWriter", [elTy]), REmpty)))
+      TEBuiltin("streamNew", [], pairTy)
+    } else if bName == "streamWriteBytes" {
+      unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [TInt]))
+      unifyTy(st, texprTy(tArgs[1]), TBytes)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("streamWriteBytes", tArgs, TInt)
+    } else if bName == "streamReadBytes" {
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [TInt]))
+      unifyTy(st, texprTy(tArgs[1]), TInt)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("streamReadBytes", tArgs, TBytes)
+    } else if bName == "streamDropReadable" {
+      let elTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("streamDropReadable", tArgs, TUnit)
+    } else if bName == "streamDropWritable" {
+      let elTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("streamDropWritable", tArgs, TUnit)
+    } else if bName == "futureNew" {
+      let valTy = freshTyVar(st)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      let pairTy = TRecord(RExtend("_0", TEnum("Future", [valTy]), RExtend("_1", TEnum("FutureWriter", [valTy]), REmpty)))
+      TEBuiltin("futureNew", [], pairTy)
+    } else if bName == "futureAwait" {
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("futureAwait", tArgs, zonkTy(st, valTy))
+    } else if bName == "futureWrite" {
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
+      unifyTy(st, texprTy(tArgs[1]), valTy)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("futureWrite", tArgs, TBool)
+    } else if bName == "futureDropReadable" {
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("futureDropReadable", tArgs, TUnit)
+    } else if bName == "futureDropWritable" {
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      TEBuiltin("futureDropWritable", tArgs, TUnit)
     } else {
       fail("unknown builtin '" ++ bName ++ "'")
     }
@@ -1724,7 +1809,7 @@ fn inferPat(
           }
         }
       }
-      match findEnumByCtor(ctx.enums, effectiveEnumOpt, ctorName) {
+      match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, effectiveEnumOpt, ctorName) {
         SomeVal(eInfo) => {
           let ctorEntry = match arrFind(eInfo.ctors, fn(c) => c.name == ctorName) {
             SomeVal(c) => c,
@@ -2355,9 +2440,9 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               TEMutVarGet(name, zonkTy(st, t))
             },
             EnvScc(t)   => TESccFnRef(name, zonkTy(st, t)),
-            EnvPoly(sc) => {
+            EnvPoly(canonFn, sc) => {
               let inst = instantiateScheme(st, sc)
-              TETopFnRef(name, inst.tyArgs, inst.rowArgs, inst.ty)
+              TETopFnRef(canonFn, inst.tyArgs, inst.rowArgs, inst.ty)
             },
             EnvBuiltin(_, _) => fail("builtin '" ++ name ++ "' must be called directly as a function")
           }
@@ -2754,7 +2839,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     },
 
     ECtor(enumOpt, ctorName, args) => {
-      match findEnumByCtor(ctx.enums, enumOpt, ctorName) {
+      match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, enumOpt, ctorName) {
         SomeVal(eInfo) => {
           let ctorEntry = match arrFind(eInfo.ctors, fn(c) => c.name == ctorName) {
             SomeVal(c) => c,
@@ -2853,8 +2938,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             } else {
               TEnum("$args", arrMap(effInst.tys, fn(t) => zonkTy(st, t)))
             }
-            unifyRow(st, "effect", ctx.currEff, RExtend(effName, effPayload, restEff))
-            TEPerform(effName, opName, tArgs, zonkTy(st, instRet))
+            unifyRow(st, "effect", ctx.currEff, RExtend(effInfo.name, effPayload, restEff))
+            TEPerform(effInfo.name, opName, tArgs, zonkTy(st, instRet))
           }
         },
         NoneVal => {
@@ -2866,7 +2951,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               }
             },
             NoneVal => {
-              match findEnumByCtor(ctx.enums, NoneVal, effName) {
+              match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, NoneVal, effName) {
                 SomeVal(_) => inferExpr(st, ctx, EMethodCall(ECtor(NoneVal, effName, []), opName, args)),
                 NoneVal    => fail("unknown effect or trait '" ++ effName ++ "'")
               }
@@ -2905,7 +2990,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           })
         })
         let outerEff = ctx.currEff
-        let effSetup = arrFold(arrReverse(handledEffs), { row: outerEff, instMaps: smapEmpty() }, fn(acc, eff) => {
+        let effSetup = arrFold(arrReverse(handledEffs), { row: outerEff, instMaps: smapEmpty(), canonEffs: [] }, fn(acc, eff) => {
           let eInfo = match smapGet(ctx.effects, eff) {
             SomeVal(info) => info,
             NoneVal       => fail("unknown effect '" ++ eff ++ "'")
@@ -2915,8 +3000,13 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             { tm: mapSetInt(ia.tm, tv, ft), tys: arrPush(ia.tys, ft) }
           })
           let payload = if arrLen(inst.tys) == 0 { TUnit } else { TEnum("$args", inst.tys) }
-          { row: RExtend(eff, payload, acc.row), instMaps: smapSet(acc.instMaps, eff, inst.tm) }
+          {
+            row: RExtend(eInfo.name, payload, acc.row),
+            instMaps: smapSet(acc.instMaps, eff, inst.tm),
+            canonEffs: pushUniqueStr(acc.canonEffs, eInfo.name)
+          }
         })
+        let canonHandledEffs = arrReverse(effSetup.canonEffs)
         let innerEff = effSetup.row
         let tBody = inferExpr(st, { ...ctx, currEff: innerEff }, body)
         let resTy = zonkTy(st, texprTy(tBody))
@@ -2950,12 +3040,12 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                 let tClauseBody = inferExpr(st, clCtx, cb)
                 unifyTy(st, texprTy(tClauseBody), resTy)
                 let finalPs = arrMap(pBuild.pairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-                THClause(en, on, finalPs, zonkTy(st, instRet), tClauseBody)
+                THClause(effInfo.name, on, finalPs, zonkTy(st, instRet), tClauseBody)
               }
             }
           }
         })
-        TEHandle(handledEffs, tBody, tClauses, zonkRow(st, outerEff), zonkTy(st, resTy))
+        TEHandle(canonHandledEffs, tBody, tClauses, zonkRow(st, outerEff), zonkTy(st, resTy))
       }
     },
 
@@ -3244,7 +3334,17 @@ fn seedBuiltins() -> StrMap<EnvEntry> {
   let b29 = smapSet(b28, "floatSqrt", EnvBuiltin("floatSqrt", 1))
   let b30 = smapSet(b29, "floatFloor", EnvBuiltin("floatFloor", 1))
   let b31 = smapSet(b30, "floatCeil", EnvBuiltin("floatCeil", 1))
-  smapSet(b31, "floatTrunc", EnvBuiltin("floatTrunc", 1))
+  let b32 = smapSet(b31, "floatTrunc", EnvBuiltin("floatTrunc", 1))
+  let b33 = smapSet(b32, "streamNew", EnvBuiltin("streamNew", 0))
+  let b34 = smapSet(b33, "streamWriteBytes", EnvBuiltin("streamWriteBytes", 2))
+  let b35 = smapSet(b34, "streamReadBytes", EnvBuiltin("streamReadBytes", 2))
+  let b36 = smapSet(b35, "streamDropReadable", EnvBuiltin("streamDropReadable", 1))
+  let b37 = smapSet(b36, "streamDropWritable", EnvBuiltin("streamDropWritable", 1))
+  let b38 = smapSet(b37, "futureNew", EnvBuiltin("futureNew", 0))
+  let b39 = smapSet(b38, "futureAwait", EnvBuiltin("futureAwait", 1))
+  let b40 = smapSet(b39, "futureWrite", EnvBuiltin("futureWrite", 2))
+  let b41 = smapSet(b40, "futureDropReadable", EnvBuiltin("futureDropReadable", 1))
+  smapSet(b41, "futureDropWritable", EnvBuiltin("futureDropWritable", 1))
 }
 
 pub fn inferModuleWithSpans(
@@ -3387,11 +3487,39 @@ fn inferModuleBody(
   let mut aliasMap = smapEmpty()
   let mut enumMap = smapEmpty()
   let mut enumArityMap = smapEmpty()
+  let mut unqualCtors = smapEmpty()
   let mut effMap = smapEmpty()
   let mut traitMap = smapEmpty()
   let mut implMap = smapEmpty()
   let mut inhMap = smapEmpty()
   let mut env = seedBuiltins()
+
+  let addUnqualCtor = fn(ucMap: StrMap<String>, ctorNm: String, enumNm: String) => {
+    match smapGet(ucMap, ctorNm) {
+      NoneVal => smapSet(ucMap, ctorNm, enumNm),
+      SomeVal(prev) => {
+        if prev == enumNm || strStartsWith(prev, "$AMBIG$") {
+          ucMap
+        } else {
+          smapSet(ucMap, ctorNm, "$AMBIG$" ++ prev ++ "$" ++ enumNm)
+        }
+      }
+    }
+  }
+
+  // 0. Seed built-in WASI 0.3 `Stream<a>`, `StreamWriter<a>`, `Future<a>`, `FutureWriter<a>` & `Async` effect
+  let builtinHandleEnums = [
+    { isPub: true, name: "Stream", tyVars: [freshId(st)], ctors: [{ name: "__StreamHandle", fields: [TInt] }] },
+    { isPub: true, name: "StreamWriter", tyVars: [freshId(st)], ctors: [{ name: "__StreamWriterHandle", fields: [TInt] }] },
+    { isPub: true, name: "Future", tyVars: [freshId(st)], ctors: [{ name: "__FutureHandle", fields: [TInt] }] },
+    { isPub: true, name: "FutureWriter", tyVars: [freshId(st)], ctors: [{ name: "__FutureWriterHandle", fields: [TInt] }] }
+  ]
+  arrEach(builtinHandleEnums, fn(be) => {
+    enumMap = smapSet(enumMap, be.name, be)
+    enumArityMap = smapSet(enumArityMap, be.name, arrLen(be.tyVars))
+  })
+  let builtinAsyncEff = { isPub: true, isExtern: true, name: "Async", localName: "Async", tyParams: [], ops: [] }
+  effMap = smapSet(effMap, "Async", builtinAsyncEff)
 
   // 1. Seed imported interfaces
   arrEach(imported, fn(iface) => {
@@ -3402,8 +3530,12 @@ fn inferModuleBody(
       enumMap = smapSet(enumMap, en.name, en)
       enumArityMap = smapSet(enumArityMap, en.name, arrLen(en.tyVars))
     })
+    arrEach(iface.unqualCtors, fn(uc) => {
+      unqualCtors = addUnqualCtor(unqualCtors, uc.ctor, uc.enumName)
+    })
     arrEach(iface.pubEffects, fn(ef) => {
-      effMap = smapSet(effMap, ef.name, ef)
+      effMap = smapSet(effMap, ef.localName, ef)
+      refSet(st.effAliases, smapSet(refGet(st.effAliases), ef.localName, ef.name))
     })
     arrEach(iface.pubTraits, fn(tr) => {
       traitMap = smapSet(traitMap, tr.name, tr)
@@ -3431,7 +3563,7 @@ fn inferModuleBody(
       }
     })
     arrEach(iface.pubFns, fn(fnKv) => {
-      env = smapSet(env, fnKv.name, EnvPoly(fnKv.scheme))
+      env = smapSet(env, fnKv.name, EnvPoly(fnKv.canonName, fnKv.scheme))
     })
   })
 
@@ -3470,6 +3602,9 @@ fn inferModuleBody(
     })
     let info = { isPub: ed.isPub, name: ed.name, tyVars: pInit.vars, ctors: elabCtors }
     enumMap = smapSet(enumMap, ed.name, info)
+    arrEach(elabCtors, fn(c) => {
+      unqualCtors = addUnqualCtor(unqualCtors, c.name, ed.name)
+    })
     info
   })
 
@@ -3552,8 +3687,9 @@ fn inferModuleBody(
 
         { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
       })
-      let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, tyParams: effParamInit.vars, ops: ops }
+      let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, localName: effDecl.name, tyParams: effParamInit.vars, ops: ops }
       effMap = smapSet(effMap, effDecl.name, info)
+      refSet(st.effAliases, smapSet(refGet(st.effAliases), effDecl.name, effDecl.name))
       info
     }
   })
@@ -3648,11 +3784,55 @@ fn inferModuleBody(
   let mut synthFns = []
   let mut implMethodSpecs = smapEmpty()
   let mut inhMethodSpecs = smapEmpty()
+  let mut witExpSpecs = smapEmpty()
   let mut dotInhMap = smapEmpty()
   let mut localImplKeys = []
 
   arrEach(prog.impls, fn(imp) => {
     refSet(st.currSpan, imp.span)
+    // Check if `pub impl <WitInterface> { ... }` is implementing an exported WIT interface!
+    let witIfaceOpt = match imp.traitOpt {
+      SomeVal(_) => NoneVal,
+      NoneVal => {
+        match imp.targetTy {
+          TyCon(iNm) => {
+            if !smapHas(enumArityMap, iNm) && !smapHas(aliasMap, iNm) {
+              smapGet(effMap, iNm)
+            } else {
+              NoneVal
+            }
+          },
+          _ => NoneVal
+        }
+      }
+    }
+
+    match witIfaceOpt {
+      SomeVal(wEff) => {
+        if !imp.isPub {
+          fail("WIT interface implementation must be declared 'pub impl " ++ wEff.localName ++ "'")
+        }
+        arrEach(wEff.ops, fn(op) => {
+          if !arrAny(imp.methods, fn(md) => md.name == op.name) {
+            fail("impl of WIT interface '" ++ wEff.localName ++ "' is missing function '" ++ op.name ++ "'")
+          }
+        })
+        arrEach(imp.methods, fn(md) => {
+          refSet(st.currSpan, md.span)
+          match arrFind(wEff.ops, fn(op) => op.name == md.name) {
+            NoneVal => fail("WIT interface '" ++ wEff.localName ++ "' has no function '" ++ md.name ++ "'"),
+            SomeVal(op) => {
+              if arrLen(md.params) != arrLen(op.paramTys) {
+                fail("WIT export '" ++ wEff.localName ++ "." ++ md.name ++ "' expects " ++ intToStr(arrLen(op.paramTys)) ++ " parameter(s), got " ++ intToStr(arrLen(md.params)))
+              }
+              let fnName = "__wit_exp$" ++ wEff.name ++ "$" ++ md.name
+              synthFns = arrPush(synthFns, { ...md, isPub: true, name: fnName })
+              witExpSpecs = smapSet(witExpSpecs, fnName, { paramTys: op.paramTys, retTy: op.retTy })
+            }
+          }
+        })
+      },
+      NoneVal => {
     let kind = match imp.traitOpt {
       SomeVal(trName) => { isTrait: true, trName: trName, tgtTe: imp.targetTy },
       NoneVal => {
@@ -3805,6 +3985,8 @@ fn inferModuleBody(
         dotInhMap = smapSet(dotInhMap, md.name, arrPush(prevDot, fnName))
       })
     }
+      }
+    }
   })
 
   // 5. Check duplicate local `fn` names, then infer SCC-by-SCC
@@ -3885,7 +4067,16 @@ fn inferModuleBody(
               unifyTy(st, paramPairs[0].ty, elabTgt)
               tpInit.orderedIds
             },
-            NoneVal => tpInit.orderedIds
+            NoneVal => {
+              match smapGet(witExpSpecs, fnDecl.name) {
+                SomeVal(ws) => {
+                  unifyTyListLoop(st, arrMap(paramPairs, fn(p) => p.ty), ws.paramTys, 0)
+                  unifyTy(st, fnRetTy, ws.retTy)
+                  tpInit.orderedIds
+                },
+                NoneVal => tpInit.orderedIds
+              }
+            }
           }
         }
       }
@@ -3905,6 +4096,7 @@ fn inferModuleBody(
         env: bodyEnv,
         enums: enumMap,
         enumArities: enumArityMap,
+        unqualCtors: unqualCtors,
         effects: effMap,
         traits: traitMap,
         inherents: inhMap,
@@ -4013,7 +4205,7 @@ fn inferModuleBody(
       let finalBody = finalizeSccRefs(finalTvs, rvs, zonkedBody)
       let fullFnTy = TArrow(arrMap(finalParams, fn(p) => p.ty), finalRet, finalEff)
       let scheme = { tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fullFnTy }
-      env = smapSet(env, rb.fnDecl.name, EnvPoly(scheme))
+      env = smapSet(env, rb.fnDecl.name, EnvPoly(rb.fnDecl.name, scheme))
 
       match smapGet(inhMethodSpecs, rb.fnDecl.name) {
         SomeVal(inhS) => {
@@ -4073,13 +4265,21 @@ fn inferModuleBody(
 
   let pubFns = arrMap(arrFilter(zonedFns, fn(f) => f.isPub), fn(f) => {
     let fnTy = TArrow(arrMap(f.params, fn(p) => p.ty), f.retTy, f.effRow)
-    { name: f.name, scheme: { tyVars: f.tyVars, rowVars: f.rowVars, constraints: f.constraints, ty: fnTy } }
+    { name: f.name, canonName: f.name, scheme: { tyVars: f.tyVars, rowVars: f.rowVars, constraints: f.constraints, ty: fnTy } }
   })
 
   let localImpls = arrFold(localImplKeys, [], fn(acc, k) => {
     match smapGet(implMap, k) {
       SomeVal(imp) => arrPush(acc, imp),
       NoneVal      => acc
+    }
+  })
+
+  let pubLocalCtors = arrFold(localEnumInfos, [], fn(acc, en) => {
+    if en.isPub {
+      arrFold(en.ctors, acc, fn(a2, c) => arrPush(a2, { ctor: c.name, enumName: en.name }))
+    } else {
+      acc
     }
   })
 
@@ -4097,7 +4297,8 @@ fn inferModuleBody(
     pubTraits: arrFilter(allKnownTraits, fn(t) => t.isPub),
     pubImpls: arrFilter(allKnownImpls, fn(i) => i.isPub),
     pubInherents: arrFilter(allKnownInherents, fn(inh) => inh.isPub),
-    pubFns: pubFns
+    pubFns: pubFns,
+    unqualCtors: pubLocalCtors
   }
 
   let zonedSpans = if st.recordSpans {
@@ -4107,7 +4308,7 @@ fn inferModuleBody(
   }
 
   {
-    tprog: { enums: localEnumInfos, effects: zonedEffs, impls: localImpls, fns: zonedFns },
+    tprog: { enums: arrConcat(builtinHandleEnums, localEnumInfos), effects: arrConcat([builtinAsyncEff], zonedEffs), impls: localImpls, fns: zonedFns },
     iface: iface,
     nextId: refGet(st.nextId),
     spanTypes: zonedSpans
