@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // bin/rowac — Standalone CLI for the self-hosted Pure Core Wasm 3.0 Rowa compiler (`bootstrap/rowac.wasm`).
-// Supports `check`, `build`, `run`, and `test` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
+// Supports `check`, `build`, `run`, `test`, and `lsp` (with exact ABI marshaling + WasmGC + JSPI) with zero Lean dependency!
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -212,6 +212,142 @@ async function runTestSuite(compilerBytes, targets, { hostPath = '', filter = ''
   }
 }
 
+async function runLspServer(compilerBytes) {
+  const stdDir = process.env.ROWA_STD_DIR || path.join(repoRoot, 'std');
+  const mod = new WebAssembly.Module(compilerBytes);
+  let inst;
+
+  const readBytes = (ref) => {
+    const len = inst.exports.__rowa_bytes_len(ref);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = inst.exports.__rowa_bytes_get(ref, i);
+    return out;
+  };
+  const writeBytes = (u8) => {
+    const ref = inst.exports.__rowa_bytes_new(u8.length);
+    for (let i = 0; i < u8.length; i++) inst.exports.__rowa_bytes_set(ref, i, u8[i]);
+    return ref;
+  };
+  const readStr = (ref) => dec.decode(readBytes(ref));
+  const writeStr = (s) => writeBytes(enc.encode(String(s)));
+
+  inst = new WebAssembly.Instance(mod, {
+    'effect:Cli': {
+      mode: () => writeStr('lsp'),
+      inputPath: () => writeStr(''),
+      outputPath: () => writeStr(''),
+      stdDir: () => writeStr(stdDir),
+    },
+    'effect:Fs': {
+      readFile: (pathRef) => {
+        const p = readStr(pathRef);
+        if (!fs.existsSync(p)) {
+          throw new Error(`file not found: ${p}`);
+        }
+        return writeStr(fs.readFileSync(p, 'utf8'));
+      },
+      writeBytes: (pathRef, bytesRef) => {
+        fs.writeFileSync(readStr(pathRef), readBytes(bytesRef));
+        return 0;
+      },
+    },
+    'effect:Console': {
+      log: () => 0,
+      error: (msgRef) => {
+        process.stderr.write(`${readStr(msgRef)}\n`);
+        return 0;
+      },
+    },
+  });
+
+  const stdDirRef = writeStr(stdDir);
+  let stateJson = '{}';
+
+  const sendFrame = (payloadObj) => {
+    const body = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+    process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+    process.stdout.write(body);
+  };
+
+  const handleOneJsonRpc = (msgText) => {
+    try {
+      const resRef = inst.exports.lspProcessMessage(stdDirRef, writeStr(stateJson), writeStr(msgText));
+      const env = JSON.parse(readStr(resRef));
+      stateJson = JSON.stringify(env.state || {});
+      for (const outMsg of env.out || []) {
+        sendFrame(outMsg);
+      }
+      if (env.exit) {
+        process.exit(env.state && env.state.shutdown ? 0 : 1);
+      }
+    } catch (err) {
+      // Host-level fallback (e.g. missing imported file on disk) so the LSP session never drops
+      try {
+        const req = JSON.parse(msgText);
+        if (req.method === 'textDocument/didOpen' || req.method === 'textDocument/didChange' || req.method === 'textDocument/didSave') {
+          const uri = req.params?.textDocument?.uri || '';
+          const text = req.method === 'textDocument/didOpen'
+            ? req.params?.textDocument?.text
+            : req.params?.contentChanges?.at(-1)?.text;
+          if (uri && typeof text === 'string') {
+            const st = JSON.parse(stateJson || '{}');
+            const docs = Array.isArray(st.docs) ? st.docs.filter((d) => d.uri !== uri) : [];
+            const p = uri.startsWith('file://') ? decodeURIComponent(uri.slice(7)) : uri;
+            docs.push({ path: p, uri, src: text });
+            stateJson = JSON.stringify({ ...st, docs });
+          }
+          if (uri) {
+            sendFrame({
+              jsonrpc: '2.0',
+              method: 'textDocument/publishDiagnostics',
+              params: {
+                uri,
+                diagnostics: [{
+                  range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+                  severity: 1,
+                  source: 'rowac',
+                  message: String(err.message || err),
+                }],
+              },
+            });
+          }
+        } else if ('id' in req) {
+          sendFrame({ jsonrpc: '2.0', id: req.id, result: null });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    }
+  };
+
+  let buf = Buffer.alloc(0);
+  await new Promise((resolve) => {
+    process.stdin.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const sepIdx = buf.indexOf('\r\n\r\n');
+        const altIdx = sepIdx < 0 ? buf.indexOf('\n\n') : -1;
+        const headerEnd = sepIdx >= 0 ? sepIdx : altIdx;
+        const sepLen = sepIdx >= 0 ? 4 : 2;
+        if (headerEnd < 0) break;
+        const headerStr = buf.subarray(0, headerEnd).toString('ascii');
+        const m = /Content-Length:\s*(\d+)/i.exec(headerStr);
+        if (!m) {
+          buf = buf.subarray(headerEnd + sepLen);
+          continue;
+        }
+        const contentLen = Number(m[1]);
+        const bodyStart = headerEnd + sepLen;
+        if (buf.length < bodyStart + contentLen) break;
+        const msgText = buf.subarray(bodyStart, bodyStart + contentLen).toString('utf8');
+        buf = buf.subarray(bodyStart + contentLen);
+        handleOneJsonRpc(msgText);
+      }
+    });
+    process.stdin.on('end', resolve);
+  });
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let wasmPath = process.env.ROWAC_WASM || defaultSeedPath;
@@ -222,20 +358,24 @@ async function main() {
   }
   const cmd = args[i];
   const inputPath = args[i + 1];
-  if (!cmd || (cmd !== 'test' && !inputPath)) {
+  if (!cmd || (cmd !== 'test' && cmd !== 'lsp' && !inputPath)) {
     console.log(
       'rowac — Self-Hosted Pure Core Wasm 3.0 Compiler\n\n' +
       'Usage:\n' +
       '  rowac check <file.rowa>\n' +
       '  rowac build <file.rowa> [-o out.wasm]\n' +
       '  rowac run   <file.rowa> [--host h.mjs] [fnName]\n' +
-      '  rowac test  [files_or_dirs...] [--filter substr] [--host h.mjs]'
+      '  rowac test  [files_or_dirs...] [--filter substr] [--host h.mjs]\n' +
+      '  rowac lsp   [--stdio]'
     );
     process.exit(1);
   }
 
   const compilerBytes = fs.readFileSync(wasmPath);
-  if (cmd === 'check') {
+  if (cmd === 'lsp') {
+    await runLspServer(compilerBytes);
+    process.exit(0);
+  } else if (cmd === 'check') {
     const { code } = runRowacWasm(compilerBytes, { mode: 'check', inputPath });
     process.exit(code);
   } else if (cmd === 'build') {

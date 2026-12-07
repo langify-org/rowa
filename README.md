@@ -8,9 +8,9 @@ Instead of piling on ad-hoc features, **rowa** unifies three orthogonal axes und
 
 | Axis | Surface Construct | Underlying Row | Pure Core Wasm 3.0 Representation |
 |---|---|---|---|
-| **Product (AND)** | Structural records `{ name: "Alice", age: 20 }`, `{ ...u, age: 21 }`, `u.name` | `{ name: String, age: Int \| r }` | Canonical WasmGC `struct` |
+| **Product (AND)** | Structural records `{ name: "Alice", age: 20 }`, tuples `(a, b)`, `u.name`, `t.0` | `{ name: String, age: Int \| r }` | Canonical WasmGC `struct` |
 | **Sum (OR)** | Open structural variants `Ok(x)`, `Err(msg)` + recursive nominal `enum` ADTs | `[ Err(String) \| Ok(a) \| r ]` | WasmGC open `sub (struct i32)` + `sub final` constructors inside a unified `rec` group |
-| **Computation (DO)** | Direct-style algebraic effects `Store.load(id)`, `handle ... with` | `/ { Auth, Store \| e }` | Evidence-passing WasmGC closure structs + Wasm `try_table` / `throw` |
+| **Computation (DO)** | Parameterized & deep/multi-shot algebraic effects `Fail<e>`, `Yield<a>`, `Choose<a>`, `handle ... with` | `/ { Fail<String>, Yield<Int> \| e }` | Zero-cost evidence structs + Wasm `try_table` fast-path + selective CPS & Danvy-Filinski prompt cells |
 
 ## Architecture & Self-Hosting Fixed Point
 
@@ -22,14 +22,18 @@ Instead of piling on ad-hoc features, **rowa** unifies three orthogonal axes und
    - Heap `Ref<h, T>` (`refNew`, `refGet`, `refSet`) performs a region-indexed `St<h>` effect discharged cleanly to `/ {}` via Rank-2 `runSt(fn() => ...)` with skolem escape verification (rejecting leaked `Ref`s, stateful closures, and unhandled `St` on exported `pub fn`s).
 5. **64-Bit Primitives (`Int64`, IEEE-754 `Float`)**: Native unboxed Wasm `i64` (`42L`) and `f64` (`3.14`, `2.5e-3`) primitives with exact 128-bit compile-time decimal-to-IEEE-754 encoding, conversions, Rank-2 polymorphic handler boxing, and `Eq` / `Ord` / `Show` implementations.
 6. **Rust-Style `trait` / `impl` & Dot Method Chaining**: Single-parameter `trait` declarations (`Eq`, `Ord`, `Show`), constrained generic `impl<a: Show> Show for Array<a>`, inherent `impl` blocks, and `.method(...)` dot chaining (`items.filter(...).sort().map(...)`) that coexists cleanly with row-polymorphic records and compiles via zero-cost monomorphized static dispatch (zero runtime dictionary allocation).
-7. **Rich Pattern Matching & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), literal patterns (`Int`, `-Int`, `Bool`, `String`, `()`), and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas — backed by Maranget's exhaustiveness matrix algorithm and multi-line `file:line:col` + `^^^` caret diagnostics.
-8. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/traits`, `std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, RFC 8259 `std/json`, and deterministic $O(\log N)$ persistent AVL `Map<k, v>` & `Set<k>`), dogfooded inside the compiler itself.
-9. **Verified Non-JS Standalone Wasm Execution (Wasmtime)**: Pure Core WebAssembly 3.0 binaries produced by `rowac` execute natively on standalone Rust/Cranelift **Wasmtime** (`wasmtime run -W gc=y,function-references=y,tail-call=y,exceptions=y`) with zero JavaScript or V8 dependency.
-10. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
-11. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
-    - The compiler is developed directly in Rowa (`selfhost/*.rowa`) and built via a checked-in Pure Core Wasm 3.0 seed (`bootstrap/rowac.wasm`).
+7. **Rich Pattern Matching, Tuples, Pattern Guards & Caret Diagnostics**: Arbitrary nested patterns, OR-patterns (`p1 | p2`), `if` pattern guards (`Pat if cond => ...` with sound exhaustiveness over unguarded arms), tuple sugar (`(a, b)` -> `{ _0: a, _1: b }`, `.0` / `.1`), literal patterns, and structural record destructuring (`{ x, y: subPat }`) across `match`, `let`, `fn`, and lambdas.
+8. **Parameterized, Non-Tail-Resumptive & Multi-Shot Deep Effect Handlers**:
+   - Parameterized effects (`effect Fail<e> { fn fail(err: e) -> a }`) unify `Opt<a>` (`tryOpt` over `Fail<Unit>`) and `Result<a, e>` (`tryResult` over `Fail<e>`) at scope boundaries without special-case `?` syntax.
+   - Selective CPS + Danvy-Filinski prompt-cell lowering supports generators (`Yield<a>`), multi-shot nondeterminism (`Choose<a>`), and first-class reified continuations (`resume`) in Pure Core Wasm 3.0 while keeping 0-overhead direct execution for all tail-resumptive and aborting handlers.
+9. **Self-Hosted Language Server (`./bin/rowac lsp`, `selfhost/lsp.rowa`)**: Full LSP 3.17 JSON-RPC 2.0 engine written in 100% Rowa using `std/json` and an algebraic `Fs` overlay handler for unsaved editor buffers — providing live caret-range diagnostics (`publishDiagnostics`), inferred type + effect-row hover (`textDocument/hover`), cross-module go-to-definition (`textDocument/definition`), and document symbols (`textDocument/documentSymbol`).
+10. **Official `std/` Standard Library (`import "std/..."`)**: Batteries-included standard library written in 100% pure Rowa (`std/traits`, `std/option`, `std/result`, `std/cmp`, `std/array`, `std/string`, `std/bytes`, RFC 8259 `std/json`, and deterministic $O(\log N)$ persistent AVL `Map<k, v>` & `Set<k>`), dogfooded inside the compiler and LSP server.
+11. **Verified Non-JS Standalone Wasm Execution (Wasmtime)**: Pure Core WebAssembly 3.0 binaries produced by `rowac` execute natively on standalone Rust/Cranelift **Wasmtime** (`wasmtime run -W gc=y,function-references=y,tail-call=y,exceptions=y`) with zero JavaScript or V8 dependency.
+12. **Mechanized Lean 4 Soundness Proof (`Rowa/Soundness.lean`)**: Zero-`sorry` Lean 4 proof of **Preservation**, **Progress with Exact Row-Effect Tracking**, and **Multi-Step Pure Effect Safety** (`effect_soundness`).
+13. **Zig-Style Pure-Rowa Self-Hosting Fixed Point (`bootstrap/rowac.wasm` + `selfhost/*.rowa`)**:
+    - The compiler and language server are developed directly in Rowa (`selfhost/*.rowa`) and built via a checked-in Pure Core Wasm 3.0 seed (`bootstrap/rowac.wasm`).
     - `bootstrap/rowac.wasm` compiles `selfhost/main.rowa` → `stage1.wasm` → `stage2.wasm` → `stage3.wasm`.
-    - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 15 Rowa modules!).
+    - **`stage2.wasm == stage3.wasm`** (exact SHA-256 bit-for-bit match across 17 Rowa modules!).
 
 ## Quick Start
 
@@ -41,6 +45,7 @@ nix develop
 ./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
 ./bin/rowac run examples/webapp/app.rowa --host examples/webapp/host.mjs renderLive
 ./bin/rowac test tests
+./bin/rowac lsp
 
 # Execute Pure Core Wasm 3.0 binaries natively on Wasmtime (zero JS runtime!)
 wasmtime run -W gc=y,function-references=y,tail-call=y,exceptions=y --invoke demoClosuresAndRec build/showcase.wasm
@@ -58,16 +63,17 @@ lake build Rowa.Soundness
 ## Project Structure
 
 ### Self-Hosted Compiler & CLI (`selfhost/`, `bin/`, `bootstrap/` — Active Compiler in 100% Rowa)
-- `bin/rowac` — Standalone Pure Core Wasm 3.0 CLI (`check`, `build`, `run --host`) powered by `bootstrap/rowac.wasm`
+- `bin/rowac` — Standalone Pure Core Wasm 3.0 CLI (`check`, `build`, `run --host`, `test`, `lsp`) powered by `bootstrap/rowac.wasm`
 - `bootstrap/rowac.wasm` & `bootstrap/bump_seed.mjs` — Checked-in Wasm seed & 3-stage fixed-point promoter (`stage2 == stage3`)
 - `selfhost/std.rowa` — Compiler `Span` caret diagnostic renderer, `Diag` effect & tiny local scope helpers
 - `selfhost/syntax.rowa` — Surface AST (`Pattern`, `Expr` with `ESpan`, `TyExpr`, `EnumDecl`, `EffectDecl`, `Program`)
-- `selfhost/parser.rowa` — Span-tracking lexer, pattern-desugaring & recursive-descent parser over `Parse` & `Diag` effects
+- `selfhost/parser.rowa` — Span-tracking lexer, tuple/pattern desugaring & recursive-descent parser over `Parse` & `Diag` effects
 - `selfhost/infer.rowa` — O(1) union-find Scoped Row Polymorphism inferencer, Maranget exhaustiveness checker & Tarjan SCC generalizer
 - `selfhost/loader.rowa` — `"std/..."` + relative module resolver, private symbol hygiene & DAG loader over `extern effect Fs`
 - `selfhost/wasm.rowa` — Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) binary encoder
-- `selfhost/codegen.rowa` — WasmGC monomorphizer, non-duplicating block pattern compiler, unified `rec` group layout & tail-call codegen
-- `selfhost/main.rowa` — Self-hosted compiler entrypoint (`compileFile`, `compileFileWithStd`, `main`)
+- `selfhost/codegen.rowa` — WasmGC monomorphizer, selective CPS + Danvy-Filinski deep/multi-shot handler compiler & tail-call codegen
+- `selfhost/lsp.rowa` — Self-hosted LSP 3.17 server (`publishDiagnostics`, `hover`, `definition`, `documentSymbol`) over algebraic `Fs` overlay
+- `selfhost/main.rowa` — Self-hosted compiler & LSP entrypoint (`compileFile`, `lspProcessMessage`, `main`)
 
 ### Official Standard Library (`std/` — 100% Pure Rowa)
 - `std/traits.rowa` — Core `Eq<a>`, `Ord<a>`, `Show<a>` traits & primitive implementations

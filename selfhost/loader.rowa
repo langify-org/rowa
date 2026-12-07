@@ -566,6 +566,70 @@ pub fn loadAndInferEntryWithStd(stdRoot: String, entryPath: String) -> { linked:
   }
 }
 
+pub type LspAnalysis = {
+  mods: Array<LoadedModule>,
+  root: TProgram,
+  rootIface: ModuleInterface,
+  depIfaces: Array<ModuleInterface>,
+  rootSpans: Array<{ span: Span, ty: Ty }>
+}
+
+pub fn analyzeEntryForLsp(stdRoot: String, entryPath: String) -> LspAnalysis {
+  let mods = loadModuleDAGWithStd(stdRoot, entryPath)
+  let total = mods.len()
+  if total == 0 {
+    fail("module error: empty module graph")
+  } else {
+    let mut ifaceMap: Map<String, ModuleInterface> = mapEmpty()
+    let mut depIfaces = []
+    let mut rootProg = { enums: [], effects: [], impls: [], fns: [] }
+    let mut rootIface = {
+      modPath: entryPath,
+      pubAliases: [],
+      pubEnums: [],
+      pubEffects: [],
+      pubTraits: [],
+      pubImpls: [],
+      pubInherents: [],
+      pubFns: []
+    }
+    let mut rootSpans = []
+    let mut nextId = 0
+    let mut idx = 0
+
+    while idx < total {
+      let m = mods[idx]
+      let isRoot = idx + 1 == total
+      let preppedAst = if isRoot { m.ast } else { manglePrivateSymbols(idx, m.ast) }
+      let mut directIfaces = []
+      m.directImports.each(fn(dep) => {
+        match ifaceMap.get(dep) {
+          SomeVal(ifc) => { directIfaces = directIfaces.push(ifc) },
+          NoneVal      => ()
+        }
+      })
+      let res = inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, nextId, isRoot)
+      nextId = res.nextId
+      ifaceMap = ifaceMap.set(m.canonPath, res.iface)
+      if isRoot {
+        rootProg = res.tprog
+        rootIface = res.iface
+        depIfaces = directIfaces
+        rootSpans = res.spanTypes
+      } else { () }
+      idx = idx + 1
+    }
+
+    {
+      mods: mods,
+      root: rootProg,
+      rootIface: rootIface,
+      depIfaces: depIfaces,
+      rootSpans: rootSpans
+    }
+  }
+}
+
 pub fn loadAndInferEntry(entryPath: String) -> { linked: TProgram, root: TProgram } {
   loadAndInferEntryWithStd("std", entryPath)
 }

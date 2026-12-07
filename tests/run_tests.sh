@@ -475,4 +475,7 @@ grep -q "testBroken — returned false" "$TMPDIR_TEST/fail_test.txt"
 grep -q "1 passed, 1 failed" "$TMPDIR_TEST/fail_test.txt"
 echo "✓ './bin/rowac test' accurately detected failing Bool assertion"
 
-echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME & E2E TESTS PASSED ==="
+echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 E2E ==="
+node tests/lsp_e2e.mjs
+
+echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME, LSP & E2E TESTS PASSED ==="

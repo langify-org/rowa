@@ -411,7 +411,9 @@ type InferSt = {
   extraTy: Ref<Array<{ k: Int, v: Ty }>>,
   extraRow: Ref<Array<{ k: Int, v: Row }>>,
   wanted: Ref<Array<WantedConstraint>>,
-  currSpan: Ref<Span>
+  currSpan: Ref<Span>,
+  recordSpans: Bool,
+  spanTypes: Ref<Array<{ span: Span, ty: Ty }>>
 }
 
 type InferCtx = {
@@ -430,7 +432,7 @@ type InferCtx = {
   inLoop: Bool
 }
 
-fn mkInferSt(startNextId: Int) -> InferSt {
+fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {
   {
     baseId: startNextId,
     nextId: refNew(startNextId),
@@ -439,8 +441,14 @@ fn mkInferSt(startNextId: Int) -> InferSt {
     extraTy: refNew([]),
     extraRow: refNew([]),
     wanted: refNew([]),
-    currSpan: refNew(emptySpan())
+    currSpan: refNew(emptySpan()),
+    recordSpans: recordSpans,
+    spanTypes: refNew([])
   }
+}
+
+fn mkInferSt(startNextId: Int) -> InferSt {
+  mkInferStWithSpans(startNextId, false)
 }
 
 pub fn tyHeadKeyOpt(t: Ty) -> Opt<String> {
@@ -2153,6 +2161,9 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
       let prev = refGet(st.currSpan)
       refSet(st.currSpan, sp)
       let res = inferOneArgWithHint(st, ctx, inner, expTy)
+      let _ = if st.recordSpans && sp.line > 0 {
+        refSet(st.spanTypes, arrPush(refGet(st.spanTypes), { span: sp, ty: texprTy(res) }))
+      } else { () }
       refSet(st.currSpan, prev)
       res
     },
@@ -2984,6 +2995,14 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let prev = refGet(st.currSpan)
       refSet(st.currSpan, sp)
       let res = inferExpr(st, ctx, inner)
+      let _ = if st.recordSpans && sp.line > 0 {
+        let recordedTy = match res {
+          TELetIn(_, _, vt, _, _)  => vt,
+          TELetMut(_, _, vt, _, _) => vt,
+          _                        => texprTy(res)
+        }
+        refSet(st.spanTypes, arrPush(refGet(st.spanTypes), { span: sp, ty: recordedTy }))
+      } else { () }
       refSet(st.currSpan, prev)
       res
     }
@@ -3228,15 +3247,16 @@ fn seedBuiltins() -> StrMap<EnvEntry> {
   smapSet(b31, "floatTrunc", EnvBuiltin("floatTrunc", 1))
 }
 
-pub fn inferModule(
+pub fn inferModuleWithSpans(
   modPath: String,
   src: String,
   imported: Array<ModuleInterface>,
   prog: Program,
-  startNextId: Int
-) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
+  startNextId: Int,
+  recordSpans: Bool
+) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int, spanTypes: Array<{ span: Span, ty: Ty }> } {
   runSt(fn() => {
-    let st = mkInferSt(startNextId)
+    let st = mkInferStWithSpans(startNextId, recordSpans)
     handle {
       inferModuleBody(st, modPath, src, imported, prog)
     } with {
@@ -3245,6 +3265,17 @@ pub fn inferModule(
       }
     }
   })
+}
+
+pub fn inferModule(
+  modPath: String,
+  src: String,
+  imported: Array<ModuleInterface>,
+  prog: Program,
+  startNextId: Int
+) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
+  let r = inferModuleWithSpans(modPath, src, imported, prog, startNextId, false)
+  { tprog: r.tprog, iface: r.iface, nextId: r.nextId }
 }
 
 type ImplMethodSpec = {
@@ -3352,7 +3383,7 @@ fn inferModuleBody(
   src: String,
   imported: Array<ModuleInterface>,
   prog: Program
-) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
+) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int, spanTypes: Array<{ span: Span, ty: Ty }> } {
   let mut aliasMap = smapEmpty()
   let mut enumMap = smapEmpty()
   let mut enumArityMap = smapEmpty()
@@ -4069,10 +4100,17 @@ fn inferModuleBody(
     pubFns: pubFns
   }
 
+  let zonedSpans = if st.recordSpans {
+    arrMap(refGet(st.spanTypes), fn(it) => { span: it.span, ty: zonkTy(st, it.ty) })
+  } else {
+    []
+  }
+
   {
     tprog: { enums: localEnumInfos, effects: zonedEffs, impls: localImpls, fns: zonedFns },
     iface: iface,
-    nextId: refGet(st.nextId)
+    nextId: refGet(st.nextId),
+    spanTypes: zonedSpans
   }
 }
 
