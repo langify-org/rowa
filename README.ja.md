@@ -1,6 +1,6 @@
 # rowa
 
-> English: [`README.md`](./README.md) | 設計思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 開発ルール: [`AGENTS.md`](./AGENTS.md)
+> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language.ja.md`](./docs/language.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発ルール: [`AGENTS.md`](./AGENTS.md)
 
 Scoped Row Polymorphism によってデータ構造と代数的エフェクトを統一し、Pure Core WebAssembly 3.0（`WasmGC` + `Exception Handling` + `Tail Calls`）および WebAssembly Component Model / WASI 0.3（`@0.3.0`）へ直接コンパイルするセルフホスト言語。
 
@@ -21,6 +21,7 @@ nix develop
 ./bin/rowac check examples/showcase.rowa
 ./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
 ./bin/rowac run examples/showcase.rowa
+./bin/rowac run tests/e2e/wasi_p3_cli.rowa alpha /tmp/p3_demo.txt
 
 # WASI 0.3 コンポーネントのビルドと Pure Rowa 合成
 ./bin/rowac build examples/http_service/middleware.rowa -o build/http_middleware.wasm
@@ -42,6 +43,8 @@ lake build Rowa.Soundness
 
 ```text
 .
+├── docs/                         # 領域別の設計思想 (language, documentation)
+├── bin/rowac                     # Wasmtime WASI 0.3 CLI ランチャ (.cwasm AOT キャッシュ付き)
 ├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (Layer 0 -> Layer 6 DAG)
 │   ├── std.rowa                  # Layer 0: Span, Diag エフェクト, 基底マップ操作
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
@@ -51,9 +54,9 @@ lake build Rowa.Soundness
 │   │   ├── types.rowa            #   型・行表現, O(1) Union-Find 単一化, 汎用 AST 写像
 │   │   ├── exhaustiveness.rowa   #   パターン推論, Maranget 網羅性検査
 │   │   ├── spawn_check.rowa      #   2 層エフェクトフロー解析, 1-shot `spawn` 線形性検査
-│   │   └── infer.rowa            #   式・トレイト・Rank-2 リージョン・SCC 推論
+│   │   └── engine.rowa           #   式・トレイト・Rank-2 リージョン・SCC 推論エンジン
 │   ├── wit/                      # Layer 3: WIT フロントエンドとモジュール DAG ローダ
-│   │   ├── wit.rowa              #   `.wit` パーサ, world 解決, エフェクト合成
+│   │   ├── idl.rowa              #   `.wit` パーサ, world 解決, エフェクト合成
 │   │   └── loader.rowa           #   パス正規化, シンボル衛生, 非巡回 DAG 読み込み
 │   ├── codegen/                  # Layer 4: CPS・WasmGC・WASI 0.3・Component 生成と合成
 │   │   ├── wasm.rowa             #   Core WebAssembly 3.0 バイナリエンコーダ
@@ -62,7 +65,7 @@ lake build Rowa.Soundness
 │   │   ├── cps.rowa              #   Leijen スラック除去, 3-Tier 選択的 CPS + プロンプト変換
 │   │   ├── layout.rowa           #   Persistent Append-Owning Slice WasmGC レイアウト
 │   │   ├── wasi.rowa             #   WASI 0.3 `waitable-set` スケジューラ, Canonical ABI lift/lower
-│   │   └── codegen.rowa          #   Core Wasm 3.0 式コンパイラ, トップレベルドライバ
+│   │   └── emit.rowa             #   Core Wasm 3.0 式エミッタ, トップレベルコンパイルドライバ
 │   ├── tools/                    # Layer 5: 開発ツール
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
@@ -70,7 +73,11 @@ lake build Rowa.Soundness
 ├── std/                          # 標準ライブラリ (traits, cmp, option, result, array, string, bytes, map, set, json, async, wasi, http)
 ├── wit/deps/                     # 同梱 WASI 0.3 (`@0.3.0`) WIT パッケージ定義
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`) と 3 ステージ不動点検証スクリプト
+├── scripts/sync_wasi_wit.sh      # 上流 WASI 0.3 WIT 定義の同期スクリプト
 ├── examples/                     # ショーケース, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
-├── tests/                        # 単体テスト, 静的棄却テスト, Wasmtime P3 / Compose / LSP / Fmt E2E
+├── tests/                        # 検証スイート
+│   ├── unit/                     #   ゼロホスト純粋単体テスト群 (`rowac test`)
+│   ├── e2e/                      #   WASI 0.3 実機コンポーネント検体および LSP stdio E2E
+│   └── run_tests.sh              #   全テスト・静的棄却・不動点一括実行ランナー
 └── Rowa/Soundness.lean           # Lean 4 機械検証証明 (`0 sorry`: 保存・進行・エフェクト安全性・リージョン非漏洩・`SpawnSafe`)
 ```

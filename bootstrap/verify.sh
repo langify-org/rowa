@@ -55,12 +55,12 @@ grep -q 'demoEffectsAbort() => ABORTED => forbidden: guest' <<<"$OUT_SC"
 grep -q 'demoClosuresAndRec() => 140' <<<"$OUT_SC"
 echo "✓ Stage 2 compiled & executed examples/showcase.rowa on standalone Wasmtime"
 
-OUT_EC="$("$ROWAC_BIN" --wasm "$STAGE2" run "$REPO_ROOT/tests/edge_cases.rowa")"
+OUT_EC="$("$ROWAC_BIN" --wasm "$STAGE2" run "$REPO_ROOT/tests/unit/edge_cases.rowa")"
 grep -q 'testHigherOrderEffect() => 45' <<<"$OUT_EC"
 grep -q 'testMiddlewareForwarding() => 73' <<<"$OUT_EC"
 grep -q 'testPolyAbort() => answer=42|E:bad int|E:bad str' <<<"$OUT_EC"
 grep -q 'testOpenVariant() => 38' <<<"$OUT_EC"
-echo "✓ Stage 2 compiled & executed tests/edge_cases.rowa on standalone Wasmtime"
+echo "✓ Stage 2 compiled & executed tests/unit/edge_cases.rowa on standalone Wasmtime"
 
 WEBAPP_WASM="$WORKDIR/webapp_sh.wasm"
 "$ROWAC_BIN" --wasm "$STAGE2" build "$REPO_ROOT/examples/webapp/app.rowa" -o "$WEBAPP_WASM" >/dev/null

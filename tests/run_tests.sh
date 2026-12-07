@@ -18,7 +18,7 @@ grep -q 'demoEffectsAbort() => ABORTED => forbidden: guest' <<<"$OUT1"
 grep -q 'demoClosuresAndRec() => 140' <<<"$OUT1"
 
 echo "=== 2. Edge Cases E2E ==="
-OUT2="$($ROWA run tests/edge_cases.rowa)"
+OUT2="$($ROWA run tests/unit/edge_cases.rowa)"
 echo "$OUT2"
 grep -q 'testHigherOrderEffect() => 45' <<<"$OUT2"
 grep -q 'testMiddlewareForwarding() => 73' <<<"$OUT2"
@@ -26,7 +26,7 @@ grep -q 'testPolyAbort() => answer=42|E:bad int|E:bad str' <<<"$OUT2"
 grep -q 'testOpenVariant() => 38' <<<"$OUT2"
 
 echo "=== 2b. Rich Patterns (Nested, OR, Literal & Record Destructuring) E2E ==="
-OUT2B="$($ROWA run tests/rich_patterns.rowa)"
+OUT2B="$($ROWA run tests/unit/rich_patterns.rowa)"
 echo "$OUT2B"
 grep -q 'testDestructuring() => user:alice#3|user:bob#7|x=10|35' <<<"$OUT2B"
 grep -q 'testNestedAndOrPatterns() => 27|30|special-leaf|pair-1-2or3|left-leaf:9' <<<"$OUT2B"
@@ -34,26 +34,26 @@ grep -q 'testHandlerNestedMatch() => 125' <<<"$OUT2B"
 grep -q 'testTuplesAndPatternGuards() => rowa:99:ok#42|origin,diag:7,big:12,neg-x,other:25' <<<"$OUT2B"
 
 echo "=== 2c. Official std/ Library (AVL Map/Set, Result, String, Array, Bytes) E2E ==="
-OUT2C="$($ROWA run tests/std_lib.rowa)"
+OUT2C="$($ROWA run tests/unit/std_lib.rowa)"
 echo "$OUT2C"
 grep -q 'testAvlMapsAndSets() => 198|19900|apple,banana,pear|10:20,20:40,30:60,40:80,50:100' <<<"$OUT2C"
 grep -q 'testStringsArraysAndResult() => alpha/beta/gamma|42:-1|Hi! Wasm' <<<"$OUT2C"
 
 echo "=== 2d. Scoped-Effect let mut & while / break / continue E2E ==="
-OUT2D="$($ROWA run tests/local_mut_loops.rowa)"
+OUT2D="$($ROWA run tests/unit/local_mut_loops.rowa)"
 echo "$OUT2D"
 grep -q 'testWhileBreakContinue() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
 grep -q 'testRunStRegions() => 35:230' <<<"$OUT2D"
 
 echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
-OUT2E="$($ROWA run tests/traits_and_methods.rowa)"
+OUT2E="$($ROWA run tests/unit/traits_and_methods.rowa)"
 echo "$OUT2E"
 grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|SomeVal(\[1, 2\])~OkVal(true)|H(9)|rowa=42' <<<"$OUT2E"
 grep -q 'testUnifiedMapAndSet() => Map{L(2): "readme", H(1): "lint", H(3): "deploy"}|read:missing|Set{"gc", "rowa", "wasm"}|Set{10, 20, 30}' <<<"$OUT2E"
 
 echo "=== 2f. 64-Bit Primitives (Int64 & IEEE-754 Float) E2E ==="
-OUT2F="$($ROWA run tests/primitives_num.rowa)"
+OUT2F="$($ROWA run tests/unit/primitives_num.rowa)"
 echo "$OUT2F"
 grep -q 'testInt64OpsAndTraits() => 9246913578000|-9223372036854775808|1099511628031|9246913579000|\[-9223372036854775808, 42, 9223372036854775807\]' <<<"$OUT2F"
 grep -q 'testFloatOpsAndTraits() => 5.0|19.625|10.25|-3:3|20.0|\[-1.25, 0.0, 0.0025, 3.5, 42.0\]|true,Infinity' <<<"$OUT2F"
@@ -61,14 +61,14 @@ grep -q 'testDirectInt64() => 7000000000042L' <<<"$OUT2F"
 grep -q 'testDirectFloat() => 6.25' <<<"$OUT2F"
 
 echo "=== 2g. Official std/json RFC 8259 Parser & Serializer E2E ==="
-OUT2G="$($ROWA run tests/json_test.rowa)"
+OUT2G="$($ROWA run tests/unit/json.rowa)"
 echo "$OUT2G"
 grep -q 'testJsonParseQueryAndRoundtrip() => rowa#3|3.1425|true,true|effects|18|true' <<<"$OUT2G"
 grep -q 'testParameterizedFailEffect() => SomeVal(42)|NoneVal|OkVal("localhost:8080")|ErrVal(BadPort(99999))|ErrVal(MissingHost)' <<<"$OUT2G"
 grep -q 'testJsonStrictErrors() => \["ERR", "ERR", "ERR", "ERR", "ERR"\]' <<<"$OUT2G"
 
 echo "=== 2h. General Non-Tail-Resumptive & Multi-Shot Deep Effect Handlers E2E ==="
-OUT2H="$($ROWA run tests/deep_effects.rowa)"
+OUT2H="$($ROWA run tests/unit/deep_effects.rowa)"
 echo "$OUT2H"
 grep -q 'testGeneratorLoop() => \[10, 30, 50\]' <<<"$OUT2H"
 grep -q 'testNonTailWrap() => 709' <<<"$OUT2H"
@@ -78,21 +78,21 @@ grep -q 'testFirstClassCont() => 92' <<<"$OUT2H"
 grep -q 'testWasmtimeDeepEffects() => 42' <<<"$OUT2H"
 
 echo "=== 2i. Pure Rowa WIT Frontend & WASI 0.3 World/Interface/Resource E2E ==="
-OUT2I="$($ROWA run tests/wit_frontend.rowa)"
+OUT2I="$($ROWA run tests/unit/wit_frontend.rowa)"
 echo "$OUT2I"
 grep -q 'testWitDisjointErrorEnums() => fs:no-entry|cli:io,fs:io|cli:pipe' <<<"$OUT2I"
 grep -q 'testWitHttpAndClocksMock() => https-post:57' <<<"$OUT2I"
 grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|OkVal(42)' <<<"$OUT2I"
 
 echo "=== 2j. Function-Color-Free Structured Concurrency (asyncScope, Task<h, a>, std/async) E2E ==="
-OUT2J="$($ROWA run tests/async_concur.rowa)"
+OUT2J="$($ROWA run tests/unit/async_concur.rowa)"
 echo "$OUT2J"
 grep -q 'testStructuredScopeAndCombinators() => 144|123|rowa=42|42|\[1, 4, 9, 16\]|a,b,c|77|L:99' <<<"$OUT2J"
 grep -q 'testMockedWasiClockInParMap() => \[10, 35, 40\]|done:10;done:25;done:5' <<<"$OUT2J"
 grep -q 'testAsyncConcurBool() => true' <<<"$OUT2J"
 
 echo "=== 2k. Pure Zero-Host WASI 0.3 HTTP Router & std/http Mock E2E ==="
-OUT2K="$($ROWA run tests/http_test.rowa)"
+OUT2K="$($ROWA run tests/unit/http.rowa)"
 echo "$OUT2K"
 grep -q 'testHttpHelpersAndRouterMock() => /api/items?limit=10&sort=asc|POST|200:ok:rowa-wasi03|{"service":"rowa-http","wasi":"0.3.0","query":"mode=fast","tag":"edge-1","ok":true}|{"method":"POST","len":8,"echo":"hello-p3"}|{"cubes":\[8,27,64\]}|404' <<<"$OUT2K"
 grep -q 'testHttpRouterBool() => true' <<<"$OUT2K"
@@ -450,7 +450,7 @@ echo "✓ Caught forbidden wildcard import: $(cat "$TMPDIR_TEST/err29.txt")"
 
 # 4zd. Component world missing required exported interface `pub impl` rejected (Law 6 of PHILOSOPHY.md)!
 cat > "$TMPDIR_TEST/bad_world_missing_impl.rowa" <<EOF
-world "$(pwd)/tests/wit_demo.wit"
+world "$(pwd)/tests/unit/wit_demo.wit"
 pub fn helper() -> Int { 1 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_world_missing_impl.rowa" 2>"$TMPDIR_TEST/err30.txt"; then exit 1; fi
@@ -583,11 +583,11 @@ echo "✓ Self-hosted compiler caught abolished 'extern effect': $(cat "$TMPDIR_
 echo "=== 6. Standalone Non-JS Native Wasmtime Execution (Zero V8 / Zero JS Runtime!) ==="
 if command -v wasmtime >/dev/null 2>&1; then
   $ROWA build examples/showcase.rowa -o "$TMPDIR_TEST/wt_showcase.wasm"
-  $ROWA build tests/edge_cases.rowa -o "$TMPDIR_TEST/wt_edge.wasm"
-  $ROWA build tests/primitives_num.rowa -o "$TMPDIR_TEST/wt_num.wasm"
-  $ROWA build tests/json_test.rowa -o "$TMPDIR_TEST/wt_json.wasm"
-  $ROWA build tests/deep_effects.rowa -o "$TMPDIR_TEST/wt_deep.wasm"
-  $ROWA build tests/async_concur.rowa -o "$TMPDIR_TEST/wt_concur.wasm"
+  $ROWA build tests/unit/edge_cases.rowa -o "$TMPDIR_TEST/wt_edge.wasm"
+  $ROWA build tests/unit/primitives_num.rowa -o "$TMPDIR_TEST/wt_num.wasm"
+  $ROWA build tests/unit/json.rowa -o "$TMPDIR_TEST/wt_json.wasm"
+  $ROWA build tests/unit/deep_effects.rowa -o "$TMPDIR_TEST/wt_deep.wasm"
+  $ROWA build tests/unit/async_concur.rowa -o "$TMPDIR_TEST/wt_concur.wasm"
 
   WT_FLAGS="-W gc=y,function-references=y,tail-call=y,exceptions=y"
   WT1="$(wasmtime run $WT_FLAGS --invoke demoClosuresAndRec "$TMPDIR_TEST/wt_showcase.wasm" 2>/dev/null)"
@@ -608,7 +608,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5 | $WT6 | $WT7"
 
   echo "=== 6b. WASI 0.3 ('@0.3.0') Component Model + Async Canonical ABI Native Execution ==="
-  $ROWA build tests/wasi_p3_cli.rowa -o "$TMPDIR_TEST/wasi_p3_cli.wasm"
+  $ROWA build tests/e2e/wasi_p3_cli.rowa -o "$TMPDIR_TEST/wasi_p3_cli.wasm"
   wasm-tools validate --features all "$TMPDIR_TEST/wasi_p3_cli.wasm"
   WT_P3="$(wasmtime run -S p3=y -W component-model-async=y,gc=y,function-references=y,tail-call=y,exceptions=y --dir=. --dir="$TMPDIR_TEST" --env ROWA_P3_TAG=pure-wit "$TMPDIR_TEST/wasi_p3_cli.wasm" alpha "$TMPDIR_TEST/p3_fs.txt")"
   echo "$WT_P3"
@@ -617,7 +617,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   echo "✓ Wasmtime P3 executed Rowa WASI 0.3 Component (Stream, Future, Async Clocks, Async FS, CLI) natively!"
 
   echo "=== 6c. WASI 0.3 Parallel Fibers (asyncScope, parMap) & Subtask Cancellation (race) E2E ==="
-  $ROWA build tests/wasi_p3_concur.rowa -o "$TMPDIR_TEST/wasi_p3_concur.wasm"
+  $ROWA build tests/e2e/wasi_p3_concur.rowa -o "$TMPDIR_TEST/wasi_p3_concur.wasm"
   wasm-tools validate --features all "$TMPDIR_TEST/wasi_p3_concur.wasm"
   WT_CONC="$(wasmtime run -S p3=y -W component-model-async=y,component-model-more-async-builtins=y,gc=y,function-references=y,tail-call=y,exceptions=y "$TMPDIR_TEST/wasi_p3_concur.wasm")"
   echo "$WT_CONC"
@@ -721,7 +721,7 @@ grep -q "1 passed, 1 failed" "$TMPDIR_TEST/fail_test.txt"
 echo "✓ './bin/rowac test' accurately detected failing Bool assertion"
 
 echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 E2E ==="
-./tests/lsp_e2e.sh
+./tests/e2e/lsp.sh
 
 echo "=== 9. Comment-Preserving Formatter ('./bin/rowac fmt [--check]') E2E ==="
 cat > "$TMPDIR_TEST/messy_fmt.rowa" <<'EOF'

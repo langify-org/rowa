@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# tests/lsp_e2e.sh — Pure Bash 5 `coproc` stdio JSON-RPC 2.0 E2E test for `./bin/rowac lsp` (`src/tools/lsp.rowa`).
+# tests/e2e/lsp.sh — Pure Bash 5 `coproc` stdio JSON-RPC 2.0 E2E test for `./bin/rowac lsp` (`src/tools/lsp.rowa`).
 # Zero Node.js, Python, or external JSON tool dependencies!
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ROWAC_BIN="$REPO_ROOT/bin/rowac"
 
 cd "$REPO_ROOT"

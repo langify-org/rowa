@@ -1,6 +1,6 @@
 # rowa
 
-> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Agents: [`AGENTS.md`](./AGENTS.md)
+> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language.md`](./docs/language.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Agents: [`AGENTS.md`](./AGENTS.md)
 
 Self-hosted language unifying data structures and direct-style algebraic effects under Scoped Row Polymorphism, compiling directly to Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) and WebAssembly Component Model / WASI 0.3 (`@0.3.0`) components.
 
@@ -21,6 +21,7 @@ nix develop
 ./bin/rowac check examples/showcase.rowa
 ./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
 ./bin/rowac run examples/showcase.rowa
+./bin/rowac run tests/e2e/wasi_p3_cli.rowa alpha /tmp/p3_demo.txt
 
 # Build and link WASI 0.3 components in Pure Rowa
 ./bin/rowac build examples/http_service/middleware.rowa -o build/http_middleware.wasm
@@ -42,6 +43,8 @@ lake build Rowa.Soundness
 
 ```text
 .
+├── docs/                         # Domain philosophies (language, documentation)
+├── bin/rowac                     # Wasmtime WASI 0.3 CLI launcher with .cwasm AOT cache
 ├── src/                          # Self-hosted compiler, linker, and tooling (Layer 0 -> Layer 6 DAG)
 │   ├── std.rowa                  # Layer 0: Span, Diag effect, base map helpers
 │   ├── frontend/                 # Layer 1: Surface AST, shared lexer primitives, parser
@@ -51,9 +54,9 @@ lake build Rowa.Soundness
 │   │   ├── types.rowa            #   Type/row AST, O(1) Union-Find unifier, generic AST functors
 │   │   ├── exhaustiveness.rowa   #   Pattern inference, Maranget exhaustiveness
 │   │   ├── spawn_check.rowa      #   Two-layer effect flow, static 1-shot `spawn` fiber linearity
-│   │   └── infer.rowa            #   Expression, trait, Rank-2 region, and SCC inference
+│   │   └── engine.rowa           #   Expression, trait, Rank-2 region, and SCC inference engine
 │   ├── wit/                      # Layer 3: WIT frontend and module DAG loader
-│   │   ├── wit.rowa              #   `.wit` parser, world resolver, effect synthesizer
+│   │   ├── idl.rowa              #   `.wit` parser, world resolver, effect synthesizer
 │   │   └── loader.rowa           #   Path canonicalizer, symbol hygiene, acyclic DAG loader
 │   ├── codegen/                  # Layer 4: CPS, WasmGC, WASI 0.3, and Component binary engine
 │   │   ├── wasm.rowa             #   Core WebAssembly 3.0 binary encoder
@@ -62,7 +65,7 @@ lake build Rowa.Soundness
 │   │   ├── cps.rowa              #   Leijen slack elimination, 3-tier selective CPS + prompts
 │   │   ├── layout.rowa           #   Persistent Append-Owning Slice WasmGC layouts
 │   │   ├── wasi.rowa             #   WASI 0.3 `waitable-set` scheduler, Canonical ABI lift/lower
-│   │   └── codegen.rowa          #   Core Wasm 3.0 expression compiler, top-level driver
+│   │   └── emit.rowa             #   Core Wasm 3.0 expression emitter, top-level compile driver
 │   ├── tools/                    # Layer 5: Developer tooling
 │   │   ├── fmt.rowa              #   Comment-preserving, idempotent formatter (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
@@ -70,7 +73,11 @@ lake build Rowa.Soundness
 ├── std/                          # Standard library (traits, cmp, option, result, array, string, bytes, map, set, json, async, wasi, http)
 ├── wit/deps/                     # Vendored WASI 0.3 (`@0.3.0`) WIT package definitions
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`) and 3-stage fixed-point scripts
+├── scripts/sync_wasi_wit.sh      # Upstream WASI 0.3 WIT synchronization script
 ├── examples/                     # Showcase, WASI 0.3 HTTP service + middleware, webapp examples
-├── tests/                        # Unit tests, negative soundness checks, Wasmtime P3 / Compose / LSP / Fmt E2E
+├── tests/                        # Verification suite
+│   ├── unit/                     #   Zero-host pure unit tests (`rowac test`)
+│   ├── e2e/                      #   Live WASI 0.3 component fixtures and LSP stdio E2E
+│   └── run_tests.sh              #   Full test, negative soundness, and fixed-point runner
 └── Rowa/Soundness.lean           # Zero-`sorry` Lean 4 proof (Preservation, Progress, Effect Safety, Region Non-Escape, `SpawnSafe`)
 ```

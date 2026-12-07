@@ -2,37 +2,40 @@
 
 > 日本語: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md)
 
-Defines the boundary between Rowa's (**Row** + **Wa**sm) invariant core and its evolving design surface.
+Defines the foundational principles shared across code, language design, directory layout, and documentation in this repository.
 
-## Invariant Core
+## Universal Principles
 
-### 1. Row Unification of Data and Computation
+### Unified Tree and Unidirectional Dependency
 
-Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
+Organizes every structure as a normalized tree or directed acyclic graph (DAG) where context flows strictly from parent to child.
 
-- Introduces no single-purpose control keywords (`async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring.
-- Expresses error propagation, dependency injection, generators, and async suspension uniformly via direct-style calls and `handle ... with`.
-- Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic call-site sub-effecting.
+- Repeats no parent context or vocabulary in child names or child items.
+- Aligns sibling nodes at the same level of abstraction, granularity, and form.
+- Permits no upward back-references or cyclic dependencies.
 
-### 2. WIT External Boundaries
+### Orthogonality and Single Source of Truth
 
-Declares every boundary with the host, OS, or sibling components in standard **`.wit` (WebAssembly Interface Types)**.
+Assigns each concept, responsibility, and fact to exactly one primitive and one canonical location.
 
-- Provides no ad-hoc FFI (`extern fn`, `extern effect`) and no ambient host authority.
-- Compiles pure modules to freestanding Pure Core WebAssembly 3.0 and `world` roots to standards-compliant WebAssembly Components.
+- Adds no single-purpose construct where composition of existing primitives suffices.
+- Duplicates no rule or specification across multiple files.
 
-### 3. Pure Effect Testability and Formal Soundness
+### Mechanically Verified Truth
 
-Treats external capabilities as ordinary algebraic effects backed by mechanized proofs.
+Prioritizes artifacts verified deterministically by machines over prose claims.
 
-- **Zero-host mockability**: Maps WIT `import` to `effect` and WIT `export` to implementation so any component can be unit-tested purely in memory via `handle ... with`.
-- **Mechanized soundness**: Backs type preservation, progress, pure effect safety, region isolation, and fiber linearity with Lean 4 proofs (`Rowa/Soundness.lean`) and a deterministic self-hosted compiler (`src/`).
+- Grounds behavior and specifications in executable code, static types, self-hosting fixed points, and formal proofs.
+- Reserves prose for recording underlying rationale (Why) and invariants not immediately obvious from code lines alone.
 
-## Evolving Design Surface
+### Invariant Core and Evolving Surface
 
-Concrete mechanisms serving the core above are working hypotheses, refined whenever coding exposes friction or boilerplate.
+Separates timeless core invariants from the surface mechanisms currently chosen to express them.
 
-- **Surface and module ergonomics**: `import` syntax, visibility rules, entrypoint and package conventions
-- **WIT mapping and stdlib APIs**: Primitive/resource type-mapping details and `std/` combinators
-- **Compilation strategy**: CPS, exception, and WasmGC memory layouts and optimizations
-- **Code as specification**: Maintains no separate prose spec files; the layered compiler (`src/`), module-top invariant docblocks, and `Rowa/Soundness.lean` are the specification
+- Preserves core invariants strictly.
+- Treats surface syntax, layout, and implementation tactics as working hypotheses, simplifying them whenever practice exposes friction.
+
+## Domain Philosophies
+
+- [`docs/language.md`](./docs/language.md): Language and compiler design philosophy
+- [`docs/documentation.md`](./docs/documentation.md): Directory and Markdown documentation philosophy
