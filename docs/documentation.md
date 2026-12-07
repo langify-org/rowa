@@ -38,4 +38,4 @@ Assigns each Markdown file a single non-overlapping responsibility.
 
 - `README`: Entry summary, usage commands, and full repository directory map
 - `PHILOSOPHY` and `docs/`: Boundary between invariant core principles and evolving design areas
-- `AGENTS`: Operational workflow, structural rules, and verification gates
+- `AGENTS`: Development approach and verification commands
