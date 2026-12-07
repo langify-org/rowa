@@ -1,5 +1,7 @@
 # rowa
 
+> 日本語版はこちら: [`README.ja.md`](./README.ja.md)
+
 **rowa** (**Row** + **Wa**sm) is a self-hosted programming language that unifies records, variants, and direct-style algebraic effects under **Scoped Row Polymorphism**, compiling directly to **Pure Core WebAssembly 3.0** (`WasmGC` + `Exception Handling` + `Tail Calls`) and **WebAssembly Component Model / WASI 0.3 (`@0.3.0`)** components with zero JS runtime and zero `async`/`await` function coloring.
 
 - **Design Philosophy**: [`PHILOSOPHY.md`](./PHILOSOPHY.md) / 日本語版 [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md)
