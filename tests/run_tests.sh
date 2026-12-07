@@ -445,8 +445,8 @@ grep -q "requires 'pub impl Worker'" "$TMPDIR_TEST/err30.txt"
 echo "✓ Caught component world missing exported interface impl: $(cat "$TMPDIR_TEST/err30.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
-$ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
-./selfhost/bootstrap_verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
+$ROWA build src/cli.rowa -o "$TMPDIR_TEST/stage1.wasm"
+./bootstrap/verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
 
 # Verify self-hosted compiler rejects unsound programs identically
 if $ROWA --wasm "$TMPDIR_TEST/stage2.wasm" check "$TMPDIR_TEST/bad_arr_cov.rowa" 2>"$TMPDIR_TEST/sh_err1.txt"; then exit 1; fi
@@ -508,6 +508,6 @@ grep -q "1 passed, 1 failed" "$TMPDIR_TEST/fail_test.txt"
 echo "✓ './bin/rowac test' accurately detected failing Bool assertion"
 
 echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 E2E ==="
-node tests/lsp_e2e.mjs
+./tests/lsp_e2e.sh
 
 echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME, LSP & E2E TESTS PASSED ==="

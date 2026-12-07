@@ -9,7 +9,7 @@ import { parseProgramAt } from "./parser.rowa"
 import { flattenRow, substVarsRow, inferModuleWithSpans, inferModule, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, REmpty } from "./infer.rowa"
 import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry, WFMethod, WTDRecord, WTDFlags, WTDEnum, WTDVariant, WTDAlias, WTDResource, WTDUse } from "./wit.rowa"
 
-// selfhost/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
+// src/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
 
 pub effect Fs {
   fn tryReadFile(path: String) -> Result<String, String>,
@@ -862,7 +862,6 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
         })
         effects = effects.push({
           isPub: true,
-          isExtern: false,
           name: canonResEff,
           params: [],
           ops: ops,
@@ -893,7 +892,6 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
     })
     effects = effects.push({
       isPub: true,
-      isExtern: false,
       name: ifc.canonId,
       params: [],
       ops: fOps,
@@ -947,12 +945,10 @@ fn ensureElaboratedWitIface(
       let res = inferModule(ifc.filePath, "", depModIfaces, synthProg, refGet(nextIdRef))
       refSet(nextIdRef, res.nextId)
 
-      let extEffs = arrMap(res.tprog.effects, fn(ef) => { ...ef, isExtern: true })
-      let hasMainEff = arrAny(extEffs, fn(ef) => ef.name == ifc.canonId)
-      let markerEff = { isPub: true, isExtern: true, name: ifc.canonId, localName: ifc.canonId, tyParams: [], ops: [] }
-      let finalEffs = if hasMainEff { extEffs } else { arrPush(extEffs, markerEff) }
-      let pubEffs = arrMap(res.iface.pubEffects, fn(ef) => { ...ef, isExtern: true })
-      let finalPubEffs = if arrAny(pubEffs, fn(ef) => ef.name == ifc.canonId) { pubEffs } else { arrPush(pubEffs, markerEff) }
+      let hasMainEff = arrAny(res.tprog.effects, fn(ef) => ef.name == ifc.canonId)
+      let markerEff = { isPub: true, name: ifc.canonId, localName: ifc.canonId, tyParams: [], ops: [] }
+      let finalEffs = if hasMainEff { res.tprog.effects } else { arrPush(res.tprog.effects, markerEff) }
+      let finalPubEffs = if arrAny(res.iface.pubEffects, fn(ef) => ef.name == ifc.canonId) { res.iface.pubEffects } else { arrPush(res.iface.pubEffects, markerEff) }
 
       let built = {
         witIface: ifc,

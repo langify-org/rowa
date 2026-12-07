@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# selfhost/bootstrap_verify.sh — Automated Stage 1 -> Stage 2 -> Stage 3 Bootstrap Fixed-Point & E2E Verifier!
+# bootstrap/verify.sh — Automated Stage 1 -> Stage 2 -> Stage 3 Bootstrap Fixed-Point & E2E Verifier!
 # Runs 100% natively on standalone `wasmtime` (`-S p3=y`) + `wasm-tools validate --features all` (zero JS runtime).
 
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "Usage: ./selfhost/bootstrap_verify.sh <stage1.wasm> <workdir>" >&2
+  echo "Usage: ./bootstrap/verify.sh <stage1.wasm> <workdir>" >&2
   exit 1
 fi
 
@@ -21,12 +21,12 @@ STAGE2="$WORKDIR/stage2.wasm"
 STAGE3="$WORKDIR/stage3.wasm"
 
 T1="$(date +%s%3N)"
-"$ROWAC_BIN" --wasm "$STAGE1" build "$REPO_ROOT/selfhost/main.rowa" -o "$STAGE2" >/dev/null
+"$ROWAC_BIN" --wasm "$STAGE1" build "$REPO_ROOT/src/cli.rowa" -o "$STAGE2" >/dev/null
 wasm-tools validate --features all "$STAGE2"
 DT2=$(( $(date +%s%3N) - T1 ))
 
 T2="$(date +%s%3N)"
-"$ROWAC_BIN" --wasm "$STAGE2" build "$REPO_ROOT/selfhost/main.rowa" -o "$STAGE3" >/dev/null
+"$ROWAC_BIN" --wasm "$STAGE2" build "$REPO_ROOT/src/cli.rowa" -o "$STAGE3" >/dev/null
 wasm-tools validate --features all "$STAGE3"
 DT3=$(( $(date +%s%3N) - T2 ))
 

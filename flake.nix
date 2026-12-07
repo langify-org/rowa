@@ -25,10 +25,8 @@
             WASM_TIME_SRC = "${pkgs.wasmtime.src}";
             packages = [
               pkgs.lean4
-              pkgs.nodejs_26
               pkgs.wasmtime
               pkgs.wasm-tools
-              pkgs.wkg
             ];
           };
         }

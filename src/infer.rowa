@@ -6,7 +6,7 @@ import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapFold, smapValues, 
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "./std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
 
-// selfhost/infer.rowa — Unified Scoped Row-Polymorphic Type & Effect Inferencer in Rowa!
+// src/infer.rowa — Unified Scoped Row-Polymorphic Type & Effect Inferencer in Rowa!
 
 pub enum Ty {
   TInt,
@@ -16,7 +16,6 @@ pub enum Ty {
   TStr,
   TBytes,
   TUnit,
-  TExtern(String),
   TRegion(Int),
   TArray(Ty),
   TRef(Ty, Ty),
@@ -117,7 +116,6 @@ pub type TEffectOpInfo = {
 
 pub type TEffectInfo = {
   isPub: Bool,
-  isExtern: Bool,
   name: String,
   localName: String,
   tyParams: Array<Int>,
@@ -199,20 +197,6 @@ pub type ModuleInterface = {
   pubInherents: Array<TInherentInfo>,
   pubFns: Array<{ name: String, canonName: String, scheme: Scheme }>,
   unqualCtors: Array<{ ctor: String, enumName: String }>
-}
-
-pub fn isFfiSafeTy(t: Ty) -> Bool {
-  match t {
-    TInt       => true,
-    TInt64     => true,
-    TFloat     => true,
-    TBool      => true,
-    TStr       => true,
-    TBytes     => true,
-    TUnit      => true,
-    TExtern(_) => true,
-    _          => false
-  }
 }
 
 pub fn texprTy(e: TExpr) -> Ty {
@@ -308,7 +292,6 @@ pub fn ppTy(t: Ty) -> String {
     TStr           => "String",
     TBytes         => "Bytes",
     TUnit          => "Unit",
-    TExtern(tag)   => "Extern<" ++ tag ++ ">",
     TRegion(id)    => "h" ++ intToStr(id),
     TArray(elem)   => "Array<" ++ ppTy(elem) ++ ">",
     TRef(h, inner) => "Ref<" ++ ppTy(h) ++ ", " ++ ppTy(inner) ++ ">",
@@ -465,7 +448,6 @@ pub fn tyHeadKeyOpt(t: Ty) -> Opt<String> {
     TStr         => SomeVal("String"),
     TBytes       => SomeVal("Bytes"),
     TUnit        => SomeVal("Unit"),
-    TExtern(tag) => SomeVal("Extern$" ++ tag),
     TArray(_)    => SomeVal("Array"),
     TRef(_, _)   => SomeVal("Ref"),
     TEnum(en, _) => SomeVal(en),
@@ -550,7 +532,6 @@ fn zonkTy(st: InferSt, t: Ty) -> Ty {
     TStr         => TStr,
     TBytes       => TBytes,
     TUnit        => TUnit,
-    TExtern(tag) => TExtern(tag),
     TRegion(id)  => TRegion(id),
     TArray(el)   => TArray(zonkTy(st, el)),
     TRef(h, inn) => TRef(zonkTy(st, h), zonkTy(st, inn)),
@@ -789,7 +770,6 @@ fn occursTyInTy(v: Int, t: Ty) -> Bool {
     TStr             => false,
     TBytes           => false,
     TUnit            => false,
-    TExtern(_)       => false,
     TRegion(_)       => false,
     TArray(el)       => occursTyInTy(v, el),
     TRef(h, inn)     => occursTyInTy(v, h) || occursTyInTy(v, inn),
@@ -818,7 +798,6 @@ fn occursRowInTy(rv: Int, t: Ty) -> Bool {
     TStr             => false,
     TBytes           => false,
     TUnit            => false,
-    TExtern(_)       => false,
     TRegion(_)       => false,
     TVar(_)          => false,
     TArray(el)       => occursRowInTy(rv, el),
@@ -848,7 +827,7 @@ fn rowLblInRow(lbl: String, r: Row) -> Bool {
 
 fn rowLblInTy(lbl: String, t: Ty) -> Bool {
   match t {
-    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TExtern(_) | TRegion(_) | TVar(_) => false,
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TRegion(_) | TVar(_) => false,
     TArray(el)        => rowLblInTy(lbl, el),
     TRef(h, inn)      => rowLblInTy(lbl, h) || rowLblInTy(lbl, inn),
     TEnum(_, as)      => arrAny(as, fn(a) => rowLblInTy(lbl, a)),
@@ -869,7 +848,7 @@ fn regionInRow(regId: Int, r: Row) -> Bool {
 fn regionInTy(regId: Int, t: Ty) -> Bool {
   match t {
     TRegion(id)       => id == regId,
-    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TExtern(_) | TVar(_) => false,
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TVar(_) => false,
     TArray(el)        => regionInTy(regId, el),
     TRef(h, inn)      => regionInTy(regId, h) || regionInTy(regId, inn),
     TEnum(_, as)      => arrAny(as, fn(a) => regionInTy(regId, a)),
@@ -1059,14 +1038,6 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
             TUnit => {
               match t2 { TUnit => (), _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2)) }
             },
-            TExtern(tag1) => {
-              match t2 {
-                TExtern(tag2) => {
-                  if tag1 == tag2 { () } else { fail("type error: opaque Extern<" ++ tag1 ++ "> cannot unify with Extern<" ++ tag2 ++ ">") }
-                },
-                _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
-              }
-            },
             TRegion(id1) => {
               match t2 {
                 TRegion(id2) => {
@@ -1147,7 +1118,6 @@ pub fn collectVarsTy(t: Ty, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs:
     TStr             => acc,
     TBytes           => acc,
     TUnit            => acc,
-    TExtern(_)       => acc,
     TRegion(_)       => acc,
     TArray(el)       => collectVarsTy(el, acc),
     TRef(h, inn)     => collectVarsTy(inn, collectVarsTy(h, acc)),
@@ -1180,7 +1150,6 @@ pub fn substVarsTy(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, 
     TStr         => TStr,
     TBytes       => TBytes,
     TUnit        => TUnit,
-    TExtern(tag) => TExtern(tag),
     TRegion(id)  => TRegion(id),
     TArray(el)   => TArray(substVarsTy(tm, rm, el)),
     TRef(h, inn) => TRef(substVarsTy(tm, rm, h), substVarsTy(tm, rm, inn)),
@@ -3515,7 +3484,7 @@ fn inferModuleBody(
     enumMap = smapSet(enumMap, be.name, be)
     enumArityMap = smapSet(enumArityMap, be.name, arrLen(be.tyVars))
   })
-  let builtinAsyncEff = { isPub: false, isExtern: true, name: "Async", localName: "Async", tyParams: [], ops: [] }
+  let builtinAsyncEff = { isPub: false, name: "Async", localName: "Async", tyParams: [], ops: [] }
   effMap = smapSet(effMap, "Async", builtinAsyncEff)
 
   // 1. Seed imported interfaces
@@ -3611,25 +3580,21 @@ fn inferModuleBody(
     if smapHas(effMap, effDecl.name) || smapHas(traitMap, effDecl.name) {
       fail("duplicate effect/trait '" ++ effDecl.name ++ "'")
     } else {
-      if effDecl.isExtern && arrLen(effDecl.params) > 0 {
-        fail("extern effect '" ++ effDecl.name ++ "' cannot have type parameters across the FFI boundary")
-      }
       let effParamInit = arrFold(effDecl.params, { vars: [], names: [] }, fn(acc, p) => {
         let vid = freshId(st)
         { vars: arrPush(acc.vars, vid), names: mapSetStr(acc.names, p, TVar(vid)) }
       })
       let ops = arrMap(effDecl.ops, fn(op) => {
-        if effDecl.isPub || effDecl.isExtern {
-          let kind = if effDecl.isExtern { "extern effect" } else { "pub effect" }
+        if effDecl.isPub {
           arrEach(op.params, fn(p) => {
             match p.ty {
               SomeVal(_) => (),
-              NoneVal    => fail(kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
+              NoneVal    => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
             }
           })
           match op.retTy {
             SomeVal(_) => (),
-            NoneVal    => fail(kind ++ " '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
+            NoneVal    => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
           }
         }
 
@@ -3654,19 +3619,7 @@ fn inferModuleBody(
           match kv.v { RVar(id) => arrPush(acc, id), _ => acc }
         })
 
-        if effDecl.isExtern {
-          if arrLen(explicitTvs) > 0 || arrLen(explicitRvs) > 0 {
-            fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' cannot be polymorphic across the FFI boundary")
-          }
-          arrEach(paramTys, fn(pt) => {
-            if !isFfiSafeTy(pt) {
-              fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' parameter type " ++ ppTy(pt) ++ " is not FFI-safe")
-            }
-          })
-          if !isFfiSafeTy(retTy) {
-            fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' return type " ++ ppTy(retTy) ++ " is not FFI-safe")
-          }
-        } else if arrLen(explicitTvs) > 0 {
+        if arrLen(explicitTvs) > 0 {
           let checkOpPolyBare = fn(t: Ty) => {
             match t {
               TVar(_) => (),
@@ -3684,7 +3637,7 @@ fn inferModuleBody(
 
         { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
       })
-      let info = { isPub: effDecl.isPub, isExtern: effDecl.isExtern, name: effDecl.name, localName: effDecl.name, tyParams: effParamInit.vars, ops: ops }
+      let info = { isPub: effDecl.isPub, name: effDecl.name, localName: effDecl.name, tyParams: effParamInit.vars, ops: ops }
       effMap = smapSet(effMap, effDecl.name, info)
       refSet(st.effAliases, smapSet(refGet(st.effAliases), effDecl.name, effDecl.name))
       info
@@ -3864,7 +3817,7 @@ fn inferModuleBody(
     let probeTgt = elaborateTyExpr(st, aliasMap, enumArityMap, probeEnv, kind.tgtTe)
     let headKey = match tyHeadKeyOpt(probeTgt) {
       SomeVal(hk) => hk,
-      NoneVal     => fail("impl target must be a concrete primitive, Array, Ref, Extern, or enum type, got '" ++ ppTy(probeTgt) ++ "'")
+      NoneVal     => fail("impl target must be a concrete primitive, Array, Ref, or enum type, got '" ++ ppTy(probeTgt) ++ "'")
     }
 
     if kind.isTrait {

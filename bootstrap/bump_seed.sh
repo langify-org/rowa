@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROWAC_BIN="$REPO_ROOT/bin/rowac"
 SEED_PATH="$SCRIPT_DIR/rowac.wasm"
 SHA_PATH="$SCRIPT_DIR/SEED_SHA256"
-ENTRY_SRC="$REPO_ROOT/selfhost/main.rowa"
+ENTRY_SRC="$REPO_ROOT/src/cli.rowa"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rowa-bump-XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
