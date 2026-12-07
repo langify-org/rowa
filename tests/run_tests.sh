@@ -67,6 +67,16 @@ grep -q 'testJsonParseQueryAndRoundtrip() => rowa#3|3.1425|true,true|effects|18|
 grep -q 'testParameterizedFailEffect() => SomeVal(42)|NoneVal|OkVal("localhost:8080")|ErrVal(BadPort(99999))|ErrVal(MissingHost)' <<<"$OUT2G"
 grep -q 'testJsonStrictErrors() => \["ERR", "ERR", "ERR", "ERR", "ERR"\]' <<<"$OUT2G"
 
+echo "=== 2h. General Non-Tail-Resumptive & Multi-Shot Deep Effect Handlers E2E ==="
+OUT2H="$($ROWA run tests/deep_effects.rowa)"
+echo "$OUT2H"
+grep -q 'testGeneratorLoop() => \[10, 30, 50\]' <<<"$OUT2H"
+grep -q 'testNonTailWrap() => 709' <<<"$OUT2H"
+grep -q 'testPythagoreanMultiShot() => true' <<<"$OUT2H"
+grep -q 'testNestedDeepAndFail() => \[11, 12, 21, 22\] | ErrVal("boom")' <<<"$OUT2H"
+grep -q 'testFirstClassCont() => 92' <<<"$OUT2H"
+grep -q 'testWasmtimeDeepEffects() => 42' <<<"$OUT2H"
+
 echo "=== 3. Multi-Module + WasmGC Array + Async JSPI Host Effect E2E ==="
 $ROWA check examples/webapp/app.rowa
 OUT3="$($ROWA run examples/webapp/app.rowa --host examples/webapp/host.mjs)"
@@ -375,6 +385,42 @@ if $ROWA check "$TMPDIR_TEST/bad_guard_exh.rowa" 2>"$TMPDIR_TEST/err26.txt"; the
 grep -q "missing boolean case 'true'" "$TMPDIR_TEST/err26.txt"
 echo "✓ Caught non-exhaustive guarded match: $(cat "$TMPDIR_TEST/err26.txt")"
 
+# 4za. Operation-polymorphic type variable inside constructed type rejected (must parameterize effect)!
+cat > "$TMPDIR_TEST/bad_op_poly.rowa" <<'EOF'
+effect BadChoose {
+  fn pick(xs: Array<a>) -> a
+}
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_op_poly.rowa" 2>"$TMPDIR_TEST/err27.txt"; then exit 1; fi
+grep -q "parameterize 'effect BadChoose<...>'" "$TMPDIR_TEST/err27.txt"
+echo "✓ Caught non-bare operation-polymorphic type variable: $(cat "$TMPDIR_TEST/err27.txt")"
+
+# 4zb. First-class reified continuation preserves outer effect row (cannot masquerade as pure '/ {}')!
+cat > "$TMPDIR_TEST/bad_reify_eff.rowa" <<'EOF'
+effect Log { fn emit(x: Int) -> Unit }
+effect Pause { fn pause() -> Int }
+fn demandPure(f: (Int) -> Int / {}) -> Int { f(1) }
+pub fn main() -> Int {
+  let _ = handle {
+    let k = handle {
+      let v = Pause.pause()
+      Log.emit(v)
+      fn(_) => v
+    } with {
+      Pause.pause() => fn(x) => resume(x)(0)
+    }
+    demandPure(k)
+  } with {
+    Log.emit(_) => resume(())
+  }
+  0
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_reify_eff.rowa" 2>"$TMPDIR_TEST/err28.txt"; then exit 1; fi
+grep -q "unexpected effect 'Log'" "$TMPDIR_TEST/err28.txt"
+echo "✓ Caught reified continuation hiding outer effect row: $(cat "$TMPDIR_TEST/err28.txt")"
+
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build selfhost/main.rowa -o "$TMPDIR_TEST/stage1.wasm"
 node selfhost/bootstrap_verify.mjs "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
@@ -394,6 +440,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   $ROWA build tests/edge_cases.rowa -o "$TMPDIR_TEST/wt_edge.wasm"
   $ROWA build tests/primitives_num.rowa -o "$TMPDIR_TEST/wt_num.wasm"
   $ROWA build tests/json_test.rowa -o "$TMPDIR_TEST/wt_json.wasm"
+  $ROWA build tests/deep_effects.rowa -o "$TMPDIR_TEST/wt_deep.wasm"
 
   WT_FLAGS="-W gc=y,function-references=y,tail-call=y,exceptions=y"
   WT1="$(wasmtime run $WT_FLAGS --invoke demoClosuresAndRec "$TMPDIR_TEST/wt_showcase.wasm" 2>/dev/null)"
@@ -401,13 +448,15 @@ if command -v wasmtime >/dev/null 2>&1; then
   WT3="$(wasmtime run $WT_FLAGS --invoke testDirectInt64 "$TMPDIR_TEST/wt_num.wasm" 2>/dev/null)"
   WT4="$(wasmtime run $WT_FLAGS --invoke testDirectFloat "$TMPDIR_TEST/wt_num.wasm" 2>/dev/null)"
   WT5="$(wasmtime run $WT_FLAGS --invoke testWasmtimeNativeChecksum "$TMPDIR_TEST/wt_json.wasm" 2>/dev/null)"
+  WT6="$(wasmtime run $WT_FLAGS --invoke testWasmtimeDeepEffects "$TMPDIR_TEST/wt_deep.wasm" 2>/dev/null)"
 
   [ "$WT1" = "140" ] || { echo "FAIL: wasmtime demoClosuresAndRec => $WT1"; exit 1; }
   [ "$WT2" = "45" ] || { echo "FAIL: wasmtime testHigherOrderEffect => $WT2"; exit 1; }
   [ "$WT3" = "7000000000042" ] || { echo "FAIL: wasmtime testDirectInt64 => $WT3"; exit 1; }
   [ "$WT4" = "6.25" ] || { echo "FAIL: wasmtime testDirectFloat => $WT4"; exit 1; }
   [ "$WT5" = "164" ] || { echo "FAIL: wasmtime testWasmtimeNativeChecksum => $WT5"; exit 1; }
-  echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5"
+  [ "$WT6" = "42" ] || { echo "FAIL: wasmtime testWasmtimeDeepEffects => $WT6"; exit 1; }
+  echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5 | $WT6"
 else
   echo "SKIP: wasmtime not in PATH (run inside 'nix develop')"
 fi
@@ -415,7 +464,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "0 failed across 7 file(s)" <<<"$TEST_OUT"
+grep -q "0 failed across 8 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }

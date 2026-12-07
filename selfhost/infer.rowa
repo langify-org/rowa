@@ -425,7 +425,8 @@ type InferCtx = {
   currEff: Row,
   activeLocals: Array<String>,
   frameId: Int,
-  resumeCtx: Opt<{ opRet: Ty, handleRes: Ty }>,
+  resumeCtx: Opt<{ opRet: Ty, handleRes: Ty, outerEff: Row, clauseFrame: Int }>,
+  lamRowTails: Opt<Ref<Array<Int>>>,
   inLoop: Bool
 }
 
@@ -1408,91 +1409,6 @@ fn elaborateTyExpr(
   }
 }
 
-// --- Tail-Resumptive Handler Validation ---
-
-fn containsResume(e: Expr) -> Bool {
-  match e {
-    ELitInt(_) | ELitInt64(_) | ELitFloat(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EVar(_) | EQualVar(_, _) | EBreak | EContinue => false,
-    EResume(_)          => true,
-    ESpan(_, inner)     => containsResume(inner),
-    EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) | EAssign(_, x) => containsResume(x),
-    EBinOp(_, l, r) | EArrIndex(l, r) | ELetIn(_, l, r) | ELetMut(_, _, l, r) | EWhile(l, r) => containsResume(l) || containsResume(r),
-    EIf(c, tb, eb)      => containsResume(c) || containsResume(tb) || containsResume(eb),
-    ELam(_, _)          => false,
-    EApp(f, args) | EMethodCall(f, _, args) => containsResume(f) || arrAny(args, containsResume),
-    EArrLit(es) | ECtor(_, _, es) | EPerform(_, _, es) => arrAny(es, containsResume),
-    ERecLit(fs)         => arrAny(fs, fn(f) => containsResume(f.expr)),
-    ERecUpdate(b, fs)   => containsResume(b) || arrAny(fs, fn(f) => containsResume(f.expr)),
-    EMatch(s, arms) => {
-      containsResume(s) || arrAny(arms, fn(a) => {
-        let gHas = match a.guard { SomeVal(ge) => containsResume(ge), NoneVal => false }
-        gHas || containsResume(a.body)
-      })
-    },
-    EHandle(b, cs)      => containsResume(b) || arrAny(cs, fn(cl) => match cl { HClause(_, _, _, cb) => containsResume(cb) })
-  }
-}
-
-fn checkTailResume(st: InferSt, e: Expr) -> Unit {
-  match e {
-    ESpan(sp, inner) => {
-      let prev = refGet(st.currSpan)
-      refSet(st.currSpan, sp)
-      checkTailResume(st, inner)
-      refSet(st.currSpan, prev)
-    },
-    EResume(arg) => {
-      if containsResume(arg) {
-        fail("handler error: nested resume(...) is not allowed")
-      } else {
-        ()
-      }
-    },
-    ELetIn(_, val, body) => {
-      if containsResume(val) {
-        fail("handler error: resume(...) must be in tail position of the handler clause")
-      } else {
-        checkTailResume(st, body)
-      }
-    },
-    ELetMut(_, _, val, body) => {
-      if containsResume(val) {
-        fail("handler error: resume(...) must be in tail position of the handler clause")
-      } else {
-        checkTailResume(st, body)
-      }
-    },
-    EIf(cond, tb, eb) => {
-      if containsResume(cond) {
-        fail("handler error: resume(...) cannot appear inside an 'if' condition")
-      } else {
-        checkTailResume(st, tb)
-        checkTailResume(st, eb)
-      }
-    },
-    EMatch(scr, arms) => {
-      if containsResume(scr) {
-        fail("handler error: resume(...) cannot appear inside a 'match' scrutinee")
-      } else {
-        arrFold(arms, (), fn(_, a) => {
-          match a.guard {
-            SomeVal(ge) => if containsResume(ge) { fail("handler error: resume(...) cannot appear inside a 'match' guard") } else { () },
-            NoneVal     => ()
-          }
-          checkTailResume(st, a.body)
-        })
-      }
-    },
-    other => {
-      if containsResume(other) {
-        fail("handler error: resume(...) must be in tail position of the handler clause")
-      } else {
-        ()
-      }
-    }
-  }
-}
-
 // --- Enum Lookup Helper ---
 
 fn findEnumByCtor(
@@ -2247,7 +2163,9 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
             let indexed = arrMapIdx(params, fn(i, p) => { name: p, ty: zonkTy(st, expPs[i]) })
             let env1 = arrFold(indexed, ctx.env, fn(e, it) => smapSet(e, it.name, EnvLocal(it.ty)))
             let lamEff = freshRowVar(st)
-            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }, body)
+            let reqTails = refNew([])
+            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails), inLoop: false }, body)
+            finalizeLamRowTails(st, lamEff, refGet(reqTails))
             let retTy = zonkTy(st, texprTy(tBody))
             let effRow = zonkRow(st, lamEff)
             let paramPairs = arrMap(indexed, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
@@ -2316,17 +2234,37 @@ fn dischargeLocalEffs(st: InferSt, activeLocals: Array<String>, currEff: Row, ca
 fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, callEff: Row) -> Row {
   let flat = flattenRow(zonkRow(st, callEff))
   let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
-  let _ = arrFold(keptItems, (), fn(_, it) => {
-    let rest = freshRowVar(st)
-    unifyRow(st, "effect", currEff, RExtend(it.label, it.ty, rest))
-  })
-  match flat.tail {
-    SomeVal(rv) => {
-      unifyRow(st, "effect", currEff, RVar(rv))
-      zonkRow(st, currEff)
-    },
-    NoneVal => zonkRow(st, callEff)
+  let tailRow = match flat.tail {
+    NoneVal     => freshRowVar(st),
+    SomeVal(rv) => RVar(rv)
   }
+  let rebuilt = arrFold(arrReverse(keptItems), tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
+  unifyRow(st, "effect", currEff, rebuilt)
+  zonkRow(st, callEff)
+}
+
+fn finalizeLamRowTails(st: InferSt, lamEff: Row, reqTails: Array<Int>) -> Unit {
+  arrFold(reqTails, (), fn(_, rv) => {
+    let flatRv = flattenRow(zonkRow(st, RVar(rv)))
+    let _ = arrFold(flatRv.items, (), fn(_, it) => {
+      let rest = freshRowVar(st)
+      unifyRow(st, "effect", lamEff, RExtend(it.label, it.ty, rest))
+    })
+    match flatRv.tail {
+      NoneVal => (),
+      SomeVal(rvFinal) => {
+        let flatLam = flattenRow(zonkRow(st, lamEff))
+        match flatLam.tail {
+          SomeVal(lamTail) => {
+            if lamTail != rvFinal {
+              unifyRow(st, "effect", RVar(lamTail), RVar(rvFinal))
+            } else { () }
+          },
+          NoneVal => unifyRow(st, "effect", RVar(rvFinal), REmpty)
+        }
+      }
+    }
+  })
 }
 
 fn inferTraitMethodCall(
@@ -2486,7 +2424,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         OpEq | OpNeq => {
           let eqTy = zonkTy(st, texprTy(tl))
           unifyTy(st, eqTy, texprTy(tr))
-          TEBinOp(op, tl, tr, TBool)
+          let zEq = zonkTy(st, eqTy)
+          match zEq {
+            TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TVar(_) => TEBinOp(op, tl, tr, TBool),
+            _ => fail("type error: '==' and '!=' only support primitive types (got '" ++ ppTy(zEq) ++ "'; use '.eq(...)' from 'std/traits')")
+          }
         }
       }
     },
@@ -2584,7 +2526,9 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         { pairs: arrPush(acc.pairs, { name: p, ty: pt }), env: smapSet(acc.env, p, EnvLocal(pt)) }
       })
       let lamEff = freshRowVar(st)
-      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }, body)
+      let reqTails = refNew([])
+      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails), inLoop: false }, body)
+      finalizeLamRowTails(st, lamEff, refGet(reqTails))
       let retTy = zonkTy(st, texprTy(tBody))
       let effRow = zonkRow(st, lamEff)
       let paramPairs = arrMap(built.pairs, fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
@@ -2949,9 +2893,6 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             }
           })
         })
-        let _ = arrFold(clauses, (), fn(_, cl) => {
-          match cl { HClause(_, _, _, cb) => checkTailResume(st, cb) }
-        })
         let outerEff = ctx.currEff
         let effSetup = arrFold(arrReverse(handledEffs), { row: outerEff, instMaps: smapEmpty() }, fn(acc, eff) => {
           let eInfo = match smapGet(ctx.effects, eff) {
@@ -2992,7 +2933,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   ...ctx,
                   env: pBuild.env,
                   currEff: outerEff,
-                  resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy }),
+                  resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId }),
                   inLoop: false
                 }
                 let tClauseBody = inferExpr(st, clCtx, cb)
@@ -3013,6 +2954,27 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         SomeVal(rc) => {
           let tArg = inferExpr(st, ctx, arg)
           unifyTy(st, texprTy(tArg), rc.opRet)
+          let _ = if ctx.frameId != rc.clauseFrame {
+            let flatOuter = flattenRow(zonkRow(st, rc.outerEff))
+            let _ = arrFold(flatOuter.items, (), fn(_, it) => {
+              let rest = freshRowVar(st)
+              unifyRow(st, "effect", ctx.currEff, RExtend(it.label, it.ty, rest))
+            })
+            match flatOuter.tail {
+              NoneVal => (),
+              SomeVal(rv) => {
+                match ctx.lamRowTails {
+                  SomeVal(rtRef) => {
+                    let cur = refGet(rtRef)
+                    if !arrAny(cur, fn(x) => x == rv) {
+                      refSet(rtRef, arrPush(cur, rv))
+                    } else { () }
+                  },
+                  NoneVal => ()
+                }
+              }
+            }
+          } else { () }
           TEResume(tArg, zonkTy(st, rc.handleRes))
         }
       }
@@ -3541,6 +3503,20 @@ fn inferModuleBody(
           if !isFfiSafeTy(retTy) {
             fail("extern effect '" ++ effDecl.name ++ "." ++ op.name ++ "' return type " ++ ppTy(retTy) ++ " is not FFI-safe")
           }
+        } else if arrLen(explicitTvs) > 0 {
+          let checkOpPolyBare = fn(t: Ty) => {
+            match t {
+              TVar(_) => (),
+              _ => {
+                let used = collectVarsTy(t, { tvs: [], rvs: [] }).tvs
+                if arrAny(used, fn(v) => arrContainsInt(explicitTvs, v)) {
+                  fail("operation-polymorphic type variable in '" ++ effDecl.name ++ "." ++ op.name ++ "' cannot appear inside constructed type '" ++ ppTy(t) ++ "'; parameterize 'effect " ++ effDecl.name ++ "<...>' instead")
+                } else { () }
+              }
+            }
+          }
+          arrEach(paramTys, checkOpPolyBare)
+          checkOpPolyBare(retTy)
         }
 
         { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
@@ -3906,6 +3882,7 @@ fn inferModuleBody(
         activeLocals: [],
         frameId: freshId(st),
         resumeCtx: NoneVal,
+        lamRowTails: NoneVal,
         inLoop: false
       }
       let tBody = inferExpr(st, ctx, sp.fnDecl.body)

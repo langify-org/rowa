@@ -1,0 +1,159 @@
+import "std/traits"
+import "std/array"
+import "std/option"
+import "std/result"
+
+effect Yield<a> {
+  fn yield(val: a) -> Unit
+}
+
+effect Choose<a> {
+  fn pick(xs: Array<a>) -> a
+  fn fail() -> r
+}
+
+effect Step {
+  fn step(n: Int) -> Int
+}
+
+fn collectYield(prog: () -> Unit / { Yield<a> | e }) -> Array<a> / { e } {
+  handle {
+    prog()
+    []
+  } with {
+    Yield.yield(v) => arrConcat([v], resume(()))
+  }
+}
+
+fn chooseAll(prog: () -> b / { Choose<a> | e }) -> Array<b> / { e } {
+  handle {
+    [prog()]
+  } with {
+    Choose.pick(xs) => {
+      let mut out = []
+      let mut i = 0
+      while i < arrLen(xs) {
+        out = arrConcat(out, resume(xs[i]))
+        i = i + 1
+      }
+      out
+    },
+    Choose.fail() => []
+  }
+}
+
+fn chooseFold(prog: () -> b / { Choose<a> | e }) -> Array<b> / { e } {
+  handle {
+    [prog()]
+  } with {
+    Choose.pick(xs) => arrFold(xs, [], fn(acc, x) => arrConcat(acc, resume(x))),
+    Choose.fail() => []
+  }
+}
+
+fn generatorLoopVals() -> Array<Int> / {} {
+  collectYield(fn() => {
+    let mut i = 1
+    while i <= 8 {
+      if i % 2 == 0 {
+        i = i + 1
+        continue
+      } else { () }
+      if i > 6 {
+        break
+      } else { () }
+      Yield.yield(i * 10)
+      i = i + 1
+    }
+  })
+}
+
+pub fn testGeneratorLoop() -> String / {} {
+  generatorLoopVals().show()
+}
+
+pub fn testNonTailWrap() -> Int / {} {
+  handle {
+    let a = Step.step(3)
+    let b = Step.step(4)
+    a + b
+  } with {
+    Step.step(n) => n * 100 + resume(n + 1)
+  }
+}
+
+fn pythagoreanTriples() -> Array<(Int, Int, Int)> / {} {
+  chooseAll(fn() => {
+    let a = Choose.pick([1, 2, 3, 4, 5, 6])
+    let b = Choose.pick([a, a + 1, a + 2, a + 3, a + 4])
+    let c = Choose.pick([b, b + 1, b + 2, b + 3, b + 4])
+    if a * a + b * b == c * c && c <= 10 {
+      (a, b, c)
+    } else {
+      Choose.fail()
+    }
+  })
+}
+
+pub fn testPythagoreanMultiShot() -> Bool / {} {
+  let ts = pythagoreanTriples()
+  arrLen(ts) == 2 && ts[0].0 == 3 && ts[0].1 == 4 && ts[0].2 == 5 && ts[1].0 == 6 && ts[1].1 == 8 && ts[1].2 == 10
+}
+
+fn nestedDeepAndFail() -> (Array<Int>, Result<Array<Int>, String>) / {} {
+  let multiYield = collectYield(fn() => {
+    let _ = chooseFold(fn() => {
+      let x = Choose.pick([10, 20])
+      let y = Choose.pick([1, 2])
+      Yield.yield(x + y)
+    })
+    ()
+  })
+
+  let failInside = tryResult(fn() => {
+    collectYield(fn() => {
+      Yield.yield(1)
+      let _: Int = Fail.fail("boom")
+      Yield.yield(2)
+    })
+  })
+
+  (multiYield, failInside)
+}
+
+pub fn testNestedDeepAndFail() -> String / {} {
+  let (multi, aborted) = nestedDeepAndFail()
+  multi.show() ++ " | " ++ aborted.show()
+}
+
+pub fn testFirstClassCont() -> Int / {} {
+  let k: (Int) -> Int / {} = handle {
+    let x = Step.step(0)
+    fn(_) => x * 3 + 1
+  } with {
+    Step.step(_) => fn(v) => resume(v)(0)
+  }
+  k(10) + k(20)
+}
+
+pub fn testWasmtimeDeepEffects() -> Int / {} {
+  let gen = generatorLoopVals()
+  let wrap = testNonTailWrap()
+  let triples = pythagoreanTriples()
+  let (multi, aborted) = nestedDeepAndFail()
+  let fc = testFirstClassCont()
+  let okAbort = match aborted {
+    ErrVal(msg) => msg == "boom",
+    OkVal(_)    => false
+  }
+  if gen.eq([10, 30, 50])
+    && wrap == 709
+    && testPythagoreanMultiShot()
+    && multi.eq([11, 12, 21, 22])
+    && okAbort
+    && fc == 92 {
+    42
+  } else {
+    0
+  }
+}
