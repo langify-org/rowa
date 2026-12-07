@@ -24,15 +24,16 @@ import {
   TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo,
   TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram,
   ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, Row, REmpty, RVar
-} from "./infer.rowa"
+} from "./types.rowa"
 import { WitResolvedWorld, WitRegistry } from "./wit.rowa"
-import { composeComponentBytes } from "./component.rowa"
+import { composeComponentBytes } from "./compose.rowa"
 import {
   normalizePath, resolveImportPathWithStd, isWitSpec, resolveWitFilePath, witDepsDirForStd,
   loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
   LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./loader.rowa"
-import { closeTy, closeRow, canonEffNames, isExportablePubFn, compileProgramToWasm, compileComponentToWasm } from "./codegen.rowa"
+import { closeTy, closeRow, canonEffNames } from "./cps.rowa"
+import { isExportablePubFn, compileProgramToWasm, compileComponentToWasm } from "./codegen.rowa"
 import { lspInitialState, lspStepDirect, OpenDoc, LspState } from "./lsp.rowa"
 import { formatRowaSource } from "./fmt.rowa"
 
@@ -101,13 +102,13 @@ fn preloadFilesForEntry(
       SomeVal(doc) => SomeVal(doc.src),
       NoneVal => {
         match smapGet(cache, curPath) {
-          SomeVal(OkVal(s))  => SomeVal(s),
+          SomeVal(OkVal(s)) => SomeVal(s),
           SomeVal(ErrVal(_)) => NoneVal,
           NoneVal => {
             let r = fsReadFile(curPath)
             cache = smapSet(cache, curPath, r)
             match r {
-              OkVal(s)  => SomeVal(s),
+              OkVal(s) => SomeVal(s),
               ErrVal(_) => NoneVal
             }
           }
@@ -170,7 +171,7 @@ fn cacheLookupRead(cache: StrMap<Result<String, String>>, rawPath: String) -> Re
   let canon = normalizePath(rawPath)
   match smapGet(cache, canon) {
     SomeVal(r) => r,
-    NoneVal    => ErrVal("cannot read '" ++ rawPath ++ "': no such file or directory")
+    NoneVal => ErrVal("cannot read '" ++ rawPath ++ "': no such file or directory")
   }
 }
 
@@ -194,7 +195,7 @@ fn formatFnSig(f: TFnDecl) -> String {
   let pubPfx = if f.isPub { "pub " } else { "" }
   let effSuffix = match displayEff {
     REmpty => " / {}",
-    r      => ppEffRow(r)
+    r => ppEffRow(r)
   }
   pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
 }
@@ -202,26 +203,26 @@ fn formatFnSig(f: TFnDecl) -> String {
 fn formatRootDecls(root: TProgram) -> String {
   let visibleEnums = arrFilter(root.enums, fn(en) => arrLen(en.ctors) == 0 || !strStartsWith(en.ctors[0].name, "__"))
   let enumLines = arrMap(visibleEnums, fn(en) => {
-    let pfx = if en.isPub { "pub " } else { "" }
-    let cs = arrMap(en.ctors, fn(c) => {
-      if arrLen(c.fields) == 0 {
-        "  " ++ c.name
-      } else {
-        "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
-      }
-    })
-    pfx ++ "enum " ++ en.name ++ " {\n" ++ strJoin(cs, "\n") ++ "\n}"
+      let pfx = if en.isPub { "pub " } else { "" }
+      let cs = arrMap(en.ctors, fn(c) => {
+          if arrLen(c.fields) == 0 {
+            "  " ++ c.name
+          } else {
+            "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
+          }
+      })
+      pfx ++ "enum " ++ en.name ++ " {\n" ++ strJoin(cs, "\n") ++ "\n}"
   })
   let visibleEffs = arrFilter(root.effects, fn(ef) => ef.name != "Async")
   let effLines = arrMap(visibleEffs, fn(ef) => {
-    let pfx = if ef.isPub { "pub " } else { "" }
-    let tps = if arrLen(ef.tyParams) > 0 {
-      "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
-    } else { "" }
-    let ops = arrMap(ef.ops, fn(op) => {
-      "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
-    })
-    pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
+      let pfx = if ef.isPub { "pub " } else { "" }
+      let tps = if arrLen(ef.tyParams) > 0 {
+        "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
+      } else { "" }
+      let ops = arrMap(ef.ops, fn(op) => {
+          "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+      })
+      pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
   })
   let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$") && !strStartsWith(f.name, "__wit_exp$"))
   let fnLines = arrMap(visibleFns, formatFnSig)
@@ -235,7 +236,7 @@ fn pureCheckWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<Stri
       let res = loadAndInferEntryWithStd(stdRoot, inPath)
       OkVal(formatRootDecls(res.root))
     } with {
-      Fs.tryReadFile(p)      => resume(cacheLookupRead(cache, p)),
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(OkVal(()))
     }
   } with {
@@ -261,7 +262,7 @@ fn pureBuildWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<Stri
       }
       OkVal(built)
     } with {
-      Fs.tryReadFile(p)      => resume(cacheLookupRead(cache, p)),
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(OkVal(()))
     }
   } with {
@@ -299,14 +300,14 @@ fn escapeRowaStr(s: String) -> String {
 
 fn formatValExprForTy(callExpr: String, retTy: Ty) -> String {
   match closeTy(retTy) {
-    TInt    => "intToStr(" ++ callExpr ++ ")",
-    TInt64  => "(int64ToStr(" ++ callExpr ++ ") ++ \"L\")",
-    TFloat  => "(" ++ callExpr ++ ").show()",
-    TBool   => "(if " ++ callExpr ++ " { \"true\" } else { \"false\" })",
-    TStr    => callExpr,
-    TBytes  => "(\"<Bytes \" ++ intToStr(bytesLen(" ++ callExpr ++ ")) ++ \"B>\")",
-    TUnit   => "{ let _ = " ++ callExpr ++ "; \"()\" }",
-    _       => "{ let _ = " ++ callExpr ++ "; \"<wasm-gc-value>\" }"
+    TInt => "intToStr(" ++ callExpr ++ ")",
+    TInt64 => "(int64ToStr(" ++ callExpr ++ ") ++ \"L\")",
+    TFloat => "(" ++ callExpr ++ ").show()",
+    TBool => "(if " ++ callExpr ++ " { \"true\" } else { \"false\" })",
+    TStr => callExpr,
+    TBytes => "(\"<Bytes \" ++ intToStr(bytesLen(" ++ callExpr ++ ")) ++ \"B>\")",
+    TUnit => "{ let _ = " ++ callExpr ++ "; \"()\" }",
+    _ => "{ let _ = " ++ callExpr ++ "; \"<wasm-gc-value>\" }"
   }
 }
 
@@ -314,23 +315,23 @@ fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String {
   let impSpec = escapeRowaStr(formatHarnessImportPath(inPath))
   let names = strJoin(arrMap(fns, fn(f) => f.name), ", ")
   let calls = arrMap(fns, fn(f) => {
-    let fmtE = formatValExprForTy(f.name ++ "()", f.retTy)
-    "    println(\"" ++ escapeRowaStr(f.name) ++ "() => \" ++ " ++ fmtE ++ ")"
+      let fmtE = formatValExprForTy(f.name ++ "()", f.retTy)
+      "    println(\"" ++ escapeRowaStr(f.name) ++ "() => \" ++ " ++ fmtE ++ ")"
   })
   strJoin([
-    "world \"wasi:cli/command@0.3.0\"",
-    "import { Show } from \"std/traits\"",
-    "import { Result, OkVal } from \"std/result\"",
-    "import { println } from \"std/wasi\"",
-    "import { Run } from \"wasi:cli@0.3.0\"",
-    "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
-    "pub impl Run {",
-    "  fn run() -> Result<Unit, Unit> {",
-    strJoin(calls, "\n"),
-    "    OkVal(())",
-    "  }",
-    "}"
-  ], "\n")
+      "world \"wasi:cli/command@0.3.0\"",
+      "import { Show } from \"std/traits\"",
+      "import { Result, OkVal } from \"std/result\"",
+      "import { println } from \"std/wasi\"",
+      "import { Run } from \"wasi:cli@0.3.0\"",
+      "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
+      "pub impl Run {",
+      "  fn run() -> Result<Unit, Unit> {",
+      strJoin(calls, "\n"),
+      "    OkVal(())",
+      "  }",
+      "}"
+    ], "\n")
 }
 
 fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl>) -> String {
@@ -338,56 +339,56 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
   let escRel = escapeRowaStr(displayRel)
   let names = strJoin(arrMap(fns, fn(f) => f.name), ", ")
   let steps = arrMap(fns, fn(f) => {
-    let escFn = escapeRowaStr(f.name)
-    match closeTy(f.retTy) {
-      TBool => strJoin([
-        "    if " ++ f.name ++ "() {",
-        "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
-        "      passed = passed + 1",
-        "    } else {",
-        "      eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — returned false\")",
-        "      failed = failed + 1",
-        "    }"
-      ], "\n"),
-      TStr => strJoin([
-        "    {",
-        "      let s = " ++ f.name ++ "()",
-        "      if strStartsWith(s, \"FAIL:\") || strStartsWith(s, \"ERR:\") {",
-        "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
-        "        failed = failed + 1",
-        "      } else {",
-        "        println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ s)",
-        "        passed = passed + 1",
-        "      }",
-        "    }"
-      ], "\n"),
-      other => {
-        let fmtE = formatValExprForTy(f.name ++ "()", other)
-        strJoin([
-          "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
-          "    passed = passed + 1"
-        ], "\n")
+      let escFn = escapeRowaStr(f.name)
+      match closeTy(f.retTy) {
+        TBool => strJoin([
+            "    if " ++ f.name ++ "() {",
+            "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
+            "      passed = passed + 1",
+            "    } else {",
+            "      eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — returned false\")",
+            "      failed = failed + 1",
+            "    }"
+          ], "\n"),
+        TStr => strJoin([
+            "    {",
+            "      let s = " ++ f.name ++ "()",
+            "      if strStartsWith(s, \"FAIL:\") || strStartsWith(s, \"ERR:\") {",
+            "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
+            "        failed = failed + 1",
+            "      } else {",
+            "        println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ s)",
+            "        passed = passed + 1",
+            "      }",
+            "    }"
+          ], "\n"),
+        other => {
+          let fmtE = formatValExprForTy(f.name ++ "()", other)
+          strJoin([
+              "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
+              "    passed = passed + 1"
+            ], "\n")
+        }
       }
-    }
   })
   strJoin([
-    "world \"wasi:cli/command@0.3.0\"",
-    "import { Show } from \"std/traits\"",
-    "import { Result, OkVal, ErrVal } from \"std/result\"",
-    "import { strStartsWith } from \"std/string\"",
-    "import { println, eprintln } from \"std/wasi\"",
-    "import { Run } from \"wasi:cli@0.3.0\"",
-    "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
-    "pub impl Run {",
-    "  fn run() -> Result<Unit, Unit> {",
-    "    let mut passed = 0",
-    "    let mut failed = 0",
-    strJoin(steps, "\n"),
-    "    println(\"__ROWA_TEST_COUNTS__:\" ++ intToStr(passed) ++ \":\" ++ intToStr(failed))",
-    "    if failed == 0 { OkVal(()) } else { ErrVal(()) }",
-    "  }",
-    "}"
-  ], "\n")
+      "world \"wasi:cli/command@0.3.0\"",
+      "import { Show } from \"std/traits\"",
+      "import { Result, OkVal, ErrVal } from \"std/result\"",
+      "import { strStartsWith } from \"std/string\"",
+      "import { println, eprintln } from \"std/wasi\"",
+      "import { Run } from \"wasi:cli@0.3.0\"",
+      "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
+      "pub impl Run {",
+      "  fn run() -> Result<Unit, Unit> {",
+      "    let mut passed = 0",
+      "    let mut failed = 0",
+      strJoin(steps, "\n"),
+      "    println(\"__ROWA_TEST_COUNTS__:\" ++ intToStr(passed) ++ \":\" ++ intToStr(failed))",
+      "    if failed == 0 { OkVal(()) } else { ErrVal(()) }",
+      "  }",
+      "}"
+    ], "\n")
 }
 
 fn pureCompileVirtualHarness(stdRoot: String, cache: StrMap<Result<String, String>>, virtualPath: String, virtualSrc: String) -> Bytes {
@@ -406,7 +407,7 @@ fn pureCompileVirtualHarness(stdRoot: String, cache: StrMap<Result<String, Strin
   }
   match hRes.worldOpt {
     SomeVal(w) => compileComponentToWasm(hRes.witReg, w, hRes.linked),
-    NoneVal    => compileProgramToWasm(hRes.linked)
+    NoneVal => compileProgramToWasm(hRes.linked)
   }
 }
 
@@ -420,7 +421,7 @@ fn pureCompileRunWithCache(
     let res = handle {
       loadAndInferEntryWithStd(stdRoot, inPath)
     } with {
-      Fs.tryReadFile(p)      => resume(cacheLookupRead(cache, p)),
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(OkVal(()))
     }
     match res.worldOpt {
@@ -465,7 +466,7 @@ fn pureCompileTestWithCache(
     let res = handle {
       loadAndInferEntryWithStd(stdRoot, inPath)
     } with {
-      Fs.tryReadFile(p)      => resume(cacheLookupRead(cache, p)),
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(OkVal(()))
     }
     match res.worldOpt {
@@ -475,8 +476,8 @@ fn pureCompileTestWithCache(
       },
       NoneVal => {
         let testFns = arrFilter(res.root.fns, fn(f) => {
-          isExportablePubFn(f) && arrLen(f.params) == 0 && strStartsWith(f.name, "test") &&
-          (strLen(filterStr) == 0 || strContains(f.name, filterStr) || strContains(displayRel, filterStr))
+            isExportablePubFn(f) && arrLen(f.params) == 0 && strStartsWith(f.name, "test") &&
+            (strLen(filterStr) == 0 || strContains(f.name, filterStr) || strContains(displayRel, filterStr))
         })
         if arrLen(testFns) == 0 {
           OkVal({ kind: "SKIP", bytes: strToBytes("") })
@@ -494,38 +495,38 @@ fn pureCompileTestWithCache(
 
 fn extractLspTargetPathOpt(msgJson: String) -> Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }> / {} {
   let r: Result<Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }>, String> = tryResult(fn() => {
-    let req = jsonParse(msgJson).orFail()
-    let method = req.field("method").str()
-    let params = req.get("params")
-    match params {
-      NoneVal => NoneVal,
-      SomeVal(pr) => {
-        match pr.get("textDocument") {
-          NoneVal => NoneVal,
-          SomeVal(td) => {
-            let uri = td.field("uri").str()
-            if strLen(uri) == 0 {
-              NoneVal
-            } else {
-              let p = if strStartsWith(uri, "file://") { normalizePath(strSlice(uri, 7, strLen(uri))) } else { normalizePath(uri) }
-              let openText = if method == "textDocument/didOpen" {
-                SomeVal({ uri: uri, text: td.field("text").str() })
-              } else if method == "textDocument/didChange" {
-                let cs = pr.field("contentChanges").arr()
-                if arrLen(cs) > 0 { SomeVal({ uri: uri, text: cs[arrLen(cs) - 1].field("text").str() }) } else { NoneVal }
-              } else {
+      let req = jsonParse(msgJson).orFail()
+      let method = req.field("method").str()
+      let params = req.get("params")
+      match params {
+        NoneVal => NoneVal,
+        SomeVal(pr) => {
+          match pr.get("textDocument") {
+            NoneVal => NoneVal,
+            SomeVal(td) => {
+              let uri = td.field("uri").str()
+              if strLen(uri) == 0 {
                 NoneVal
+              } else {
+                let p = if strStartsWith(uri, "file://") { normalizePath(strSlice(uri, 7, strLen(uri))) } else { normalizePath(uri) }
+                let openText = if method == "textDocument/didOpen" {
+                  SomeVal({ uri: uri, text: td.field("text").str() })
+                } else if method == "textDocument/didChange" {
+                  let cs = pr.field("contentChanges").arr()
+                  if arrLen(cs) > 0 { SomeVal({ uri: uri, text: cs[arrLen(cs) - 1].field("text").str() }) } else { NoneVal }
+                } else {
+                  NoneVal
+                }
+                SomeVal({ path: p, isSave: method == "textDocument/didSave", openTextOpt: openText })
               }
-              SomeVal({ path: p, isSave: method == "textDocument/didSave", openTextOpt: openText })
             }
           }
         }
       }
-    }
   })
   match r {
     OkVal(opt) => opt,
-    ErrVal(_)  => NoneVal
+    ErrVal(_) => NoneVal
   }
 }
 
@@ -538,7 +539,7 @@ fn pureLspStepWithCache(
   handle {
     lspStepDirect(stdRoot, st, frame)
   } with {
-    Fs.tryReadFile(p)      => resume(cacheLookupRead(cache, p)),
+    Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
     Fs.tryWriteBytes(_, _) => resume(OkVal(()))
   }
 }
@@ -596,17 +597,17 @@ fn defaultWasmOutPath(inPath: String) -> String {
 
 fn printUsage() -> Unit {
   eprintln(strJoin([
-    "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
-    "",
-    "Usage:",
-    "  rowac check   <file.rowa>",
-    "  rowac build   <file.rowa> [-o out.wasm]",
-    "  rowac compose <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
-    "  rowac fmt     [--check] [files_or_dirs...]",
-    "  rowac run     <file.rowa> [fnName | args...]",
-    "  rowac test    [files_or_dirs...] [--filter substr]",
-    "  rowac lsp     [--stdio]"
-  ], "\n"))
+        "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
+        "",
+        "Usage:",
+        "  rowac check   <file.rowa>",
+        "  rowac build   <file.rowa> [-o out.wasm]",
+        "  rowac compose <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
+        "  rowac fmt     [--check] [files_or_dirs...]",
+        "  rowac run     <file.rowa> [fnName | args...]",
+        "  rowac test    [files_or_dirs...] [--filter substr]",
+        "  rowac lsp     [--stdio]"
+      ], "\n"))
 }
 
 fn pureComposeComponents(
@@ -645,9 +646,9 @@ fn pureComposeComponents(
     }
     OkVal({ bytes: curBytes, wired: allWired, exports: finalExports })
   } with {
-    Fs.tryReadFile(p)      => resume(cacheLookupRead(witCache, p)),
+    Fs.tryReadFile(p) => resume(cacheLookupRead(witCache, p)),
     Fs.tryWriteBytes(_, _) => resume(OkVal(())),
-    Diag.raise(msg)        => ErrVal(msg)
+    Diag.raise(msg) => ErrVal(msg)
   }
 }
 
@@ -656,7 +657,7 @@ pub impl Run {
     let rawArgs = getArgs()
     let envStd = match getEnvVar("ROWA_STD_DIR") {
       SomeVal(s) => if strLen(s) > 0 { s } else { "std" },
-      NoneVal    => "std"
+      NoneVal => "std"
     }
 
     let mut stdRoot = envStd

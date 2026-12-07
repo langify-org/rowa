@@ -1,6 +1,6 @@
 # rowa
 
-**rowa** (**Row** + **Wa**sm) is a minimal, type-theoretically sound, **self-hosting** programming language that compiles directly to **Pure Core WebAssembly 3.0** (`WasmGC` + `Exception Handling` + `Tail Calls`) and **WebAssembly Component Model / WASI 0.3 (`@0.3.0`)** components — with zero JS runtime dependency, zero `async/await` function coloring, and 100% WIT-defined external capability boundaries (see [`PHILOSOPHY.md`](./PHILOSOPHY.md)).
+**rowa** (**Row** + **Wa**sm) is a minimal, type-theoretically sound, **self-hosting** programming language that compiles directly to **Pure Core WebAssembly 3.0** (`WasmGC` + `Exception Handling` + `Tail Calls`) and **WebAssembly Component Model / WASI 0.3 (`@0.3.0`)** components — with zero JS runtime dependency, zero `async/await` function coloring, and 100% WIT-defined external capability boundaries (see [`PHILOSOPHY.md`](./PHILOSOPHY.md) / 日本語版 [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) and [`SPEC.md`](./SPEC.md) / 日本語版 [`SPEC.ja.md`](./SPEC.ja.md)).
 
 ## Core Design Thesis
 
@@ -70,16 +70,17 @@ lake build Rowa.Soundness
 ## Project Structure
 
 ### Compiler & Language Server (`src/`, `bin/`, `bootstrap/`, `wit/` — 100% Rowa)
-- `PHILOSOPHY.md` — The 7 unbreakable laws of Rowa & WIT design
+- `PHILOSOPHY.md` / `PHILOSOPHY.ja.md` — The 7 unbreakable laws of Rowa & WIT design (English & Japanese)
+- `SPEC.md` / `SPEC.ja.md` — Formal type/effect specification, 3-tier Wasm 3.0 compilation, WasmGC slice arrays & Lean 4 correspondence (English & Japanese)
 - `wit/deps/*.wit` — Vendored WASI 0.3 (`@0.3.0`) WIT package definitions (`wasi:cli`, `wasi:filesystem`, `wasi:clocks`, `wasi:random`, `wasi:sockets`, `wasi:http`)
 - `bin/rowac` — Standalone `wasmtime` WASI 0.3 CLI (`check`, `build`, `compose`, `fmt`, `run`, `test`, `lsp`) with parallel AOT `.cwasm` caching
 - `bootstrap/rowac.wasm`, `bootstrap/bump_seed.sh` & `bootstrap/verify.sh` — Checked-in WASI 0.3 compiler seed & 3-stage fixed-point verifier (`stage2 == stage3`)
 - `src/cli.rowa` — `world "wasi:cli/command@0.3.0"` + `pub impl Run` entrypoint for `rowac` & native async stdio LSP
-- `src/wit.rowa` — Pure Rowa WIT lexer, multi-package parser, interface/world resolver & Rowa type/effect synthesizer
-- `src/component.rowa` — Pure Rowa WebAssembly Component Model binary encoder, Canonical ABI layout calculator & `rowac compose` component linker
-- `src/wasm.rowa` — Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) + linear memory helper encoder
-- `src/codegen.rowa` — WasmGC monomorphizer (with Persistent Append-Owning Slice arrays), slack-row eliminator, selective CPS, Canonical ABI lift/lower & WASI 0.3 async runtime codegen
-- `src/syntax.rowa`, `src/parser.rowa`, `src/infer.rowa`, `src/loader.rowa`, `src/std.rowa` — Frontend, row-polymorphic HM inferencer (with static `spawn` fiber-linearity checker) & module/WIT DAG loader
+- `src/std.rowa`, `src/syntax.rowa`, `src/parser.rowa` — Span/diagnostic primitives, surface AST & algebraic-effect recursive-descent parser
+- `src/types.rowa`, `src/exhaustiveness.rowa`, `src/spawn_check.rowa`, `src/infer.rowa` — Core typed AST, $O(1)$ Union-Find row/type unifier, Maranget pattern-matrix exhaustiveness, static 1-shot `spawn` fiber-linearity checker & scoped row-polymorphic HM inferencer
+- `src/wit.rowa`, `src/loader.rowa` — Pure Rowa WIT lexer/parser/synthesizer & acyclic module/WIT DAG loader
+- `src/wasm.rowa`, `src/component.rowa`, `src/compose.rowa` — Pure Core Wasm 3.0 encoder, Component Model Canonical ABI encoder & Pure Rowa `rowac compose` binary linker
+- `src/cps.rowa`, `src/cg_layout.rowa`, `src/codegen_wasi.rowa`, `src/codegen.rowa` — Leijen slack-row eliminator, selective CPS + Danvy-Filinski prompt lowerer, Persistent Append-Owning Slice WasmGC layouts, WASI 0.3 `waitable-set` async Canonical ABI engine & Core Wasm 3.0 compiler
 - `src/lsp.rowa` — Self-hosted LSP 3.17 engine (`publishDiagnostics`, `hover`, `definition`, `documentSymbol`, type-driven `completion`) over algebraic `Fs` overlay
 - `src/fmt.rowa` — Comment-preserving, idempotent, AST-verified Rowa source formatter (`rowac fmt`)
 

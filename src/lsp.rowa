@@ -6,7 +6,7 @@ import { jsonStringify, jsonParse, Json, JNull, JBool, JInt, JStr, JArr, JObj } 
 import { Span, Diag } from "./std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "./syntax.rowa"
 import { parseProgramAt } from "./parser.rowa"
-import { ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, TRecord, REmpty, RVar } from "./infer.rowa"
+import { ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, TRecord, REmpty, RVar } from "./types.rowa"
 import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./wit.rowa"
 import { normalizePath, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "./loader.rowa"
 
@@ -89,26 +89,26 @@ fn decodeState(stateJson: String) -> LspState {
     { docs: [], shutdown: false }
   } else {
     let parsed = tryResult(fn() => {
-      let j = jsonParse(stateJson).orFail()
-      let shutdown = match j.get("shutdown") {
-        SomeVal(b) => b.asBool().unwrapOr(false),
-        NoneVal    => false
-      }
-      let docs = match j.get("docs") {
-        SomeVal(arrJ) => {
-          let xs = arrJ.arr()
-          let mut acc = []
-          xs.each(fn(it) => {
-            let p = it.field("path").str()
-            let u = it.field("uri").str()
-            let s = it.field("src").str()
-            acc = acc.push({ path: p, uri: u, src: s })
-          })
-          acc
-        },
-        NoneVal => []
-      }
-      { docs: docs, shutdown: shutdown }
+        let j = jsonParse(stateJson).orFail()
+        let shutdown = match j.get("shutdown") {
+          SomeVal(b) => b.asBool().unwrapOr(false),
+          NoneVal => false
+        }
+        let docs = match j.get("docs") {
+          SomeVal(arrJ) => {
+            let xs = arrJ.arr()
+            let mut acc = []
+            xs.each(fn(it) => {
+                let p = it.field("path").str()
+                let u = it.field("uri").str()
+                let s = it.field("src").str()
+                acc = acc.push({ path: p, uri: u, src: s })
+            })
+            acc
+          },
+          NoneVal => []
+        }
+        { docs: docs, shutdown: shutdown }
     })
     parsed.unwrapOr({ docs: [], shutdown: false })
   }
@@ -116,15 +116,15 @@ fn decodeState(stateJson: String) -> LspState {
 
 fn encodeState(st: LspState) -> Json {
   let docsJson = arrMap(st.docs, fn(d) => {
-    jobj([
-      ("path", JStr(d.path)),
-      ("uri", JStr(d.uri)),
-      ("src", JStr(d.src))
-    ])
+      jobj([
+          ("path", JStr(d.path)),
+          ("uri", JStr(d.uri)),
+          ("src", JStr(d.src))
+      ])
   })
   jobj([
-    ("docs", JArr(docsJson)),
-    ("shutdown", JBool(st.shutdown))
+      ("docs", JArr(docsJson)),
+      ("shutdown", JBool(st.shutdown))
   ])
 }
 
@@ -153,7 +153,7 @@ fn docSourceOrFs(docs: Array<OpenDoc>, canonPath: String) -> Opt<String> {
     SomeVal(d) => SomeVal(d.src),
     NoneVal => {
       match Fs.tryReadFile(canonPath) {
-        OkVal(s)  => SomeVal(s),
+        OkVal(s) => SomeVal(s),
         ErrVal(_) => NoneVal
       }
     }
@@ -170,7 +170,7 @@ fn analyzeWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPath: String)
         let canon = normalizePath(p)
         match findOpenDoc(docs, canon) {
           SomeVal(d) => resume(OkVal(d.src)),
-          NoneVal    => resume(Fs.tryReadFile(canon))
+          NoneVal => resume(Fs.tryReadFile(canon))
         }
       },
       Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
@@ -189,7 +189,7 @@ fn analyzeBestEffortWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPat
         let canon = normalizePath(p)
         match findOpenDoc(docs, canon) {
           SomeVal(d) => resume(OkVal(d.src)),
-          NoneVal    => resume(Fs.tryReadFile(canon))
+          NoneVal => resume(Fs.tryReadFile(canon))
         }
       },
       Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
@@ -201,15 +201,15 @@ fn analyzeBestEffortWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPat
 
 fn lspPos(line0: Int, char0: Int) -> Json {
   jobj([
-    ("line", JInt(if line0 < 0 { 0 } else { line0 })),
-    ("character", JInt(if char0 < 0 { 0 } else { char0 }))
+      ("line", JInt(if line0 < 0 { 0 } else { line0 })),
+      ("character", JInt(if char0 < 0 { 0 } else { char0 }))
   ])
 }
 
 fn lspRange(startLine0: Int, startChar0: Int, endLine0: Int, endChar0: Int) -> Json {
   jobj([
-    ("start", lspPos(startLine0, startChar0)),
-    ("end", lspPos(endLine0, endChar0))
+      ("start", lspPos(startLine0, startChar0)),
+      ("end", lspPos(endLine0, endChar0))
   ])
 }
 
@@ -303,26 +303,26 @@ fn parseDiagnosticToLsp(targetPath: String, rawDiag: String) -> Json {
   }
 
   jobj([
-    ("range", rng),
-    ("severity", JInt(1)),
-    ("source", JStr("rowac")),
-    ("message", JStr(cleanMsg))
+      ("range", rng),
+      ("severity", JInt(1)),
+      ("source", JStr("rowac")),
+      ("message", JStr(cleanMsg))
   ])
 }
 
 fn buildPublishDiagnostics(stdRoot: String, docs: Array<OpenDoc>, uri: String) -> Json {
   let targetPath = uriToPath(uri)
   let diags = match analyzeWithOverlay(stdRoot, docs, targetPath) {
-    OkVal(_)        => [],
+    OkVal(_) => [],
     ErrVal(rawDiag) => [parseDiagnosticToLsp(targetPath, rawDiag)]
   }
   jobj([
-    ("jsonrpc", JStr("2.0")),
-    ("method", JStr("textDocument/publishDiagnostics")),
-    ("params", jobj([
-      ("uri", JStr(uri)),
-      ("diagnostics", JArr(diags))
-    ]))
+      ("jsonrpc", JStr("2.0")),
+      ("method", JStr("textDocument/publishDiagnostics")),
+      ("params", jobj([
+            ("uri", JStr(uri)),
+            ("diagnostics", JArr(diags))
+      ]))
   ])
 }
 
@@ -426,7 +426,7 @@ fn formatTFnSignature(f: TFnDecl) -> String {
   let pubPfx = if f.isPub { "pub " } else { "" }
   let effSuffix = match displayEff {
     REmpty => " / {}",
-    r      => ppEffRow(r)
+    r => ppEffRow(r)
   }
   pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
 }
@@ -445,7 +445,7 @@ fn formatSchemeSignature(name: String, sc: Scheme) -> String {
       }
       let effSuffix = match displayEff {
         REmpty => " / {}",
-        r      => ppEffRow(r)
+        r => ppEffRow(r)
       }
       "pub fn " ++ name ++ cPfx ++ "(" ++ strJoin(arrMap(ps, ppTy), ", ") ++ ") -> " ++ ppTy(ret) ++ effSuffix
     },
@@ -459,11 +459,11 @@ fn formatEnumSignature(en: TEnumInfo) -> String {
     "<" ++ strJoin(arrMap(en.tyVars, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
   } else { "" }
   let cs = arrMap(en.ctors, fn(c) => {
-    if arrLen(c.fields) == 0 {
-      "  " ++ c.name
-    } else {
-      "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
-    }
+      if arrLen(c.fields) == 0 {
+        "  " ++ c.name
+      } else {
+        "  " ++ c.name ++ "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ")"
+      }
   })
   pfx ++ "enum " ++ en.name ++ tps ++ " {\n" ++ strJoin(cs, ",\n") ++ "\n}"
 }
@@ -474,7 +474,7 @@ fn formatEffectSignature(ef: TEffectInfo) -> String {
     "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
   } else { "" }
   let ops = arrMap(ef.ops, fn(op) => {
-    "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+      "  fn " ++ op.name ++ "(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
   })
   pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
 }
@@ -482,11 +482,11 @@ fn formatEffectSignature(ef: TEffectInfo) -> String {
 fn formatTraitSignature(tr: TTraitInfo) -> String {
   let pfx = if tr.isPub { "pub " } else { "" }
   let ms = arrMap(tr.methods, fn(m) => {
-    let effSuf = match m.effRow {
-      REmpty => "",
-      r      => ppEffRow(r)
-    }
-    "  fn " ++ m.name ++ "(" ++ strJoin(arrMap(m.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy) ++ effSuf
+      let effSuf = match m.effRow {
+        REmpty => "",
+        r => ppEffRow(r)
+      }
+      "  fn " ++ m.name ++ "(" ++ strJoin(arrMap(m.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy) ++ effSuf
   })
   pfx ++ "trait " ++ tr.name ++ "<t" ++ intToStr(tr.paramVar) ++ "> {\n" ++ strJoin(ms, "\n") ++ "\n}"
 }
@@ -495,14 +495,14 @@ fn findNarrowestSpanAt(spans: Array<{ span: Span, ty: Ty }>, line1: Int, col1: I
   let mut best: Opt<{ span: Span, ty: Ty }> = NoneVal
   let mut bestWidth = 1000000
   spans.each(fn(it) => {
-    let sp = it.span
-    if sp.line == line1 && sp.col <= col1 && col1 <= sp.endCol {
-      let w = sp.endCol - sp.col
-      if w <= bestWidth {
-        best = SomeVal(it)
-        bestWidth = w
+      let sp = it.span
+      if sp.line == line1 && sp.col <= col1 && col1 <= sp.endCol {
+        let w = sp.endCol - sp.col
+        if w <= bestWidth {
+          best = SomeVal(it)
+          bestWidth = w
+        } else { () }
       } else { () }
-    } else { () }
   })
   best
 }
@@ -529,7 +529,7 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
         NoneVal => {
           match arrFind(allTraits, fn(tr) => tr.name == qName) {
             SomeVal(tr) => SomeVal(formatTraitSignature(tr)),
-            NoneVal     => NoneVal
+            NoneVal => NoneVal
           }
         }
       }
@@ -540,14 +540,14 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
         SomeVal(f) => SomeVal(formatTFnSignature(f)),
         NoneVal => {
           let impFnOpt = arrFold(analysis.depIfaces, NoneVal, fn(acc, ifc) => {
-            if acc.isSome() {
-              acc
-            } else {
-              match arrFind(ifc.pubFns, fn(pf) => pf.name == cw.word) {
-                SomeVal(pf) => SomeVal(formatSchemeSignature(pf.name, pf.scheme)),
-                NoneVal     => NoneVal
+              if acc.isSome() {
+                acc
+              } else {
+                match arrFind(ifc.pubFns, fn(pf) => pf.name == cw.word) {
+                  SomeVal(pf) => SomeVal(formatSchemeSignature(pf.name, pf.scheme)),
+                  NoneVal => NoneVal
+                }
               }
-            }
           })
           if impFnOpt.isSome() {
             impFnOpt
@@ -560,7 +560,7 @@ fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
                   NoneVal => {
                     match arrFind(allTraits, fn(tr) => tr.name == cw.word) {
                       SomeVal(tr) => SomeVal(formatTraitSignature(tr)),
-                      NoneVal     => NoneVal
+                      NoneVal => NoneVal
                     }
                   }
                 }
@@ -586,7 +586,7 @@ fn handleHover(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: Int, c
       let spanHit = findNarrowestSpanAt(analysis.rootSpans, line1, col1)
       let declSigOpt = match cwOpt {
         SomeVal(cw) => lookupDeclHover(analysis, cw),
-        NoneVal     => NoneVal
+        NoneVal => NoneVal
       }
 
       match (declSigOpt, spanHit) {
@@ -599,33 +599,33 @@ fn handleHover(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: Int, c
           }
           let rng = match cwOpt {
             SomeVal(cw) => lspRange(line0, cw.startCol1 - 1, line0, cw.endCol1 - 1),
-            NoneVal     => spanToLspRange(sh.span)
+            NoneVal => spanToLspRange(sh.span)
           }
           jobj([
-            ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
-            ("range", rng)
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", rng)
           ])
         },
         (SomeVal(sig), NoneVal) => {
           let md = "```rowa\n" ++ sig ++ "\n```"
           let rng = match cwOpt {
             SomeVal(cw) => lspRange(line0, cw.startCol1 - 1, line0, cw.endCol1 - 1),
-            NoneVal     => lspRange(line0, char0, line0, char0 + 1)
+            NoneVal => lspRange(line0, char0, line0, char0 + 1)
           }
           jobj([
-            ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
-            ("range", rng)
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", rng)
           ])
         },
         (NoneVal, SomeVal(sh)) => {
           let label = match cwOpt {
             SomeVal(cw) => cw.word ++ ": " ++ ppTy(sh.ty),
-            NoneVal     => ppTy(sh.ty)
+            NoneVal => ppTy(sh.ty)
           }
           let md = "```rowa\n" ++ label ++ "\n```"
           jobj([
-            ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
-            ("range", spanToLspRange(sh.span))
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", spanToLspRange(sh.span))
           ])
         },
         (NoneVal, NoneVal) => JNull
@@ -664,7 +664,7 @@ fn findDeclInModule(m: LoadedModule, requirePub: Bool, cw: CursorWord) -> Opt<(S
   let prog = m.ast
   let targetWord = match cw.qualOpt {
     SomeVal(q) => q,
-    NoneVal    => cw.word
+    NoneVal => cw.word
   }
 
   let effHit = arrFind(prog.effects, fn(ef) => (!requirePub || ef.isPub) && ef.name == targetWord)
@@ -676,7 +676,7 @@ fn findDeclInModule(m: LoadedModule, requirePub: Bool, cw: CursorWord) -> Opt<(S
         SomeVal(td) => SomeVal((m.canonPath, findIdentColOnLine(m.src, td.span.line, td.name))),
         NoneVal => {
           let enumHit = arrFind(prog.enums, fn(ed) => {
-            (!requirePub || ed.isPub) && (ed.name == cw.word || ed.name == targetWord || arrAny(ed.ctors, fn(c) => c.name == cw.word))
+              (!requirePub || ed.isPub) && (ed.name == cw.word || ed.name == targetWord || arrAny(ed.ctors, fn(c) => c.name == cw.word))
           })
           match enumHit {
             SomeVal(ed) => SomeVal((m.canonPath, findIdentColOnLine(m.src, ed.span.line, ed.name))),
@@ -688,7 +688,7 @@ fn findDeclInModule(m: LoadedModule, requirePub: Bool, cw: CursorWord) -> Opt<(S
                   let fnHit = arrFind(prog.fns, fn(fd) => (!requirePub || fd.isPub) && fd.name == cw.word)
                   match fnHit {
                     SomeVal(fd) => SomeVal((m.canonPath, findIdentColOnLine(m.src, fd.span.line, fd.name))),
-                    NoneVal     => NoneVal
+                    NoneVal => NoneVal
                   }
                 }
               }
@@ -704,12 +704,12 @@ fn findLocalBindingInFn(m: LoadedModule, cursorLine1: Int, ident: String) -> Opt
   // Pick the last top-level `fn` starting at or before `cursorLine1`
   let mut encFn: Opt<FnDecl> = NoneVal
   m.ast.fns.each(fn(fd) => {
-    if fd.span.line <= cursorLine1 {
-      match encFn {
-        NoneVal       => { encFn = SomeVal(fd) },
-        SomeVal(prev) => if fd.span.line >= prev.span.line { encFn = SomeVal(fd) } else { () }
-      }
-    } else { () }
+      if fd.span.line <= cursorLine1 {
+        match encFn {
+          NoneVal => { encFn = SomeVal(fd) },
+          SomeVal(prev) => if fd.span.line >= prev.span.line { encFn = SomeVal(fd) } else { () }
+        }
+      } else { () }
   })
   match encFn {
     NoneVal => NoneVal,
@@ -722,11 +722,11 @@ fn findLocalBindingInFn(m: LoadedModule, cursorLine1: Int, ident: String) -> Opt
         while ln <= cursorLine1 {
           let lt = getSourceLine(m.src, ln).trim()
           if lt.startsWith("let " ++ ident ++ " ")
-            || lt.startsWith("let " ++ ident ++ ":")
-            || lt.startsWith("let " ++ ident ++ "=")
-            || lt.startsWith("let mut " ++ ident ++ " ")
-            || lt.startsWith("let mut " ++ ident ++ ":")
-            || lt.startsWith("let mut " ++ ident ++ "=") {
+          || lt.startsWith("let " ++ ident ++ ":")
+          || lt.startsWith("let " ++ ident ++ "=")
+          || lt.startsWith("let mut " ++ ident ++ " ")
+          || lt.startsWith("let mut " ++ ident ++ ":")
+          || lt.startsWith("let mut " ++ ident ++ "=") {
             foundLine = ln
           } else { () }
           ln = ln + 1
@@ -754,8 +754,8 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
         SomeVal(impStr) => {
           let depCanon = resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
           jobj([
-            ("uri", JStr(pathToUri(depCanon))),
-            ("range", lspRange(0, 0, 0, 0))
+              ("uri", JStr(pathToUri(depCanon))),
+              ("range", lspRange(0, 0, 0, 0))
           ])
         },
         NoneVal => {
@@ -770,7 +770,7 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                     let canon = normalizePath(p)
                     match findOpenDoc(docs, canon) {
                       SomeVal(d) => resume(OkVal(d.src)),
-                      NoneVal    => resume(Fs.tryReadFile(canon))
+                      NoneVal => resume(Fs.tryReadFile(canon))
                     }
                   },
                   Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
@@ -790,7 +790,7 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                   }
                   match singleOpt {
                     SomeVal(ast) => [{ canonPath: targetPath, displayPath: targetPath, src: rootSrc, directImports: [], preludeDeps: [], ast: ast }],
-                    NoneVal      => []
+                    NoneVal => []
                   }
                 }
               }
@@ -822,8 +822,8 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                 match hitOpt {
                   SomeVal((defPath, defSpan)) => {
                     jobj([
-                      ("uri", JStr(pathToUri(defPath))),
-                      ("range", spanToLspRange(defSpan))
+                        ("uri", JStr(pathToUri(defPath))),
+                        ("range", spanToLspRange(defSpan))
                     ])
                   },
                   NoneVal => JNull
@@ -842,11 +842,11 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
 fn mkDocSymbol(name: String, kind: Int, sp: Span, children: Array<Json>) -> Json {
   let rng = spanToLspRange(sp)
   jobj([
-    ("name", JStr(name)),
-    ("kind", JInt(kind)),
-    ("range", rng),
-    ("selectionRange", rng),
-    ("children", JArr(children))
+      ("name", JStr(name)),
+      ("kind", JInt(kind)),
+      ("range", rng),
+      ("selectionRange", rng),
+      ("children", JArr(children))
   ])
 }
 
@@ -865,25 +865,25 @@ fn handleDocumentSymbols(docs: Array<OpenDoc>, uri: String) -> Json {
         SomeVal(prog) => {
           let mut syms: Array<Json> = []
           prog.typeAliases.each(fn(ta) => {
-            syms = syms.push(mkDocSymbol(ta.name, 23, findIdentColOnLine(src, ta.span.line, ta.name), []))
+              syms = syms.push(mkDocSymbol(ta.name, 23, findIdentColOnLine(src, ta.span.line, ta.name), []))
           })
           prog.enums.each(fn(ed) => {
-            let sp = findIdentColOnLine(src, ed.span.line, ed.name)
-            let kids = arrMap(ed.ctors, fn(c) => mkDocSymbol(c.name, 22, sp, []))
-            syms = syms.push(mkDocSymbol(ed.name, 10, sp, kids))
+              let sp = findIdentColOnLine(src, ed.span.line, ed.name)
+              let kids = arrMap(ed.ctors, fn(c) => mkDocSymbol(c.name, 22, sp, []))
+              syms = syms.push(mkDocSymbol(ed.name, 10, sp, kids))
           })
           prog.effects.each(fn(ef) => {
-            let sp = findIdentColOnLine(src, ef.span.line, ef.name)
-            let kids = arrMap(ef.ops, fn(o) => mkDocSymbol(o.name, 6, sp, []))
-            syms = syms.push(mkDocSymbol(ef.name, 11, sp, kids))
+              let sp = findIdentColOnLine(src, ef.span.line, ef.name)
+              let kids = arrMap(ef.ops, fn(o) => mkDocSymbol(o.name, 6, sp, []))
+              syms = syms.push(mkDocSymbol(ef.name, 11, sp, kids))
           })
           prog.traits.each(fn(td) => {
-            let sp = findIdentColOnLine(src, td.span.line, td.name)
-            let kids = arrMap(td.methods, fn(m) => mkDocSymbol(m.name, 6, sp, []))
-            syms = syms.push(mkDocSymbol(td.name, 11, sp, kids))
+              let sp = findIdentColOnLine(src, td.span.line, td.name)
+              let kids = arrMap(td.methods, fn(m) => mkDocSymbol(m.name, 6, sp, []))
+              syms = syms.push(mkDocSymbol(td.name, 11, sp, kids))
           })
           prog.fns.each(fn(fd) => {
-            syms = syms.push(mkDocSymbol(fd.name, 12, findIdentColOnLine(src, fd.span.line, fd.name), []))
+              syms = syms.push(mkDocSymbol(fd.name, 12, findIdentColOnLine(src, fd.span.line, fd.name), []))
           })
           JArr(syms)
         }
@@ -896,9 +896,9 @@ fn handleDocumentSymbols(docs: Array<OpenDoc>, uri: String) -> Json {
 
 fn mkCompletionItem(label: String, kind: Int, detail: String) -> Json / {} {
   jobj([
-    ("label", JStr(label)),
-    ("kind", JInt(kind)),
-    ("detail", JStr(detail))
+      ("label", JStr(label)),
+      ("kind", JInt(kind)),
+      ("detail", JStr(detail))
   ])
 }
 
@@ -976,9 +976,9 @@ fn collectLocalNamesBeforeLine(src: String, line1: Int) -> Array<String> / {} {
   let _ = match astOpt {
     SomeVal(prog) => {
       prog.fns.each(fn(fd) => {
-        if fd.span.line <= line1 {
-          fd.params.each(fn(p) => { names = pushUniqueStr(names, p.name) })
-        } else { () }
+          if fd.span.line <= line1 {
+            fd.params.each(fn(p) => { names = pushUniqueStr(names, p.name) })
+          } else { () }
       })
     },
     NoneVal => ()
@@ -1052,32 +1052,32 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
 
             if isUpperQual {
               allEffects.each(fn(ef) => {
-                if ef.localName == qualWord || ef.name == qualWord {
-                  ef.ops.each(fn(op) => {
-                    let det = "fn(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
-                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, op.name, 3, det)
-                  })
-                } else { () }
+                  if ef.localName == qualWord || ef.name == qualWord {
+                    ef.ops.each(fn(op) => {
+                        let det = "fn(" ++ strJoin(arrMap(op.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, op.name, 3, det)
+                    })
+                  } else { () }
               })
               allEnums.each(fn(en) => {
-                if en.name == qualWord {
-                  en.ctors.each(fn(c) => {
-                    let det = if arrLen(c.fields) == 0 {
-                      en.name
-                    } else {
-                      "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ") -> " ++ en.name
-                    }
-                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, c.name, 20, det)
-                  })
-                } else { () }
+                  if en.name == qualWord {
+                    en.ctors.each(fn(c) => {
+                        let det = if arrLen(c.fields) == 0 {
+                          en.name
+                        } else {
+                          "(" ++ strJoin(arrMap(c.fields, ppTy), ", ") ++ ") -> " ++ en.name
+                        }
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, c.name, 20, det)
+                    })
+                  } else { () }
               })
               allTraits.each(fn(tr) => {
-                if tr.name == qualWord {
-                  tr.methods.each(fn(m) => {
-                    let det = "fn(" ++ strJoin(arrMap(m.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy)
-                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, det)
-                  })
-                } else { () }
+                  if tr.name == qualWord {
+                    tr.methods.each(fn(m) => {
+                        let det = "fn(" ++ strJoin(arrMap(m.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy)
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, det)
+                    })
+                  } else { () }
               })
               JArr(stAcc.items)
             } else {
@@ -1089,14 +1089,14 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                     TRecord(row) => {
                       let flat = flattenRow(row)
                       flat.items.each(fn(it) => {
-                        let isTupField = strStartsWith(it.label, "_") && isAllDigits(strSlice(it.label, 1, strLen(it.label)))
-                        let disp = if isTupField { strSlice(it.label, 1, strLen(it.label)) } else { it.label }
-                        if strStartsWith(disp, prefix) && !arrContainsStr(stAcc.seen, disp) {
-                          stAcc = {
-                            items: arrPush(stAcc.items, mkCompletionItem(disp, 5, ppTy(it.ty))),
-                            seen: arrPush(stAcc.seen, disp)
-                          }
-                        } else { () }
+                          let isTupField = strStartsWith(it.label, "_") && isAllDigits(strSlice(it.label, 1, strLen(it.label)))
+                          let disp = if isTupField { strSlice(it.label, 1, strLen(it.label)) } else { it.label }
+                          if strStartsWith(disp, prefix) && !arrContainsStr(stAcc.seen, disp) {
+                            stAcc = {
+                              items: arrPush(stAcc.items, mkCompletionItem(disp, 5, ppTy(it.ty))),
+                              seen: arrPush(stAcc.seen, disp)
+                            }
+                          } else { () }
                       })
                     },
                     _ => ()
@@ -1106,31 +1106,31 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                     SomeVal(hk) => {
                       let allInhs = collectAllInherents(analysis)
                       allInhs.each(fn(inh) => {
-                        if inh.headKey == hk {
-                          stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, inh.methodName, 2, formatDotMethodDetail(inh.scheme.ty))
-                        } else { () }
+                          if inh.headKey == hk {
+                            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, inh.methodName, 2, formatDotMethodDetail(inh.scheme.ty))
+                          } else { () }
                       })
                       let localInhPfx = "__inh$" ++ hk ++ "$"
                       analysis.root.fns.each(fn(f) => {
-                        if strStartsWith(f.name, localInhPfx) {
-                          let mNm = strSlice(f.name, strLen(localInhPfx), strLen(f.name))
-                          let fTy = TArrow(arrMap(f.params, fn(p) => p.ty), f.retTy, f.effRow)
-                          stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, mNm, 2, formatDotMethodDetail(fTy))
-                        } else { () }
+                          if strStartsWith(f.name, localInhPfx) {
+                            let mNm = strSlice(f.name, strLen(localInhPfx), strLen(f.name))
+                            let fTy = TArrow(arrMap(f.params, fn(p) => p.ty), f.retTy, f.effRow)
+                            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, mNm, 2, formatDotMethodDetail(fTy))
+                          } else { () }
                       })
                       let allImpls = collectAllImpls(analysis)
                       allImpls.each(fn(imp) => {
-                        if imp.headKey == hk {
-                          match arrFind(allTraits, fn(tr) => tr.name == imp.traitName) {
-                            SomeVal(tr) => {
-                              tr.methods.each(fn(m) => {
-                                let mTy = TArrow(m.paramTys, m.retTy, m.effRow)
-                                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, formatDotMethodDetail(mTy))
-                              })
-                            },
-                            NoneVal => ()
-                          }
-                        } else { () }
+                          if imp.headKey == hk {
+                            match arrFind(allTraits, fn(tr) => tr.name == imp.traitName) {
+                              SomeVal(tr) => {
+                                tr.methods.each(fn(m) => {
+                                    let mTy = TArrow(m.paramTys, m.retTy, m.effRow)
+                                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, formatDotMethodDetail(mTy))
+                                })
+                              },
+                              NoneVal => ()
+                            }
+                          } else { () }
                       })
                     }
                   }
@@ -1161,36 +1161,36 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
         let mut stAcc = { items: [], seen: [] }
         let locals = collectLocalNamesBeforeLine(rawSrc, line1)
         locals.each(fn(nm) => {
-          stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, nm, 6, "local")
+            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, nm, 6, "local")
         })
         match baseAnalysisOpt {
           SomeVal(analysis) => {
             analysis.root.fns.each(fn(f) => {
-              stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, f.name, 3, formatTFnSignature(f))
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, f.name, 3, formatTFnSignature(f))
             })
             analysis.depIfaces.each(fn(ifc) => {
-              ifc.pubFns.each(fn(pf) => {
-                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, pf.name, 3, formatSchemeSignature(pf.name, pf.scheme))
-              })
-              ifc.unqualCtors.each(fn(uc) => {
-                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, uc.ctor, 20, uc.enumName)
-              })
+                ifc.pubFns.each(fn(pf) => {
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, pf.name, 3, formatSchemeSignature(pf.name, pf.scheme))
+                })
+                ifc.unqualCtors.each(fn(uc) => {
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, uc.ctor, 20, uc.enumName)
+                })
             })
             collectAllEffects(analysis).each(fn(ef) => {
-              stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, ef.localName, 11, "effect " ++ ef.name)
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, ef.localName, 11, "effect " ++ ef.name)
             })
             collectAllTraits(analysis).each(fn(tr) => {
-              stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, tr.name, 8, "trait " ++ tr.name)
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, tr.name, 8, "trait " ++ tr.name)
             })
             collectAllEnums(analysis).each(fn(en) => {
-              stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, en.name, 13, "enum " ++ en.name)
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, en.name, 13, "enum " ++ en.name)
             })
           },
           NoneVal => ()
         }
         let keywords = ["fn", "pub", "let", "mut", "match", "handle", "with", "resume", "effect", "enum", "type", "trait", "impl", "import", "world", "if", "else", "while", "break", "continue", "true", "false", "asyncScope"]
         keywords.each(fn(kw) => {
-          stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, kw, 14, "keyword")
+            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, kw, 14, "keyword")
         })
         JArr(stAcc.items)
       }
@@ -1202,20 +1202,20 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
 
 fn jsonRpcResult(reqId: Json, result: Json) -> Json {
   jobj([
-    ("jsonrpc", JStr("2.0")),
-    ("id", reqId),
-    ("result", result)
+      ("jsonrpc", JStr("2.0")),
+      ("id", reqId),
+      ("result", result)
   ])
 }
 
 fn jsonRpcError(reqId: Json, code: Int, message: String) -> Json {
   jobj([
-    ("jsonrpc", JStr("2.0")),
-    ("id", reqId),
-    ("error", jobj([
-      ("code", JInt(code)),
-      ("message", JStr(message))
-    ]))
+      ("jsonrpc", JStr("2.0")),
+      ("id", reqId),
+      ("error", jobj([
+            ("code", JInt(code)),
+            ("message", JStr(message))
+      ]))
   ])
 }
 
@@ -1225,110 +1225,110 @@ pub fn lspInitialState() -> LspState {
 
 pub fn lspStepDirect(stdRoot: String, st: LspState, msgJson: String) -> { state: LspState, out: Array<Json>, exit: Bool } {
   let stepRes = tryResult(fn() => {
-    let req = jsonParse(msgJson).orFail()
-    let method = req.field("method").str()
-    let idOpt = req.get("id")
-    let params = req.get("params").unwrapOr(jobj([]))
+      let req = jsonParse(msgJson).orFail()
+      let method = req.field("method").str()
+      let idOpt = req.get("id")
+      let params = req.get("params").unwrapOr(jobj([]))
 
-    if method == "initialize" {
-      let initRes = jobj([
-        ("capabilities", jobj([
-          ("textDocumentSync", jobj([
-            ("openClose", JBool(true)),
-            ("change", JInt(1)),
-            ("save", jobj([("includeText", JBool(false))]))
-          ])),
-          ("hoverProvider", JBool(true)),
-          ("definitionProvider", JBool(true)),
-          ("documentSymbolProvider", JBool(true)),
-          ("completionProvider", jobj([
-            ("triggerCharacters", JArr([JStr(".")]))
-          ]))
-        ])),
-        ("serverInfo", jobj([
-          ("name", JStr("rowa-lsp")),
-          ("version", JStr("0.2.0"))
-        ]))
-      ])
-      (st, [jsonRpcResult(idOpt.unwrapOr(JNull), initRes)], false)
-    } else if method == "initialized" || method == "$/cancelRequest" || method == "$/setTrace" {
-      (st, [], false)
-    } else if method == "shutdown" {
-      let nextSt = { ...st, shutdown: true }
-      (nextSt, [jsonRpcResult(idOpt.unwrapOr(JNull), JNull)], false)
-    } else if method == "exit" {
-      (st, [], true)
-    } else if method == "textDocument/didOpen" {
-      let td = params.field("textDocument")
-      let uri = td.field("uri").str()
-      let text = td.field("text").str()
-      let nextDocs = upsertOpenDoc(st.docs, uri, text)
-      let nextSt = { ...st, docs: nextDocs }
-      let diagNotif = buildPublishDiagnostics(stdRoot, nextDocs, uri)
-      (nextSt, [diagNotif], false)
-    } else if method == "textDocument/didChange" {
-      let td = params.field("textDocument")
-      let uri = td.field("uri").str()
-      let changes = params.field("contentChanges").arr()
-      if arrLen(changes) > 0 {
-        let latestText = changes[arrLen(changes) - 1].field("text").str()
-        let nextDocs = upsertOpenDoc(st.docs, uri, latestText)
+      if method == "initialize" {
+        let initRes = jobj([
+            ("capabilities", jobj([
+                  ("textDocumentSync", jobj([
+                        ("openClose", JBool(true)),
+                        ("change", JInt(1)),
+                        ("save", jobj([("includeText", JBool(false))]))
+                  ])),
+                  ("hoverProvider", JBool(true)),
+                  ("definitionProvider", JBool(true)),
+                  ("documentSymbolProvider", JBool(true)),
+                  ("completionProvider", jobj([
+                        ("triggerCharacters", JArr([JStr(".")]))
+                  ]))
+            ])),
+            ("serverInfo", jobj([
+                  ("name", JStr("rowa-lsp")),
+                  ("version", JStr("0.2.0"))
+            ]))
+        ])
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), initRes)], false)
+      } else if method == "initialized" || method == "$/cancelRequest" || method == "$/setTrace" {
+        (st, [], false)
+      } else if method == "shutdown" {
+        let nextSt = { ...st, shutdown: true }
+        (nextSt, [jsonRpcResult(idOpt.unwrapOr(JNull), JNull)], false)
+      } else if method == "exit" {
+        (st, [], true)
+      } else if method == "textDocument/didOpen" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let text = td.field("text").str()
+        let nextDocs = upsertOpenDoc(st.docs, uri, text)
         let nextSt = { ...st, docs: nextDocs }
         let diagNotif = buildPublishDiagnostics(stdRoot, nextDocs, uri)
         (nextSt, [diagNotif], false)
+      } else if method == "textDocument/didChange" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let changes = params.field("contentChanges").arr()
+        if arrLen(changes) > 0 {
+          let latestText = changes[arrLen(changes) - 1].field("text").str()
+          let nextDocs = upsertOpenDoc(st.docs, uri, latestText)
+          let nextSt = { ...st, docs: nextDocs }
+          let diagNotif = buildPublishDiagnostics(stdRoot, nextDocs, uri)
+          (nextSt, [diagNotif], false)
+        } else {
+          (st, [], false)
+        }
+      } else if method == "textDocument/didSave" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let diagNotif = buildPublishDiagnostics(stdRoot, st.docs, uri)
+        (st, [diagNotif], false)
+      } else if method == "textDocument/didClose" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let nextDocs = removeOpenDoc(st.docs, uri)
+        let nextSt = { ...st, docs: nextDocs }
+        let clearNotif = jobj([
+            ("jsonrpc", JStr("2.0")),
+            ("method", JStr("textDocument/publishDiagnostics")),
+            ("params", jobj([
+                  ("uri", JStr(uri)),
+                  ("diagnostics", JArr([]))
+            ]))
+        ])
+        (nextSt, [clearNotif], false)
+      } else if method == "textDocument/hover" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let hoverRes = handleHover(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), hoverRes)], false)
+      } else if method == "textDocument/definition" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let defRes = handleDefinition(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), defRes)], false)
+      } else if method == "textDocument/documentSymbol" {
+        let uri = params.field("textDocument").field("uri").str()
+        let symRes = handleDocumentSymbols(st.docs, uri)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), symRes)], false)
+      } else if method == "textDocument/completion" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let compRes = handleCompletion(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), compRes)], false)
       } else {
-        (st, [], false)
+        match idOpt {
+          SomeVal(reqId) => (st, [jsonRpcError(reqId, -32601, "Method not found: " ++ method)], false),
+          NoneVal => (st, [], false)
+        }
       }
-    } else if method == "textDocument/didSave" {
-      let td = params.field("textDocument")
-      let uri = td.field("uri").str()
-      let diagNotif = buildPublishDiagnostics(stdRoot, st.docs, uri)
-      (st, [diagNotif], false)
-    } else if method == "textDocument/didClose" {
-      let td = params.field("textDocument")
-      let uri = td.field("uri").str()
-      let nextDocs = removeOpenDoc(st.docs, uri)
-      let nextSt = { ...st, docs: nextDocs }
-      let clearNotif = jobj([
-        ("jsonrpc", JStr("2.0")),
-        ("method", JStr("textDocument/publishDiagnostics")),
-        ("params", jobj([
-          ("uri", JStr(uri)),
-          ("diagnostics", JArr([]))
-        ]))
-      ])
-      (nextSt, [clearNotif], false)
-    } else if method == "textDocument/hover" {
-      let uri = params.field("textDocument").field("uri").str()
-      let pos = params.field("position")
-      let line0 = pos.field("line").int()
-      let char0 = pos.field("character").int()
-      let hoverRes = handleHover(stdRoot, st.docs, uri, line0, char0)
-      (st, [jsonRpcResult(idOpt.unwrapOr(JNull), hoverRes)], false)
-    } else if method == "textDocument/definition" {
-      let uri = params.field("textDocument").field("uri").str()
-      let pos = params.field("position")
-      let line0 = pos.field("line").int()
-      let char0 = pos.field("character").int()
-      let defRes = handleDefinition(stdRoot, st.docs, uri, line0, char0)
-      (st, [jsonRpcResult(idOpt.unwrapOr(JNull), defRes)], false)
-    } else if method == "textDocument/documentSymbol" {
-      let uri = params.field("textDocument").field("uri").str()
-      let symRes = handleDocumentSymbols(st.docs, uri)
-      (st, [jsonRpcResult(idOpt.unwrapOr(JNull), symRes)], false)
-    } else if method == "textDocument/completion" {
-      let uri = params.field("textDocument").field("uri").str()
-      let pos = params.field("position")
-      let line0 = pos.field("line").int()
-      let char0 = pos.field("character").int()
-      let compRes = handleCompletion(stdRoot, st.docs, uri, line0, char0)
-      (st, [jsonRpcResult(idOpt.unwrapOr(JNull), compRes)], false)
-    } else {
-      match idOpt {
-        SomeVal(reqId) => (st, [jsonRpcError(reqId, -32601, "Method not found: " ++ method)], false),
-        NoneVal        => (st, [], false)
-      }
-    }
   })
 
   let (finalSt, outMsgs, shouldExit) = match stepRes {
@@ -1342,8 +1342,8 @@ pub fn lspStep(stdRoot: String, stateJson: String, msgJson: String) -> String {
   let st = decodeState(stateJson)
   let r = lspStepDirect(stdRoot, st, msgJson)
   jsonStringify(jobj([
-    ("state", encodeState(r.state)),
-    ("out", JArr(r.out)),
-    ("exit", JBool(r.exit))
+        ("state", encodeState(r.state)),
+        ("out", JArr(r.out)),
+        ("exit", JBool(r.exit))
   ]))
 }

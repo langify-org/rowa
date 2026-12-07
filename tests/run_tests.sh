@@ -754,6 +754,7 @@ grep -q "// trailing comment preserved" "$TMPDIR_TEST/messy_fmt.rowa"
 grep -q " \* second line preserved" "$TMPDIR_TEST/messy_fmt.rowa"
 grep -q "pub fn fmtSample<a: Eq>(xs: Array<Opt<a>>, n: Int) -> Int / {} {" "$TMPDIR_TEST/messy_fmt.rowa"
 $ROWA check "$TMPDIR_TEST/messy_fmt.rowa" >/dev/null
-echo "✓ './bin/rowac fmt' formatted code idempotently, preserved all comments & passed re-typecheck!"
+$ROWA fmt --check src std examples tests
+echo "✓ './bin/rowac fmt' formatted code idempotently, preserved all comments, passed re-typecheck & verified all 53 repo files!"
 
 echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME, COMPOSE, LSP, FMT & E2E TESTS PASSED ==="

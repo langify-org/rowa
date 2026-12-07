@@ -1,0 +1,1153 @@
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { strLt, maxInt } from "std/cmp"
+import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueStr, arrSortBy, arrEach } from "std/array"
+import { strJoin, strStartsWith } from "std/string"
+import { bcat, bcatAll, ByteSeq, BEmpty } from "std/bytes"
+import { smapEmpty, smapGet, smapHas, smapSet, smapValues, imapEmpty, imapGet, imapSet, StrMap, IntMap, Map } from "std/map"
+import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "./std.rowa"
+import { TyExpr, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat } from "./syntax.rowa"
+import { texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum, TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend, TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr, TExpr, TELitInt, TELitInt64, TELitFloat, TELitBool, TELitStr, TELitUnit, TELocalVar, TESccFnRef, TETopFnRef, TEBuiltin, TEUnaryNeg, TEUnaryNot, TEBinOp, TELetIn, TELetMut, TEMutVarGet, TEMutAssign, TEWhile, TEBreak, TEContinue, TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField, TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume, THandlerClause, THClause } from "./types.rowa"
+import {
+  encodeModule, encodeModuleWithMemAndGlobals, insUnreachable, insDrop, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32RemS, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eqz, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64DivU, insI64RemS, insI64RemU, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64ExtendI32U, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insF32DemoteF64, insF64PromoteF32, insI32ReinterpretF32, insF32ReinterpretI32, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefNullAny, insRefNullType, insRefIsNull, insI32Load, insI64Load, insF32Load, insF64Load, insI32Load8S, insI32Load8U, insI32Load16S, insI32Load16U, insI32Store, insI64Store, insF32Store, insF64Store, insI32Store8, insI32Store16, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insArrayCopy, insRefCastNonNull, insRefCastNull, insRefI31, insRefCastI31, insI31GetS, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType, VTI32, VTI64, VTF32, VTF64, VTAnyRef, VTI31Ref, VTRefNull, VTRefNonNull, StorageType, FieldType, STVal, STPackedI8, BlockType, BTEmpty, BTVal, SubTypeDef, STFunc, STArrayStorage, STStructFinal, STStructOpen, STStructSubFinal, TypeGroup, TGSingle, TGRecGroup
+} from "./wasm.rowa"
+import {
+  canonWitResEffectName, WitTy, WitFuncKind, WFPlain, WFConstructor, WFStatic, WFMethod,
+  WitFunc, WitResource, WitTypeDefKind, WTDResource, WitTypeDef, WitInterface,
+  WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry
+} from "./wit.rowa"
+import {
+  FlatScalar, FSI32, FSI64, FSF32, FSF64, flatScalarToValType,
+  CanonRecordField, CanonVariantCase, CanonTy, CBool, CS8, CU8, CS16, CU16, CS32, CU32, CS64, CU64, CF32, CF64, CChar, CString,
+  CList, CTuple, CRecord, CFlags, CEnum, COption, CResult, CVariant, COwn, CBorrow, CStream, CFuture,
+  canonTySize, canonTyAlign, canonTyKey, canonTyFlat, discByteSize,
+  buildWitTypeLookup, rowaTyToCanonTy, resolveWitTyToCanon, resolveWitFuncCanon, computeTaskReturnSig,
+  WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem, UWIFunc, UWIResDrop, UsedFutureSpec,
+  ExportedWitFuncSpec, ExportedWitIfaceSpec, ComponentBuildSpec, assembleComponentBytes
+} from "./component.rowa"
+
+import {
+  CpsState, closeTy, closeRow, substAndCloseTPat, substAndCloseTExpr,
+  canonRowFields, isPhantomLocalEff, canonEffNames, tyKey, rowKey,
+  zipSubstTyLoop, zipSubstRowLoop, computeDeepEffsWithExtra,
+  isTVar, kClosureTy, isKClosureTy, rowHasDeepEffs, cpsRowByEffs, cpsTyByEffs
+} from "./cps.rowa"
+
+// src/cg_layout.rowa — WasmGC Memory Layouts (Persistent Append-Owning Slice Arrays, Records, Variants, Enums, Evidence & Closures) and Runtime String Helpers!
+
+pub fn byteArrTypeIdx() -> Int { 0 }
+
+pub type ArrayLayout = {
+  viewIdx: Int,
+  bufIdx: Int,
+  rawIdx: Int,
+  pushFuncIdx: Int,
+  setFuncIdx: Int
+}
+
+pub type VariantLayout = {
+  baseTypeIdx: Int,
+  cases: Array<{ ctor: String, payloadTy: Ty, subIdx: Int }>
+}
+
+pub type EnumLayout = {
+  baseTypeIdx: Int,
+  ctors: Array<{ ctor: String, fields: Array<Ty>, subIdx: Int }>
+}
+
+pub type ClosureLayout = {
+  closBaseIdx: Int,
+  codeSigIdx: Int
+}
+
+pub type EvOpLayout = {
+  opName: String,
+  isPolyParams: Array<Bool>,
+  isPolyRet: Bool,
+  closLayout: ClosureLayout
+}
+
+pub type EvStructLayout = {
+  structTypeIdx: Int,
+  ops: Array<EvOpLayout>
+}
+
+pub type PendingMonoFn = {
+  funcIdx: Int,
+  decl: TFnDecl,
+  tyArgs: Array<Ty>,
+  rowArgs: Array<Row>,
+  paramTys: Array<Ty>,
+  retTy: Ty,
+  effNames: Array<String>,
+  hasDeepEff: Bool
+}
+
+pub type AsyncRtFuncs = {
+  scopeNewIdx: Int,
+  scopeCleanupIdx: Int,
+  taskNewDoneIdx: Int,
+  taskNewPendingIdx: Int,
+  taskCompleteIdx: Int,
+  taskGetSyncIdx: Int,
+  taskAwaitCpsIdx: Int,
+  taskCancelIdx: Int,
+  taskRaceSyncIdx: Int,
+  taskRaceCpsIdx: Int
+}
+
+pub type FutureRtHelpers = {
+  newFuncIdx: Int,
+  awaitCpsFuncIdx: Int,
+  writeCpsFuncIdx: Int,
+  dropRFuncIdx: Int,
+  dropWFuncIdx: Int
+}
+
+pub type CompRtInfo = {
+  reallocIdx: Int,
+  lowerBytesIdx: Int,
+  liftBytesIdx: Int,
+  wsNewIdx: Int,
+  wsDropIdx: Int,
+  wJoinIdx: Int,
+  subtaskDropIdx: Int,
+  subtaskCancelIdx: Int,
+  cancelFiberFuncIdx: Int,
+  cancelAllActiveIdx: Int,
+  waitNodeTypeIdx: Int,
+  waitHandlerSigIdx: Int,
+  streamU8NewFuncIdx: Int,
+  streamU8ReadCpsFuncIdx: Int,
+  streamU8WriteCpsFuncIdx: Int,
+  streamU8DropRFuncIdx: Int,
+  streamU8DropWFuncIdx: Int,
+  futHelpers: StrMap<FutureRtHelpers>
+}
+
+pub type CGState = {
+  prog: TProgram,
+  fnMap: StrMap<TFnDecl>,
+  implMap: StrMap<TImplInfo>,
+  preSingleTypes: Ref<Array<SubTypeDef>>,
+  recDefs: Ref<Array<Ref<SubTypeDef>>>,
+  nextTypeIdx: Ref<Int>,
+  rtBaseFuncIdx: Ref<Int>,
+  rtConcatIdx: Ref<Int>,
+  rtEqIdx: Ref<Int>,
+  rtSliceIdx: Ref<Int>,
+  rtFromByteIdx: Ref<Int>,
+  rtIntToStrIdx: Ref<Int>,
+  rtInt64ToStrIdx: Ref<Int>,
+  nextFuncIdx: Ref<Int>,
+  dataSegments: Ref<Array<String>>,
+  strDataMap: Ref<StrMap<{ segIdx: Int, byteLen: Int }>>,
+  tags: Ref<Array<Int>>,
+  exports: Ref<Array<ExportEntry>>,
+  declaredFuncs: Ref<Array<Int>>,
+  compiledFuncs: Ref<IntMap<FuncBody>>,
+  hostSigCache: Ref<StrMap<Int>>,
+  funcSigCache: Ref<StrMap<Int>>,
+  arrCache: Ref<StrMap<ArrayLayout>>,
+  refCache: Ref<StrMap<Int>>,
+  recCache: Ref<StrMap<{ structIdx: Int, fields: Array<{ label: String, ty: Ty }> }>>,
+  varCache: Ref<StrMap<VariantLayout>>,
+  enumBaseCache: Ref<StrMap<Int>>,
+  enumFullCache: Ref<StrMap<EnumLayout>>,
+  closCache: Ref<StrMap<ClosureLayout>>,
+  evCache: Ref<StrMap<EvStructLayout>>,
+  monoCache: Ref<StrMap<{ funcIdx: Int, effNames: Array<String>, hasDeepEff: Bool }>>,
+  worklist: Ref<Array<PendingMonoFn>>,
+  workHead: Ref<Int>,
+  deepEffs: Array<String>,
+  nextCpsId: Ref<Int>,
+  taskCellTypeIdx: Ref<Int>,
+  taskNodeTypeIdx: Ref<Int>,
+  scopeCellTypeIdx: Ref<Int>,
+  asyncRtOpt: Ref<Opt<AsyncRtFuncs>>,
+  compRtOpt: Ref<Opt<CompRtInfo>>
+}
+
+pub fn mkCGStateWithExactDeep(tprog: TProgram, exactDeepEffs: Array<String>) -> CGState {
+  let fMap = arrFold(tprog.fns, smapEmpty(), fn(m, f) => smapSet(m, f.name, f))
+  let iMap = arrFold(tprog.impls, smapEmpty(), fn(m, imp) => smapSet(m, imp.traitName ++ "$" ++ imp.headKey, imp))
+  {
+    prog: tprog,
+    fnMap: fMap,
+    implMap: iMap,
+    preSingleTypes: refNew([STArrayStorage(STPackedI8, true)]),
+    recDefs: refNew([]),
+    nextTypeIdx: refNew(1),
+    rtBaseFuncIdx: refNew(0),
+    rtConcatIdx: refNew(0),
+    rtEqIdx: refNew(1),
+    rtSliceIdx: refNew(2),
+    rtFromByteIdx: refNew(3),
+    rtIntToStrIdx: refNew(4),
+    rtInt64ToStrIdx: refNew(5),
+    nextFuncIdx: refNew(6),
+    dataSegments: refNew([]),
+    strDataMap: refNew(smapEmpty()),
+    tags: refNew([]),
+    exports: refNew([]),
+    declaredFuncs: refNew([]),
+    compiledFuncs: refNew(imapEmpty()),
+    hostSigCache: refNew(smapEmpty()),
+    funcSigCache: refNew(smapEmpty()),
+    arrCache: refNew(smapEmpty()),
+    refCache: refNew(smapEmpty()),
+    recCache: refNew(smapEmpty()),
+    varCache: refNew(smapEmpty()),
+    enumBaseCache: refNew(smapEmpty()),
+    enumFullCache: refNew(smapEmpty()),
+    closCache: refNew(smapEmpty()),
+    evCache: refNew(smapEmpty()),
+    monoCache: refNew(smapEmpty()),
+    worklist: refNew([]),
+    workHead: refNew(0),
+    deepEffs: exactDeepEffs,
+    nextCpsId: refNew(0),
+    taskCellTypeIdx: refNew(-1),
+    taskNodeTypeIdx: refNew(-1),
+    scopeCellTypeIdx: refNew(-1),
+    asyncRtOpt: refNew(NoneVal),
+    compRtOpt: refNew(NoneVal)
+  }
+}
+
+pub fn mkCGStateWithExtraDeep(tprog: TProgram, extraSeeds: Array<String>) -> CGState {
+  mkCGStateWithExactDeep(tprog, computeDeepEffsWithExtra(tprog, extraSeeds))
+}
+
+pub fn mkCGState(tprog: TProgram) -> CGState {
+  mkCGStateWithExtraDeep(tprog, [])
+}
+
+pub fn addPreSingleType(cg: CGState, stDef: SubTypeDef) -> Int {
+  if arrLen(refGet(cg.recDefs)) > 0 {
+    fail("codegen internal error: addPreSingleType called after recGroup started")
+  } else {
+    let idx = refGet(cg.nextTypeIdx)
+    refSet(cg.preSingleTypes, arrPush(refGet(cg.preSingleTypes), stDef))
+    refSet(cg.nextTypeIdx, idx + 1)
+    idx
+  }
+}
+
+pub fn addRecDef(cg: CGState, stDef: SubTypeDef) -> Int {
+  let idx = refGet(cg.nextTypeIdx)
+  refSet(cg.recDefs, arrPush(refGet(cg.recDefs), refNew(stDef)))
+  refSet(cg.nextTypeIdx, idx + 1)
+  idx
+}
+
+pub fn reserveRecSlot(cg: CGState) -> { typeIdx: Int, slotPos: Int } {
+  let typeIdx = refGet(cg.nextTypeIdx)
+  let cur = refGet(cg.recDefs)
+  let slotPos = arrLen(cur)
+  refSet(cg.recDefs, arrPush(cur, refNew(STStructFinal([]))))
+  refSet(cg.nextTypeIdx, typeIdx + 1)
+  { typeIdx: typeIdx, slotPos: slotPos }
+}
+
+pub fn fillRecSlot(cg: CGState, slotPos: Int, stDef: SubTypeDef) -> Unit {
+  let slots = refGet(cg.recDefs)
+  refSet(slots[slotPos], stDef)
+}
+
+pub fn valTypeKey(vt: ValType) -> String {
+  match vt {
+    VTI32 => "i32",
+    VTI64 => "i64",
+    VTF32 => "f32",
+    VTF64 => "f64",
+    VTAnyRef => "any",
+    VTI31Ref => "i31",
+    VTRefNull(idx) => "rn" ++ intToStr(idx),
+    VTRefNonNull(idx) => "r" ++ intToStr(idx)
+  }
+}
+
+pub fn internHostFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
+  let key = "host:(" ++ strJoin(arrMap(params, valTypeKey), ",") ++ ")->(" ++ strJoin(arrMap(results, valTypeKey), ",") ++ ")"
+  match smapGet(refGet(cg.hostSigCache), key) {
+    SomeVal(idx) => idx,
+    NoneVal => {
+      let idx = addPreSingleType(cg, STFunc(params, results))
+      refSet(cg.hostSigCache, smapSet(refGet(cg.hostSigCache), key, idx))
+      idx
+    }
+  }
+}
+
+pub fn internFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
+  let key = "(" ++ strJoin(arrMap(params, valTypeKey), ",") ++ ")->(" ++ strJoin(arrMap(results, valTypeKey), ",") ++ ")"
+  match smapGet(refGet(cg.funcSigCache), key) {
+    SomeVal(idx) => idx,
+    NoneVal => {
+      let idx = addRecDef(cg, STFunc(params, results))
+      refSet(cg.funcSigCache, smapSet(refGet(cg.funcSigCache), key, idx))
+      idx
+    }
+  }
+}
+
+pub fn internStringData(cg: CGState, str: String) -> { segOpt: Opt<Int>, byteLen: Int } {
+  let n = strLen(str)
+  if n == 0 {
+    { segOpt: NoneVal, byteLen: 0 }
+  } else {
+    match smapGet(refGet(cg.strDataMap), str) {
+      SomeVal(hit) => { segOpt: SomeVal(hit.segIdx), byteLen: hit.byteLen },
+      NoneVal => {
+        let segs = refGet(cg.dataSegments)
+        let segIdx = arrLen(segs)
+        refSet(cg.dataSegments, arrPush(segs, str))
+        refSet(cg.strDataMap, smapSet(refGet(cg.strDataMap), str, { segIdx: segIdx, byteLen: n }))
+        { segOpt: SomeVal(segIdx), byteLen: n }
+      }
+    }
+  }
+}
+
+pub fn declareRefFunc(cg: CGState, fIdx: Int) -> Unit {
+  let cur = refGet(cg.declaredFuncs)
+  if !arrContainsInt(cur, fIdx) {
+    refSet(cg.declaredFuncs, arrPush(cur, fIdx))
+  } else {
+    ()
+  }
+}
+
+pub fn allocFuncIdx(cg: CGState) -> Int {
+  let idx = refGet(cg.nextFuncIdx)
+  refSet(cg.nextFuncIdx, idx + 1)
+  idx
+}
+
+pub fn allocTag(cg: CGState, paramVt: ValType) -> Int {
+  let sigIdx = internFuncSig(cg, [paramVt], [])
+  let cur = refGet(cg.tags)
+  let tagIdx = arrLen(cur)
+  refSet(cg.tags, arrPush(cur, sigIdx))
+  tagIdx
+}
+
+pub fn putCompiledFunc(cg: CGState, fIdx: Int, fb: FuncBody) -> Unit {
+  refSet(cg.compiledFuncs, imapSet(refGet(cg.compiledFuncs), fIdx, fb))
+}
+
+pub fn cpsStOf(cg: CGState) -> CpsState {
+  { deepEffs: cg.deepEffs, nextCpsId: cg.nextCpsId }
+}
+
+pub fn rowHasDeepEff(cg: CGState, r: Row) -> Bool { rowHasDeepEffs(cg.deepEffs, r) }
+pub fn cpsRow(cg: CGState, r: Row) -> Row { cpsRowByEffs(cg.deepEffs, r) }
+pub fn cpsTy(cg: CGState, t: Ty) -> Ty { cpsTyByEffs(cg.deepEffs, t) }
+
+// --- Mutually Recursive WasmGC Layout Allocation ---
+
+// Persistent Append-Owning Slice WasmGC Layout (`Array<T>`):
+//   $RawArr<T>  = (array (mut <elemVt>))
+//   $BackBuf<T> = (struct (field $used (mut i32)) (field $raw (ref null $RawArr<T>)))
+//   $ArrView<T> = (struct (field $len i32) (field $buf (ref null $BackBuf<T>)))
+// Invariant: slots `0 ..< b.used` in `b.raw` are permanently immutable once written.
+// When `v.len == v.buf.used && v.len < array.len(v.buf.raw)`, `arrPush(v, x)` claims slot `v.len` in O(1)
+// without copying or disturbing any older alias `v_old` (whose `v_old.len <= v.len`)!
+pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
+  let closedElem = closeTy(elemTy)
+  let key = tyKey(TArray(closedElem))
+  match smapGet(refGet(cg.arrCache), key) {
+    SomeVal(lay) => lay,
+    NoneVal => {
+      let viewSlot = reserveRecSlot(cg)
+      let bufSlot = reserveRecSlot(cg)
+      let rawSlot = reserveRecSlot(cg)
+      let pushF = allocFuncIdx(cg)
+      let setF = allocFuncIdx(cg)
+      let lay: ArrayLayout = {
+        viewIdx: viewSlot.typeIdx,
+        bufIdx: bufSlot.typeIdx,
+        rawIdx: rawSlot.typeIdx,
+        pushFuncIdx: pushF,
+        setFuncIdx: setF
+      }
+      refSet(cg.arrCache, smapSet(refGet(cg.arrCache), key, lay))
+
+      let elemVt = toValType(cg, closedElem)
+      fillRecSlot(cg, rawSlot.slotPos, STArrayStorage(STVal(elemVt), true))
+      fillRecSlot(cg, bufSlot.slotPos, STStructFinal([
+            { vt: VTI32, isMut: true },
+            { vt: VTRefNull(rawSlot.typeIdx), isMut: false }
+      ]))
+      fillRecSlot(cg, viewSlot.slotPos, STStructFinal([
+            { vt: VTI32, isMut: false },
+            { vt: VTRefNull(bufSlot.typeIdx), isMut: false }
+      ]))
+
+      let viewVt = VTRefNull(viewSlot.typeIdx)
+      let bufVt = VTRefNull(bufSlot.typeIdx)
+      let rawVt = VTRefNull(rawSlot.typeIdx)
+
+      // `$rt_arr_push<T>(v: viewVt, x: elemVt) -> viewVt`
+      // locals: 2=n, 3=b, 4=raw, 5=newRaw
+      let pushSig = internFuncSig(cg, [viewVt, elemVt], [viewVt])
+      let pushCode = bcatAll([
+          insLocalGet(0), insStructGet(viewSlot.typeIdx, 0), insLocalSet(2),
+          insLocalGet(0), insStructGet(viewSlot.typeIdx, 1), insLocalTee(3),
+          insStructGet(bufSlot.typeIdx, 1), insLocalSet(4),
+          insLocalGet(2),
+          insLocalGet(3), insStructGet(bufSlot.typeIdx, 0),
+          insI32Eq(),
+          insLocalGet(2),
+          insLocalGet(4), insArrayLen(),
+          insI32LtS(),
+          insI32And(),
+          insIfElse(
+            BTVal(viewVt),
+            bcatAll([
+                insLocalGet(4), insLocalGet(2), insLocalGet(1), insArraySet(rawSlot.typeIdx),
+                insLocalGet(3), insLocalGet(2), insI32Const(1), insI32Add(), insStructSet(bufSlot.typeIdx, 0),
+                insLocalGet(2), insI32Const(1), insI32Add(),
+                insLocalGet(3),
+                insStructNew(viewSlot.typeIdx)
+            ]),
+            SomeVal(bcatAll([
+                  insLocalGet(2), insI32Const(4), insI32LtS(),
+                  insIfElse(BTVal(VTI32), insI32Const(8), SomeVal(bcatAll([insLocalGet(2), insI32Const(1), insI32Shl()]))),
+                  insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
+                  insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(2),
+                  insArrayCopy(rawSlot.typeIdx, rawSlot.typeIdx),
+                  insLocalGet(5), insLocalGet(2), insLocalGet(1), insArraySet(rawSlot.typeIdx),
+                  insLocalGet(2), insI32Const(1), insI32Add(),
+                  insLocalGet(2), insI32Const(1), insI32Add(),
+                  insLocalGet(5),
+                  insStructNew(bufSlot.typeIdx),
+                  insStructNew(viewSlot.typeIdx)
+            ]))
+          )
+      ])
+      putCompiledFunc(cg, pushF, {
+          typeIdx: pushSig,
+          locals: [VTI32, bufVt, rawVt, rawVt],
+          code: pushCode
+      })
+
+      // `$rt_arr_set<T>(v: viewVt, idx: i32, x: elemVt) -> viewVt`
+      // locals: 3=n, 4=raw, 5=newRaw
+      let setSig = internFuncSig(cg, [viewVt, VTI32, elemVt], [viewVt])
+      let setCode = bcatAll([
+          insLocalGet(0), insStructGet(viewSlot.typeIdx, 0), insLocalSet(3),
+          insLocalGet(1), insLocalGet(3), insI32GeU(),
+          insIfElse(BTEmpty, insUnreachable(), NoneVal),
+          insLocalGet(0), insStructGet(viewSlot.typeIdx, 1), insStructGet(bufSlot.typeIdx, 1), insLocalSet(4),
+          insLocalGet(3), insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
+          insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(3),
+          insArrayCopy(rawSlot.typeIdx, rawSlot.typeIdx),
+          insLocalGet(5), insLocalGet(1), insLocalGet(2), insArraySet(rawSlot.typeIdx),
+          insLocalGet(3),
+          insLocalGet(3),
+          insLocalGet(5),
+          insStructNew(bufSlot.typeIdx),
+          insStructNew(viewSlot.typeIdx)
+      ])
+      putCompiledFunc(cg, setF, {
+          typeIdx: setSig,
+          locals: [VTI32, rawVt, rawVt],
+          code: setCode
+      })
+
+      lay
+    }
+  }
+}
+
+pub fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
+  let closedInner = closeTy(innerTy)
+  let key = "ref<" ++ tyKey(closedInner) ++ ">"
+  match smapGet(refGet(cg.refCache), key) {
+    SomeVal(idx) => idx,
+    NoneVal => {
+      let res = reserveRecSlot(cg)
+      refSet(cg.refCache, smapSet(refGet(cg.refCache), key, res.typeIdx))
+      let innerVt = toValType(cg, closedInner)
+      fillRecSlot(cg, res.slotPos, STStructFinal([{ vt: innerVt, isMut: true }]))
+      res.typeIdx
+    }
+  }
+}
+
+pub fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{ label: String, ty: Ty }> } {
+  let fields = canonRowFields(r)
+  let key = tyKey(TRecord(r))
+  match smapGet(refGet(cg.recCache), key) {
+    SomeVal(info) => info,
+    NoneVal => {
+      let res = reserveRecSlot(cg)
+      let info = { structIdx: res.typeIdx, fields: fields }
+      refSet(cg.recCache, smapSet(refGet(cg.recCache), key, info))
+      let wasmFields = arrMap(fields, fn(f) => { vt: toValType(cg, f.ty), isMut: false })
+      fillRecSlot(cg, res.slotPos, STStructFinal(wasmFields))
+      info
+    }
+  }
+}
+
+pub fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
+  let cases = canonRowFields(r)
+  let key = tyKey(TVariant(r))
+  match smapGet(refGet(cg.varCache), key) {
+    SomeVal(lay) => lay,
+    NoneVal => {
+      let baseIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
+      let caseLayouts = arrMap(cases, fn(c) => {
+          let pVt = toValType(cg, c.ty)
+          let subIdx = addRecDef(cg, STStructSubFinal([baseIdx], [{ vt: VTI32, isMut: false }, { vt: pVt, isMut: false }]))
+          { ctor: c.label, payloadTy: c.ty, subIdx: subIdx }
+      })
+      let lay = { baseTypeIdx: baseIdx, cases: caseLayouts }
+      refSet(cg.varCache, smapSet(refGet(cg.varCache), key, lay))
+      lay
+    }
+  }
+}
+
+pub fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
+  let closedArgs = arrMap(tyArgs, closeTy)
+  let key = tyKey(TEnum(enumName, closedArgs))
+  match smapGet(refGet(cg.enumBaseCache), key) {
+    SomeVal(bIdx) => bIdx,
+    NoneVal => getEnumLayout(cg, enumName, closedArgs).baseTypeIdx
+  }
+}
+
+pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLayout {
+  let closedArgs = arrMap(tyArgs, closeTy)
+  let key = tyKey(TEnum(enumName, closedArgs))
+  match smapGet(refGet(cg.enumFullCache), key) {
+    SomeVal(lay) => lay,
+    NoneVal => {
+      let eInfo = match arrFind(cg.prog.enums, fn(e) => e.name == enumName) {
+        SomeVal(info) => info,
+        NoneVal => fail("codegen error: unknown enum '" ++ enumName ++ "'")
+      }
+      let baseIdx = match smapGet(refGet(cg.enumBaseCache), key) {
+        SomeVal(bIdx) => bIdx,
+        NoneVal => {
+          let bIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
+          refSet(cg.enumBaseCache, smapSet(refGet(cg.enumBaseCache), key, bIdx))
+          bIdx
+        }
+      }
+      let tm = zipSubstTyLoop(eInfo.tyVars, closedArgs, 0, [])
+      let ctorLayouts = arrMap(eInfo.ctors, fn(c) => {
+          let instFields = arrMap(c.fields, fn(ft) => cpsTy(cg, closeTy(substVarsTy(tm, [], ft))))
+          let subRes = reserveRecSlot(cg)
+          let wasmFields = arrConcat(
+            [{ vt: VTI32, isMut: false }],
+            arrMap(instFields, fn(ft) => { vt: toValType(cg, ft), isMut: false })
+          )
+          fillRecSlot(cg, subRes.slotPos, STStructSubFinal([baseIdx], wasmFields))
+          { ctor: c.name, fields: instFields, subIdx: subRes.typeIdx }
+      })
+      let lay = { baseTypeIdx: baseIdx, ctors: ctorLayouts }
+      refSet(cg.enumFullCache, smapSet(refGet(cg.enumFullCache), key, lay))
+      lay
+    }
+  }
+}
+
+pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> ClosureLayout {
+  let key = tyKey(TArrow(params, ret, eff))
+  match smapGet(refGet(cg.closCache), key) {
+    SomeVal(lay) => lay,
+    NoneVal => {
+      let closSlot = reserveRecSlot(cg)
+      let codeSlot = reserveRecSlot(cg)
+      let lay = { closBaseIdx: closSlot.typeIdx, codeSigIdx: codeSlot.typeIdx }
+      refSet(cg.closCache, smapSet(refGet(cg.closCache), key, lay))
+      let effNames = canonEffNames(eff)
+      let evVts = arrMap(effNames, fn(en) => VTRefNull(getEvStructLayout(cg, en).structTypeIdx))
+      let paramVts = arrMap(params, fn(pt) => toValType(cg, pt))
+      let retVt = toValType(cg, ret)
+      fillRecSlot(cg, closSlot.slotPos, STStructOpen([], [{ vt: VTRefNonNull(codeSlot.typeIdx), isMut: false }]))
+      let sigParams = arrConcat([VTRefNull(closSlot.typeIdx)], arrConcat(evVts, paramVts))
+      fillRecSlot(cg, codeSlot.slotPos, STFunc(sigParams, [retVt]))
+      lay
+    }
+  }
+}
+
+pub fn normEvOpTy(polyTvs: Array<Int>, t: Ty) -> Ty {
+  let vars = collectVarsTy(t, { tvs: [], rvs: [] }).tvs
+  if arrAny(vars, fn(v) => arrContainsInt(polyTvs, v)) {
+    TVar(-1)
+  } else {
+    closeTy(t)
+  }
+}
+
+pub fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
+  match smapGet(refGet(cg.evCache), effName) {
+    SomeVal(lay) => lay,
+    NoneVal => {
+      let effInfo = match arrFind(cg.prog.effects, fn(e) => e.name == effName) {
+        SomeVal(info) => info,
+        NoneVal => fail("codegen error: unknown effect '" ++ effName ++ "'")
+      }
+      let isDeepEff = arrContainsStr(cg.deepEffs, effName)
+      let built = arrFold(effInfo.ops, { ops: [], fields: [] }, fn(acc, op) => {
+          let allPoly = arrConcat(effInfo.tyParams, op.tyVars)
+          let normPs0 = arrMap(op.paramTys, fn(pt) => cpsTy(cg, normEvOpTy(allPoly, pt)))
+          let normR0 = cpsTy(cg, normEvOpTy(allPoly, op.retTy))
+          let isPolyPs0 = arrMap(normPs0, isTVar)
+          let normPs = if isDeepEff { arrPush(normPs0, kClosureTy()) } else { normPs0 }
+          let normR = if isDeepEff { TVar(-1) } else { normR0 }
+          let isPolyPs = if isDeepEff { arrPush(isPolyPs0, false) } else { isPolyPs0 }
+          let isPolyR = if isDeepEff { false } else { isTVar(normR0) }
+          let closLay = getClosureLayout(cg, normPs, normR, REmpty)
+          let opLay = { opName: op.name, isPolyParams: isPolyPs, isPolyRet: isPolyR, closLayout: closLay }
+          {
+            ops: arrPush(acc.ops, opLay),
+            fields: arrPush(acc.fields, { vt: VTRefNull(closLay.closBaseIdx), isMut: false })
+          }
+      })
+      let structIdx = addRecDef(cg, STStructFinal(built.fields))
+      let lay = { structTypeIdx: structIdx, ops: built.ops }
+      refSet(cg.evCache, smapSet(refGet(cg.evCache), effName, lay))
+      lay
+    }
+  }
+}
+
+pub fn ensureAsyncGcTypes(cg: CGState) -> { taskCellIdx: Int, taskNodeIdx: Int, scopeCellIdx: Int } {
+  let curCell = refGet(cg.taskCellTypeIdx)
+  if curCell >= 0 {
+    {
+      taskCellIdx: curCell,
+      taskNodeIdx: refGet(cg.taskNodeTypeIdx),
+      scopeCellIdx: refGet(cg.scopeCellTypeIdx)
+    }
+  } else {
+    let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+    let cellSlot = reserveRecSlot(cg)
+    let nodeSlot = reserveRecSlot(cg)
+    let scopeSlot = reserveRecSlot(cg)
+    refSet(cg.taskCellTypeIdx, cellSlot.typeIdx)
+    refSet(cg.taskNodeTypeIdx, nodeSlot.typeIdx)
+    refSet(cg.scopeCellTypeIdx, scopeSlot.typeIdx)
+    fillRecSlot(cg, cellSlot.slotPos, STStructFinal([
+          { vt: VTI32, isMut: true }, // 0: state (0=PENDING, 1=DONE, 2=CANCELLED)
+          { vt: VTI32, isMut: true }, // 1: fiberId
+          { vt: VTAnyRef, isMut: true }, // 2: val
+          { vt: VTRefNull(kLay.closBaseIdx), isMut: true }, // 3: waiter
+          { vt: VTI32, isMut: true } // 4: waiterFid
+    ]))
+    fillRecSlot(cg, nodeSlot.slotPos, STStructFinal([
+          { vt: VTRefNull(cellSlot.typeIdx), isMut: false }, // 0: cell
+          { vt: VTRefNull(nodeSlot.typeIdx), isMut: false } // 1: next
+    ]))
+    fillRecSlot(cg, scopeSlot.slotPos, STStructFinal([
+          { vt: VTRefNull(nodeSlot.typeIdx), isMut: true } // 0: head
+    ]))
+    {
+      taskCellIdx: cellSlot.typeIdx,
+      taskNodeIdx: nodeSlot.typeIdx,
+      scopeCellIdx: scopeSlot.typeIdx
+    }
+  }
+}
+
+pub fn toValType(cg: CGState, t: Ty) -> ValType {
+  match t {
+    TInt => VTI32,
+    TInt64 => VTI64,
+    TFloat => VTF64,
+    TBool => VTI32,
+    TUnit => VTI32,
+    TStr => VTRefNull(byteArrTypeIdx()),
+    TBytes => VTRefNull(byteArrTypeIdx()),
+    TRegion(_) => VTI32,
+    TArray(elem) => VTRefNull(getArrayLayout(cg, elem).viewIdx),
+    TRef(_, inn) => VTRefNull(getRefLayout(cg, inn)),
+    TEnum(n, as) => {
+      if n == "Task" {
+        VTRefNull(ensureAsyncGcTypes(cg).taskCellIdx)
+      } else if n == "AsyncScope" {
+        VTRefNull(ensureAsyncGcTypes(cg).scopeCellIdx)
+      } else {
+        VTRefNull(getEnumBaseIdx(cg, n, as))
+      }
+    },
+    TVar(_) => VTAnyRef,
+    TRecord(r) => VTRefNull(getRecordLayout(cg, r).structIdx),
+    TVariant(r) => VTRefNull(getVariantLayout(cg, r).baseTypeIdx),
+    TArrow(ps, ret, ef) => VTRefNull(getClosureLayout(cg, ps, ret, ef).closBaseIdx)
+  }
+}
+
+pub fn boxToAnyRef(cg: CGState, actualTy: Ty) -> ByteSeq {
+  match actualTy {
+    TInt => insRefI31(),
+    TInt64 => insStructNew(getRefLayout(cg, TInt64)),
+    TFloat => insStructNew(getRefLayout(cg, TFloat)),
+    TBool => insRefI31(),
+    TUnit => insRefI31(),
+    _ => BEmpty
+  }
+}
+
+pub fn unboxFromAnyRef(cg: CGState, targetTy: Ty) -> ByteSeq {
+  match targetTy {
+    TInt => bcat(insRefCastI31(), insI31GetS()),
+    TInt64 => {
+      let bIdx = getRefLayout(cg, TInt64)
+      bcat(insRefCastNonNull(bIdx), insStructGet(bIdx, 0))
+    },
+    TFloat => {
+      let bIdx = getRefLayout(cg, TFloat)
+      bcat(insRefCastNonNull(bIdx), insStructGet(bIdx, 0))
+    },
+    TBool => bcat(insRefCastI31(), insI31GetS()),
+    TUnit => bcat(insRefCastI31(), insI31GetS()),
+    TVar(_) => BEmpty,
+    _ => {
+      match toValType(cg, targetTy) {
+        VTRefNull(idx) => insRefCastNull(idx),
+        VTRefNonNull(idx) => insRefCastNonNull(idx),
+        _ => BEmpty
+      }
+    }
+  }
+}
+
+// --- Monomorphization Queue ---
+
+pub fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>) -> { funcIdx: Int, effNames: Array<String>, hasDeepEff: Bool } {
+  let keyParts = arrConcat(arrMap(tyArgs, tyKey), arrMap(rowArgs, rowKey))
+  let key = fnName ++ "<" ++ strJoin(keyParts, ",") ++ ">"
+  match smapGet(refGet(cg.monoCache), key) {
+    SomeVal(cached) => cached,
+    NoneVal => {
+      let decl = match smapGet(cg.fnMap, fnName) {
+        SomeVal(d) => d,
+        NoneVal => fail("codegen error: unknown function '" ++ fnName ++ "'")
+      }
+      let closedTAs = arrMap(tyArgs, closeTy)
+      let closedRAs = arrMap(rowArgs, closeRow)
+      let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
+      let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
+      let paramTys = arrMap(decl.params, fn(p) => closeTy(substVarsTy(tm, rm, p.ty)))
+      let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
+      let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
+      let effNames = canonEffNames(effRow)
+      let hasDeep = rowHasDeepEff(cg, effRow)
+      let fIdx = allocFuncIdx(cg)
+      let pending = {
+        funcIdx: fIdx,
+        decl: decl,
+        tyArgs: closedTAs,
+        rowArgs: closedRAs,
+        paramTys: paramTys,
+        retTy: retTy,
+        effNames: effNames,
+        hasDeepEff: hasDeep
+      }
+      let entry = { funcIdx: fIdx, effNames: effNames, hasDeepEff: hasDeep }
+      refSet(cg.monoCache, smapSet(refGet(cg.monoCache), key, entry))
+      refSet(cg.worklist, arrPush(refGet(cg.worklist), pending))
+      entry
+    }
+  }
+}
+
+// --- Free Locals & Handler Clause Abort Analysis ---
+
+pub fn addFreeLocal(bound: Array<String>, x: String, t: Ty, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
+  if arrContainsStr(bound, x) || arrAny(acc, fn(v) => v.name == x) {
+    acc
+  } else {
+    arrPush(acc, { name: x, ty: t })
+  }
+}
+
+pub fn collectTPatBoundVars(pat: TPat, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
+  match pat {
+    TPWild(_) => acc,
+    TPVar(x, t) => if arrAny(acc, fn(v) => v.name == x) { acc } else { arrPush(acc, { name: x, ty: t }) },
+    TPLitInt(_) => acc,
+    TPLitBool(_) => acc,
+    TPLitStr(_) => acc,
+    TPLitUnit => acc,
+    TPRecord(_, fs) => arrFold(fs, acc, fn(a, f) => collectTPatBoundVars(f.pat, a)),
+    TPVariantTag(_, _, sp, _) => collectTPatBoundVars(sp, acc),
+    TPEnumCtor(_, _, _, sps) => arrFold(sps, acc, fn(a, sp) => collectTPatBoundVars(sp.pat, a)),
+    TPOr(p1, p2, _) => collectTPatBoundVars(p2, collectTPatBoundVars(p1, acc))
+  }
+}
+
+pub fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
+  match e {
+    TELitInt(_) => acc,
+    TELitInt64(_) => acc,
+    TELitFloat(_) => acc,
+    TELitBool(_) => acc,
+    TELitStr(_) => acc,
+    TELitUnit => acc,
+    TESccFnRef(_, _) => acc,
+    TETopFnRef(_, _, _, _) => acc,
+    TEBreak(_) => acc,
+    TEContinue(_) => acc,
+    TELocalVar(x, t) => addFreeLocal(bound, x, t, acc),
+    TEMutVarGet(x, t) => addFreeLocal(bound, x, t, acc),
+    TEMutAssign(x, r, t) => collectFreeLocals(bound, r, addFreeLocal(bound, x, t, acc)),
+    TEBuiltin(_, args, _) => arrFold(args, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
+    TEUnaryNeg(x) => collectFreeLocals(bound, x, acc),
+    TEUnaryNot(x) => collectFreeLocals(bound, x, acc),
+    TEField(x, _, _) => collectFreeLocals(bound, x, acc),
+    TETag(_, x, _) => collectFreeLocals(bound, x, acc),
+    TEResume(x, _) => collectFreeLocals(bound, x, acc),
+    TEBinOp(_, l, r, _) => collectFreeLocals(bound, r, collectFreeLocals(bound, l, acc)),
+    TEArrIndex(l, r, _) => collectFreeLocals(bound, r, collectFreeLocals(bound, l, acc)),
+    TEWhile(c, b) => collectFreeLocals(bound, b, collectFreeLocals(bound, c, acc)),
+    TELetIn(x, v, _, b, _) => collectFreeLocals(arrPush(bound, x), b, collectFreeLocals(bound, v, acc)),
+    TELetMut(x, v, _, b, _) => collectFreeLocals(arrPush(bound, x), b, collectFreeLocals(bound, v, acc)),
+    TEIf(c, tb, eb, _) => collectFreeLocals(bound, eb, collectFreeLocals(bound, tb, collectFreeLocals(bound, c, acc))),
+    TELam(ps, b, _, _) => collectFreeLocals(arrConcat(arrMap(ps, fn(p) => p.name), bound), b, acc),
+    TEApp(f, args, _, _) => arrFold(args, collectFreeLocals(bound, f, acc), fn(a, x) => collectFreeLocals(bound, x, a)),
+    TEArrLit(es, _, _) => arrFold(es, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
+    TEEnumCtor(_, _, es, _) => arrFold(es, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
+    TETraitCall(_, _, _, _, _, es, _, _) => arrFold(es, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
+    TEPerform(_, _, es, _) => arrFold(es, acc, fn(a, x) => collectFreeLocals(bound, x, a)),
+    TERecLit(fs, _) => arrFold(fs, acc, fn(a, f) => collectFreeLocals(bound, f.expr, a)),
+    TERecUpdate(base, fs, _) => arrFold(fs, collectFreeLocals(bound, base, acc), fn(a, f) => collectFreeLocals(bound, f.expr, a)),
+    TEMatch(scr, arms, _) => {
+      let acc1 = collectFreeLocals(bound, scr, acc)
+      arrFold(arms, acc1, fn(a, arm) => {
+          let pVars = arrMap(collectTPatBoundVars(arm.pat, []), fn(v) => v.name)
+          let bnd = arrConcat(pVars, bound)
+          let a2 = match arm.guard {
+            SomeVal(ge) => collectFreeLocals(bnd, ge, a),
+            NoneVal => a
+          }
+          collectFreeLocals(bnd, arm.body, a2)
+      })
+    },
+    TEHandle(_, body, cs, _, _) => {
+      let acc1 = collectFreeLocals(bound, body, acc)
+      arrFold(cs, acc1, fn(a, cl) => {
+          match cl {
+            THClause(_, _, ps, _, cb) => collectFreeLocals(arrConcat(arrMap(ps, fn(p) => p.name), bound), cb, a)
+          }
+      })
+    }
+  }
+}
+
+pub fn isCapturedByClosure(varName: String, inClos: Bool, e: TExpr) -> Bool {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) | TEBreak(_) | TEContinue(_) => false,
+    TELocalVar(x, _) => inClos && x == varName,
+    TEMutVarGet(x, _) => inClos && x == varName,
+    TEMutAssign(x, r, _) => (inClos && x == varName) || isCapturedByClosure(varName, inClos, r),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => {
+      arrAny(args, fn(a) => isCapturedByClosure(varName, inClos, a))
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) => {
+      isCapturedByClosure(varName, inClos, x)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => {
+      isCapturedByClosure(varName, inClos, l) || isCapturedByClosure(varName, inClos, r)
+    },
+    TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
+      isCapturedByClosure(varName, inClos, v) || (if x == varName { false } else { isCapturedByClosure(varName, inClos, b) })
+    },
+    TEIf(c, tb, eb, _) => {
+      isCapturedByClosure(varName, inClos, c) || isCapturedByClosure(varName, inClos, tb) || isCapturedByClosure(varName, inClos, eb)
+    },
+    TELam(ps, b, _, _) => {
+      if arrAny(ps, fn(p) => p.name == varName) { false } else { isCapturedByClosure(varName, true, b) }
+    },
+    TEApp(f, args, _, _) => {
+      isCapturedByClosure(varName, inClos, f) || arrAny(args, fn(a) => isCapturedByClosure(varName, inClos, a))
+    },
+    TERecLit(fs, _) => arrAny(fs, fn(f) => isCapturedByClosure(varName, inClos, f.expr)),
+    TERecUpdate(base, fs, _) => {
+      isCapturedByClosure(varName, inClos, base) || arrAny(fs, fn(f) => isCapturedByClosure(varName, inClos, f.expr))
+    },
+    TEMatch(scr, arms, _) => {
+      isCapturedByClosure(varName, inClos, scr) || arrAny(arms, fn(arm) => {
+          let pvs = collectTPatBoundVars(arm.pat, [])
+          if arrAny(pvs, fn(v) => v.name == varName) {
+            false
+          } else {
+            let gCap = match arm.guard {
+              SomeVal(ge) => isCapturedByClosure(varName, inClos, ge),
+              NoneVal => false
+            }
+            gCap || isCapturedByClosure(varName, inClos, arm.body)
+          }
+      })
+    },
+    TEHandle(_, body, cs, _, _) => {
+      isCapturedByClosure(varName, inClos, body) || arrAny(cs, fn(cl) => {
+          match cl {
+            THClause(_, _, ps, _, cb) => {
+              if arrAny(ps, fn(p) => p.name == varName) { false } else { isCapturedByClosure(varName, true, cb) }
+            }
+          }
+      })
+    }
+  }
+}
+
+pub fn clauseCanAbort(e: TExpr) -> Bool {
+  match e {
+    TEResume(_, _) => false,
+    TELetIn(_, _, _, b, _) => clauseCanAbort(b),
+    TELetMut(_, _, _, b, _) => clauseCanAbort(b),
+    TEIf(_, tb, eb, _) => clauseCanAbort(tb) || clauseCanAbort(eb),
+    TEMatch(_, arms, _) => arrAny(arms, fn(a) => clauseCanAbort(a.body)),
+    _ => true
+  }
+}
+
+// --- Function Body Compiler ---
+
+pub type HandlerTarget = {
+  isPolyRet: Bool,
+  abortTagIdx: Opt<Int>
+}
+
+pub type FnCG = {
+  numParams: Int,
+  extraLocals: Ref<Array<ValType>>,
+  localMap: Ref<Array<{ k: String, v: Int }>>,
+  cellMap: Ref<Array<{ k: String, v: Int }>>,
+  evMap: Ref<Array<{ k: String, v: Int }>>,
+  handlerTgt: Opt<HandlerTarget>,
+  blockDepth: Ref<Int>,
+  loopTargets: Ref<Opt<{ breakAt: Int, contAt: Int }>>
+}
+
+pub fn mapRemoveStr(m: Array<{ k: String, v: Int }>, key: String) -> Array<{ k: String, v: Int }> {
+  arrFilter(m, fn(kv) => kv.k != key)
+}
+
+pub fn captureValType(cg: CGState, parentCells: Array<{ k: String, v: Int }>, c: { name: String, ty: Ty }) -> ValType {
+  match mapGetStr(parentCells, c.name) {
+    SomeVal(refIdx) => VTRefNull(refIdx),
+    NoneVal => toValType(cg, c.ty)
+  }
+}
+
+pub fn allocTempLocal(fnSt: FnCG, vt: ValType) -> Int {
+  let extras = refGet(fnSt.extraLocals)
+  let idx = fnSt.numParams + arrLen(extras)
+  refSet(fnSt.extraLocals, arrPush(extras, vt))
+  idx
+}
+
+pub fn emitPushEvArgs(fnSt: FnCG, effNames: Array<String>) -> ByteSeq {
+  let evs = refGet(fnSt.evMap)
+  arrFold(effNames, BEmpty, fn(code, en) => {
+      match mapGetStr(evs, en) {
+        SomeVal(lIdx) => bcat(code, insLocalGet(lIdx)),
+        NoneVal => fail("codegen internal error: missing active evidence for effect '" ++ en ++ "'")
+      }
+  })
+}
+
+pub fn matchTargetTyArgsLoop(
+  pas: Array<Ty>,
+  cas: Array<Ty>,
+  i: Int,
+  tm: Array<{ k: Int, v: Ty }>
+) -> Array<{ k: Int, v: Ty }> {
+  if i >= arrLen(pas) || i >= arrLen(cas) {
+    tm
+  } else {
+    matchTargetTyArgsLoop(pas, cas, i + 1, matchTargetTyVars(pas[i], cas[i], tm))
+  }
+}
+
+pub fn matchTargetTyVars(patTy: Ty, concTy: Ty, tm: Array<{ k: Int, v: Ty }>) -> Array<{ k: Int, v: Ty }> {
+  match patTy {
+    TVar(v) => mapSetInt(tm, v, concTy),
+    TArray(pe) => {
+      match concTy {
+        TArray(ce) => matchTargetTyVars(pe, ce, tm),
+        _ => tm
+      }
+    },
+    TRef(ph, pi) => {
+      match concTy {
+        TRef(ch, ci) => matchTargetTyVars(pi, ci, matchTargetTyVars(ph, ch, tm)),
+        _ => tm
+      }
+    },
+    TEnum(_, pas) => {
+      match concTy {
+        TEnum(_, cas) => matchTargetTyArgsLoop(pas, cas, 0, tm),
+        _ => tm
+      }
+    },
+    _ => tm
+  }
+}
+
+pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
+  let bArrIdx = byteArrTypeIdx()
+  let byteVt = VTRefNull(bArrIdx)
+
+  let sigConcat = internFuncSig(cg, [byteVt, byteVt], [byteVt])
+  let codeConcat = bcatAll([
+      insLocalGet(0), insArrayLen(), insLocalTee(2),
+      insLocalGet(1), insArrayLen(), insLocalTee(3),
+      insI32Add(), insArrayNewDefault(bArrIdx), insLocalTee(4),
+      insI32Const(0), insLocalGet(0), insI32Const(0), insLocalGet(2),
+      insArrayCopy(bArrIdx, bArrIdx),
+      insLocalGet(4), insLocalGet(2), insLocalGet(1), insI32Const(0), insLocalGet(3),
+      insArrayCopy(bArrIdx, bArrIdx),
+      insLocalGet(4)
+  ])
+
+  let sigEq = internFuncSig(cg, [byteVt, byteVt], [VTI32])
+  let eqLoop = bcatAll([
+      insLocalGet(3), insLocalGet(2), insI32GeS(), insBrIf(1),
+      insLocalGet(0), insLocalGet(3), insArrayGetU(bArrIdx),
+      insLocalGet(1), insLocalGet(3), insArrayGetU(bArrIdx),
+      insI32Ne(),
+      insIfElse(BTEmpty, bcat(insI32Const(0), insRet()), NoneVal),
+      insLocalGet(3), insI32Const(1), insI32Add(), insLocalSet(3),
+      insBr(0)
+  ])
+  let codeEq = bcatAll([
+      insLocalGet(0), insArrayLen(), insLocalTee(2),
+      insLocalGet(1), insArrayLen(), insI32Ne(),
+      insIfElse(BTEmpty, bcat(insI32Const(0), insRet()), NoneVal),
+      insI32Const(0), insLocalSet(3),
+      insBlock(BTEmpty, insLoop(BTEmpty, eqLoop)),
+      insI32Const(1)
+  ])
+
+  let sigSlice = internFuncSig(cg, [byteVt, VTI32, VTI32], [byteVt])
+  let codeSlice = bcatAll([
+      insLocalGet(2), insLocalGet(1), insI32GtS(),
+      insIfElse(BTVal(VTI32), bcatAll([insLocalGet(2), insLocalGet(1), insI32Sub()]), SomeVal(insI32Const(0))),
+      insLocalTee(3),
+      insArrayNewDefault(bArrIdx), insLocalTee(4),
+      insI32Const(0), insLocalGet(0), insLocalGet(1), insLocalGet(3),
+      insArrayCopy(bArrIdx, bArrIdx),
+      insLocalGet(4)
+  ])
+
+  let sigFromByte = internFuncSig(cg, [VTI32], [byteVt])
+  let codeFromByte = bcatAll([
+      insI32Const(1), insArrayNewDefault(bArrIdx), insLocalTee(1),
+      insI32Const(0), insLocalGet(0), insArraySet(bArrIdx),
+      insLocalGet(1)
+  ])
+
+  let rtFromByte = refGet(cg.rtFromByteIdx)
+  let rtConcat = refGet(cg.rtConcatIdx)
+  let sigIntToStr = internFuncSig(cg, [VTI32], [byteVt])
+  let zeroCheck = bcatAll([
+      insLocalGet(0), insI32Eqz(),
+      insIfElse(BTEmpty, bcatAll([insI32Const(48), insCall(rtFromByte), insRet()]), NoneVal)
+  ])
+  let initVars = bcatAll([
+      insLocalGet(0), insI32Const(0), insI32LtS(), insLocalTee(1),
+      insIfElse(BTVal(VTI32), bcatAll([insI32Const(0), insLocalGet(0), insI32Sub()]), SomeVal(insLocalGet(0))),
+      insLocalSet(2),
+      insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
+  ])
+  let i2sLoop = bcatAll([
+      insLocalGet(2), insI32Const(10), insI32RemS(), insLocalSet(4),
+      insLocalGet(2), insI32Const(10), insI32DivS(), insLocalSet(2),
+      insI32Const(48), insLocalGet(4), insI32Add(), insCall(rtFromByte),
+      insLocalGet(3),
+      insCall(rtConcat),
+      insLocalSet(3),
+      insLocalGet(2), insI32Const(0), insI32GtS(), insBrIf(0)
+  ])
+  let signFix = bcat(
+    insLocalGet(1),
+    insIfElse(
+      BTEmpty,
+      bcatAll([insI32Const(45), insCall(rtFromByte), insLocalGet(3), insCall(rtConcat), insLocalSet(3)]),
+      NoneVal
+    )
+  )
+  let codeIntToStr = bcatAll([zeroCheck, initVars, insLoop(BTEmpty, i2sLoop), signFix, insLocalGet(3)])
+
+  let sigInt64ToStr = internFuncSig(cg, [VTI64], [byteVt])
+  let zeroCheck64 = bcatAll([
+      insLocalGet(0), insI64Eqz(),
+      insIfElse(BTEmpty, bcatAll([insI32Const(48), insCall(rtFromByte), insRet()]), NoneVal)
+  ])
+  let initVars64 = bcatAll([
+      insLocalGet(0), insI64ConstSmall(0), insI64LtS(), insLocalTee(1),
+      insIfElse(BTVal(VTI64), bcatAll([insI64ConstSmall(0), insLocalGet(0), insI64Sub()]), SomeVal(insLocalGet(0))),
+      insLocalSet(2),
+      insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
+  ])
+  let i64sLoop = bcatAll([
+      insLocalGet(2), insI64ConstSmall(10), insI64RemU(), insI32WrapI64(), insLocalSet(4),
+      insLocalGet(2), insI64ConstSmall(10), insI64DivU(), insLocalSet(2),
+      insI32Const(48), insLocalGet(4), insI32Add(), insCall(rtFromByte),
+      insLocalGet(3),
+      insCall(rtConcat),
+      insLocalSet(3),
+      insLocalGet(2), insI64ConstSmall(0), insI64Ne(), insBrIf(0)
+  ])
+  let codeInt64ToStr = bcatAll([zeroCheck64, initVars64, insLoop(BTEmpty, i64sLoop), signFix, insLocalGet(3)])
+
+  putCompiledFunc(cg, refGet(cg.rtConcatIdx), { typeIdx: sigConcat, locals: [VTI32, VTI32, byteVt], code: codeConcat })
+  putCompiledFunc(cg, refGet(cg.rtEqIdx), { typeIdx: sigEq, locals: [VTI32, VTI32], code: codeEq })
+  putCompiledFunc(cg, refGet(cg.rtSliceIdx), { typeIdx: sigSlice, locals: [VTI32, byteVt], code: codeSlice })
+  putCompiledFunc(cg, rtFromByte, { typeIdx: sigFromByte, locals: [byteVt], code: codeFromByte })
+  putCompiledFunc(cg, refGet(cg.rtIntToStrIdx), { typeIdx: sigIntToStr, locals: [VTI32, VTI32, byteVt, VTI32], code: codeIntToStr })
+  putCompiledFunc(cg, refGet(cg.rtInt64ToStrIdx), { typeIdx: sigInt64ToStr, locals: [VTI32, VTI64, byteVt, VTI32], code: codeInt64ToStr })
+}
+
+pub fn extractFutureElemTy(t: Ty) -> Ty {
+  match closeTy(t) {
+    TEnum(_, args) => if arrLen(args) >= 1 { args[0] } else { TUnit },
+    TRecord(row) => {
+      let items = flattenRow(row).items
+      match arrFind(items, fn(it) => it.label == "_0") {
+        SomeVal(f0) => extractFutureElemTy(f0.ty),
+        NoneVal => TUnit
+      }
+    },
+    _ => TUnit
+  }
+}
+
+pub fn newDummyFnSt(numParams: Int) -> FnCG {
+  {
+    numParams: numParams,
+    extraLocals: refNew([]),
+    localMap: refNew([]),
+    cellMap: refNew([]),
+    evMap: refNew([]),
+    handlerTgt: NoneVal,
+    blockDepth: refNew(0),
+    loopTargets: refNew(NoneVal)
+  }
+}
+
+// Tail-call Rowa CPS continuation closure `k` (`(ref null $KClosBase)`) with `boxedValCode` (`VTAnyRef`)!
+pub fn emitInvokeKCont(cg: CGState, fnSt: FnCG, kCode: ByteSeq, boxedValCode: ByteSeq) -> ByteSeq {
+  let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+  let kLoc = allocTempLocal(fnSt, VTRefNull(kLay.closBaseIdx))
+  bcatAll([
+      kCode, insLocalTee(kLoc),
+      boxedValCode,
+      insLocalGet(kLoc),
+      insStructGet(kLay.closBaseIdx, 0),
+      insReturnCallRef(kLay.codeSigIdx)
+  ])
+}

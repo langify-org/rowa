@@ -60,13 +60,13 @@ pub enum ValType {
 
 pub fn encodeValType(vt: ValType) -> ByteSeq {
   match vt {
-    VTI32             => bone(127),
-    VTI64             => bone(126),
-    VTF32             => bone(125),
-    VTF64             => bone(124),
-    VTAnyRef          => bone(110),
-    VTI31Ref          => bone(108),
-    VTRefNull(idx)    => bcat(bone(99), sleb128(idx)),
+    VTI32 => bone(127),
+    VTI64 => bone(126),
+    VTF32 => bone(125),
+    VTF64 => bone(124),
+    VTAnyRef => bone(110),
+    VTI31Ref => bone(108),
+    VTRefNull(idx) => bcat(bone(99), sleb128(idx)),
     VTRefNonNull(idx) => bcat(bone(100), sleb128(idx))
   }
 }
@@ -78,7 +78,7 @@ pub enum StorageType {
 
 pub fn encodeStorageType(st: StorageType) -> ByteSeq {
   match st {
-    STVal(vt)  => encodeValType(vt),
+    STVal(vt) => encodeValType(vt),
     STPackedI8 => bone(120)
   }
 }
@@ -90,7 +90,7 @@ pub enum BlockType {
 
 pub fn encodeBlockType(bt: BlockType) -> ByteSeq {
   match bt {
-    BTEmpty   => bone(64),
+    BTEmpty => bone(64),
     BTVal(vt) => encodeValType(vt)
   }
 }
@@ -140,7 +140,7 @@ pub enum TypeGroup {
 
 pub fn encodeTypeGroup(tg: TypeGroup) -> ByteSeq {
   match tg {
-    TGSingle(sd)    => encodeSubTypeDef(sd),
+    TGSingle(sd) => encodeSubTypeDef(sd),
     TGRecGroup(sds) => bcat(bone(78), encodeVec(sds, encodeSubTypeDef))
   }
 }
@@ -190,10 +190,10 @@ pub type GlobalEntry = {
 
 pub fn encodeGlobal(g: GlobalEntry) -> ByteSeq {
   bcatAll([
-    encodeValType(g.vt),
-    bone(if g.isMut { 1 } else { 0 }),
-    g.initCode,
-    bone(11)
+      encodeValType(g.vt),
+      bone(if g.isMut { 1 } else { 0 }),
+      g.initCode,
+      bone(11)
   ])
 }
 
@@ -219,7 +219,7 @@ pub fn encodeModuleWithMemAndGlobals(
     let fnImps = arrFold(m.imports, BEmpty, fn(acc, it) => bcat(acc, encodeImport(it)))
     let memImp = match memImpOpt {
       SomeVal(mi) => bcatAll([encodeName(mi.modName), encodeName(mi.itemName), bone(2), bone(0), uleb128(mi.minPages)]),
-      NoneVal     => BEmpty
+      NoneVal => BEmpty
     }
     encodeSection(2, bcatAll([uleb128(impCount), fnImps, memImp]))
   } else { BEmpty }
@@ -291,7 +291,7 @@ pub fn sleb128Limbs64(w0Init: Int, w1Init: Int, w2Init: Int, w3Init: Int) -> Byt
     let nw3 = (w3 >> 7) | signFill
     let signBit = (b & 64) != 0
     if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
-       (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
+    (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
       acc = bcat(acc, bone(b))
       done = true
     } else {
@@ -644,7 +644,7 @@ pub fn insIfElse(bt: BlockType, thenCode: ByteSeq, elseOpt: Opt<ByteSeq>) -> Byt
   let head = bcatAll([bone(4), encodeBlockType(bt), thenCode])
   match elseOpt {
     SomeVal(ec) => bcatAll([head, bone(5), ec, bone(11)]),
-    NoneVal     => bcat(head, bone(11))
+    NoneVal => bcat(head, bone(11))
   }
 }
 
@@ -662,14 +662,14 @@ pub fn insThrowTag(tagIdx: Int) -> ByteSeq { bcat(bone(8), uleb128(tagIdx)) }
 
 pub fn insCatchTagBlock(vt: ValType, tagIdx: Int, body: ByteSeq) -> ByteSeq {
   let tryTbl = bcatAll([
-    bone(31),
-    encodeBlockType(BTVal(vt)),
-    uleb128(1),
-    bone(0),
-    uleb128(tagIdx),
-    uleb128(0),
-    body,
-    bone(11)
+      bone(31),
+      encodeBlockType(BTVal(vt)),
+      uleb128(1),
+      bone(0),
+      uleb128(tagIdx),
+      uleb128(0),
+      body,
+      bone(11)
   ])
   insBlock(BTVal(vt), tryTbl)
 }
@@ -724,37 +724,37 @@ pub fn encodeCoreMemHelperModule(minPages: Int) -> Bytes {
   let s5 = encodeSection(5, bcatAll([uleb128(1), bone(0), uleb128(minPages)]))
   let s6 = encodeSection(6, encodeVec([{ vt: VTI32, isMut: true, initCode: insI32Const(65536) }], encodeGlobal))
   let s7 = encodeSection(7, bcatAll([
-    uleb128(2),
-    encodeName("memory"), bone(2), uleb128(0),
-    encodeName("cabi_realloc"), bone(0), uleb128(0)
+        uleb128(2),
+        encodeName("memory"), bone(2), uleb128(0),
+        encodeName("cabi_realloc"), bone(0), uleb128(0)
   ]))
   let reallocCode = bcatAll([
-    // ptr = (bump + (align - 1)) & ~ (align - 1)
-    insGlobalGet(0),
-    insLocalGet(2), insI32Const(1), insI32Sub(),
-    insI32Add(),
-    insLocalGet(2), insI32Const(1), insI32Sub(), insI32Const(-1), insI32Xor(),
-    insI32And(),
-    insLocalSet(4),
-    // next = ptr + new_sz
-    insLocalGet(4), insLocalGet(3), insI32Add(), insLocalSet(5),
-    // if next >u (memory.size << 16): grow
-    insLocalGet(5),
-    insMemSize(), insI32Const(16), insI32Shl(),
-    insI32GtU(),
-    insIfElse(BTEmpty, bcatAll([
+      // ptr = (bump + (align - 1)) & ~ (align - 1)
+      insGlobalGet(0),
+      insLocalGet(2), insI32Const(1), insI32Sub(),
+      insI32Add(),
+      insLocalGet(2), insI32Const(1), insI32Sub(), insI32Const(-1), insI32Xor(),
+      insI32And(),
+      insLocalSet(4),
+      // next = ptr + new_sz
+      insLocalGet(4), insLocalGet(3), insI32Add(), insLocalSet(5),
+      // if next >u (memory.size << 16): grow
       insLocalGet(5),
       insMemSize(), insI32Const(16), insI32Shl(),
-      insI32Sub(),
-      insI32Const(16), insI32ShrU(),
-      insI32Const(1), insI32Add(),
-      insLocalSet(6),
-      insLocalGet(6), insMemGrow(), insI32Const(-1), insI32Eq(),
-      insIfElse(BTEmpty, insUnreachable(), NoneVal)
-    ]), NoneVal),
-    // bump = next; return ptr
-    insLocalGet(5), insGlobalSet(0),
-    insLocalGet(4)
+      insI32GtU(),
+      insIfElse(BTEmpty, bcatAll([
+            insLocalGet(5),
+            insMemSize(), insI32Const(16), insI32Shl(),
+            insI32Sub(),
+            insI32Const(16), insI32ShrU(),
+            insI32Const(1), insI32Add(),
+            insLocalSet(6),
+            insLocalGet(6), insMemGrow(), insI32Const(-1), insI32Eq(),
+            insIfElse(BTEmpty, insUnreachable(), NoneVal)
+        ]), NoneVal),
+      // bump = next; return ptr
+      insLocalGet(5), insGlobalSet(0),
+      insLocalGet(4)
   ])
   let s10 = encodeSection(10, encodeVec([{ typeIdx: 0, locals: [VTI32, VTI32, VTI32], code: reallocCode }], encodeFuncBody))
   byteSeqToBytes(bcatAll([header, s1, s3, s5, s6, s7, s10]))
