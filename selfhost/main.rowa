@@ -1,9 +1,11 @@
+import { Opt, NoneVal, SomeVal } from "std/option"
 import { arrMap, arrFilter, arrFold, arrConcat, arrAny, arrContainsInt } from "std/array"
 import { strJoin, strStartsWith } from "std/string"
 import { mapSetInt, Span, Diag } from "./std.rowa"
 import { ppEffRow, ppTy, collectVarsTy, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TExtern, Row, REmpty, RVar } from "./infer.rowa"
+import { WitResolvedWorld, WitRegistry } from "./wit.rowa"
 import { loadAndInferEntryWithStd, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "./loader.rowa"
-import { closeTy, closeRow, canonEffNames, isExportablePubFn, compileProgramToWasm } from "./codegen.rowa"
+import { closeTy, closeRow, canonEffNames, isExportablePubFn, compileProgramToWasm, compileComponentToWasm } from "./codegen.rowa"
 import { lspStep, OpenDoc, LspState } from "./lsp.rowa"
 
 // selfhost/main.rowa — Self-Hosted Rowa Compiler Entrypoint (`rowac` targeting Pure Core Wasm 3.0)!
@@ -46,7 +48,8 @@ fn formatFnSig(f: TFnDecl) -> String {
 }
 
 fn formatRootDecls(root: TProgram) -> String {
-  let enumLines = arrMap(root.enums, fn(en) => {
+  let visibleEnums = arrFilter(root.enums, fn(en) => arrLen(en.ctors) == 0 || !strStartsWith(en.ctors[0].name, "__"))
+  let enumLines = arrMap(visibleEnums, fn(en) => {
     let pfx = if en.isPub { "pub " } else { "" }
     let cs = arrMap(en.ctors, fn(c) => {
       if arrLen(c.fields) == 0 {
@@ -57,7 +60,8 @@ fn formatRootDecls(root: TProgram) -> String {
     })
     pfx ++ "enum " ++ en.name ++ " {\n" ++ strJoin(cs, "\n") ++ "\n}"
   })
-  let effLines = arrMap(root.effects, fn(ef) => {
+  let visibleEffs = arrFilter(root.effects, fn(ef) => ef.name != "Async")
+  let effLines = arrMap(visibleEffs, fn(ef) => {
     let pfx = (if ef.isPub { "pub " } else { "" }) ++ (if ef.isExtern { "extern " } else { "" })
     let tps = if arrLen(ef.tyParams) > 0 {
       "<" ++ strJoin(arrMap(ef.tyParams, fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
@@ -67,7 +71,7 @@ fn formatRootDecls(root: TProgram) -> String {
     })
     pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ strJoin(ops, "\n") ++ "\n}"
   })
-  let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$"))
+  let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$") && !strStartsWith(f.name, "__wit_exp$"))
   let fnLines = arrMap(visibleFns, formatFnSig)
   strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
 }
@@ -75,10 +79,20 @@ fn formatRootDecls(root: TProgram) -> String {
 pub fn compileFileWithStd(stdRoot: String, inPath: String, outPath: String) -> Int {
   let outcome = handle {
     let res = loadAndInferEntryWithStd(stdRoot, inPath)
-    let wasmBytes = compileProgramToWasm(res.linked)
-    Fs.writeBytes(outPath, wasmBytes)
-    let pubNames = arrMap(arrFilter(res.linked.fns, isExportablePubFn), fn(f) => f.name)
-    Ok({ size: bytesLen(wasmBytes), exports: strJoin(pubNames, ", ") })
+    let built = match res.worldOpt {
+      SomeVal(world) => {
+        let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
+        let expNames = arrMap(world.exports, fn(ifc) => ifc.canonId)
+        { bytes: compBytes, exports: "component(" ++ world.canonId ++ ": " ++ strJoin(expNames, ", ") ++ ")" }
+      },
+      NoneVal => {
+        let coreBytes = compileProgramToWasm(res.linked)
+        let pubNames = arrMap(arrFilter(res.linked.fns, isExportablePubFn), fn(f) => f.name)
+        { bytes: coreBytes, exports: strJoin(pubNames, ", ") }
+      }
+    }
+    Fs.writeBytes(outPath, built.bytes)
+    Ok({ size: bytesLen(built.bytes), exports: built.exports })
   } with {
     Diag.raise(msg) => Err(msg)
   }
@@ -137,9 +151,18 @@ fn formatAbiJson(linked: TProgram) -> String {
 
 fn compileWithAbi(stdRoot: String, inPath: String, outPath: String) -> String {
   let res = loadAndInferEntryWithStd(stdRoot, inPath)
-  let wasmBytes = compileProgramToWasm(res.linked)
-  Fs.writeBytes(outPath, wasmBytes)
-  formatAbiJson(res.linked)
+  match res.worldOpt {
+    SomeVal(world) => {
+      let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
+      Fs.writeBytes(outPath, compBytes)
+      "{\"component\":true,\"exports\":[],\"effects\":{}}"
+    },
+    NoneVal => {
+      let wasmBytes = compileProgramToWasm(res.linked)
+      Fs.writeBytes(outPath, wasmBytes)
+      formatAbiJson(res.linked)
+    }
+  }
 }
 
 pub fn lspProcessMessage(stdRoot: String, stateJson: String, msgJson: String) -> String {

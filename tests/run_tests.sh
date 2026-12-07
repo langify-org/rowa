@@ -483,6 +483,15 @@ if command -v wasmtime >/dev/null 2>&1; then
   [ "$WT5" = "164" ] || { echo "FAIL: wasmtime testWasmtimeNativeChecksum => $WT5"; exit 1; }
   [ "$WT6" = "42" ] || { echo "FAIL: wasmtime testWasmtimeDeepEffects => $WT6"; exit 1; }
   echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5 | $WT6"
+
+  echo "=== 6b. WASI 0.3 ('@0.3.0') Component Model + Async Canonical ABI Native Execution ==="
+  $ROWA build tests/wasi_p3_cli.rowa -o "$TMPDIR_TEST/wasi_p3_cli.wasm"
+  wasm-tools validate --features all "$TMPDIR_TEST/wasi_p3_cli.wasm"
+  WT_P3="$(wasmtime run -S p3=y -W component-model-async=y,gc=y,function-references=y,tail-call=y,exceptions=y --dir=. --dir="$TMPDIR_TEST" --env ROWA_P3_TAG=pure-wit "$TMPDIR_TEST/wasi_p3_cli.wasm" alpha "$TMPDIR_TEST/p3_fs.txt")"
+  echo "$WT_P3"
+  grep -q 'FS=wasi03-fs:alpha:42' <<<"$WT_P3"
+  grep -q 'TAG=pure-wit|SUM=42|CLOCK=monotonic|RND=ok' <<<"$WT_P3"
+  echo "✓ Wasmtime P3 executed Rowa WASI 0.3 Component (Stream, Future, Async Clocks, Async FS, CLI) natively!"
 else
   echo "SKIP: wasmtime not in PATH (run inside 'nix develop')"
 fi

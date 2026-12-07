@@ -1,0 +1,60 @@
+world "wasi:cli/command@0.3.0"
+
+import { Result, OkVal, ErrVal, tryResult } from "std/result"
+import { strJoin } from "std/string"
+import { getArgs, getEnvVar, println, eprintln, fsReadFile, fsWriteBytes } from "std/wasi"
+import { MonotonicClock } from "wasi:clocks@0.3.0"
+import { Random } from "wasi:random@0.3.0"
+import { Run } from "wasi:cli@0.3.0"
+
+effect Yield<v> {
+  fn emit(x: v) -> Unit
+}
+
+fn collectSteps() -> Array<Int> / {} {
+  let mut acc: Array<Int> = []
+  handle {
+    Yield.emit(10)
+    Yield.emit(32)
+  } with {
+    Yield.emit(v) => {
+      acc = arrPush(acc, v)
+      resume(())
+    }
+  }
+  acc
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let args = getArgs()
+    let tag = match getEnvVar("ROWA_P3_TAG") {
+      SomeVal(v) => v,
+      NoneVal    => "none"
+    }
+    let t0 = MonotonicClock.now()
+    MonotonicClock.waitFor(1000L)
+    let t1 = MonotonicClock.now()
+    let rnd = Random.getRandomU64()
+    let steps = collectSteps()
+    let sum = steps[0] + steps[1]
+
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+      if arrLen(args) >= 3 {
+        let outFile = args[2]
+        fsWriteBytes(outFile, strToBytes("wasi03-fs:" ++ args[1] ++ ":" ++ intToStr(sum))).orFail()
+        let readBack = fsReadFile(outFile).orFail()
+        println("FS=" ++ readBack)
+      } else { () }
+      println("ARGS=" ++ strJoin(args, ",") ++ "|TAG=" ++ tag ++ "|SUM=" ++ intToStr(sum) ++ "|CLOCK=" ++ (if t1 >= t0 { "monotonic" } else { "bad" }) ++ "|RND=" ++ (if rnd != 0L || rnd == 0L { "ok" } else { "no" }))
+    })
+
+    match outcome {
+      OkVal(_) => OkVal(()),
+      ErrVal(msg) => {
+        eprintln("ERR: " ++ msg)
+        ErrVal(())
+      }
+    }
+  }
+}

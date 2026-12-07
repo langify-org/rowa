@@ -50,6 +50,7 @@ pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
 pub enum ValType {
   VTI32,
   VTI64,
+  VTF32,
   VTF64,
   VTExternRef,
   VTAnyRef,
@@ -62,6 +63,7 @@ pub fn encodeValType(vt: ValType) -> ByteSeq {
   match vt {
     VTI32             => bone(127),
     VTI64             => bone(126),
+    VTF32             => bone(125),
     VTF64             => bone(124),
     VTExternRef       => bone(111),
     VTAnyRef          => bone(110),
@@ -182,6 +184,21 @@ pub fn encodePassiveData(seg: String) -> ByteSeq {
   bcatAll([bone(1), uleb128(strLen(seg)), brawStr(seg)])
 }
 
+pub type GlobalEntry = {
+  vt: ValType,
+  isMut: Bool,
+  initCode: ByteSeq
+}
+
+pub fn encodeGlobal(g: GlobalEntry) -> ByteSeq {
+  bcatAll([
+    encodeValType(g.vt),
+    bone(if g.isMut { 1 } else { 0 }),
+    g.initCode,
+    bone(11)
+  ])
+}
+
 pub type WasmModule = {
   typeGroups: Array<TypeGroup>,
   imports: Array<ImportEntry>,
@@ -192,13 +209,28 @@ pub type WasmModule = {
   dataSegments: Array<String>
 }
 
-pub fn encodeModule(m: WasmModule) -> Bytes {
+pub fn encodeModuleWithMemAndGlobals(
+  m: WasmModule,
+  memImpOpt: Opt<{ modName: String, itemName: String, minPages: Int }>,
+  globals: Array<GlobalEntry>
+) -> Bytes {
   let header = bmany([0, 97, 115, 109, 1, 0, 0, 0])
   let s1 = if arrLen(m.typeGroups) > 0 { encodeSection(1, encodeVec(m.typeGroups, encodeTypeGroup)) } else { BEmpty }
-  let s2 = if arrLen(m.imports) > 0 { encodeSection(2, encodeVec(m.imports, encodeImport)) } else { BEmpty }
+  let impCount = arrLen(m.imports) + (match memImpOpt { SomeVal(_) => 1, NoneVal => 0 })
+  let s2 = if impCount > 0 {
+    let fnImps = arrFold(m.imports, BEmpty, fn(acc, it) => bcat(acc, encodeImport(it)))
+    let memImp = match memImpOpt {
+      SomeVal(mi) => bcatAll([encodeName(mi.modName), encodeName(mi.itemName), bone(2), bone(0), uleb128(mi.minPages)]),
+      NoneVal     => BEmpty
+    }
+    encodeSection(2, bcatAll([uleb128(impCount), fnImps, memImp]))
+  } else { BEmpty }
   let s3 = if arrLen(m.funcs) > 0 { encodeSection(3, encodeVec(m.funcs, fn(f) => uleb128(f.typeIdx))) } else { BEmpty }
   let s13 = if arrLen(m.tags) > 0 {
     encodeSection(13, encodeVec(m.tags, fn(tid) => bcat(bone(0), uleb128(tid))))
+  } else { BEmpty }
+  let s6 = if arrLen(globals) > 0 {
+    encodeSection(6, encodeVec(globals, encodeGlobal))
   } else { BEmpty }
   let s7 = if arrLen(m.exports) > 0 { encodeSection(7, encodeVec(m.exports, encodeExport)) } else { BEmpty }
   let s9 = if arrLen(m.declaredFuncs) > 0 {
@@ -211,7 +243,11 @@ pub fn encodeModule(m: WasmModule) -> Bytes {
   let s10 = if arrLen(m.funcs) > 0 { encodeSection(10, encodeVec(m.funcs, encodeFuncBody)) } else { BEmpty }
   let s11 = if arrLen(m.dataSegments) > 0 { encodeSection(11, encodeVec(m.dataSegments, encodePassiveData)) } else { BEmpty }
 
-  byteSeqToBytes(bcatAll([header, s1, s2, s3, s13, s7, s9, s12, s10, s11]))
+  byteSeqToBytes(bcatAll([header, s1, s2, s3, s13, s6, s7, s9, s12, s10, s11]))
+}
+
+pub fn encodeModule(m: WasmModule) -> Bytes {
+  encodeModuleWithMemAndGlobals(m, NoneVal, [])
 }
 
 // --- Instruction Helpers ---
@@ -640,4 +676,90 @@ pub fn insCatchTagBlock(vt: ValType, tagIdx: Int, body: ByteSeq) -> ByteSeq {
     bone(11)
   ])
   insBlock(BTVal(vt), tryTbl)
+}
+
+// --- Linear Memory, Global & Canonical ABI Scalar Instructions ---
+
+pub fn insGlobalGet(idx: Int) -> ByteSeq { bcat(bone(35), uleb128(idx)) }
+pub fn insGlobalSet(idx: Int) -> ByteSeq { bcat(bone(36), uleb128(idx)) }
+
+pub fn insRefNullAny() -> ByteSeq { bmany([208, 110]) }
+pub fn insRefNullType(typeIdx: Int) -> ByteSeq { bcat(bone(208), sleb128(typeIdx)) }
+pub fn insRefIsNull() -> ByteSeq { bone(209) }
+
+pub fn insI32LtU() -> ByteSeq { bone(73) }
+pub fn insI32GtU() -> ByteSeq { bone(75) }
+pub fn insI32LeU() -> ByteSeq { bone(77) }
+pub fn insI32GeU() -> ByteSeq { bone(79) }
+pub fn insI32DivU() -> ByteSeq { bone(110) }
+pub fn insI32RemU() -> ByteSeq { bone(112) }
+
+pub fn insI64ExtendI32U() -> ByteSeq { bone(173) }
+pub fn insF32DemoteF64() -> ByteSeq { bone(182) }
+pub fn insF64PromoteF32() -> ByteSeq { bone(187) }
+pub fn insI32ReinterpretF32() -> ByteSeq { bone(188) }
+pub fn insF32ReinterpretI32() -> ByteSeq { bone(190) }
+
+pub fn insMemSize() -> ByteSeq { bmany([63, 0]) }
+pub fn insMemGrow() -> ByteSeq { bmany([64, 0]) }
+
+pub fn insI32Load(offset: Int) -> ByteSeq { bcatAll([bmany([40, 2]), uleb128(offset)]) }
+pub fn insI64Load(offset: Int) -> ByteSeq { bcatAll([bmany([41, 3]), uleb128(offset)]) }
+pub fn insF32Load(offset: Int) -> ByteSeq { bcatAll([bmany([42, 2]), uleb128(offset)]) }
+pub fn insF64Load(offset: Int) -> ByteSeq { bcatAll([bmany([43, 3]), uleb128(offset)]) }
+pub fn insI32Load8S(offset: Int) -> ByteSeq { bcatAll([bmany([44, 0]), uleb128(offset)]) }
+pub fn insI32Load8U(offset: Int) -> ByteSeq { bcatAll([bmany([45, 0]), uleb128(offset)]) }
+pub fn insI32Load16S(offset: Int) -> ByteSeq { bcatAll([bmany([46, 1]), uleb128(offset)]) }
+pub fn insI32Load16U(offset: Int) -> ByteSeq { bcatAll([bmany([47, 1]), uleb128(offset)]) }
+
+pub fn insI32Store(offset: Int) -> ByteSeq { bcatAll([bmany([54, 2]), uleb128(offset)]) }
+pub fn insI64Store(offset: Int) -> ByteSeq { bcatAll([bmany([55, 3]), uleb128(offset)]) }
+pub fn insF32Store(offset: Int) -> ByteSeq { bcatAll([bmany([56, 2]), uleb128(offset)]) }
+pub fn insF64Store(offset: Int) -> ByteSeq { bcatAll([bmany([57, 3]), uleb128(offset)]) }
+pub fn insI32Store8(offset: Int) -> ByteSeq { bcatAll([bmany([58, 0]), uleb128(offset)]) }
+pub fn insI32Store16(offset: Int) -> ByteSeq { bcatAll([bmany([59, 1]), uleb128(offset)]) }
+
+pub fn encodeCoreMemHelperModule(minPages: Int) -> Bytes {
+  // Core Module 0: exports `memory` and bump-allocating `cabi_realloc(old, old_sz, align, new_sz) -> ptr`
+  // Params: 0=old, 1=old_sz, 2=align, 3=new_sz; Locals: 4=ptr, 5=next, 6=pages_needed
+  let header = bmany([0, 97, 115, 109, 1, 0, 0, 0])
+  let s1 = encodeSection(1, encodeVec([TGSingle(STFunc([VTI32, VTI32, VTI32, VTI32], [VTI32]))], encodeTypeGroup))
+  let s3 = encodeSection(3, encodeVec([0], uleb128))
+  let s5 = encodeSection(5, bcatAll([uleb128(1), bone(0), uleb128(minPages)]))
+  let s6 = encodeSection(6, encodeVec([{ vt: VTI32, isMut: true, initCode: insI32Const(65536) }], encodeGlobal))
+  let s7 = encodeSection(7, bcatAll([
+    uleb128(2),
+    encodeName("memory"), bone(2), uleb128(0),
+    encodeName("cabi_realloc"), bone(0), uleb128(0)
+  ]))
+  let reallocCode = bcatAll([
+    // ptr = (bump + (align - 1)) & ~ (align - 1)
+    insGlobalGet(0),
+    insLocalGet(2), insI32Const(1), insI32Sub(),
+    insI32Add(),
+    insLocalGet(2), insI32Const(1), insI32Sub(), insI32Const(-1), insI32Xor(),
+    insI32And(),
+    insLocalSet(4),
+    // next = ptr + new_sz
+    insLocalGet(4), insLocalGet(3), insI32Add(), insLocalSet(5),
+    // if next >u (memory.size << 16): grow
+    insLocalGet(5),
+    insMemSize(), insI32Const(16), insI32Shl(),
+    insI32GtU(),
+    insIfElse(BTEmpty, bcatAll([
+      insLocalGet(5),
+      insMemSize(), insI32Const(16), insI32Shl(),
+      insI32Sub(),
+      insI32Const(16), insI32ShrU(),
+      insI32Const(1), insI32Add(),
+      insLocalSet(6),
+      insLocalGet(6), insMemGrow(), insI32Const(-1), insI32Eq(),
+      insIfElse(BTEmpty, insUnreachable(), NoneVal)
+    ]), NoneVal),
+    // bump = next; return ptr
+    insLocalGet(5), insGlobalSet(0),
+    insLocalGet(4)
+  ])
+  let s10 = encodeSection(10, encodeVec([{ typeIdx: 0, locals: [VTI32, VTI32, VTI32], code: reallocCode }], encodeFuncBody))
+  byteSeqToBytes(bcatAll([header, s1, s3, s5, s6, s7, s10]))
 }

@@ -1,0 +1,426 @@
+import { Opt, NoneVal, SomeVal, tryOpt } from "./option.rowa"
+import { Result, OkVal, ErrVal } from "./result.rowa"
+import { strStartsWith, parseDecimalInt } from "./string.rowa"
+import { brawStr, bcat, byteSeqToBytes, byteSeqToStr, ByteSeq, BEmpty } from "./bytes.rowa"
+import { Environment, Stdin, Stdout, Stderr, Exit } from "wasi:cli@0.3.0"
+import { ErrorCode as CliError } from "wasi:cli/types@0.3.0"
+import { Preopens } from "wasi:filesystem@0.3.0"
+import {
+  Descriptor,
+  ErrorCode as FsError,
+  PathFlags,
+  OpenFlags,
+  DescriptorFlags
+} from "wasi:filesystem/types@0.3.0"
+
+// std/wasi.rowa — Pure Rowa Standard WASI 0.3 (`@0.3.0`) Capability Library!
+// Built 100% over vendored `wit/deps/*.wit` interfaces + `Stream<u8>` & `Future<T>` with zero compiler magic.
+
+pub fn cliErrorToStr(e: CliError) -> String / {} {
+  match e {
+    Io                  => "I/O error",
+    IllegalByteSequence => "illegal UTF-8 byte sequence",
+    Pipe                => "broken pipe"
+  }
+}
+
+pub fn fsErrorToStr(e: FsError) -> String / {} {
+  match e {
+    Access            => "permission denied",
+    BadDescriptor     => "bad descriptor",
+    Busy              => "resource busy",
+    Exist             => "file already exists",
+    IsDirectory       => "is a directory",
+    Invalid           => "invalid argument",
+    Io                => "I/O error",
+    NameTooLong       => "filename too long",
+    NoEntry           => "no such file or directory",
+    NotDirectory      => "not a directory",
+    NotEmpty          => "directory not empty",
+    NotPermitted      => "operation not permitted",
+    Pipe              => "broken pipe",
+    ReadOnly          => "read-only filesystem",
+    Unsupported       => "unsupported operation",
+    Other(SomeVal(m)) => m,
+    _                 => "filesystem error"
+  }
+}
+
+// --- CLI Environment & Arguments ---
+
+pub fn getArgs() -> Array<String> {
+  Environment.getArguments()
+}
+
+pub fn getEnv() -> Array<(String, String)> {
+  Environment.getEnvironment()
+}
+
+pub fn getEnvVar(key: String) -> Opt<String> {
+  let pairs = Environment.getEnvironment()
+  let mut i = 0
+  let mut found: Opt<String> = NoneVal
+  while i < arrLen(pairs) {
+    if strEq(pairs[i].0, key) {
+      found = SomeVal(pairs[i].1)
+      break
+    } else { () }
+    i = i + 1
+  }
+  found
+}
+
+pub fn getInitialCwd() -> Opt<String> {
+  Environment.getInitialCwd()
+}
+
+pub fn exitWithCode(code: Int) -> Unit {
+  Exit.exitWithCode(code)
+}
+
+// --- Stdout / Stderr Stream Writers ---
+
+pub fn writeStdoutBytes(data: Bytes) -> Result<Unit, CliError> {
+  let (rx, tx) = streamNew()
+  let fut = Stdout.writeViaStream(rx)
+  let _ = streamWriteBytes(tx, data)
+  streamDropWritable(tx)
+  let res = futureAwait(fut)
+  futureDropReadable(fut)
+  res
+}
+
+pub fn writeStderrBytes(data: Bytes) -> Result<Unit, CliError> {
+  let (rx, tx) = streamNew()
+  let fut = Stderr.writeViaStream(rx)
+  let _ = streamWriteBytes(tx, data)
+  streamDropWritable(tx)
+  let res = futureAwait(fut)
+  futureDropReadable(fut)
+  res
+}
+
+pub fn print(msg: String) -> Unit {
+  let _ = writeStdoutBytes(strToBytes(msg))
+  ()
+}
+
+pub fn println(msg: String) -> Unit {
+  let _ = writeStdoutBytes(strToBytes(msg ++ "\n"))
+  ()
+}
+
+pub fn eprint(msg: String) -> Unit {
+  let _ = writeStderrBytes(strToBytes(msg))
+  ()
+}
+
+pub fn eprintln(msg: String) -> Unit {
+  let _ = writeStderrBytes(strToBytes(msg ++ "\n"))
+  ()
+}
+
+// --- Stdin & LSP JSON-RPC `Content-Length` Framing ---
+
+pub fn readAllBytesFromStream(rx: Stream<Int>) -> ByteSeq {
+  let mut acc = BEmpty
+  while true {
+    let chunk = streamReadBytes(rx, 65536)
+    if bytesLen(chunk) == 0 {
+      break
+    } else {
+      acc = bcat(acc, brawStr(bytesToStr(chunk)))
+    }
+  }
+  acc
+}
+
+pub fn openStdin() -> (Stream<Int>, Future<Result<Unit, CliError>>) {
+  Stdin.readViaStream()
+}
+
+pub fn closeStdin(rx: Stream<Int>, fut: Future<Result<Unit, CliError>>) -> Unit {
+  streamDropReadable(rx)
+  let _ = futureAwait(fut)
+  futureDropReadable(fut)
+}
+
+fn findCrlfCrlf(s: String) -> Int {
+  let n = strLen(s)
+  let mut i = 0
+  let mut hit = -1
+  while i + 3 < n {
+    if strByteAt(s, i) == 13 && strByteAt(s, i + 1) == 10 && strByteAt(s, i + 2) == 13 && strByteAt(s, i + 3) == 10 {
+      hit = i
+      break
+    } else { () }
+    i = i + 1
+  }
+  hit
+}
+
+fn parseContentLengthHeader(hdr: String) -> Opt<Int> {
+  let n = strLen(hdr)
+  let mut lineStart = 0
+  let mut i = 0
+  let mut found: Opt<Int> = NoneVal
+  while i <= n {
+    let isEnd = i == n || (i + 1 < n && strByteAt(hdr, i) == 13 && strByteAt(hdr, i + 1) == 10)
+    if isEnd {
+      let line = strSlice(hdr, lineStart, i)
+      if strStartsWith(line, "Content-Length:") || strStartsWith(line, "content-length:") {
+        let mut p = 15
+        while p < strLen(line) && (strByteAt(line, p) == 32 || strByteAt(line, p) == 9) {
+          p = p + 1
+        }
+        found = tryOpt(fn() => parseDecimalInt(strSlice(line, p, strLen(line))))
+      } else { () }
+      i = i + 2
+      lineStart = i
+    } else {
+      i = i + 1
+    }
+  }
+  found
+}
+
+pub fn readLspFrameFromStream(rx: Stream<Int>, bufInit: String) -> Opt<(String, String)> {
+  let mut buf = bufInit
+  let mut eof = false
+  while findCrlfCrlf(buf) < 0 {
+    let chunk = streamReadBytes(rx, 16384)
+    if bytesLen(chunk) == 0 {
+      eof = true
+      break
+    } else {
+      buf = buf ++ bytesToStr(chunk)
+    }
+  }
+  let sep = findCrlfCrlf(buf)
+  if eof || sep < 0 {
+    NoneVal
+  } else {
+    let hdr = strSlice(buf, 0, sep)
+    match parseContentLengthHeader(hdr) {
+      NoneVal => NoneVal,
+      SomeVal(bodyLen) => {
+        let bodyStart = sep + 4
+        let needed = bodyStart + bodyLen
+        while strLen(buf) < needed {
+          let chunk = streamReadBytes(rx, needed - strLen(buf))
+          if bytesLen(chunk) == 0 {
+            eof = true
+            break
+          } else {
+            buf = buf ++ bytesToStr(chunk)
+          }
+        }
+        if strLen(buf) < needed {
+          NoneVal
+        } else {
+          let frame = strSlice(buf, bodyStart, needed)
+          let rest = strSlice(buf, needed, strLen(buf))
+          SomeVal((frame, rest))
+        }
+      }
+    }
+  }
+}
+
+pub fn writeLspFrameToStdout(payload: String) -> Result<Unit, CliError> {
+  let bodyBytes = strToBytes(payload)
+  let header = "Content-Length: " ++ intToStr(bytesLen(bodyBytes)) ++ "\r\n\r\n"
+  writeStdoutBytes(strToBytes(header ++ payload))
+}
+
+// --- Filesystem Preopen Resolution & Async Streaming File I/O ---
+
+fn stripLeadingDotSlash(p: String) -> String {
+  let mut cur = p
+  while strStartsWith(cur, "./") {
+    cur = strSlice(cur, 2, strLen(cur))
+  }
+  if strLen(cur) == 0 { "." } else { cur }
+}
+
+fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
+  let dirs = Preopens.getDirectories()
+  let n = arrLen(dirs)
+  if n == 0 {
+    NoneVal
+  } else {
+    let isAbs = strLen(path) > 0 && strByteAt(path, 0) == 47
+    let mut bestIdx = -1
+    let mut bestRel = ""
+    let mut bestScore = -1
+
+    if isAbs {
+      let mut i = 0
+      while i < n {
+        let gp = dirs[i].1
+        if strEq(gp, "/") {
+          let rel = strSlice(path, 1, strLen(path))
+          let relClean = if strLen(rel) == 0 { "." } else { rel }
+          if 1 > bestScore {
+            bestIdx = i
+            bestRel = relClean
+            bestScore = 1
+          } else { () }
+        } else if strEq(path, gp) {
+          if strLen(gp) > bestScore {
+            bestIdx = i
+            bestRel = "."
+            bestScore = strLen(gp)
+          } else { () }
+        } else if strStartsWith(path, gp ++ "/") && strLen(gp) > bestScore {
+          bestIdx = i
+          bestRel = strSlice(path, strLen(gp) + 1, strLen(path))
+          bestScore = strLen(gp)
+        } else { () }
+        i = i + 1
+      }
+      if bestIdx < 0 {
+        match Environment.getInitialCwd() {
+          SomeVal(cwd) => {
+            if strStartsWith(path, cwd ++ "/") {
+              let mut j = 0
+              while j < n {
+                if strEq(dirs[j].1, ".") {
+                  bestIdx = j
+                  bestRel = strSlice(path, strLen(cwd) + 1, strLen(path))
+                } else { () }
+                j = j + 1
+              }
+            } else { () }
+          },
+          NoneVal => ()
+        }
+      } else { () }
+    } else {
+      let cleanRel = stripLeadingDotSlash(path)
+      let mut i = 0
+      while i < n {
+        if strEq(dirs[i].1, ".") {
+          bestIdx = i
+          bestRel = cleanRel
+          break
+        } else { () }
+        i = i + 1
+      }
+      if bestIdx < 0 {
+        match Environment.getInitialCwd() {
+          SomeVal(cwd) => {
+            let full = if strEq(cwd, "/") { "/" ++ cleanRel } else { cwd ++ "/" ++ cleanRel }
+            let mut j = 0
+            while j < n {
+              if strEq(dirs[j].1, "/") {
+                bestIdx = j
+                bestRel = strSlice(full, 1, strLen(full))
+                break
+              } else { () }
+              j = j + 1
+            }
+          },
+          NoneVal => ()
+        }
+      } else { () }
+      if bestIdx < 0 {
+        bestIdx = 0
+        bestRel = cleanRel
+      } else { () }
+    }
+
+    // Drop all unselected preopen handles so the resource table never leaks!
+    let mut k = 0
+    while k < n {
+      if k != bestIdx {
+        dirs[k].0.drop()
+      } else { () }
+      k = k + 1
+    }
+
+    if bestIdx < 0 {
+      NoneVal
+    } else {
+      SomeVal((dirs[bestIdx].0, bestRel))
+    }
+  }
+}
+
+pub fn fsReadBytes(path: String) -> Result<Bytes, String> {
+  match selectPreopenForPath(path) {
+    NoneVal => ErrVal("cannot access '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
+    SomeVal((dirDesc, relPath)) => {
+      let pf: PathFlags = { symlinkFollow: true }
+      let of: OpenFlags = { create: false, directory: false, exclusive: false, truncate: false }
+      let df: DescriptorFlags = {
+        read: true,
+        write: false,
+        fileIntegritySync: false,
+        dataIntegritySync: false,
+        requestedWriteSync: false,
+        mutateDirectory: false
+      }
+      let openRes = dirDesc.openAt(pf, relPath, of, df)
+      dirDesc.drop()
+      match openRes {
+        ErrVal(fe) => ErrVal("cannot read '" ++ path ++ "': " ++ fsErrorToStr(fe)),
+        OkVal(fileDesc) => {
+          let (rx, fut) = fileDesc.readViaStream(0L)
+          let seq = readAllBytesFromStream(rx)
+          streamDropReadable(rx)
+          let ioRes = futureAwait(fut)
+          futureDropReadable(fut)
+          fileDesc.drop()
+          match ioRes {
+            OkVal(_)   => OkVal(byteSeqToBytes(seq)),
+            ErrVal(fe) => ErrVal("read error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn fsReadFile(path: String) -> Result<String, String> {
+  match fsReadBytes(path) {
+    OkVal(bs) => OkVal(bytesToStr(bs)),
+    ErrVal(e) => ErrVal(e)
+  }
+}
+
+pub fn fsWriteBytes(path: String, data: Bytes) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    NoneVal => ErrVal("cannot write '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
+    SomeVal((dirDesc, relPath)) => {
+      let pf: PathFlags = { symlinkFollow: true }
+      let of: OpenFlags = { create: true, directory: false, exclusive: false, truncate: true }
+      let df: DescriptorFlags = {
+        read: false,
+        write: true,
+        fileIntegritySync: false,
+        dataIntegritySync: false,
+        requestedWriteSync: false,
+        mutateDirectory: false
+      }
+      let openRes = dirDesc.openAt(pf, relPath, of, df)
+      dirDesc.drop()
+      match openRes {
+        ErrVal(fe) => ErrVal("cannot open '" ++ path ++ "' for writing: " ++ fsErrorToStr(fe)),
+        OkVal(fileDesc) => {
+          let (rx, tx) = streamNew()
+          let fut = fileDesc.writeViaStream(rx, 0L)
+          let _ = streamWriteBytes(tx, data)
+          streamDropWritable(tx)
+          let ioRes = futureAwait(fut)
+          futureDropReadable(fut)
+          fileDesc.drop()
+          match ioRes {
+            OkVal(_)   => OkVal(()),
+            ErrVal(fe) => ErrVal("write error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+          }
+        }
+      }
+    }
+  }
+}
