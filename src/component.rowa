@@ -4,7 +4,7 @@ import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrC
 import { strJoin, strStartsWith } from "std/string"
 import { bsize, bone, bmany, brawStr, bcat, bcatAll, byteSeqToBytes, ByteSeq, BEmpty } from "std/bytes"
 import { smapEmpty, smapGet, smapHas, smapSet, StrMap, Map } from "std/map"
-import { fail, Span } from "./std.rowa"
+import { fail, Span, Diag } from "./std.rowa"
 import { TyExpr } from "./syntax.rowa"
 import { flattenRow, Ty, Row, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TArray, TEnum, TRecord } from "./infer.rowa"
 import {
@@ -984,15 +984,8 @@ fn emitWitTyInInstance(
   }
 }
 
-fn bytesToByteSeq(bs: Bytes) -> ByteSeq {
-  let n = bytesLen(bs)
-  let mut i = 0
-  let mut acc = BEmpty
-  while i < n {
-    acc = bcat(acc, bone(bytesGet(bs, i)))
-    i = i + 1
-  }
-  acc
+fn bytesToByteSeq(bs: Bytes) -> ByteSeq / {} {
+  brawStr(bytesToStr(bs))
 }
 
 pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
@@ -1528,6 +1521,39 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       let expSpec = spec.witExports[exIdx]
       let mut compInstExports: Array<ByteSeq> = []
 
+      if !expSpec.isRootWorld {
+        let mut eti = 0
+        while eti < arrLen(expSpec.iface.types) {
+          let td = expSpec.iface.types[eti]
+          let tIdx = match td.kind {
+            WTDUse(srcSpec, remoteRowaName) => {
+              let srcWitName = match lookupWitInterface(spec.reg, srcSpec) {
+                SomeVal(srcIfc) => {
+                  match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
+                    SomeVal(srcTd) => srcTd.witName,
+                    NoneVal        => fail("component encoder error: missing remote type '" ++ remoteRowaName ++ "' in '" ++ srcSpec ++ "'")
+                  }
+                },
+                NoneVal => fail("component encoder error: unknown WIT interface '" ++ srcSpec ++ "'")
+              }
+              ensureAliasedIfaceType(srcSpec, srcWitName)
+            },
+            WTDResource(_) => fail("component encoder error: exporting newly defined WIT resources is not yet supported ('" ++ td.witName ++ "')"),
+            _ => {
+              let ct = resolveNamedWitTyToCanon(spec.reg, expSpec.iface, td.rowaName)
+              match emitTopCanonRefRec(ct) {
+                CVTypeIdx(idx) => idx,
+                CVPrim(pb)     => pushCompDefType("exp_alias:" ++ expSpec.iface.canonId ++ "#" ++ td.witName, bone(pb))
+              }
+            }
+          }
+          compInstExports = arrPush(compInstExports, bcatAll([
+            bone(0), encodeName(td.witName), bone(3), uleb128(tIdx)
+          ]))
+          eti = eti + 1
+        }
+      } else { () }
+
       let mut efi = 0
       while efi < arrLen(expSpec.funcs) {
         let ef = expSpec.funcs[efi]
@@ -1620,6 +1646,7 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
         pushSection(11, encodeVec([
           bcatAll([bone(0), encodeName(expSpec.iface.canonId), bone(5), uleb128(expCompInstIdx), bone(0)])
         ], fn(x) => x))
+        refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
       }
 
       exIdx = exIdx + 1
@@ -1628,4 +1655,1039 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
     let compHeader = bmany([0, 97, 115, 109, 13, 0, 1, 0])
     byteSeqToBytes(bcat(compHeader, bcatAll(refGet(sectionsRef))))
   })
+}
+
+// --- Pure Rowa WebAssembly Component Binary Scanner & Linker (`rowac compose`) ---
+
+type CompImportSummary = {
+  ifcId: String,
+  usedFnsOpt: Opt<Array<String>>
+}
+
+type CompBinarySummary = {
+  imports: Array<CompImportSummary>,
+  exports: Array<String>
+}
+
+fn readByteOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / {} {
+  if pos < 0 || pos >= lim || pos >= bytesLen(bs) {
+    NoneVal
+  } else {
+    SomeVal({ val: bytesGet(bs, pos), next: pos + 1 })
+  }
+}
+
+fn readUlebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / {} {
+  let mut p = pos
+  let mut acc = 0
+  let mut shift = 0
+  let mut done = false
+  let mut ok = true
+  while !done && ok {
+    if p >= lim || p >= bytesLen(bs) || shift > 28 {
+      ok = false
+    } else {
+      let b = bytesGet(bs, p)
+      p = p + 1
+      acc = acc | ((b & 127) << shift)
+      if (b & 128) == 0 {
+        done = true
+      } else {
+        shift = shift + 7
+      }
+    }
+  }
+  if ok && done { SomeVal({ val: acc, next: p }) } else { NoneVal }
+}
+
+fn skipLebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
+  let mut p = pos
+  let mut steps = 0
+  let mut done = false
+  let mut ok = true
+  while !done && ok {
+    if p >= lim || p >= bytesLen(bs) || steps > 5 {
+      ok = false
+    } else {
+      let b = bytesGet(bs, p)
+      p = p + 1
+      steps = steps + 1
+      if (b & 128) == 0 {
+        done = true
+      } else { () }
+    }
+  }
+  if ok && done { SomeVal(p) } else { NoneVal }
+}
+
+fn readCompStrOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int }> / {} {
+  match readUlebOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(lr) => {
+      let endPos = lr.next + lr.val
+      if lr.val < 0 || endPos > lim || endPos > bytesLen(bs) {
+        NoneVal
+      } else {
+        SomeVal({ str: strSlice(bytesToStr(bs), lr.next, endPos), next: endPos })
+      }
+    }
+  }
+}
+
+fn readCompExtNameOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int }> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(tag) => {
+      if tag.val == 0 {
+        readCompStrOpt(bs, tag.next, lim)
+      } else if tag.val == 1 {
+        match readCompStrOpt(bs, tag.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(n1) => {
+            match readCompStrOpt(bs, n1.next, lim) {
+              NoneVal     => NoneVal,
+              SomeVal(n2) => SomeVal({ str: n1.str, next: n2.next })
+            }
+          }
+        }
+      } else {
+        NoneVal
+      }
+    }
+  }
+}
+
+fn skipOptValRefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(b) => {
+      if b.val == 0 {
+        SomeVal(b.next)
+      } else if b.val == 1 {
+        skipLebOpt(bs, b.next, lim)
+      } else {
+        NoneVal
+      }
+    }
+  }
+}
+
+fn skipExternDescOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, typeIdxOpt: Opt<Int>, next: Int }> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(sb) => {
+      let s = sb.val
+      if s == 0 {
+        match readByteOpt(bs, sb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(sub) => {
+            if sub.val == 17 {
+              match readUlebOpt(bs, sub.next, lim) {
+                SomeVal(u) => SomeVal({ sort: 0, typeIdxOpt: NoneVal, next: u.next }),
+                NoneVal    => NoneVal
+              }
+            } else {
+              NoneVal
+            }
+          }
+        }
+      } else if s == 1 || s == 4 || s == 5 {
+        match readUlebOpt(bs, sb.next, lim) {
+          SomeVal(u) => SomeVal({ sort: s, typeIdxOpt: SomeVal(u.val), next: u.next }),
+          NoneVal    => NoneVal
+        }
+      } else if s == 2 {
+        match readByteOpt(bs, sb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(vb) => {
+            match skipLebOpt(bs, vb.next, lim) {
+              SomeVal(nx) => SomeVal({ sort: 2, typeIdxOpt: NoneVal, next: nx }),
+              NoneVal     => NoneVal
+            }
+          }
+        }
+      } else if s == 3 {
+        match readByteOpt(bs, sb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(tb) => {
+            if tb.val == 0 {
+              match readUlebOpt(bs, tb.next, lim) {
+                SomeVal(u) => SomeVal({ sort: 3, typeIdxOpt: NoneVal, next: u.next }),
+                NoneVal    => NoneVal
+              }
+            } else if tb.val == 1 {
+              SomeVal({ sort: 3, typeIdxOpt: NoneVal, next: tb.next })
+            } else {
+              NoneVal
+            }
+          }
+        }
+      } else {
+        NoneVal
+      }
+    }
+  }
+}
+
+fn skipAliasEntryOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, next: Int }> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(sb) => {
+      let s = sb.val
+      let pAfterSort = if s == 0 {
+        match readByteOpt(bs, sb.next, lim) {
+          SomeVal(cs) => SomeVal(cs.next),
+          NoneVal     => NoneVal
+        }
+      } else {
+        SomeVal(sb.next)
+      }
+      match pAfterSort {
+        NoneVal => NoneVal,
+        SomeVal(p1) => {
+          match readByteOpt(bs, p1, lim) {
+            NoneVal => NoneVal,
+            SomeVal(tgt) => {
+              if tgt.val == 0 || tgt.val == 1 {
+                match readUlebOpt(bs, tgt.next, lim) {
+                  NoneVal => NoneVal,
+                  SomeVal(instU) => {
+                    match readCompStrOpt(bs, instU.next, lim) {
+                      SomeVal(nm) => SomeVal({ sort: s, next: nm.next }),
+                      NoneVal     => NoneVal
+                    }
+                  }
+                }
+              } else if tgt.val == 2 {
+                match readUlebOpt(bs, tgt.next, lim) {
+                  NoneVal => NoneVal,
+                  SomeVal(ctU) => {
+                    match readUlebOpt(bs, ctU.next, lim) {
+                      SomeVal(idxU) => SomeVal({ sort: s, next: idxU.next }),
+                      NoneVal       => NoneVal
+                    }
+                  }
+                }
+              } else {
+                NoneVal
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn skipSimpleDefTypeOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(tb) => {
+      let t = tb.val
+      if t >= 115 && t <= 127 {
+        SomeVal(tb.next)
+      } else if t == 112 || t == 107 {
+        skipLebOpt(bs, tb.next, lim)
+      } else if t == 105 || t == 104 {
+        match readUlebOpt(bs, tb.next, lim) {
+          SomeVal(u) => SomeVal(u.next),
+          NoneVal    => NoneVal
+        }
+      } else if t == 106 {
+        match skipOptValRefOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(p1) => skipOptValRefOpt(bs, p1, lim)
+        }
+      } else if t == 102 || t == 101 {
+        skipOptValRefOpt(bs, tb.next, lim)
+      } else if t == 111 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(cnt) => {
+            let mut p = cnt.next
+            let mut i = 0
+            let mut ok = true
+            while i < cnt.val && ok {
+              match skipLebOpt(bs, p, lim) {
+                SomeVal(nx) => { p = nx },
+                NoneVal     => { ok = false }
+              }
+              i = i + 1
+            }
+            if ok { SomeVal(p) } else { NoneVal }
+          }
+        }
+      } else if t == 110 || t == 109 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(cnt) => {
+            let mut p = cnt.next
+            let mut i = 0
+            let mut ok = true
+            while i < cnt.val && ok {
+              match readCompStrOpt(bs, p, lim) {
+                SomeVal(nm) => { p = nm.next },
+                NoneVal     => { ok = false }
+              }
+              i = i + 1
+            }
+            if ok { SomeVal(p) } else { NoneVal }
+          }
+        }
+      } else if t == 114 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(cnt) => {
+            let mut p = cnt.next
+            let mut i = 0
+            let mut ok = true
+            while i < cnt.val && ok {
+              match readCompStrOpt(bs, p, lim) {
+                NoneVal => { ok = false },
+                SomeVal(nm) => {
+                  match skipLebOpt(bs, nm.next, lim) {
+                    SomeVal(nx) => { p = nx },
+                    NoneVal     => { ok = false }
+                  }
+                }
+              }
+              i = i + 1
+            }
+            if ok { SomeVal(p) } else { NoneVal }
+          }
+        }
+      } else if t == 113 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(cnt) => {
+            let mut p = cnt.next
+            let mut i = 0
+            let mut ok = true
+            while i < cnt.val && ok {
+              match readCompStrOpt(bs, p, lim) {
+                NoneVal => { ok = false },
+                SomeVal(nm) => {
+                  match skipOptValRefOpt(bs, nm.next, lim) {
+                    NoneVal => { ok = false },
+                    SomeVal(p1) => {
+                      match readByteOpt(bs, p1, lim) {
+                        NoneVal => { ok = false },
+                        SomeVal(rf) => {
+                          if rf.val == 0 {
+                            p = rf.next
+                          } else if rf.val == 1 {
+                            match readUlebOpt(bs, rf.next, lim) {
+                              SomeVal(u) => { p = u.next },
+                              NoneVal    => { ok = false }
+                            }
+                          } else {
+                            ok = false
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              i = i + 1
+            }
+            if ok { SomeVal(p) } else { NoneVal }
+          }
+        }
+      } else if t == 64 || t == 67 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(pc) => {
+            let mut p = pc.next
+            let mut i = 0
+            let mut ok = true
+            while i < pc.val && ok {
+              match readCompStrOpt(bs, p, lim) {
+                NoneVal => { ok = false },
+                SomeVal(nm) => {
+                  match skipLebOpt(bs, nm.next, lim) {
+                    SomeVal(nx) => { p = nx },
+                    NoneVal     => { ok = false }
+                  }
+                }
+              }
+              i = i + 1
+            }
+            if !ok {
+              NoneVal
+            } else {
+              match readByteOpt(bs, p, lim) {
+                NoneVal => NoneVal,
+                SomeVal(rt) => {
+                  if rt.val == 0 {
+                    skipLebOpt(bs, rt.next, lim)
+                  } else if rt.val == 1 {
+                    match readUlebOpt(bs, rt.next, lim) {
+                      NoneVal => NoneVal,
+                      SomeVal(rc) => {
+                        let mut p2 = rc.next
+                        let mut k = 0
+                        while k < rc.val && ok {
+                          match readCompStrOpt(bs, p2, lim) {
+                            NoneVal => { ok = false },
+                            SomeVal(nm2) => {
+                              match skipLebOpt(bs, nm2.next, lim) {
+                                SomeVal(nx2) => { p2 = nx2 },
+                                NoneVal      => { ok = false }
+                              }
+                            }
+                          }
+                          k = k + 1
+                        }
+                        if ok { SomeVal(p2) } else { NoneVal }
+                      }
+                    }
+                  } else {
+                    NoneVal
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        NoneVal
+      }
+    }
+  }
+}
+
+fn parseCompTypeDefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ fnsOpt: Opt<Array<String>>, next: Int }> / {} {
+  match readByteOpt(bs, pos, lim) {
+    NoneVal => NoneVal,
+    SomeVal(tb) => {
+      if tb.val == 66 {
+        match readUlebOpt(bs, tb.next, lim) {
+          NoneVal => NoneVal,
+          SomeVal(dc) => {
+            let mut p = dc.next
+            let mut i = 0
+            let mut ok = true
+            let mut fns: Array<String> = []
+            while i < dc.val && ok {
+              match readByteOpt(bs, p, lim) {
+                NoneVal => { ok = false },
+                SomeVal(dk) => {
+                  if dk.val == 1 {
+                    match skipSimpleDefTypeOpt(bs, dk.next, lim) {
+                      SomeVal(nx) => { p = nx },
+                      NoneVal     => { ok = false }
+                    }
+                  } else if dk.val == 2 {
+                    match skipAliasEntryOpt(bs, dk.next, lim) {
+                      SomeVal(al) => { p = al.next },
+                      NoneVal     => { ok = false }
+                    }
+                  } else if dk.val == 4 {
+                    match readCompExtNameOpt(bs, dk.next, lim) {
+                      NoneVal => { ok = false },
+                      SomeVal(enm) => {
+                        match skipExternDescOpt(bs, enm.next, lim) {
+                          NoneVal => { ok = false },
+                          SomeVal(ed) => {
+                            if ed.sort == 1 {
+                              fns = pushUniqueStr(fns, enm.str)
+                            } else { () }
+                            p = ed.next
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    ok = false
+                  }
+                }
+              }
+              i = i + 1
+            }
+            if ok { SomeVal({ fnsOpt: SomeVal(fns), next: p }) } else { NoneVal }
+          }
+        }
+      } else {
+        match skipSimpleDefTypeOpt(bs, pos, lim) {
+          SomeVal(nx) => SomeVal({ fnsOpt: NoneVal, next: nx }),
+          NoneVal     => NoneVal
+        }
+      }
+    }
+  }
+}
+
+fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Diag } {
+  let total = bytesLen(bs)
+  if total < 8 ||
+     bytesGet(bs, 0) != 0 || bytesGet(bs, 1) != 97 || bytesGet(bs, 2) != 115 || bytesGet(bs, 3) != 109 ||
+     bytesGet(bs, 4) != 13 || bytesGet(bs, 5) != 0 || bytesGet(bs, 6) != 1 || bytesGet(bs, 7) != 0 {
+    fail("compose error: '" ++ label ++ "' is not a WebAssembly Component binary (expected \\0asm\\x0d\\0\\x01\\0 header)")
+  }
+  let mut pos = 8
+  let mut compTypes: Array<Opt<Array<String>>> = []
+  let mut compTypesAccurate = true
+  let mut imports: Array<CompImportSummary> = []
+  let mut exports: Array<String> = []
+
+  while pos < total {
+    let secId = bytesGet(bs, pos)
+    let lenRes = match readUlebOpt(bs, pos + 1, total) {
+      SomeVal(r) => r,
+      NoneVal    => fail("compose error: malformed section header in '" ++ label ++ "'")
+    }
+    let secStart = lenRes.next
+    let secEnd = secStart + lenRes.val
+    if secEnd > total {
+      fail("compose error: truncated section in '" ++ label ++ "'")
+    }
+
+    if secId == 7 && compTypesAccurate {
+      match readUlebOpt(bs, secStart, secEnd) {
+        NoneVal => { compTypesAccurate = false },
+        SomeVal(cnt) => {
+          let mut p = cnt.next
+          let mut i = 0
+          while i < cnt.val && compTypesAccurate {
+            match parseCompTypeDefOpt(bs, p, secEnd) {
+              SomeVal(td) => {
+                compTypes = arrPush(compTypes, td.fnsOpt)
+                p = td.next
+              },
+              NoneVal => { compTypesAccurate = false }
+            }
+            i = i + 1
+          }
+        }
+      }
+    } else if secId == 6 && compTypesAccurate {
+      match readUlebOpt(bs, secStart, secEnd) {
+        NoneVal => { compTypesAccurate = false },
+        SomeVal(cnt) => {
+          let mut p = cnt.next
+          let mut i = 0
+          while i < cnt.val && compTypesAccurate {
+            match skipAliasEntryOpt(bs, p, secEnd) {
+              SomeVal(al) => {
+                if al.sort == 3 {
+                  compTypes = arrPush(compTypes, NoneVal)
+                } else { () }
+                p = al.next
+              },
+              NoneVal => { compTypesAccurate = false }
+            }
+            i = i + 1
+          }
+        }
+      }
+    } else if secId == 10 {
+      let cnt = match readUlebOpt(bs, secStart, secEnd) {
+        SomeVal(c) => c,
+        NoneVal    => fail("compose error: malformed import section in '" ++ label ++ "'")
+      }
+      let mut p = cnt.next
+      let mut i = 0
+      while i < cnt.val {
+        let nm = match readCompExtNameOpt(bs, p, secEnd) {
+          SomeVal(n) => n,
+          NoneVal    => fail("compose error: malformed import name in '" ++ label ++ "'")
+        }
+        let ed = match skipExternDescOpt(bs, nm.next, secEnd) {
+          SomeVal(d) => d,
+          NoneVal    => fail("compose error: malformed import descriptor in '" ++ label ++ "'")
+        }
+        if ed.sort == 3 && compTypesAccurate {
+          compTypes = arrPush(compTypes, NoneVal)
+        } else if ed.sort == 5 {
+          let fnsOpt = if compTypesAccurate {
+            match ed.typeIdxOpt {
+              SomeVal(tIdx) => if tIdx >= 0 && tIdx < arrLen(compTypes) { compTypes[tIdx] } else { NoneVal },
+              NoneVal       => NoneVal
+            }
+          } else {
+            NoneVal
+          }
+          imports = arrPush(imports, { ifcId: nm.str, usedFnsOpt: fnsOpt })
+        } else { () }
+        p = ed.next
+        i = i + 1
+      }
+    } else if secId == 11 {
+      let cnt = match readUlebOpt(bs, secStart, secEnd) {
+        SomeVal(c) => c,
+        NoneVal    => fail("compose error: malformed export section in '" ++ label ++ "'")
+      }
+      let mut p = cnt.next
+      let mut i = 0
+      while i < cnt.val {
+        let nm = match readCompExtNameOpt(bs, p, secEnd) {
+          SomeVal(n) => n,
+          NoneVal    => fail("compose error: malformed export name in '" ++ label ++ "'")
+        }
+        let sb = match readByteOpt(bs, nm.next, secEnd) {
+          SomeVal(b) => b,
+          NoneVal    => fail("compose error: malformed export sort in '" ++ label ++ "'")
+        }
+        let idxU = match readUlebOpt(bs, sb.next, secEnd) {
+          SomeVal(u) => u,
+          NoneVal    => fail("compose error: malformed export index in '" ++ label ++ "'")
+        }
+        let optB = match readByteOpt(bs, idxU.next, secEnd) {
+          SomeVal(b) => b,
+          NoneVal    => fail("compose error: malformed export type option in '" ++ label ++ "'")
+        }
+        let nextP = if optB.val == 0 {
+          optB.next
+        } else if optB.val == 1 {
+          match skipExternDescOpt(bs, optB.next, secEnd) {
+            SomeVal(ed) => ed.next,
+            NoneVal     => fail("compose error: malformed export descriptor in '" ++ label ++ "'")
+          }
+        } else {
+          fail("compose error: invalid export descriptor flag in '" ++ label ++ "'")
+        }
+        if sb.val == 3 && compTypesAccurate {
+          compTypes = arrPush(compTypes, NoneVal)
+        } else if sb.val == 5 {
+          exports = pushUniqueStr(exports, nm.str)
+        } else { () }
+        p = nextP
+        i = i + 1
+      }
+    } else { () }
+
+    pos = secEnd
+  }
+
+  { imports: imports, exports: exports }
+}
+
+fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<WitInterface> / { Diag } {
+  let mut seeds: Array<WitInterface> = []
+  let mut si0 = 0
+  while si0 < arrLen(seedIds) {
+    let id = seedIds[si0]
+    if !arrAny(seeds, fn(x) => x.canonId == id) {
+      match lookupWitInterface(reg, id) {
+        SomeVal(ifc) => { seeds = arrPush(seeds, ifc) },
+        NoneVal      => fail("compose error: unknown WIT interface '" ++ id ++ "' (pass '--wit <file.wit>' to register custom WIT packages)")
+      }
+    } else { () }
+    si0 = si0 + 1
+  }
+
+  let mut order: Array<WitInterface> = []
+  let mut seen: StrMap<Bool> = smapEmpty()
+  let mut stack: Array<{ ifc: WitInterface, expanded: Bool }> = []
+  let mut si = arrLen(seeds) - 1
+  while si >= 0 {
+    stack = arrPush(stack, { ifc: seeds[si], expanded: false })
+    si = si - 1
+  }
+  while arrLen(stack) > 0 {
+    let topIdx = arrLen(stack) - 1
+    let top = stack[topIdx]
+    let mut popped: Array<{ ifc: WitInterface, expanded: Bool }> = []
+    let mut k = 0
+    while k < topIdx {
+      popped = arrPush(popped, stack[k])
+      k = k + 1
+    }
+    stack = popped
+    if smapHas(seen, top.ifc.canonId) {
+      ()
+    } else if top.expanded {
+      seen = smapSet(seen, top.ifc.canonId, true)
+      order = arrPush(order, top.ifc)
+    } else {
+      stack = arrPush(stack, { ifc: top.ifc, expanded: true })
+      let mut ti = arrLen(top.ifc.types) - 1
+      while ti >= 0 {
+        match top.ifc.types[ti].kind {
+          WTDUse(srcSpec, _) => {
+            if !smapHas(seen, srcSpec) {
+              match lookupWitInterface(reg, srcSpec) {
+                SomeVal(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
+                NoneVal         => fail("compose error: unknown transitive WIT interface '" ++ srcSpec ++ "'")
+              }
+            } else { () }
+          },
+          _ => ()
+        }
+        ti = ti - 1
+      }
+    }
+  }
+  order
+}
+
+fn mergeUsedFnsOpt(a: Opt<Array<String>>, b: Opt<Array<String>>) -> Opt<Array<String>> / {} {
+  match (a, b) {
+    (SomeVal(xs), SomeVal(ys)) => SomeVal(arrFold(ys, xs, pushUniqueStr)),
+    _                          => NoneVal
+  }
+}
+
+pub fn composeComponentBytes(
+  reg: WitRegistry,
+  outerLabel: String,
+  outerBytes: Bytes,
+  innerLabel: String,
+  innerBytes: Bytes
+) -> { bytes: Bytes, wired: Array<String>, exports: Array<String> } / { Diag } {
+  let innerInfo = scanComponentBinary(innerLabel, innerBytes)
+  let outerInfo = scanComponentBinary(outerLabel, outerBytes)
+
+  let wiredIfaces = arrFold(outerInfo.imports, [], fn(acc, imp) => {
+    if arrContainsStr(innerInfo.exports, imp.ifcId) {
+      pushUniqueStr(acc, imp.ifcId)
+    } else {
+      acc
+    }
+  })
+
+  if arrLen(wiredIfaces) == 0 {
+    let upImps = strJoin(arrMap(outerInfo.imports, fn(i) => i.ifcId), ", ")
+    let dnExps = strJoin(innerInfo.exports, ", ")
+    fail("compose error: upstream '" ++ outerLabel ++ "' imports [" ++ upImps ++ "] which do not match any exported interface of downstream '" ++ innerLabel ++ "' [" ++ dnExps ++ "]")
+  }
+
+  let mut seedIds: Array<String> = []
+  let mut usedFnsByIface: StrMap<Opt<Array<String>>> = smapEmpty()
+
+  let addHostImportReq = fn(imp: CompImportSummary, seeds0: Array<String>, map0: StrMap<Opt<Array<String>>>) => {
+    let seeds1 = pushUniqueStr(seeds0, imp.ifcId)
+    let merged = match smapGet(map0, imp.ifcId) {
+      SomeVal(prev) => mergeUsedFnsOpt(prev, imp.usedFnsOpt),
+      NoneVal       => imp.usedFnsOpt
+    }
+    { seeds: seeds1, map: smapSet(map0, imp.ifcId, merged) }
+  }
+
+  let mut i0 = 0
+  while i0 < arrLen(innerInfo.imports) {
+    let r = addHostImportReq(innerInfo.imports[i0], seedIds, usedFnsByIface)
+    seedIds = r.seeds
+    usedFnsByIface = r.map
+    i0 = i0 + 1
+  }
+  let mut i1 = 0
+  while i1 < arrLen(outerInfo.imports) {
+    let imp = outerInfo.imports[i1]
+    if !arrContainsStr(wiredIfaces, imp.ifcId) {
+      let r = addHostImportReq(imp, seedIds, usedFnsByIface)
+      seedIds = r.seeds
+      usedFnsByIface = r.map
+    } else { () }
+    i1 = i1 + 1
+  }
+
+  let hostIfaces = collectComposedHostIfaces(reg, seedIds)
+  let finalUsedFnsMap = usedFnsByIface
+
+  let outBytes = runSt(fn() => {
+    let sectionsRef: Ref<Array<ByteSeq>> = refNew([])
+    let nextCompTypeIdx = refNew(0)
+    let nextCompInstIdx = refNew(0)
+    let hostInstByIfaceRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+    let aliasedTypeCacheRef: Ref<StrMap<Int>> = refNew(smapEmpty())
+
+    let pushSection = fn(secId: Int, payload: ByteSeq) => {
+      refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
+    }
+
+    let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
+      let key = ifcId ++ "#" ++ witTypeName
+      match smapGet(refGet(aliasedTypeCacheRef), key) {
+        SomeVal(tIdx) => tIdx,
+        NoneVal => {
+          let instIdx = match smapGet(refGet(hostInstByIfaceRef), ifcId) {
+            SomeVal(ii) => ii,
+            NoneVal     => fail("compose encoder error: WIT interface '" ++ ifcId ++ "' was not imported before aliasing '" ++ witTypeName ++ "'")
+          }
+          let aliasBytes = bcatAll([bone(3), bone(0), uleb128(instIdx), encodeName(witTypeName)])
+          pushSection(6, encodeVec([aliasBytes], fn(x) => x))
+          let tIdx = refGet(nextCompTypeIdx)
+          refSet(nextCompTypeIdx, tIdx + 1)
+          refSet(aliasedTypeCacheRef, smapSet(refGet(aliasedTypeCacheRef), key, tIdx))
+          tIdx
+        }
+      }
+    }
+
+    // 1. Emit shared host WIT imports (`hostIfaces`)
+    let mut hi = 0
+    while hi < arrLen(hostIfaces) {
+      let ifc = hostIfaces[hi]
+      let mut outerAliases: StrMap<Int> = smapEmpty()
+      let mut ti0 = 0
+      while ti0 < arrLen(ifc.types) {
+        let td0 = ifc.types[ti0]
+        match td0.kind {
+          WTDUse(srcSpec, remoteRowaName) => {
+            let srcWitName = match lookupWitInterface(reg, srcSpec) {
+              SomeVal(srcIfc) => {
+                match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
+                  SomeVal(srcTd) => srcTd.witName,
+                  NoneVal        => fail("compose encoder error: missing remote type '" ++ remoteRowaName ++ "' in '" ++ srcSpec ++ "'")
+                }
+              },
+              NoneVal => fail("compose encoder error: unknown WIT interface '" ++ srcSpec ++ "'")
+            }
+            let outIdx = ensureAliasedIfaceType(srcSpec, srcWitName)
+            outerAliases = smapSet(outerAliases, td0.rowaName, outIdx)
+          },
+          _ => ()
+        }
+        ti0 = ti0 + 1
+      }
+
+      let declsRef: Ref<Array<ByteSeq>> = refNew([])
+      let localNextRef = refNew(0)
+      let mut localTyByRowaName: StrMap<Int> = smapEmpty()
+      let mut localResByRowaName: StrMap<Bool> = smapEmpty()
+
+      let pushLocalDef = fn(defBytes: ByteSeq) => {
+        let idx = refGet(localNextRef)
+        refSet(localNextRef, idx + 1)
+        refSet(declsRef, arrPush(refGet(declsRef), bcat(bone(1), defBytes)))
+        idx
+      }
+      let pushLocalTypeExport = fn(expWitName: String, descBytes: ByteSeq) => {
+        let idx = refGet(localNextRef)
+        refSet(localNextRef, idx + 1)
+        refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(4), bone(0), encodeName(expWitName), descBytes])))
+        idx
+      }
+
+      let mut ti = 0
+      while ti < arrLen(ifc.types) {
+        let td = ifc.types[ti]
+        match td.kind {
+          WTDUse(_, _) => {
+            let outerIdx = match smapGet(outerAliases, td.rowaName) {
+              SomeVal(oi) => oi,
+              NoneVal     => fail("compose encoder error: missing outer alias for '" ++ td.rowaName ++ "'")
+            }
+            let aliasLocalIdx = refGet(localNextRef)
+            refSet(localNextRef, aliasLocalIdx + 1)
+            refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(2), bone(3), bone(2), uleb128(1), uleb128(outerIdx)])))
+            let expLocalIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(aliasLocalIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
+            match resolveNamedWitTyToCanon(reg, ifc, td.rowaName) {
+              COwn(_, _, _) | CBorrow(_, _, _) => { localResByRowaName = smapSet(localResByRowaName, td.rowaName, true) },
+              _ => ()
+            }
+          },
+          WTDResource(res) => {
+            let expLocalIdx = pushLocalTypeExport(res.witName, bmany([3, 1]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
+            localResByRowaName = smapSet(localResByRowaName, td.rowaName, true)
+          },
+          WTDRecord(fs) => {
+            let fBytes = arrMap(fs, fn(f) => {
+              let fv = emitWitTyInInstance(f.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+              bcat(encodeName(f.witName), encodeCompValRef(fv))
+            })
+            let defIdx = pushLocalDef(bcat(bone(114), encodeVec(fBytes, fn(x) => x)))
+            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+          },
+          WTDFlags(items) => {
+            let defIdx = pushLocalDef(bcat(bone(110), encodeVec(arrMap(items, fn(it) => it.witName), encodeName)))
+            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+          },
+          WTDEnum(cases) => {
+            let defIdx = pushLocalDef(bcat(bone(109), encodeVec(arrMap(cases, fn(c) => c.witName), encodeName)))
+            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+          },
+          WTDVariant(cases) => {
+            let cBytes = arrMap(cases, fn(c) => {
+              let pvOpt = match c.payload {
+                SomeVal(pt) => SomeVal(emitWitTyInInstance(pt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
+                NoneVal     => NoneVal
+              }
+              bcatAll([encodeName(c.witName), encodeOptCompValRef(pvOpt), bone(0)])
+            })
+            let defIdx = pushLocalDef(bcat(bone(113), encodeVec(cBytes, fn(x) => x)))
+            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+          },
+          WTDAlias(rhs) => {
+            let rv = emitWitTyInInstance(rhs, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+            let defIdx = match rv {
+              CVTypeIdx(existingIdx) => existingIdx,
+              CVPrim(pb)             => pushLocalDef(bone(pb))
+            }
+            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+          }
+        }
+        ti = ti + 1
+      }
+
+      let filterOpt = match smapGet(finalUsedFnsMap, ifc.canonId) {
+        SomeVal(fo) => fo,
+        NoneVal     => SomeVal([])
+      }
+
+      let allIfcFuncs = arrFold(ifc.types, [], fn(acc, td) => {
+        match td.kind {
+          WTDResource(res) => arrConcat(acc, res.methods),
+          _                => acc
+        }
+      }).concat(ifc.funcs)
+
+      let mut fi = 0
+      while fi < arrLen(allIfcFuncs) {
+        let wf = allIfcFuncs[fi]
+        let expFnName = witExportFuncName(ifc, wf)
+        let needed = match filterOpt {
+          SomeVal(names) => arrContainsStr(names, expFnName),
+          NoneVal        => true
+        }
+        if needed {
+          let mut pEntries: Array<ByteSeq> = []
+          match wf.kind {
+            WFMethod(rNm) => {
+              let rIdx = match smapGet(localTyByRowaName, rNm) {
+                SomeVal(idx) => idx,
+                NoneVal      => fail("compose encoder error: missing resource '" ++ rNm ++ "'")
+              }
+              let borrowIdx = pushLocalDef(bcat(bone(104), uleb128(rIdx)))
+              pEntries = arrPush(pEntries, bcat(encodeName("self"), sleb128(borrowIdx)))
+            },
+            _ => ()
+          }
+          let mut pi2 = 0
+          while pi2 < arrLen(wf.params) {
+            let p = wf.params[pi2]
+            let pv = emitWitTyInInstance(p.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+            pEntries = arrPush(pEntries, bcat(encodeName(p.witName), encodeCompValRef(pv)))
+            pi2 = pi2 + 1
+          }
+          let retVOpt = match wf.retTy {
+            SomeVal(rt) => SomeVal(emitWitTyInInstance(rt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
+            NoneVal     => NoneVal
+          }
+          let fnTag = if wf.isAsync { 67 } else { 64 }
+          let fnTypeIdx = pushLocalDef(bcatAll([
+            bone(fnTag),
+            encodeVec(pEntries, fn(x) => x),
+            encodeCompResultList(retVOpt)
+          ]))
+          refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(4), bone(0), encodeName(expFnName), bone(1), uleb128(fnTypeIdx)])))
+        } else { () }
+        fi = fi + 1
+      }
+
+      let instTypeBytes = bcat(bone(66), encodeVec(refGet(declsRef), fn(x) => x))
+      pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
+      let instTypeIdx = refGet(nextCompTypeIdx)
+      refSet(nextCompTypeIdx, instTypeIdx + 1)
+
+      let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
+      pushSection(10, encodeVec([impBytes], fn(x) => x))
+      let compInstIdx = refGet(nextCompInstIdx)
+      refSet(nextCompInstIdx, compInstIdx + 1)
+      refSet(hostInstByIfaceRef, smapSet(refGet(hostInstByIfaceRef), ifc.canonId, compInstIdx))
+
+      hi = hi + 1
+    }
+
+    // 2. Embed downstream (`compIdx = 0`) and upstream (`compIdx = 1`) components in Section 4!
+    pushSection(4, bytesToByteSeq(innerBytes))
+    pushSection(4, bytesToByteSeq(outerBytes))
+
+    // 3. Instantiate downstream component (`compIdx = 0`) in Section 5!
+    let hostMap = refGet(hostInstByIfaceRef)
+    let innerArgs = arrMap(innerInfo.imports, fn(imp) => {
+      let idx = match smapGet(hostMap, imp.ifcId) {
+        SomeVal(ii) => ii,
+        NoneVal     => fail("compose encoder error: missing host instance for '" ++ imp.ifcId ++ "'")
+      }
+      bcatAll([encodeName(imp.ifcId), bone(5), uleb128(idx)])
+    })
+    pushSection(5, encodeVec([bcatAll([bone(0), uleb128(0), encodeVec(innerArgs, fn(x) => x)])], fn(x) => x))
+    let innerInstIdx = refGet(nextCompInstIdx)
+    refSet(nextCompInstIdx, innerInstIdx + 1)
+
+    // 4. Alias wired interfaces from downstream instance in Section 6!
+    let mut wiredMap: StrMap<Int> = smapEmpty()
+    let mut wi = 0
+    while wi < arrLen(wiredIfaces) {
+      let wIfc = wiredIfaces[wi]
+      pushSection(6, encodeVec([
+        bcatAll([bone(5), bone(0), uleb128(innerInstIdx), encodeName(wIfc)])
+      ], fn(x) => x))
+      let wIdx = refGet(nextCompInstIdx)
+      refSet(nextCompInstIdx, wIdx + 1)
+      wiredMap = smapSet(wiredMap, wIfc, wIdx)
+      wi = wi + 1
+    }
+
+    // 5. Instantiate upstream component (`compIdx = 1`) in Section 5, wiring `wiredMap` + `hostMap`!
+    let outerArgs = arrMap(outerInfo.imports, fn(imp) => {
+      let idx = match smapGet(wiredMap, imp.ifcId) {
+        SomeVal(wIdx) => wIdx,
+        NoneVal => {
+          match smapGet(hostMap, imp.ifcId) {
+            SomeVal(hIdx) => hIdx,
+            NoneVal       => fail("compose encoder error: missing instance for '" ++ imp.ifcId ++ "'")
+          }
+        }
+      }
+      bcatAll([encodeName(imp.ifcId), bone(5), uleb128(idx)])
+    })
+    pushSection(5, encodeVec([bcatAll([bone(0), uleb128(1), encodeVec(outerArgs, fn(x) => x)])], fn(x) => x))
+    let outerInstIdx = refGet(nextCompInstIdx)
+    refSet(nextCompInstIdx, outerInstIdx + 1)
+
+    // 6. Alias & Re-export all exported interfaces of upstream component (plus non-wired/non-shadowed downstream exports)!
+    let mut finalExports: Array<String> = []
+    let mut ei = 0
+    while ei < arrLen(outerInfo.exports) {
+      let expIfc = outerInfo.exports[ei]
+      pushSection(6, encodeVec([
+        bcatAll([bone(5), bone(0), uleb128(outerInstIdx), encodeName(expIfc)])
+      ], fn(x) => x))
+      let aliasedIdx = refGet(nextCompInstIdx)
+      refSet(nextCompInstIdx, aliasedIdx + 1)
+      pushSection(11, encodeVec([
+        bcatAll([bone(0), encodeName(expIfc), bone(5), uleb128(aliasedIdx), bone(0)])
+      ], fn(x) => x))
+      refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
+      finalExports = arrPush(finalExports, expIfc)
+      ei = ei + 1
+    }
+
+    let mut dei = 0
+    while dei < arrLen(innerInfo.exports) {
+      let dExp = innerInfo.exports[dei]
+      if !arrContainsStr(wiredIfaces, dExp) && !arrContainsStr(finalExports, dExp) {
+        pushSection(6, encodeVec([
+          bcatAll([bone(5), bone(0), uleb128(innerInstIdx), encodeName(dExp)])
+        ], fn(x) => x))
+        let aliasedIdx = refGet(nextCompInstIdx)
+        refSet(nextCompInstIdx, aliasedIdx + 1)
+        pushSection(11, encodeVec([
+          bcatAll([bone(0), encodeName(dExp), bone(5), uleb128(aliasedIdx), bone(0)])
+        ], fn(x) => x))
+        refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
+        finalExports = arrPush(finalExports, dExp)
+      } else { () }
+      dei = dei + 1
+    }
+
+    let compHeader = bmany([0, 97, 115, 109, 13, 0, 1, 0])
+    byteSeqToBytes(bcat(compHeader, bcatAll(refGet(sectionsRef))))
+  })
+
+  let outExports = arrFold(innerInfo.exports, outerInfo.exports, fn(acc, dExp) => {
+    if !arrContainsStr(wiredIfaces, dExp) && !arrContainsStr(acc, dExp) { arrPush(acc, dExp) } else { acc }
+  })
+  { bytes: outBytes, wired: wiredIfaces, exports: outExports }
 }

@@ -13,9 +13,19 @@ import {
   Request,
   Response
 } from "wasi:http/types@0.3.0"
+import { Client } from "wasi:http/client@0.3.0"
 
-// std/http.rowa — Pure Rowa WASI 0.3 (`wasi:http@0.3.0`) HTTP Server & Request/Response Library!
+// std/http.rowa — Pure Rowa WASI 0.3 (`wasi:http@0.3.0`) HTTP Server, Middleware & Client Library!
 // Built 100% over vendored `wit/deps/http.wit`, `Stream<u8>`, `Future<T>`, and post-return background fiber streaming.
+
+pub type HttpRequestSpec = {
+  method: Method,
+  schemeOpt: Opt<Scheme>,
+  authorityOpt: Opt<String>,
+  pathWithQuery: String,
+  headers: Array<(String, String)>,
+  body: Bytes
+}
 
 pub type HttpResponseSpec = {
   status: Int,
@@ -215,10 +225,146 @@ pub fn respondText(status: Int, text: String) -> Result<Response, ErrorCode> {
   intoWasiResponse(specText(status, text))
 }
 
-pub fn respondHtml(status: Int, html: String) -> Result<Response, ErrorCode> {
+pub fn respondHtml(status: Int, html: String) -> Result<Response, ErrorCode> / { Fields, Response, Async } {
   intoWasiResponse(specHtml(status, html))
 }
 
-pub fn respondJson(status: Int, val: Json) -> Result<Response, ErrorCode> {
+pub fn respondJson(status: Int, val: Json) -> Result<Response, ErrorCode> / { Fields, Response, Async } {
   intoWasiResponse(specJson(status, val))
+}
+
+// --- Outgoing WASI 0.3 HTTP Client (`wasi:http/client@0.3.0`) & Streaming Middleware Helpers ---
+
+pub fn getRequestSpec(
+  scheme: Scheme,
+  authority: String,
+  pathWithQuery: String,
+  headers: Array<(String, String)>
+) -> HttpRequestSpec / {} {
+  {
+    method: Method.Get,
+    schemeOpt: SomeVal(scheme),
+    authorityOpt: SomeVal(authority),
+    pathWithQuery: pathWithQuery,
+    headers: headers,
+    body: strToBytes("")
+  }
+}
+
+pub fn intoWasiRequest(spec: HttpRequestSpec) -> Result<Request, ErrorCode> / { Fields, Request, Async } {
+  match buildFields(spec.headers) {
+    ErrVal(_) => ErrVal(ErrorCode.InternalError(SomeVal("invalid HTTP request headers"))),
+    OkVal(hdrs) => {
+      let (trailersRx, trailersTx) = futureNew()
+      let bodyBytes = spec.body
+      let req = if bytesLen(bodyBytes) == 0 {
+        let (r, txFut) = Request.new(hdrs, NoneVal, trailersRx, NoneVal)
+        asyncSpawnBg(fn() => {
+          let _ = futureWrite(trailersTx, OkVal(NoneVal))
+          futureDropWritable(trailersTx)
+          futureDropReadable(txFut)
+        })
+        r
+      } else {
+        let (bodyRx, bodyTx) = streamNew()
+        let (r, txFut) = Request.new(hdrs, SomeVal(bodyRx), trailersRx, NoneVal)
+        asyncSpawnBg(fn() => {
+          let _ = streamWriteBytes(bodyTx, bodyBytes)
+          streamDropWritable(bodyTx)
+          let _ = futureWrite(trailersTx, OkVal(NoneVal))
+          futureDropWritable(trailersTx)
+          futureDropReadable(txFut)
+        })
+        r
+      }
+      let _ = req.setMethod(spec.method)
+      match spec.schemeOpt {
+        SomeVal(_) => { let _ = req.setScheme(spec.schemeOpt) },
+        NoneVal    => ()
+      }
+      match spec.authorityOpt {
+        SomeVal(_) => { let _ = req.setAuthority(spec.authorityOpt) },
+        NoneVal    => ()
+      }
+      let _ = req.setPathWithQuery(SomeVal(spec.pathWithQuery))
+      OkVal(req)
+    }
+  }
+}
+
+pub fn readWasiResponse(resp: Response) -> Result<HttpResponseSpec, ErrorCode> / { Fields, Response, Async } {
+  let status = resp.getStatusCode()
+  let hdrsRes = resp.getHeaders()
+  let rawPairs = hdrsRes.copyAll()
+  hdrsRes.drop()
+  let headers = arrMap(rawPairs, fn(kv) => (kv.0, bytesToStr(kv.1)))
+  let (resRx, resTx) = futureNew()
+  let (bodyRx, trailersFut) = Response.consumeBody(resp, resRx)
+  let mut buf: ByteSeq = BEmpty
+  while true {
+    let chunk = streamReadBytes(bodyRx, 16384)
+    if bytesLen(chunk) == 0 {
+      break
+    } else {
+      buf = bcat(buf, brawStr(bytesToStr(chunk)))
+    }
+  }
+  streamDropReadable(bodyRx)
+  let trRes = futureAwait(trailersFut)
+  futureDropReadable(trailersFut)
+  asyncSpawnBg(fn() => {
+    let _ = futureWrite(resTx, OkVal(()))
+    futureDropWritable(resTx)
+  })
+  match trRes {
+    OkVal(SomeVal(tr)) => {
+      tr.drop()
+      OkVal({ status: status, headers: headers, body: byteSeqToBytes(buf) })
+    },
+    OkVal(NoneVal) => OkVal({ status: status, headers: headers, body: byteSeqToBytes(buf) }),
+    ErrVal(err)    => ErrVal(err)
+  }
+}
+
+pub fn sendHttpRequest(spec: HttpRequestSpec) -> Result<HttpResponseSpec, ErrorCode> / { Fields, Request, Response, Client, Async } {
+  match intoWasiRequest(spec) {
+    ErrVal(err) => ErrVal(err),
+    OkVal(req) => {
+      match Client.send(req) {
+        ErrVal(err)  => ErrVal(err),
+        OkVal(resp)  => readWasiResponse(resp)
+      }
+    }
+  }
+}
+
+// Zero-copy WASI 0.3 streaming response header augmentation for HTTP middleware:
+// clones and mutates `Fields`, then forwards downstream `Stream<u8>` & trailers `Future` directly!
+pub fn withResponseHeaders(
+  resp: Response,
+  extraHeaders: Array<(String, String)>
+) -> Result<Response, ErrorCode> / { Fields, Response, Async } {
+  let status = resp.getStatusCode()
+  let origHdrs = resp.getHeaders()
+  let mutHdrs = origHdrs.clone()
+  origHdrs.drop()
+  let mut i = 0
+  while i < arrLen(extraHeaders) {
+    let kv = extraHeaders[i]
+    let _ = mutHdrs.set(kv.0, [strToBytes(kv.1)])
+    i = i + 1
+  }
+  let (resRx, resTx) = futureNew()
+  let (bodyStream, trailersFut) = Response.consumeBody(resp, resRx)
+  let (newResp, newTxFut) = Response.new(mutHdrs, SomeVal(bodyStream), trailersFut)
+  if status != 200 {
+    let _ = newResp.setStatusCode(status)
+  } else { () }
+  asyncSpawnBg(fn() => {
+    let txRes = futureAwait(newTxFut)
+    futureDropReadable(newTxFut)
+    let _ = futureWrite(resTx, txRes)
+    futureDropWritable(resTx)
+  })
+  OkVal(newResp)
 }

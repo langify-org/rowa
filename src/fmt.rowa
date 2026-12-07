@@ -1,0 +1,510 @@
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { Result, OkVal, ErrVal } from "std/result"
+import { maxInt } from "std/cmp"
+import { arrMap, arrFilter, arrFold, arrAny } from "std/array"
+import { strJoin, strStartsWith, strTrim, repeatChar, isDigit, isUpper, isIdentStart, isIdentCont } from "std/string"
+import { fail, Diag } from "./std.rowa"
+import { parseProgramAt } from "./parser.rowa"
+
+// src/fmt.rowa — Comment-Preserving, Idempotent, AST-Verified Source Formatter (`rowac fmt`) in Pure Rowa!
+
+type FmtTok = {
+  kind: String,
+  text: String
+}
+
+fn mkFmtTok(kind: String, text: String) -> FmtTok / {} {
+  { kind: kind, text: text }
+}
+
+fn matchFmtTwoSym(b0: Int, b1: Int) -> String / {} {
+  if b0 == 43 && b1 == 43 { "++" }
+  else if b0 == 61 && b1 == 61 { "==" }
+  else if b0 == 33 && b1 == 61 { "!=" }
+  else if b0 == 60 && b1 == 61 { "<=" }
+  else if b0 == 62 && b1 == 61 { ">=" }
+  else if b0 == 60 && b1 == 60 { "<<" }
+  else if b0 == 62 && b1 == 62 { ">>" }
+  else if b0 == 38 && b1 == 38 { "&&" }
+  else if b0 == 124 && b1 == 124 { "||" }
+  else if b0 == 45 && b1 == 62 { "->" }
+  else if b0 == 61 && b1 == 62 { "=>" }
+  else { "" }
+}
+
+fn isFmtSingleSym(b: Int) -> Bool / {} {
+  b == 43 || b == 45 || b == 42 || b == 47 || b == 37 ||
+  b == 38 || b == 124 || b == 94 ||
+  b == 60 || b == 62 || b == 61 || b == 33 ||
+  b == 58 || b == 44 || b == 59 || b == 46 ||
+  b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93
+}
+
+fn stripCr(s: String) -> String / {} {
+  let n = strLen(s)
+  let mut hasCr = false
+  let mut k = 0
+  while k < n && !hasCr {
+    if strByteAt(s, k) == 13 { hasCr = true } else { () }
+    k = k + 1
+  }
+  if !hasCr {
+    s
+  } else {
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+      let b = strByteAt(s, i)
+      if b != 13 { out = out ++ strFromByte(b) } else { () }
+      i = i + 1
+    }
+    out
+  }
+}
+
+fn trimRightSpaces(s: String) -> String / {} {
+  let mut end = strLen(s)
+  while end > 0 {
+    let b = strByteAt(s, end - 1)
+    if b == 32 || b == 9 || b == 13 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  strSlice(s, 0, end)
+}
+
+fn lexFmtTokens(src0: String) -> Array<FmtTok> / { Diag } {
+  let src = stripCr(src0)
+  let n = strLen(src)
+  let mut i = 0
+  let mut acc: Array<FmtTok> = []
+  while i < n {
+    let b = strByteAt(src, i)
+    if b == 10 {
+      acc = arrPush(acc, mkFmtTok("nl", "\n"))
+      i = i + 1
+    } else if b == 32 || b == 9 {
+      i = i + 1
+    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+      let start = i
+      i = i + 2
+      while i < n && strByteAt(src, i) != 10 {
+        i = i + 1
+      }
+      acc = arrPush(acc, mkFmtTok("line_comment", trimRightSpaces(strSlice(src, start, i))))
+    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+      let start = i
+      i = i + 2
+      let mut closed = false
+      while i + 1 < n && !closed {
+        if strByteAt(src, i) == 42 && strByteAt(src, i + 1) == 47 {
+          i = i + 2
+          closed = true
+        } else {
+          i = i + 1
+        }
+      }
+      if !closed {
+        fail("unterminated block comment")
+      }
+      acc = arrPush(acc, mkFmtTok("block_comment", strSlice(src, start, i)))
+    } else if b == 34 {
+      let start = i
+      i = i + 1
+      let mut closed = false
+      while i < n && !closed {
+        let cb = strByteAt(src, i)
+        if cb == 34 {
+          i = i + 1
+          closed = true
+        } else if cb == 92 {
+          i = i + 2
+        } else {
+          i = i + 1
+        }
+      }
+      if !closed {
+        fail("unterminated string literal")
+      }
+      acc = arrPush(acc, mkFmtTok("str", strSlice(src, start, i)))
+    } else if isDigit(b) {
+      let start = i
+      let mut j = i + 1
+      while j < n && isDigit(strByteAt(src, j)) {
+        j = j + 1
+      }
+      if j < n && strByteAt(src, j) == 76 {
+        j = j + 1
+        acc = arrPush(acc, mkFmtTok("word", strSlice(src, start, j)))
+        i = j
+      } else {
+        let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].text == "."
+        let mut k = j
+        if !prevIsDot && k + 1 < n && strByteAt(src, k) == 46 && isDigit(strByteAt(src, k + 1)) {
+          k = k + 2
+          while k < n && isDigit(strByteAt(src, k)) {
+            k = k + 1
+          }
+        }
+        if !prevIsDot && k < n && (strByteAt(src, k) == 101 || strByteAt(src, k) == 69) {
+          let mut ep = k + 1
+          if ep < n && (strByteAt(src, ep) == 43 || strByteAt(src, ep) == 45) {
+            ep = ep + 1
+          }
+          if ep < n && isDigit(strByteAt(src, ep)) {
+            k = ep + 1
+            while k < n && isDigit(strByteAt(src, k)) {
+              k = k + 1
+            }
+          }
+        }
+        acc = arrPush(acc, mkFmtTok("word", strSlice(src, start, k)))
+        i = k
+      }
+    } else if isIdentStart(b) {
+      let start = i
+      let mut j = i + 1
+      while j < n && isIdentCont(strByteAt(src, j)) {
+        j = j + 1
+      }
+      acc = arrPush(acc, mkFmtTok("word", strSlice(src, start, j)))
+      i = j
+    } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
+      acc = arrPush(acc, mkFmtTok("sym", "..."))
+      i = i + 3
+    } else {
+      let two = if i + 1 < n { matchFmtTwoSym(b, strByteAt(src, i + 1)) } else { "" }
+      if two != "" {
+        acc = arrPush(acc, mkFmtTok("sym", two))
+        i = i + 2
+      } else if isFmtSingleSym(b) {
+        acc = arrPush(acc, mkFmtTok("sym", strFromByte(b)))
+        i = i + 1
+      } else {
+        fail("unexpected character byte " ++ intToStr(b))
+      }
+    }
+  }
+  acc
+}
+
+fn isDisallowedInsideTypeAngle(tok: FmtTok) -> Bool / {} {
+  if tok.kind == "str" || tok.kind == "line_comment" {
+    true
+  } else if tok.kind == "word" {
+    match tok.text {
+      "let" | "mut" | "if" | "else" | "while" | "match" | "handle" | "with" | "resume" | "true" | "false" => true,
+      _ => isDigit(strByteAt(tok.text, 0))
+    }
+  } else {
+    match tok.text {
+      "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "<<" | "+" | "*" | "%" | "=" | "=>" | ";" | "!" => true,
+      _ => false
+    }
+  }
+}
+
+fn isUnaryMinusPrevRole(role: String, txt: String) -> Bool / {} {
+  if role == "gen_lt" || role == "unary_minus" {
+    true
+  } else {
+    match txt {
+      "(" | "[" | "{" | "," | ":" | "=" | "=>" | "->" |
+      "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" |
+      "==" | "!=" | "<" | "<=" | ">" | ">=" | "<<" | ">>" | "&&" | "||" | "!" |
+      "if" | "else" | "while" | "match" => true,
+      _ => false
+    }
+  }
+}
+
+fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
+  let n = arrLen(toks)
+  let mut roles = arrMap(toks, fn(t) => t.text)
+  let mut i = 0
+  while i < n {
+    if toks[i].kind == "sym" && toks[i].text == "<" && i > 0 {
+      let prev = toks[i - 1]
+      let canOpenGen = prev.kind == "word" && (
+        isUpper(strByteAt(prev.text, 0)) ||
+        prev.text == "impl" ||
+        (i >= 2 && toks[i - 2].text == "fn")
+      )
+      if canOpenGen {
+        let mut depth = 1
+        let mut k = i + 1
+        let mut ok = true
+        while k < n && depth > 0 && ok {
+          let tk = toks[k]
+          if isDisallowedInsideTypeAngle(tk) {
+            ok = false
+          } else if tk.kind == "sym" && tk.text == "<" {
+            depth = depth + 1
+          } else if tk.kind == "sym" && tk.text == ">" {
+            depth = depth - 1
+          } else if tk.kind == "sym" && tk.text == ">>" {
+            if depth >= 2 {
+              depth = depth - 2
+            } else {
+              ok = false
+            }
+          } else { () }
+          if ok && depth > 0 {
+            k = k + 1
+          } else { () }
+        }
+        if ok && depth == 0 && k < n {
+          // Second pass over `[i .. k]` to mark every nested `<`, `>`, `>>` inside this verified generic list!
+          let mut d2 = 0
+          let mut m = i
+          while m <= k {
+            if toks[m].kind == "sym" && toks[m].text == "<" {
+              roles = arrSet(roles, m, "gen_lt")
+              d2 = d2 + 1
+            } else if toks[m].kind == "sym" && toks[m].text == ">" && d2 > 0 {
+              roles = arrSet(roles, m, "gen_gt")
+              d2 = d2 - 1
+            } else if toks[m].kind == "sym" && toks[m].text == ">>" && d2 >= 2 {
+              roles = arrSet(roles, m, "gen_gt2")
+              d2 = d2 - 2
+            } else { () }
+            m = m + 1
+          }
+          i = k
+        } else { () }
+      } else { () }
+    } else { () }
+    i = i + 1
+  }
+
+  // Mark unary `-`
+  let mut prevCodeIdx = -1
+  let mut j = 0
+  while j < n {
+    let tk = toks[j]
+    if tk.kind == "sym" && tk.text == "-" {
+      let isUnary = if prevCodeIdx < 0 {
+        true
+      } else {
+        isUnaryMinusPrevRole(roles[prevCodeIdx], toks[prevCodeIdx].text)
+      }
+      if isUnary {
+        roles = arrSet(roles, j, "unary_minus")
+      } else { () }
+    } else { () }
+    if tk.kind != "line_comment" && tk.kind != "block_comment" {
+      prevCodeIdx = j
+    } else { () }
+    j = j + 1
+  }
+  roles
+}
+
+fn isKeywordWithSpaceBeforeParen(s: String) -> Bool / {} {
+  match s {
+    "let" | "mut" | "if" | "else" | "while" | "match" | "handle" | "with" |
+    "import" | "from" | "as" | "pub" | "type" | "enum" | "effect" | "trait" | "impl" | "for" | "world" => true,
+    _ => false
+  }
+}
+
+fn needsSpaceBetween(prev: FmtTok, prevRole: String, curr: FmtTok, currRole: String) -> Bool / {} {
+  if curr.kind == "line_comment" {
+    true
+  } else if curr.kind == "block_comment" {
+    !(prevRole == "(" || prevRole == "[")
+  } else if prev.kind == "block_comment" {
+    !(currRole == ")" || currRole == "]" || currRole == "," || currRole == ";")
+  } else if (prevRole == "(" && currRole == ")") || (prevRole == "[" && currRole == "]") || (prevRole == "{" && currRole == "}") {
+    false
+  } else if prevRole == "{" || currRole == "}" {
+    true
+  } else if prevRole == "(" || prevRole == "[" || prevRole == "!" || prevRole == "..." || prevRole == "." || prevRole == "gen_lt" || prevRole == "unary_minus" {
+    false
+  } else if currRole == ")" || currRole == "]" || currRole == "," || currRole == ";" || currRole == ":" || currRole == "." || currRole == "gen_gt" || currRole == "gen_gt2" {
+    false
+  } else if currRole == "gen_lt" {
+    false
+  } else if currRole == "[" {
+    if prev.kind == "word" {
+      isKeywordWithSpaceBeforeParen(prev.text)
+    } else {
+      !(prevRole == ")" || prevRole == "]" || prevRole == "gen_gt" || prevRole == "gen_gt2")
+    }
+  } else if currRole == "(" {
+    if prev.kind == "word" {
+      isKeywordWithSpaceBeforeParen(prev.text)
+    } else {
+      !(prevRole == ")" || prevRole == "]" || prevRole == "gen_gt" || prevRole == "gen_gt2")
+    }
+  } else {
+    true
+  }
+}
+
+fn countLeadingClosers(toks: Array<FmtTok>) -> Int / {} {
+  let n = arrLen(toks)
+  let mut i = 0
+  let mut cnt = 0
+  while i < n {
+    let t = toks[i]
+    if t.kind == "sym" && (t.text == "}" || t.text == ")" || t.text == "]") {
+      cnt = cnt + 1
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  cnt
+}
+
+fn netBracketDelta(toks: Array<FmtTok>) -> Int / {} {
+  arrFold(toks, 0, fn(d, t) => {
+    if t.kind == "sym" {
+      if t.text == "{" || t.text == "(" || t.text == "[" {
+        d + 1
+      } else if t.text == "}" || t.text == ")" || t.text == "]" {
+        d - 1
+      } else {
+        d
+      }
+    } else {
+      d
+    }
+  })
+}
+
+fn formatBlockCommentMultiline(raw: String, indentStr: String) -> String / {} {
+  let lines = raw.split("\n")
+  if arrLen(lines) <= 1 {
+    raw
+  } else {
+    let mut out: Array<String> = [lines[0]]
+    let mut i = 1
+    while i < arrLen(lines) {
+      let trimmed = strTrim(lines[i])
+      if strStartsWith(trimmed, "*") {
+        out = arrPush(out, indentStr ++ " " ++ trimmed)
+      } else if strLen(trimmed) == 0 {
+        out = arrPush(out, "")
+      } else {
+        out = arrPush(out, indentStr ++ trimmed)
+      }
+      i = i + 1
+    }
+    strJoin(out, "\n")
+  }
+}
+
+fn renderFormattedLine(toks: Array<FmtTok>, indentDepth: Int) -> String / {} {
+  let indentStr = repeatChar(32, indentDepth * 2)
+  let roles = computeTokenRolesOnLine(toks)
+  let n = arrLen(toks)
+  let mut line = indentStr
+  let mut i = 0
+  while i < n {
+    let curr = toks[i]
+    if i > 0 && needsSpaceBetween(toks[i - 1], roles[i - 1], curr, roles[i]) {
+      line = line ++ " "
+    } else { () }
+    let piece = if curr.kind == "block_comment" {
+      formatBlockCommentMultiline(curr.text, indentStr)
+    } else {
+      curr.text
+    }
+    line = line ++ piece
+    i = i + 1
+  }
+  trimRightSpaces(line)
+}
+
+pub fn formatRowaSource(filePath: String, src: String) -> Result<String, String> / {} {
+  let parseBefore = handle {
+    let _ = parseProgramAt(filePath, src)
+    OkVal(())
+  } with {
+    Diag.raise(msg) => ErrVal(msg)
+  }
+  match parseBefore {
+    ErrVal(err) => ErrVal(err),
+    OkVal(_) => {
+      let lexRes = handle {
+        OkVal(lexFmtTokens(src))
+      } with {
+        Diag.raise(msg) => ErrVal(filePath ++ ": " ++ msg)
+      }
+      match lexRes {
+        ErrVal(err) => ErrVal(err),
+        OkVal(allToks) => {
+          // Group tokens into lines separated by `"nl"`
+          let mut lines: Array<Array<FmtTok>> = []
+          let mut curLine: Array<FmtTok> = []
+          let mut ti = 0
+          while ti < arrLen(allToks) {
+            if allToks[ti].kind == "nl" {
+              lines = arrPush(lines, curLine)
+              curLine = []
+            } else {
+              curLine = arrPush(curLine, allToks[ti])
+            }
+            ti = ti + 1
+          }
+          if arrLen(curLine) > 0 {
+            lines = arrPush(lines, curLine)
+          } else { () }
+
+          // Render lines with 2-space structural indentation & max 1 consecutive blank line
+          let mut outLines: Array<String> = []
+          let mut depth = 0
+          let mut prevBlank = true
+          let mut li = 0
+          while li < arrLen(lines) {
+            let lnToks = lines[li]
+            if arrLen(lnToks) == 0 {
+              if !prevBlank {
+                outLines = arrPush(outLines, "")
+                prevBlank = true
+              } else { () }
+            } else {
+              let closers = countLeadingClosers(lnToks)
+              let lineDepth = maxInt(0, depth - closers)
+              outLines = arrPush(outLines, renderFormattedLine(lnToks, lineDepth))
+              depth = maxInt(0, depth + netBracketDelta(lnToks))
+              prevBlank = false
+            }
+            li = li + 1
+          }
+
+          // Strip trailing blank line if present
+          while arrLen(outLines) > 0 && strLen(outLines[arrLen(outLines) - 1]) == 0 {
+            let keep = arrLen(outLines) - 1
+            let mut trimmedOut: Array<String> = []
+            let mut k = 0
+            while k < keep {
+              trimmedOut = arrPush(trimmedOut, outLines[k])
+              k = k + 1
+            }
+            outLines = trimmedOut
+          }
+
+          let formatted = if arrLen(outLines) == 0 {
+            ""
+          } else {
+            strJoin(outLines, "\n") ++ "\n"
+          }
+
+          // Safety invariant: formatted output MUST re-parse without error!
+          let parseAfter = handle {
+            let _ = parseProgramAt(filePath, formatted)
+            OkVal(formatted)
+          } with {
+            Diag.raise(msg) => ErrVal("internal formatter error (re-parse failed): " ++ msg)
+          }
+          parseAfter
+        }
+      }
+    }
+  }
+}

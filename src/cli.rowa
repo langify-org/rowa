@@ -9,7 +9,7 @@ import { jsonParse, jsonStringify, Json } from "std/json"
 import {
   getArgs, getEnvVar, println, eprintln,
   openStdin, closeStdin, readLspFrameFromStream, writeLspFrameToStdout,
-  fsReadFile, fsWriteBytes
+  fsReadBytes, fsReadFile, fsWriteBytes
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import { Span, Diag } from "./std.rowa"
@@ -26,12 +26,15 @@ import {
   ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, Row, REmpty, RVar
 } from "./infer.rowa"
 import { WitResolvedWorld, WitRegistry } from "./wit.rowa"
+import { composeComponentBytes } from "./component.rowa"
 import {
   normalizePath, resolveImportPathWithStd, isWitSpec, resolveWitFilePath, witDepsDirForStd,
-  loadAndInferEntryWithStd, LoadedModule, FullLoadResult, LspAnalysis, Fs
+  loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
+  LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./loader.rowa"
 import { closeTy, closeRow, canonEffNames, isExportablePubFn, compileProgramToWasm, compileComponentToWasm } from "./codegen.rowa"
 import { lspInitialState, lspStepDirect, OpenDoc, LspState } from "./lsp.rowa"
+import { formatRowaSource } from "./fmt.rowa"
 
 // src/cli.rowa — Rowa Compiler & LSP Server (`rowac`) as a Pure WASI 0.3 Component!
 // Implements Laws 2, 5, 6 & 7 of PHILOSOPHY.md: zero magic `main`, zero `extern effect`, zero JS glue.
@@ -596,12 +599,56 @@ fn printUsage() -> Unit {
     "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
     "",
     "Usage:",
-    "  rowac check <file.rowa>",
-    "  rowac build <file.rowa> [-o out.wasm]",
-    "  rowac run   <file.rowa> [fnName | args...]",
-    "  rowac test  [files_or_dirs...] [--filter substr]",
-    "  rowac lsp   [--stdio]"
+    "  rowac check   <file.rowa>",
+    "  rowac build   <file.rowa> [-o out.wasm]",
+    "  rowac compose <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
+    "  rowac fmt     [--check] [files_or_dirs...]",
+    "  rowac run     <file.rowa> [fnName | args...]",
+    "  rowac test    [files_or_dirs...] [--filter substr]",
+    "  rowac lsp     [--stdio]"
   ], "\n"))
+}
+
+fn pureComposeComponents(
+  stdRoot: String,
+  extraWitFiles: Array<String>,
+  witCache: StrMap<Result<String, String>>,
+  compItems: Array<{ label: String, bytes: Bytes }>
+) -> Result<{ bytes: Bytes, wired: Array<String>, exports: Array<String> }, String> / {} {
+  handle {
+    let mut reg = loadWasiWitRegistry(stdRoot)
+    let mut wi = 0
+    while wi < arrLen(extraWitFiles) {
+      reg = ensureWitFileInRegistry(reg, extraWitFiles[wi]).reg
+      wi = wi + 1
+    }
+    let n = arrLen(compItems)
+    let mut curBytes = compItems[n - 1].bytes
+    let mut curLabel = compItems[n - 1].label
+    let mut allWired: Array<String> = []
+    let mut finalExports: Array<String> = []
+    let mut idx = n - 2
+    while idx >= 0 {
+      let up = compItems[idx]
+      let r = composeComponentBytes(reg, up.label, up.bytes, curLabel, curBytes)
+      curBytes = r.bytes
+      curLabel = up.label ++ "+" ++ curLabel
+      let mut k = 0
+      while k < arrLen(r.wired) {
+        if !arrContainsStr(allWired, r.wired[k]) {
+          allWired = arrPush(allWired, r.wired[k])
+        } else { () }
+        k = k + 1
+      }
+      finalExports = r.exports
+      idx = idx - 1
+    }
+    OkVal({ bytes: curBytes, wired: allWired, exports: finalExports })
+  } with {
+    Fs.tryReadFile(p)      => resume(cacheLookupRead(witCache, p)),
+    Fs.tryWriteBytes(_, _) => resume(OkVal(())),
+    Diag.raise(msg)        => ErrVal(msg)
+  }
 }
 
 pub impl Run {
@@ -632,6 +679,73 @@ pub impl Run {
       let cmd = args[0]
       if cmd == "lsp" {
         runNativeLspLoop(stdRoot)
+      } else if cmd == "fmt" {
+        let mut checkOnly = false
+        let mut targets: Array<String> = []
+        let mut fi = 1
+        while fi < arrLen(args) {
+          if args[fi] == "--check" {
+            checkOnly = true
+          } else {
+            targets = arrPush(targets, args[fi])
+          }
+          fi = fi + 1
+        }
+        if arrLen(targets) == 0 {
+          eprintln("✗ 'rowac fmt' requires at least one .rowa file")
+          ErrVal(())
+        } else {
+          let mut badCount = 0
+          let mut changedCount = 0
+          let mut k = 0
+          while k < arrLen(targets) {
+            let fp = targets[k]
+            match fsReadFile(fp) {
+              ErrVal(re) => {
+                eprintln("✗ " ++ re)
+                badCount = badCount + 1
+              },
+              OkVal(src) => {
+                match formatRowaSource(fp, src) {
+                  ErrVal(fe) => {
+                    eprintln("✗ " ++ fe)
+                    badCount = badCount + 1
+                  },
+                  OkVal(formatted) => {
+                    if formatted != src {
+                      if checkOnly {
+                        eprintln("✗ " ++ fp ++ " is not formatted (run 'rowac fmt' to fix)")
+                        badCount = badCount + 1
+                      } else {
+                        match fsWriteBytes(fp, strToBytes(formatted)) {
+                          OkVal(_) => {
+                            changedCount = changedCount + 1
+                            println("✓ Formatted " ++ fp)
+                          },
+                          ErrVal(we) => {
+                            eprintln("✗ " ++ we)
+                            badCount = badCount + 1
+                          }
+                        }
+                      }
+                    } else { () }
+                  }
+                }
+              }
+            }
+            k = k + 1
+          }
+          if badCount > 0 {
+            ErrVal(())
+          } else {
+            if checkOnly {
+              println("✓ All " ++ intToStr(arrLen(targets)) ++ " file(s) are properly formatted")
+            } else if changedCount == 0 {
+              println("✓ All " ++ intToStr(arrLen(targets)) ++ " file(s) already formatted")
+            } else { () }
+            OkVal(())
+          }
+        }
       } else if cmd == "check" {
         if arrLen(args) < 2 {
           printUsage()
@@ -681,6 +795,80 @@ pub impl Run {
                 ErrVal(ioErr) => {
                   eprintln("✗ " ++ ioErr)
                   ErrVal(())
+                }
+              }
+            }
+          }
+        }
+      } else if cmd == "compose" {
+        let mut compPaths: Array<String> = []
+        let mut extraWits: Array<String> = []
+        let mut outPath = "composed.wasm"
+        let mut j = 1
+        while j < arrLen(args) {
+          if args[j] == "-o" && j + 1 < arrLen(args) {
+            outPath = args[j + 1]
+            j = j + 2
+          } else if args[j] == "--wit" && j + 1 < arrLen(args) {
+            extraWits = arrPush(extraWits, args[j + 1])
+            j = j + 2
+          } else {
+            compPaths = arrPush(compPaths, args[j])
+            j = j + 1
+          }
+        }
+        if arrLen(compPaths) < 2 {
+          eprintln("✗ 'rowac compose' requires at least 2 component .wasm files (<upstream.wasm> <downstream.wasm>)")
+          printUsage()
+          ErrVal(())
+        } else {
+          let mut witCache: StrMap<Result<String, String>> = smapEmpty()
+          let depsDir = witDepsDirForStd(stdRoot)
+          let baseWits = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
+          let mut bwi = 0
+          while bwi < arrLen(baseWits) {
+            let wp = normalizePath(depsDir ++ "/" ++ baseWits[bwi])
+            witCache = smapSet(witCache, wp, fsReadFile(wp))
+            bwi = bwi + 1
+          }
+          let mut ewi = 0
+          while ewi < arrLen(extraWits) {
+            let wp = normalizePath(extraWits[ewi])
+            witCache = smapSet(witCache, wp, fsReadFile(wp))
+            ewi = ewi + 1
+          }
+          let mut loadedComps: Array<{ label: String, bytes: Bytes }> = []
+          let mut readErrOpt: Opt<String> = NoneVal
+          let mut cpi = 0
+          while cpi < arrLen(compPaths) && readErrOpt.isNone() {
+            match fsReadBytes(compPaths[cpi]) {
+              OkVal(bs) => { loadedComps = arrPush(loadedComps, { label: compPaths[cpi], bytes: bs }) },
+              ErrVal(e) => { readErrOpt = SomeVal(e) }
+            }
+            cpi = cpi + 1
+          }
+          match readErrOpt {
+            SomeVal(re) => {
+              eprintln("✗ " ++ re)
+              ErrVal(())
+            },
+            NoneVal => {
+              match pureComposeComponents(stdRoot, extraWits, witCache, loadedComps) {
+                ErrVal(err) => {
+                  eprintln("✗ " ++ err)
+                  ErrVal(())
+                },
+                OkVal(composed) => {
+                  match fsWriteBytes(outPath, composed.bytes) {
+                    OkVal(_) => {
+                      println("✓ Composed " ++ outPath ++ " (" ++ intToStr(bytesLen(composed.bytes)) ++ " bytes) — wired: [" ++ strJoin(composed.wired, ", ") ++ "] — exports: [" ++ strJoin(composed.exports, ", ") ++ "]")
+                      OkVal(())
+                    },
+                    ErrVal(ioErr) => {
+                      eprintln("✗ " ++ ioErr)
+                      ErrVal(())
+                    }
+                  }
                 }
               }
             }

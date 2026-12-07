@@ -3,10 +3,10 @@ import { Result, OkVal, ErrVal } from "std/result"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsStr, pushUniqueStr } from "std/array"
 import { strJoin } from "std/string"
 import { smapEmpty, smapGet, smapSet, mapEmpty, StrMap, Map } from "std/map"
-import { formatDiagnostic, fail, mapGetStrOr, mapSetStr, mapSetInt, Span } from "./std.rowa"
+import { formatDiagnostic, fail, mapGetStrOr, mapSetStr, mapSetInt, Span, Diag } from "./std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
 import { parseProgramAt } from "./parser.rowa"
-import { flattenRow, substVarsRow, inferModuleWithSpans, inferModule, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, REmpty } from "./infer.rowa"
+import { flattenRow, substVarsRow, inferModuleWithSpans, inferModuleBestEffortSpans, inferModule, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, REmpty } from "./infer.rowa"
 import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry, WFMethod, WTDRecord, WTDFlags, WTDEnum, WTDVariant, WTDAlias, WTDResource, WTDUse } from "./wit.rowa"
 
 // src/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
@@ -700,7 +700,7 @@ fn projectExplicitRowaImport(
   }
 }
 
-fn loadWasiWitRegistry(stdRoot: String) -> WitRegistry {
+pub fn loadWasiWitRegistry(stdRoot: String) -> WitRegistry / { Fs, Diag } {
   let depsDir = witDepsDirForStd(stdRoot)
   let files = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
   let mut reg = emptyWitRegistry()
@@ -714,7 +714,7 @@ fn loadWasiWitRegistry(stdRoot: String) -> WitRegistry {
   reg
 }
 
-fn ensureWitFileInRegistry(reg: WitRegistry, witFilePath: String) -> { reg: WitRegistry, pkgs: Array<WitPackage> } {
+pub fn ensureWitFileInRegistry(reg: WitRegistry, witFilePath: String) -> { reg: WitRegistry, pkgs: Array<WitPackage> } / { Fs, Diag } {
   let canon = normalizePath(witFilePath)
   let existing = arrFilter(reg.packages, fn(p) => p.filePath == canon)
   if arrLen(existing) > 0 {
@@ -1363,7 +1363,7 @@ pub type FullLoadResult = {
   witReg: WitRegistry
 }
 
-pub fn loadAndAnalyzeFull(stdRoot: String, entryPath: String, recordRootSpans: Bool) -> FullLoadResult {
+fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: Bool, bestEffortRoot: Bool) -> FullLoadResult / { Fs, Diag } {
   let mods = loadModuleDAGWithStd(stdRoot, entryPath)
   let total = mods.len()
   if total == 0 {
@@ -1470,7 +1470,11 @@ pub fn loadAndAnalyzeFull(stdRoot: String, entryPath: String, recordRootSpans: B
         } else { () }
 
         let preppedAst = mangleModuleSymbols(idx, isRoot, allEnums, allEffects, allFns, m.ast)
-        let res = inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans)
+        let res = if isRoot && bestEffortRoot {
+          inferModuleBestEffortSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef))
+        } else {
+          inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans)
+        }
         refSet(nextIdRef, res.nextId)
         ifaceMap = ifaceMap.set(m.canonPath, res.iface)
 
@@ -1490,10 +1494,12 @@ pub fn loadAndAnalyzeFull(stdRoot: String, entryPath: String, recordRootSpans: B
           rootDepIfaces = directIfaces
           rootSpans = res.spanTypes
           allFns = allFns.concat(res.tprog.fns)
-          match (m.ast.worldOpt, resolvedWorldOpt) {
-            (SomeVal(wDecl), SomeVal(wRes)) => checkWorldSoundnessOnRoot(m.displayPath, m.src, wDecl, wRes, rootProg),
-            _ => ()
-          }
+          if !bestEffortRoot {
+            match (m.ast.worldOpt, resolvedWorldOpt) {
+              (SomeVal(wDecl), SomeVal(wRes)) => checkWorldSoundnessOnRoot(m.displayPath, m.src, wDecl, wRes, rootProg),
+              _ => ()
+            }
+          } else { () }
         } else {
           let nonRootFns = res.tprog.fns.map(fn(f) => { ...f, isPub: false })
           allFns = allFns.concat(nonRootFns)
@@ -1538,8 +1544,12 @@ pub fn loadAndAnalyzeFull(stdRoot: String, entryPath: String, recordRootSpans: B
   }
 }
 
-pub fn loadAndInferEntryWithStd(stdRoot: String, entryPath: String) -> { linked: TProgram, root: TProgram, worldOpt: Opt<WitResolvedWorld>, witReg: WitRegistry } {
-  let r = loadAndAnalyzeFull(stdRoot, entryPath, false)
+pub fn loadAndAnalyzeFull(stdRoot: String, entryPath: String, recordRootSpans: Bool) -> FullLoadResult / { Fs, Diag } {
+  loadAndAnalyzeFullOpts(stdRoot, entryPath, recordRootSpans, false)
+}
+
+pub fn loadAndInferEntryWithStd(stdRoot: String, entryPath: String) -> { linked: TProgram, root: TProgram, worldOpt: Opt<WitResolvedWorld>, witReg: WitRegistry } / { Fs, Diag } {
+  let r = loadAndAnalyzeFullOpts(stdRoot, entryPath, false, false)
   { linked: r.linked, root: r.root, worldOpt: r.worldOpt, witReg: r.witReg }
 }
 
@@ -1551,8 +1561,19 @@ pub type LspAnalysis = {
   rootSpans: Array<{ span: Span, ty: Ty }>
 }
 
-pub fn analyzeEntryForLsp(stdRoot: String, entryPath: String) -> LspAnalysis {
-  let r = loadAndAnalyzeFull(stdRoot, entryPath, true)
+pub fn analyzeEntryForLsp(stdRoot: String, entryPath: String) -> LspAnalysis / { Fs, Diag } {
+  let r = loadAndAnalyzeFullOpts(stdRoot, entryPath, true, false)
+  {
+    mods: r.mods,
+    root: r.root,
+    rootIface: r.rootIface,
+    depIfaces: r.depIfaces,
+    rootSpans: r.rootSpans
+  }
+}
+
+pub fn analyzeEntryBestEffortForLsp(stdRoot: String, entryPath: String) -> LspAnalysis / { Fs, Diag } {
+  let r = loadAndAnalyzeFullOpts(stdRoot, entryPath, true, true)
   {
     mods: r.mods,
     root: r.root,

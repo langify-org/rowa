@@ -54,11 +54,13 @@ usage() {
 rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler
 
 Usage:
-  rowac check <file.rowa>
-  rowac build <file.rowa> [-o out.wasm]
-  rowac run   <file.rowa> [fnName | args...]
-  rowac test  [files_or_dirs...] [--filter substr]
-  rowac lsp   [--stdio]
+  rowac check   <file.rowa>
+  rowac build   <file.rowa> [-o out.wasm]
+  rowac compose <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]
+  rowac fmt     [--check] [files_or_dirs...]
+  rowac run     <file.rowa> [fnName | args...]
+  rowac test    [files_or_dirs...] [--filter substr]
+  rowac lsp     [--stdio]
 EOF
 }
 
@@ -70,7 +72,7 @@ fi
 shift
 
 case "$CMD" in
-  check|build|lsp|compile-run|compile-test)
+  check|build|compose|lsp|compile-run|compile-test)
     exec bash -c '
       set -euo pipefail
       cwasm="$1"; std_dir="$2"; shift 2
@@ -81,6 +83,47 @@ case "$CMD" in
         --env "ROWA_STD_DIR=$std_dir" \
         "$cwasm" "$@"
     ' _ "$(ensure_cwasm "$ROWAC_WASM")" "$ROWA_STD_DIR" "$CMD" "$@"
+    ;;
+
+  fmt)
+    FMT_FLAGS=()
+    TARGETS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --check)
+          FMT_FLAGS+=(--check)
+          shift
+          ;;
+        *)
+          TARGETS+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [[ ${#TARGETS[@]} -eq 0 ]]; then
+      for d in src std examples tests; do
+        [[ -d "$d" ]] && TARGETS+=("$d")
+      done
+      [[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(".")
+    fi
+    FILES=()
+    for t in "${TARGETS[@]}"; do
+      if [[ -d "$t" ]]; then
+        while IFS= read -r f; do
+          FILES+=("$f")
+        done < <(find "$t" -name '.*' -prune -o -type f -name '*.rowa' -print | LC_ALL=C sort)
+      elif [[ -f "$t" ]]; then
+        FILES+=("$t")
+      else
+        echo "✗ File or directory not found: '$t'" >&2
+        exit 1
+      fi
+    done
+    if [[ ${#FILES[@]} -eq 0 ]]; then
+      echo "✗ No .rowa files found" >&2
+      exit 1
+    fi
+    invoke_compiler fmt "${FMT_FLAGS[@]}" "${FILES[@]}"
     ;;
 
   run)

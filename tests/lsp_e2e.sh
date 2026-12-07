@@ -76,6 +76,7 @@ assert_contains '"name":"rowa-lsp"' "serverInfo.name"
 assert_contains '"hoverProvider":true' "hoverProvider"
 assert_contains '"definitionProvider":true' "definitionProvider"
 assert_contains '"documentSymbolProvider":true' "documentSymbolProvider"
+assert_contains '"completionProvider":{"triggerCharacters":["."]}' "completionProvider"
 send_lsp '{"jsonrpc":"2.0","method":"initialized","params":{}}'
 
 # 2. didOpen with unsaved in-memory type error (never written to disk!)
@@ -132,12 +133,52 @@ assert_contains '"name":"emit"' "documentSymbol emit"
 assert_contains '"name":"helperPair"' "documentSymbol helperPair"
 assert_contains '"name":"compute"' "documentSymbol compute"
 
-# 7. shutdown + exit
-send_lsp '{"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}'
-wait_for_match '"id":[[:space:]]*9' "shutdown"
+# 7. textDocument/completion: Effect.op, Array dot-methods + traits, Record fields, and cross-module symbols!
+COMP_SRC1='import { Opt } from \"std/option\"\nimport { Result, tryResult } from \"std/result\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.\n  \"ok\"\n}'
+send_lsp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\",\"version\":3},\"contentChanges\":[{\"text\":\"${COMP_SRC1}\"}]}}"
+wait_for_match '"method":[[:space:]]*"textDocument/publishDiagnostics"' "didChange completion buffer"
+
+# 7a. Effect dot-completion on `Emit.` (line 6, char 7)
+send_lsp "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\"},\"position\":{\"line\":6,\"character\":7}}}"
+wait_for_match '"id":[[:space:]]*9' "completion Emit."
+assert_contains '"label":"emit"' "completion Emit.emit"
+
+# 7b. Inherent/trait dot-completion on `xs.` (`Array<Int>`, with `Show` imported!)
+COMP_SRC2='import { Show } from \"std/traits\"\nimport { Opt } from \"std/option\"\nimport { Result, tryResult } from \"std/result\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.emit(1)\n  let _ = xs.\n  \"ok\"\n}'
+send_lsp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\",\"version\":4},\"contentChanges\":[{\"text\":\"${COMP_SRC2}\"}]}}"
+wait_for_match '"method":[[:space:]]*"textDocument/publishDiagnostics"' "didChange xs. completion buffer"
+
+send_lsp "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\"},\"position\":{\"line\":8,\"character\":13}}}"
+wait_for_match '"id":[[:space:]]*10' "completion xs."
+assert_contains '"label":"map"' "completion xs.map"
+assert_contains '"label":"filter"' "completion xs.filter"
+assert_contains '"label":"show"' "completion xs.show (Show trait)"
+
+# 7c. Record field dot-completion on `u.` at tail of `-> String` fn — exercises best-effort partial spans!
+COMP_SRC3='import { tryResult } from \"std/result\"\npub fn recDemo(u: { name: String, score: Int }) -> String {\n  u.\n}'
+send_lsp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\",\"version\":5},\"contentChanges\":[{\"text\":\"${COMP_SRC3}\"}]}}"
+wait_for_match '"method":[[:space:]]*"textDocument/publishDiagnostics"' "didChange u. completion buffer"
+
+send_lsp "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\"},\"position\":{\"line\":2,\"character\":4}}}"
+wait_for_match '"id":[[:space:]]*11' "completion u."
+assert_contains '"label":"name"' "completion u.name"
+assert_contains '"label":"score"' "completion u.score"
+
+# 7d. Bare identifier completion on `tryR` -> `tryResult`
+COMP_SRC4='import { tryResult } from \"std/result\"\npub fn bareDemo() -> Int {\n  tryR\n}'
+send_lsp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\",\"version\":6},\"contentChanges\":[{\"text\":\"${COMP_SRC4}\"}]}}"
+wait_for_match '"method":[[:space:]]*"textDocument/publishDiagnostics"' "didChange tryR completion buffer"
+
+send_lsp "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\"},\"position\":{\"line\":2,\"character\":6}}}"
+wait_for_match '"id":[[:space:]]*12' "completion tryR"
+assert_contains '"label":"tryResult"' "completion tryResult"
+
+# 8. shutdown + exit
+send_lsp '{"jsonrpc":"2.0","id":13,"method":"shutdown","params":null}'
+wait_for_match '"id":[[:space:]]*13' "shutdown"
 assert_contains '"result":null' "shutdown result"
 
 send_lsp '{"jsonrpc":"2.0","method":"exit","params":null}'
 wait "$LSP_PROC_PID"
 
-echo "✓ Pure WASI 0.3 Rowa LSP server passed initialize, diagnostics, overlay sync, hover, cross-module definition & documentSymbol E2E!"
+echo "✓ Pure WASI 0.3 Rowa LSP server passed initialize, diagnostics, overlay sync, hover, cross-module definition, documentSymbol & type-driven completion E2E!"

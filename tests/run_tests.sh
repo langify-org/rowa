@@ -512,6 +512,61 @@ if $ROWA build "$TMPDIR_TEST/bad_unhandled_async_scope.rowa" 2>"$TMPDIR_TEST/err
 grep -q "unhandled concurrency scope effect 'AsyncScope'" "$TMPDIR_TEST/err35.txt"
 echo "✓ Caught unhandled 'AsyncScope' on exported pub fn: $(cat "$TMPDIR_TEST/err35.txt")"
 
+# 4zg. Non-tail-resumptive / multi-shot / aborting handlers crossing `spawn` fiber boundary rejected!
+cat > "$TMPDIR_TEST/bad_spawn_multishot.rowa" <<'EOF'
+effect Amb { fn flip() -> Bool }
+pub fn bad() -> Array<Int> {
+  handle {
+    asyncScope(fn(s) => {
+      let t = s.spawn(fn() => if Amb.flip() { [1] } else { [2] })
+      t.await()
+    })
+  } with {
+    Amb.flip() => resume(true).concat(resume(false))
+  }
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_spawn_multishot.rowa" 2>"$TMPDIR_TEST/err36.txt"; then exit 1; fi
+grep -q "non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary" "$TMPDIR_TEST/err36.txt"
+echo "✓ Caught multi-shot handler crossing spawn boundary: $(cat "$TMPDIR_TEST/err36.txt")"
+
+cat > "$TMPDIR_TEST/bad_spawn_abort.rowa" <<'EOF'
+import { Fail } from "std/option"
+import { tryResult, Result } from "std/result"
+import { parMap } from "std/async"
+pub fn bad() -> Result<Array<Int>, String> {
+  tryResult(fn() => parMap([1, 2], fn(x) => if x == 2 { Fail.fail("boom") } else { x }))
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_spawn_abort.rowa" 2>"$TMPDIR_TEST/err37.txt"; then exit 1; fi
+grep -q "non-tail-resumptive or multi-shot handler for 'Fail' cannot intercept operations across 'spawn' fiber boundary" "$TMPDIR_TEST/err37.txt"
+echo "✓ Caught aborting tryResult/Fail crossing parMap spawn boundary: $(cat "$TMPDIR_TEST/err37.txt")"
+
+cat > "$TMPDIR_TEST/bad_spawn_delegated.rowa" <<'EOF'
+effect Clock { fn tick() -> Int }
+effect Amb { fn flip() -> Bool }
+pub fn bad() -> Array<Int> {
+  handle {
+    handle {
+      asyncScope(fn(s) => {
+        let t = s.spawn(fn() => [Clock.tick()])
+        t.await()
+      })
+    } with {
+      Clock.tick() => {
+        let b = Amb.flip()
+        resume(if b { 10 } else { 20 })
+      }
+    }
+  } with {
+    Amb.flip() => resume(true).concat(resume(false))
+  }
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_spawn_delegated.rowa" 2>"$TMPDIR_TEST/err38.txt"; then exit 1; fi
+grep -q "non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary" "$TMPDIR_TEST/err38.txt"
+echo "✓ Caught delegated multi-shot effect smuggled through tail-resumptive handler across spawn: $(cat "$TMPDIR_TEST/err38.txt")"
+
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build src/cli.rowa -o "$TMPDIR_TEST/stage1.wasm"
 ./bootstrap/verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
@@ -612,6 +667,41 @@ if command -v wasmtime >/dev/null 2>&1; then
   grep -q '"cubes":\[8,27,64\]' <<<"$H_PAR"
   grep -q "404 Not Found" <<<"$H_404" && grep -q "not found: GET /nope" <<<"$H_404"
   echo "✓ Wasmtime serve P3 handled live HTTP/1.1 GET, POST body stream, headers, parallel fibers & 404!"
+
+  echo "=== 6e. Pure Rowa Component Composition ('rowac compose') + WASI 0.3 HTTP Middleware E2E ==="
+  $ROWA build examples/http_service/middleware.rowa -o "$TMPDIR_TEST/http_middleware.wasm"
+  wasm-tools validate --features all "$TMPDIR_TEST/http_middleware.wasm"
+  $ROWA compose "$TMPDIR_TEST/http_middleware.wasm" "$TMPDIR_TEST/http_service.wasm" -o "$TMPDIR_TEST/http_composed.wasm"
+  wasm-tools validate --features all "$TMPDIR_TEST/http_composed.wasm"
+  MW_LOG="$TMPDIR_TEST/wt_serve_mw.log"
+  wasmtime serve -S p3=y -W component-model-async=y,component-model-more-async-builtins=y,gc=y,function-references=y,tail-call=y,exceptions=y --addr 127.0.0.1:0 "$TMPDIR_TEST/http_composed.wasm" >"$MW_LOG" 2>&1 &
+  MW_PID=$!
+  PORT=""
+  for _ in $(seq 1 80); do
+    if grep -q "Serving HTTP on http://127.0.0.1:" "$MW_LOG" 2>/dev/null; then
+      PORT="$(sed -n 's/.*http:\/\/127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "$MW_LOG" | head -n 1)"
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ -z "$PORT" ]]; then
+    cat "$MW_LOG" >&2
+    kill "$MW_PID" 2>/dev/null || true
+    echo "FAIL: composed wasmtime serve did not start" >&2
+    exit 1
+  fi
+  MW_OK="$(http_raw_req "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  MW_FORBID="$(http_raw_req "GET /forbidden HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  MW_ADMIN_DENY="$(http_raw_req "GET /admin/panel HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  MW_PAR="$(http_raw_req "GET /parallel HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  kill "$MW_PID" 2>/dev/null || true
+  wait "$MW_PID" 2>/dev/null || true
+
+  grep -q "200 OK" <<<"$MW_OK" && grep -qi "x-rowa-middleware: active" <<<"$MW_OK" && grep -q "ok:rowa-wasi03" <<<"$MW_OK"
+  grep -q "403 Forbidden" <<<"$MW_FORBID" && grep -q '"error":"forbidden"' <<<"$MW_FORBID"
+  grep -q "403 Forbidden" <<<"$MW_ADMIN_DENY"
+  grep -q "200 OK" <<<"$MW_PAR" && grep -qi "x-rowa-middleware: active" <<<"$MW_PAR" && grep -q '"cubes":\[8,27,64\]' <<<"$MW_PAR"
+  echo "✓ Pure Rowa 'rowac compose' linked middleware.wasm + server.wasm and served live 403 + header-augmented responses!"
 else
   echo "SKIP: wasmtime not in PATH (run inside 'nix develop')"
 fi
@@ -633,4 +723,37 @@ echo "✓ './bin/rowac test' accurately detected failing Bool assertion"
 echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 E2E ==="
 ./tests/lsp_e2e.sh
 
-echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME, LSP & E2E TESTS PASSED ==="
+echo "=== 9. Comment-Preserving Formatter ('./bin/rowac fmt [--check]') E2E ==="
+cat > "$TMPDIR_TEST/messy_fmt.rowa" <<'EOF'
+// Header comment preserved
+import {Eq} from "std/traits"
+import {Opt,NoneVal,  SomeVal} from "std/option"
+
+
+/* Multi-line block comment
+ * second line preserved
+ */
+pub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} {
+if (n<0) {
+-1 // trailing comment preserved
+} else {
+let inc = fn(x)=>x+1
+let rec={...{count:0},count:inc(n)}
+rec.count + arrLen(xs)
+}
+}
+EOF
+if $ROWA fmt --check "$TMPDIR_TEST/messy_fmt.rowa" 2>/dev/null; then
+  echo "FAIL: 'rowac fmt --check' accepted unformatted file" >&2
+  exit 1
+fi
+$ROWA fmt "$TMPDIR_TEST/messy_fmt.rowa"
+$ROWA fmt --check "$TMPDIR_TEST/messy_fmt.rowa"
+grep -q "// Header comment preserved" "$TMPDIR_TEST/messy_fmt.rowa"
+grep -q "// trailing comment preserved" "$TMPDIR_TEST/messy_fmt.rowa"
+grep -q " \* second line preserved" "$TMPDIR_TEST/messy_fmt.rowa"
+grep -q "pub fn fmtSample<a: Eq>(xs: Array<Opt<a>>, n: Int) -> Int / {} {" "$TMPDIR_TEST/messy_fmt.rowa"
+$ROWA check "$TMPDIR_TEST/messy_fmt.rowa" >/dev/null
+echo "✓ './bin/rowac fmt' formatted code idempotently, preserved all comments & passed re-typecheck!"
+
+echo "=== ALL SOUNDNESS, SELF-HOSTING BOOTSTRAP, WASMTIME, COMPOSE, LSP, FMT & E2E TESTS PASSED ==="

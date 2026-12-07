@@ -1,0 +1,48 @@
+world "wasi:http/middleware@0.3.0"
+
+import { Opt, SomeVal, NoneVal } from "std/option"
+import { Result, OkVal, ErrVal } from "std/result"
+import {
+  splitPathAndQuery,
+  requestPathWithQuery,
+  requestHeader,
+  intoWasiResponse,
+  withResponseHeaders
+} from "std/http"
+import { MonotonicClock } from "wasi:clocks/monotonic-clock@0.3.0"
+import { Fields, Request, Response, ErrorCode } from "wasi:http/types@0.3.0"
+import { Handler } from "wasi:http/handler@0.3.0"
+import { evaluateMiddlewarePolicy } from "./router.rowa"
+
+// examples/http_service/middleware.rowa — Standalone WASI 0.3 (`wasi:http/middleware@0.3.0`) HTTP Middleware Component!
+// Imports downstream `wasi:http/handler@0.3.0` and exports `wasi:http/handler@0.3.0`.
+// Compose with `server.wasm` in Pure Rowa (zero external Rust/wac linker!):
+//   ./bin/rowac build examples/http_service/middleware.rowa -o middleware.wasm
+//   ./bin/rowac build examples/http_service/server.rowa     -o server.wasm
+//   ./bin/rowac compose middleware.wasm server.wasm         -o composed.wasm
+
+pub impl Handler {
+  fn handle_(req: Request) -> Result<Response, ErrorCode> / { Handler, MonotonicClock, Fields, Request, Response, Async } {
+    let pq = splitPathAndQuery(requestPathWithQuery(req))
+    let authOpt = requestHeader(req, "x-rowa-auth")
+    match evaluateMiddlewarePolicy(pq.path, authOpt) {
+      SomeVal(blockSpec) => {
+        req.drop()
+        intoWasiResponse(blockSpec)
+      },
+      NoneVal => {
+        let t0 = MonotonicClock.now()
+        match Handler.handle_(req) {
+          ErrVal(err) => ErrVal(err),
+          OkVal(downstreamResp) => {
+            let elapsed = MonotonicClock.now() - t0
+            withResponseHeaders(downstreamResp, [
+              ("x-rowa-middleware", "active"),
+              ("x-rowa-elapsed-ns", int64ToStr(elapsed))
+            ])
+          }
+        }
+      }
+    }
+  }
+}
