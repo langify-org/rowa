@@ -1,5 +1,5 @@
 {
-  description = "rowa — A minimal row-polymorphic WasmGC language written in Lean 4";
+  description = "rowa — A WIT-native row-polymorphic WasmGC & WASI 0.3 Component language";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -22,10 +22,13 @@
         in
         {
           default = pkgs.mkShell {
+            WASM_TIME_SRC = "${pkgs.wasmtime.src}";
             packages = [
               pkgs.lean4
               pkgs.nodejs_26
               pkgs.wasmtime
+              pkgs.wasm-tools
+              pkgs.wkg
             ];
           };
         }
