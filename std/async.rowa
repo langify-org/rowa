@@ -1,0 +1,137 @@
+import { Result, OkVal, ErrVal } from "./result.rowa"
+import { arrMap } from "./array.rowa"
+
+// std/async.rowa — Function-Color-Free WASI 0.3 Structured Concurrency & Stream/Future Methods!
+// Multiplexes region-scoped fibers (`AsyncScope<h>`, `Task<h, a>`) over Component Model `waitable-set` + `subtask.cancel`,
+// and degrades to 100% deterministic zero-host execution inside pure Core Wasm 3.0 / `handle`-mocked tests.
+
+impl<h> AsyncScope<h> {
+  pub fn spawn(self: AsyncScope<h>, thunk) {
+    asyncSpawn(self, thunk)
+  }
+
+  pub fn raceTasks(self: AsyncScope<h>, t1, t2) {
+    if asyncRaceIndex(t1, t2) == 0 {
+      OkVal(asyncAwait(t1))
+    } else {
+      ErrVal(asyncAwait(t2))
+    }
+  }
+}
+
+impl<h, a> Task<h, a> {
+  pub fn await(self: Task<h, a>) -> a {
+    asyncAwait(self)
+  }
+
+  pub fn cancel(self: Task<h, a>) -> Unit {
+    asyncCancel(self)
+  }
+}
+
+impl<a> Future<a> {
+  pub fn await(self: Future<a>) -> a {
+    futureAwait(self)
+  }
+
+  pub fn drop(self: Future<a>) -> Unit {
+    futureDropReadable(self)
+  }
+
+  pub fn intoVal(self: Future<a>) -> a {
+    let v = futureAwait(self)
+    futureDropReadable(self)
+    v
+  }
+}
+
+impl<a> FutureWriter<a> {
+  pub fn write(self: FutureWriter<a>, val: a) -> Bool {
+    futureWrite(self, val)
+  }
+
+  pub fn drop(self: FutureWriter<a>) -> Unit {
+    futureDropWritable(self)
+  }
+}
+
+impl Stream<Int> {
+  pub fn readBytes(self: Stream<Int>, maxBytes: Int) -> Bytes {
+    streamReadBytes(self, maxBytes)
+  }
+}
+
+impl<a> Stream<a> {
+  pub fn drop(self: Stream<a>) -> Unit {
+    streamDropReadable(self)
+  }
+}
+
+impl StreamWriter<Int> {
+  pub fn writeBytes(self: StreamWriter<Int>, data: Bytes) -> Int {
+    streamWriteBytes(self, data)
+  }
+}
+
+impl<a> StreamWriter<a> {
+  pub fn drop(self: StreamWriter<a>) -> Unit {
+    streamDropWritable(self)
+  }
+}
+
+// --- Structured Concurrency Combinators ---
+
+pub fn both(f1, f2) {
+  asyncScope(fn(s) => {
+    let t1 = s.spawn(f1)
+    let t2 = s.spawn(f2)
+    (t1.await(), t2.await())
+  })
+}
+
+pub fn both3(f1, f2, f3) {
+  asyncScope(fn(s) => {
+    let t1 = s.spawn(f1)
+    let t2 = s.spawn(f2)
+    let t3 = s.spawn(f3)
+    (t1.await(), t2.await(), t3.await())
+  })
+}
+
+pub fn all(thunks) {
+  asyncScope(fn(s) => {
+    let tasks = arrMap(thunks, fn(th) => s.spawn(th))
+    arrMap(tasks, fn(t) => t.await())
+  })
+}
+
+pub fn parMap(xs, f) {
+  asyncScope(fn(s) => {
+    let tasks = arrMap(xs, fn(x) => s.spawn(fn() => f(x)))
+    arrMap(tasks, fn(t) => t.await())
+  })
+}
+
+pub fn race(f1, f2) {
+  asyncScope(fn(s) => {
+    let t1 = s.spawn(f1)
+    let t2 = s.spawn(f2)
+    if asyncRaceIndex(t1, t2) == 0 {
+      t1.await()
+    } else {
+      t2.await()
+    }
+  })
+}
+
+pub fn raceEither(f1, f2) {
+  asyncScope(fn(s) => {
+    let t1 = s.spawn(f1)
+    let t2 = s.spawn(f2)
+    if asyncRaceIndex(t1, t2) == 0 {
+      OkVal(t1.await())
+    } else {
+      ErrVal(t2.await())
+    }
+  })
+}

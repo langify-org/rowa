@@ -935,7 +935,7 @@ fn extractRowLabel(st: InferSt, ctxDesc: String, forbidTail: Opt<Int>, lbl: Stri
   match r {
     REmpty => fail("type error: missing " ++ ctxDesc ++ " '" ++ lbl ++ "'"),
     RExtend(l, t, tail) => {
-      let distinctStRegions = if l == lbl && lbl == "St" {
+      let distinctStRegions = if l == lbl && (lbl == "St" || lbl == "AsyncScope") {
         match zonkTy(st, reqTy) {
           TRegion(id1) => {
             match zonkTy(st, t) {
@@ -1218,8 +1218,8 @@ fn elaborateEffItem(
   acc: Row
 ) -> Row {
   let canonEff = smapGetOr(refGet(st.effAliases), it.name, it.name)
-  if canonEff == "St" && arrLen(it.args) == 1 {
-    RExtend("St", elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, it.args[0]), acc)
+  if (canonEff == "St" || canonEff == "AsyncScope") && arrLen(it.args) == 1 {
+    RExtend(canonEff, elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, it.args[0]), acc)
   } else if arrLen(it.args) == 0 {
     RExtend(canonEff, TUnit, acc)
   } else {
@@ -1475,6 +1475,70 @@ fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkEx
   }
 }
 
+fn propagateSubRow(st: InferSt, activeLocals: Array<String>, currEff: Row, subEffRaw: Row) -> Unit {
+  let flatSub = flattenRow(zonkRow(st, subEffRaw))
+  arrEach(flatSub.items, fn(it) => {
+    if !arrContainsStr(activeLocals, it.label) {
+      let rest = freshRowVar(st)
+      unifyRow(st, "effect", currEff, RExtend(it.label, it.ty, rest))
+    } else { () }
+  })
+  match flatSub.tail {
+    NoneVal => (),
+    SomeVal(subTail) => {
+      let flatCurr = flattenRow(zonkRow(st, currEff))
+      match flatCurr.tail {
+        SomeVal(currTail) => {
+          if currTail != subTail {
+            unifyRow(st, "effect", RVar(currTail), RVar(subTail))
+          } else { () }
+        },
+        NoneVal => bindRowVar(st, subTail, REmpty)
+      }
+    }
+  }
+}
+
+fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, resTy: Ty, fnExpr: Expr) -> TExpr {
+  match fnExpr {
+    ESpan(sp, inner) => {
+      let prev = refGet(st.currSpan)
+      refSet(st.currSpan, sp)
+      let res = inferAsyncScopeFn(st, ctx, scopeTy, innerEff, resTy, inner)
+      refSet(st.currSpan, prev)
+      res
+    },
+    ELam(params, body) => {
+      if arrLen(params) == 1 {
+        let pName = params[0]
+        let innerCtx = {
+          ...ctx,
+          env: smapSet(ctx.env, pName, EnvLocal(scopeTy)),
+          currEff: innerEff,
+          inLoop: false
+        }
+        let tBody = inferExpr(st, innerCtx, body)
+        unifyTy(st, resTy, texprTy(tBody))
+        let zEff = zonkRow(st, innerEff)
+        let zRes = zonkTy(st, resTy)
+        TELam([{ name: pName, ty: scopeTy }], tBody, zEff, TArrow([scopeTy], zRes, zEff))
+      } else {
+        let expFnTy = TArrow([scopeTy], resTy, innerEff)
+        let tFn = inferExpr(st, ctx, fnExpr)
+        unifyTy(st, expFnTy, texprTy(tFn))
+        tFn
+      }
+    },
+    _ => {
+      let tFn = inferExpr(st, ctx, fnExpr)
+      let fnEff = freshRowVar(st)
+      unifyTy(st, TArrow([scopeTy], resTy, fnEff), texprTy(tFn))
+      propagateSubRow(st, ctx.activeLocals, innerEff, fnEff)
+      tFn
+    }
+  }
+}
+
 fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args: Array<Expr>) -> TExpr {
   if arrLen(args) != arity {
     fail("builtin '" ++ bName ++ "' expects " ++ intToStr(arity) ++ " argument(s), got " ++ intToStr(arrLen(args)))
@@ -1493,6 +1557,23 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
       fail("type error: stateful 'Ref' or 'St' closure cannot escape 'runSt' scope")
     } else {
       TEBuiltin("runSt", [zonkTExpr(st, tThunk)], zRes)
+    }
+  } else if bName == "asyncScope" {
+    let regId = freshId(st)
+    let regTy = TRegion(regId)
+    let scopeTy = TEnum("AsyncScope", [regTy])
+    let outerEff = ctx.currEff
+    let innerEff = RExtend("AsyncScope", regTy, outerEff)
+    let resTy = freshTyVar(st)
+    let tFn = inferAsyncScopeFn(st, ctx, scopeTy, innerEff, resTy, args[0])
+    let zRes = zonkTy(st, resTy)
+    let zOuter = zonkRow(st, outerEff)
+    let envEscapes = smapFold(ctx.env, false, fn(acc, _, ent) => acc || regionInEnvEntry(st, regId, ent))
+    let effEscapes = smapFold(ctx.effects, false, fn(acc, _, ei) => acc || regionInEffectInfo(st, regId, ei))
+    if regionInTy(regId, zRes) || regionInRow(regId, zOuter) || envEscapes || effEscapes {
+      fail("type error: region-scoped 'Task' or 'AsyncScope' cannot escape 'asyncScope'")
+    } else {
+      TEBuiltin("asyncScope", [zonkTExpr(st, tFn)], zRes)
     }
   } else {
     let tArgs = arrMap(args, fn(a) => inferExpr(st, ctx, a))
@@ -1664,6 +1745,47 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
       let restEff = freshRowVar(st)
       unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
       TEBuiltin("futureDropWritable", tArgs, TUnit)
+    } else if bName == "asyncSpawn" {
+      let hTy = freshTyVar(st)
+      let valTy = freshTyVar(st)
+      let thunkEff = freshRowVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("AsyncScope", [hTy]))
+      unifyTy(st, texprTy(tArgs[1]), TArrow([], valTy, thunkEff))
+      let zH = zonkTy(st, hTy)
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zH, restEff))
+      propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
+      TEBuiltin("asyncSpawn", tArgs, TEnum("Task", [zH, zonkTy(st, valTy)]))
+    } else if bName == "asyncAwait" {
+      let hTy = freshTyVar(st)
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+      TEBuiltin("asyncAwait", tArgs, zonkTy(st, valTy))
+    } else if bName == "asyncCancel" {
+      let hTy = freshTyVar(st)
+      let valTy = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+      TEBuiltin("asyncCancel", tArgs, TUnit)
+    } else if bName == "asyncRaceIndex" {
+      let hTy = freshTyVar(st)
+      let valTy1 = freshTyVar(st)
+      let valTy2 = freshTyVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy1]))
+      unifyTy(st, texprTy(tArgs[1]), TEnum("Task", [hTy, valTy2]))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+      TEBuiltin("asyncRaceIndex", tArgs, TInt)
+    } else if bName == "asyncSpawnBg" {
+      let thunkEff = freshRowVar(st)
+      unifyTy(st, texprTy(tArgs[0]), TArrow([], TUnit, thunkEff))
+      let restEff = freshRowVar(st)
+      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+      propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
+      TEBuiltin("asyncSpawnBg", tArgs, TUnit)
     } else {
       fail("unknown builtin '" ++ bName ++ "'")
     }
@@ -2278,18 +2400,14 @@ fn findTraitsWithMethod(
 }
 
 fn dischargeLocalEffs(st: InferSt, activeLocals: Array<String>, currEff: Row, callEffRaw: Row) -> Unit {
-  if arrLen(activeLocals) == 0 {
-    unifyRow(st, "effect", currEff, callEffRaw)
-  } else {
-    let flat = flattenRow(zonkRow(st, callEffRaw))
-    let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
-    let tailRow = match flat.tail {
-      NoneVal     => REmpty,
-      SomeVal(rv) => RVar(rv)
-    }
-    let rebuilt = arrFold(arrReverse(keptItems), tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
-    unifyRow(st, "effect", currEff, rebuilt)
+  let flat = flattenRow(zonkRow(st, callEffRaw))
+  let keptItems = arrFilter(flat.items, fn(it) => !arrContainsStr(activeLocals, it.label))
+  let tailRow = match flat.tail {
+    NoneVal     => freshRowVar(st),
+    SomeVal(rv) => RVar(rv)
   }
+  let rebuilt = arrFold(arrReverse(keptItems), tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
+  unifyRow(st, "effect", currEff, rebuilt)
 }
 
 fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, callEff: Row) -> Row {
@@ -3310,7 +3428,13 @@ fn seedBuiltins() -> StrMap<EnvEntry> {
   let b40 = smapSet(b39, "futureWrite", EnvBuiltin("futureWrite", 2))
   let b41 = smapSet(b40, "futureDropReadable", EnvBuiltin("futureDropReadable", 1))
   let b42 = smapSet(b41, "futureDropWritable", EnvBuiltin("futureDropWritable", 1))
-  smapSet(b42, "bytesToStr", EnvBuiltin("bytesToStr", 1))
+  let b43 = smapSet(b42, "asyncScope", EnvBuiltin("asyncScope", 1))
+  let b44 = smapSet(b43, "asyncSpawn", EnvBuiltin("asyncSpawn", 2))
+  let b45 = smapSet(b44, "asyncAwait", EnvBuiltin("asyncAwait", 1))
+  let b46 = smapSet(b45, "asyncCancel", EnvBuiltin("asyncCancel", 1))
+  let b47 = smapSet(b46, "asyncRaceIndex", EnvBuiltin("asyncRaceIndex", 2))
+  let b48 = smapSet(b47, "asyncSpawnBg", EnvBuiltin("asyncSpawnBg", 1))
+  smapSet(b48, "bytesToStr", EnvBuiltin("bytesToStr", 1))
 }
 
 pub fn inferModuleWithSpans(
@@ -3478,7 +3602,9 @@ fn inferModuleBody(
     { isPub: false, name: "Stream", tyVars: [freshId(st)], ctors: [{ name: "__StreamHandle", fields: [TInt] }] },
     { isPub: false, name: "StreamWriter", tyVars: [freshId(st)], ctors: [{ name: "__StreamWriterHandle", fields: [TInt] }] },
     { isPub: false, name: "Future", tyVars: [freshId(st)], ctors: [{ name: "__FutureHandle", fields: [TInt] }] },
-    { isPub: false, name: "FutureWriter", tyVars: [freshId(st)], ctors: [{ name: "__FutureWriterHandle", fields: [TInt] }] }
+    { isPub: false, name: "FutureWriter", tyVars: [freshId(st)], ctors: [{ name: "__FutureWriterHandle", fields: [TInt] }] },
+    { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], ctors: [{ name: "__AsyncScope", fields: [] }] },
+    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__TaskHandle", fields: [] }] }
   ]
   arrEach(builtinHandleEnums, fn(be) => {
     enumMap = smapSet(enumMap, be.name, be)
@@ -3984,7 +4110,22 @@ fn inferModuleBody(
         SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
         NoneVal     => freshTyVar(st)
       }
-      let fnEff = freshRowVar(st)
+      let fnEff = match fnDecl.effRow {
+        NoneVal => freshRowVar(st),
+        SomeVal(er) => {
+          let tail = match er.rest {
+            NoneVal     => REmpty,
+            SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+          }
+          arrFold(arrReverse(er.effs), tail, fn(eAcc, it) => {
+            let canonEff = smapGetOr(refGet(st.effAliases), it.name, it.name)
+            if canonEff != "St" && canonEff != "AsyncScope" && !smapHas(effMap, it.name) && !smapHas(effMap, canonEff) {
+              fail("unknown effect '" ++ it.name ++ "' in effect row annotation on '" ++ fnDecl.name ++ "'")
+            } else { () }
+            elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, eAcc)
+          })
+        }
+      }
 
       // Enforce trait method signature contract if this is a synthesized `__impl$...` function
       let implPinIds = match smapGet(implMethodSpecs, fnDecl.name) {

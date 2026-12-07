@@ -1,0 +1,117 @@
+import { Show } from "std/traits"
+import { Result, OkVal, ErrVal } from "std/result"
+import { strJoin } from "std/string"
+import { both, both3, all, parMap, race, raceEither } from "std/async"
+import { MonotonicClock } from "wasi:clocks@0.3.0"
+
+// tests/async_concur.rowa — Function-Color-Free Structured Concurrency (`asyncScope`, `Task<h, a>`, `std/async`)
+// Verifies pure Core Wasm 3.0 execution, `handle`-mocked WIT clocks, nested scopes, and multi-shot effect composition.
+
+effect Trace {
+  fn log(msg: String) -> Unit
+}
+
+effect Amb {
+  fn flip() -> Bool
+}
+
+fn computeFib(n: Int) -> Int / {} {
+  if n <= 1 { n } else { computeFib(n - 1) + computeFib(n - 2) }
+}
+
+pub fn testStructuredScopeAndCombinators() -> String / {} {
+  let sumRepeatedAwait = asyncScope(fn(s) => {
+    let t1 = s.spawn(fn() => computeFib(10))
+    let t2 = s.spawn(fn() => computeFib(9))
+    // `Task.await()` is idempotent on completed tasks
+    t1.await() + t1.await() + t2.await()
+  })
+
+  let nested = asyncScope(fn(outer) => {
+    let outerTask = outer.spawn(fn() => 100)
+    let innerVal = asyncScope(fn(inner) => {
+      let a = inner.spawn(fn() => 20)
+      let b = inner.spawn(fn() => 3)
+      let unused = inner.spawn(fn() => 999)
+      unused.cancel()
+      a.await() + b.await()
+    })
+    outerTask.await() + innerVal
+  })
+
+  let pair = both(fn() => "rowa", fn() => 42)
+  let triple = both3(fn() => 10, fn() => 20, fn() => 12)
+  let mapped = parMap([1, 2, 3, 4], fn(x) => x * x)
+  let gathered = all([fn() => "a", fn() => "b", fn() => "c"])
+  let r1 = race(fn() => 77, fn() => 88)
+  let r2: Result<Int, String> = raceEither(fn() => 99, fn() => "other")
+  let r2Str = match r2 {
+    OkVal(n)  => "L:" ++ n.show(),
+    ErrVal(s) => "R:" ++ s
+  }
+
+  sumRepeatedAwait.show() ++ "|" ++
+  nested.show() ++ "|" ++
+  pair.0 ++ "=" ++ pair.1.show() ++ "|" ++
+  (triple.0 + triple.1 + triple.2).show() ++ "|" ++
+  mapped.show() ++ "|" ++
+  strJoin(gathered, ",") ++ "|" ++
+  r1.show() ++ "|" ++
+  r2Str
+}
+
+pub fn testMockedWasiClockInParMap() -> String / {} {
+  let mut simulatedNs = 0L
+  let mut events: Array<String> = []
+  let results = handle {
+    parMap([10L, 25L, 5L], fn(delayMs) => {
+      MonotonicClock.waitFor(delayMs * 1000000L)
+      Trace.log("done:" ++ delayMs.show())
+      MonotonicClock.now() / 1000000L
+    })
+  } with {
+    MonotonicClock.now() => resume(simulatedNs),
+    MonotonicClock.getResolution() => resume(1000L),
+    MonotonicClock.waitFor(ns) => {
+      simulatedNs = simulatedNs + ns
+      resume(())
+    },
+    MonotonicClock.waitUntil(when) => {
+      simulatedNs = when
+      resume(())
+    },
+    Trace.log(m) => {
+      events = events.push(m)
+      resume(())
+    }
+  }
+  results.show() ++ "|" ++ strJoin(events, ";")
+}
+
+pub fn testMultiShotInsideAsyncScope() -> Array<Int> / {} {
+  asyncScope(fn(s) => {
+    let t1 = s.spawn(fn() => {
+      handle {
+        if Amb.flip() { [10] } else { [20] }
+      } with {
+        Amb.flip() => resume(true).concat(resume(false))
+      }
+    })
+    let t2 = s.spawn(fn() => {
+      handle {
+        if Amb.flip() { [1] } else { [2] }
+      } with {
+        Amb.flip() => resume(true).concat(resume(false))
+      }
+    })
+    let xs = t1.await()
+    let ys = t2.await()
+    xs.fold([], fn(acc, x) => acc.concat(ys.map(fn(y) => x + y)))
+  })
+}
+
+pub fn testAsyncConcurBool() -> Bool / {} {
+  testStructuredScopeAndCombinators() == "144|123|rowa=42|42|[1, 4, 9, 16]|a,b,c|77|L:99" &&
+  testMockedWasiClockInParMap() == "[10, 35, 40]|done:10;done:25;done:5" &&
+  testMultiShotInsideAsyncScope().show() == "[11, 12, 21, 22]"
+}

@@ -559,7 +559,7 @@ pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
 }
 
 fn isPhantomLocalEff(name: String) -> Bool {
-  name == "St" || strStartsWith(name, "Local(")
+  name == "St" || name == "AsyncScope" || strStartsWith(name, "Local(")
 }
 
 pub fn canonEffNames(r: Row) -> Array<String> {
@@ -637,7 +637,21 @@ type PendingMonoFn = {
   rowArgs: Array<Row>,
   paramTys: Array<Ty>,
   retTy: Ty,
-  effNames: Array<String>
+  effNames: Array<String>,
+  hasDeepEff: Bool
+}
+
+type AsyncRtFuncs = {
+  scopeNewIdx: Int,
+  scopeCleanupIdx: Int,
+  taskNewDoneIdx: Int,
+  taskNewPendingIdx: Int,
+  taskCompleteIdx: Int,
+  taskGetSyncIdx: Int,
+  taskAwaitCpsIdx: Int,
+  taskCancelIdx: Int,
+  taskRaceSyncIdx: Int,
+  taskRaceCpsIdx: Int
 }
 
 type FutureRtHelpers = {
@@ -656,6 +670,9 @@ type CompRtInfo = {
   wsDropIdx: Int,
   wJoinIdx: Int,
   subtaskDropIdx: Int,
+  subtaskCancelIdx: Int,
+  cancelFiberFuncIdx: Int,
+  cancelAllActiveIdx: Int,
   waitNodeTypeIdx: Int,
   waitHandlerSigIdx: Int,
   streamU8NewFuncIdx: Int,
@@ -697,11 +714,15 @@ type CGState = {
   enumFullCache: Ref<StrMap<EnumLayout>>,
   closCache: Ref<StrMap<ClosureLayout>>,
   evCache: Ref<StrMap<EvStructLayout>>,
-  monoCache: Ref<StrMap<{ funcIdx: Int, effNames: Array<String> }>>,
+  monoCache: Ref<StrMap<{ funcIdx: Int, effNames: Array<String>, hasDeepEff: Bool }>>,
   worklist: Ref<Array<PendingMonoFn>>,
   workHead: Ref<Int>,
   deepEffs: Array<String>,
   nextCpsId: Ref<Int>,
+  taskCellTypeIdx: Ref<Int>,
+  taskNodeTypeIdx: Ref<Int>,
+  scopeCellTypeIdx: Ref<Int>,
+  asyncRtOpt: Ref<Opt<AsyncRtFuncs>>,
   compRtOpt: Ref<Opt<CompRtInfo>>
 }
 
@@ -806,7 +827,7 @@ fn exprHasOpenClosureCall(e: TExpr) -> Bool {
       (!isStaticFn && callHasOpen) || exprHasOpenClosureCall(f) || arrAny(args, exprHasOpenClosureCall)
     },
     TEBuiltin(bNm, args, _) => {
-      if bNm == "runSt" && arrLen(args) == 1 {
+      if (bNm == "runSt" || bNm == "asyncScope") && arrLen(args) == 1 {
         match args[0] {
           TELam(_, b, _, _) => exprHasOpenClosureCall(b),
           other             => exprHasOpenClosureCall(other)
@@ -940,6 +961,10 @@ fn mkCGStateWithExactDeep(tprog: TProgram, exactDeepEffs: Array<String>) -> CGSt
     workHead: refNew(0),
     deepEffs: exactDeepEffs,
     nextCpsId: refNew(0),
+    taskCellTypeIdx: refNew(-1),
+    taskNodeTypeIdx: refNew(-1),
+    scopeCellTypeIdx: refNew(-1),
+    asyncRtOpt: refNew(NoneVal),
     compRtOpt: refNew(NoneVal)
   }
 }
@@ -1255,7 +1280,7 @@ fn rowHasDeepEff(cg: CGState, r: Row) -> Bool {
   if arrLen(cg.deepEffs) == 0 {
     false
   } else {
-    arrAny(canonEffNames(r), fn(en) => arrContainsStr(cg.deepEffs, en))
+    arrAny(flattenRow(r).items, fn(it) => arrContainsStr(cg.deepEffs, it.label))
   }
 }
 
@@ -1329,6 +1354,44 @@ fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
   }
 }
 
+fn ensureAsyncGcTypes(cg: CGState) -> { taskCellIdx: Int, taskNodeIdx: Int, scopeCellIdx: Int } {
+  let curCell = refGet(cg.taskCellTypeIdx)
+  if curCell >= 0 {
+    {
+      taskCellIdx: curCell,
+      taskNodeIdx: refGet(cg.taskNodeTypeIdx),
+      scopeCellIdx: refGet(cg.scopeCellTypeIdx)
+    }
+  } else {
+    let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+    let cellSlot = reserveRecSlot(cg)
+    let nodeSlot = reserveRecSlot(cg)
+    let scopeSlot = reserveRecSlot(cg)
+    refSet(cg.taskCellTypeIdx, cellSlot.typeIdx)
+    refSet(cg.taskNodeTypeIdx, nodeSlot.typeIdx)
+    refSet(cg.scopeCellTypeIdx, scopeSlot.typeIdx)
+    fillRecSlot(cg, cellSlot.slotPos, STStructFinal([
+      { vt: VTI32, isMut: true },                         // 0: state (0=PENDING, 1=DONE, 2=CANCELLED)
+      { vt: VTI32, isMut: true },                         // 1: fiberId
+      { vt: VTAnyRef, isMut: true },                      // 2: val
+      { vt: VTRefNull(kLay.closBaseIdx), isMut: true },   // 3: waiter
+      { vt: VTI32, isMut: true }                          // 4: waiterFid
+    ]))
+    fillRecSlot(cg, nodeSlot.slotPos, STStructFinal([
+      { vt: VTRefNull(cellSlot.typeIdx), isMut: false },  // 0: cell
+      { vt: VTRefNull(nodeSlot.typeIdx), isMut: false }   // 1: next
+    ]))
+    fillRecSlot(cg, scopeSlot.slotPos, STStructFinal([
+      { vt: VTRefNull(nodeSlot.typeIdx), isMut: true }    // 0: head
+    ]))
+    {
+      taskCellIdx: cellSlot.typeIdx,
+      taskNodeIdx: nodeSlot.typeIdx,
+      scopeCellIdx: scopeSlot.typeIdx
+    }
+  }
+}
+
 fn toValType(cg: CGState, t: Ty) -> ValType {
   match t {
     TInt                => VTI32,
@@ -1341,7 +1404,15 @@ fn toValType(cg: CGState, t: Ty) -> ValType {
     TRegion(_)          => VTI32,
     TArray(elem)        => VTRefNull(getArrayLayout(cg, elem)),
     TRef(_, inn)        => VTRefNull(getRefLayout(cg, inn)),
-    TEnum(n, as)        => VTRefNull(getEnumBaseIdx(cg, n, as)),
+    TEnum(n, as) => {
+      if n == "Task" {
+        VTRefNull(ensureAsyncGcTypes(cg).taskCellIdx)
+      } else if n == "AsyncScope" {
+        VTRefNull(ensureAsyncGcTypes(cg).scopeCellIdx)
+      } else {
+        VTRefNull(getEnumBaseIdx(cg, n, as))
+      }
+    },
     TVar(_)             => VTAnyRef,
     TRecord(r)          => VTRefNull(getRecordLayout(cg, r).structIdx),
     TVariant(r)         => VTRefNull(getVariantLayout(cg, r).baseTypeIdx),
@@ -1386,7 +1457,7 @@ fn unboxFromAnyRef(cg: CGState, targetTy: Ty) -> ByteSeq {
 
 // --- Monomorphization Queue ---
 
-fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>) -> { funcIdx: Int, effNames: Array<String> } {
+fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>) -> { funcIdx: Int, effNames: Array<String>, hasDeepEff: Bool } {
   let keyParts = arrConcat(arrMap(tyArgs, tyKey), arrMap(rowArgs, rowKey))
   let key = fnName ++ "<" ++ strJoin(keyParts, ",") ++ ">"
   match smapGet(refGet(cg.monoCache), key) {
@@ -1404,6 +1475,7 @@ fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<R
       let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
       let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
       let effNames = canonEffNames(effRow)
+      let hasDeep = rowHasDeepEff(cg, effRow)
       let fIdx = allocFuncIdx(cg)
       let pending = {
         funcIdx: fIdx,
@@ -1412,9 +1484,10 @@ fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Array<R
         rowArgs: closedRAs,
         paramTys: paramTys,
         retTy: retTy,
-        effNames: effNames
+        effNames: effNames,
+        hasDeepEff: hasDeep
       }
-      let entry = { funcIdx: fIdx, effNames: effNames }
+      let entry = { funcIdx: fIdx, effNames: effNames, hasDeepEff: hasDeep }
       refSet(cg.monoCache, smapSet(refGet(cg.monoCache), key, entry))
       refSet(cg.worklist, arrPush(refGet(cg.worklist), pending))
       entry
@@ -2514,6 +2587,16 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
                 bName == "futureNew" || bName == "futureDropReadable" || bName == "futureDropWritable" ||
                 bName == "futureAwait$cps" || bName == "futureWrite$cps" {
         emitCompConcurrencyBuiltin(cg, fnSt, inTail, bName, args, resTy)
+      } else if bName == "__scopeNew" || bName == "__scopeCleanup" ||
+                bName == "__taskNewDone" || bName == "__taskNewPending" || bName == "__taskComplete" ||
+                bName == "__taskGetSync" || bName == "__taskAwait$cps" || bName == "__taskCancel" ||
+                bName == "__taskRaceSync" || bName == "__taskRace$cps" ||
+                bName == "__getCurrFiber" || bName == "__setCurrFiber" ||
+                bName == "__enterBgFiber" || bName == "__bgFiberDone" {
+        emitAsyncTaskBuiltin(cg, fnSt, inTail, bName, args)
+      } else if bName == "asyncScope" || bName == "asyncSpawn" || bName == "asyncAwait" ||
+                bName == "asyncCancel" || bName == "asyncRaceIndex" || bName == "asyncSpawnBg" {
+        emitExprAt(cg, fnSt, inTail, directLowerExpr(cg, emptyCpsCtx(), e))
       } else if bName == "runSt" {
         match args[0] {
           TELam(_, body, _, _) => emitExprAt(cg, fnSt, inTail, body),
@@ -3307,6 +3390,29 @@ fn exprCanPerformDeep(cg: CGState, ctx: CpsCtx, e: TExpr) -> Bool {
           TELam(_, body, _, _) => exprCanPerformDeep(cg, ctx, body),
           other                => exprCanPerformDeep(cg, ctx, other)
         }
+      } else if bName == "asyncScope" && arrLen(args) == 1 {
+        if arrContainsStr(cg.deepEffs, "AsyncScope") {
+          true
+        } else {
+          match args[0] {
+            TELam(_, body, _, _) => exprCanPerformDeep(cg, ctx, body),
+            other                => exprCanPerformDeep(cg, ctx, other)
+          }
+        }
+      } else if bName == "asyncSpawn" && arrLen(args) == 2 {
+        if arrContainsStr(cg.deepEffs, "AsyncScope") {
+          true
+        } else {
+          let thunkDeep = match texprTy(args[1]) {
+            TArrow(_, _, ef) => rowHasDeepEff(cg, ef),
+            _                => false
+          }
+          thunkDeep || arrAny(args, fn(a) => exprCanPerformDeep(cg, ctx, a))
+        }
+      } else if (bName == "asyncAwait" || bName == "asyncRaceIndex") && arrContainsStr(cg.deepEffs, "AsyncScope") {
+        true
+      } else if bName == "asyncSpawnBg" && arrContainsStr(cg.deepEffs, "Async") {
+        true
       } else if (bName == "streamReadBytes" || bName == "streamWriteBytes" || bName == "futureAwait" || bName == "futureWrite") && arrContainsStr(cg.deepEffs, "Async") {
         true
       } else {
@@ -3403,6 +3509,41 @@ fn cpsLowerHandle(
   )
 }
 
+fn cpsLowerAsyncScope(
+  cg: CGState,
+  ctx: CpsCtx,
+  fnArg: TExpr,
+  resTy: Ty,
+  k: CpsCont
+) -> TExpr {
+  let cResTy = cpsTy(cg, resTy)
+  let scopeVar = freshCpsName(cg, "__ascope")
+  let scopeTy = TEnum("AsyncScope", [TUnit])
+  let kCleanup = mkKContClosure(cg, cResTy, fn(resValExpr) => {
+    TELetIn(
+      "_sc_cln",
+      TEBuiltin("__scopeCleanup", [TELocalVar(scopeVar, scopeTy)], TUnit),
+      TUnit,
+      applyCont(k, resValExpr),
+      TVar(-1)
+    )
+  })
+  let innerRun = match fnArg {
+    TELam(ps, body, _, _) => {
+      let pNm = if arrLen(ps) > 0 { ps[0].name } else { "_s" }
+      TELetIn(pNm, TELocalVar(scopeVar, scopeTy), scopeTy, cpsLowerExpr(cg, ctx, body, KCallClos(kCleanup)), TVar(-1))
+    },
+    otherFn => {
+      let fnEff = match texprTy(otherFn) {
+        TArrow(_, _, ef) => ef,
+        _                => RExtend("AsyncScope", TUnit, REmpty)
+      }
+      cpsLowerExpr(cg, ctx, TEApp(otherFn, [TELocalVar(scopeVar, scopeTy)], fnEff, resTy), KCallClos(kCleanup))
+    }
+  }
+  TELetIn(scopeVar, TEBuiltin("__scopeNew", [], scopeTy), scopeTy, innerRun, TVar(-1))
+}
+
 fn directLowerExpr(cg: CGState, ctx: CpsCtx, e: TExpr) -> TExpr {
   match e {
     TELitInt(n)       => TELitInt(n),
@@ -3458,6 +3599,62 @@ fn directLowerExpr(cg: CGState, ctx: CpsCtx, e: TExpr) -> TExpr {
           },
           _ => TEBuiltin(bName, arrMap(args, fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
         }
+      } else if bName == "asyncScope" && arrLen(args) == 1 {
+        if arrContainsStr(cg.deepEffs, "AsyncScope") {
+          let idK = mkIdentityKClosure(cg)
+          unboxAnyExpr(cpsLowerAsyncScope(cg, ctx, args[0], t, KCallClos(idK)), cpsTy(cg, t))
+        } else {
+          let cResTy = cpsTy(cg, t)
+          let scopeVar = freshCpsName(cg, "__ascope")
+          let resVar = freshCpsName(cg, "__asres")
+          let scopeTy = TEnum("AsyncScope", [TUnit])
+          let evalBody = match args[0] {
+            TELam(ps, body, _, _) => {
+              let pNm = if arrLen(ps) > 0 { ps[0].name } else { "_s" }
+              TELetIn(pNm, TELocalVar(scopeVar, scopeTy), scopeTy, directLowerExpr(cg, ctx, body), cResTy)
+            },
+            otherFn => {
+              let fnEff = match texprTy(otherFn) {
+                TArrow(_, _, ef) => cpsRow(cg, ef),
+                _                => REmpty
+              }
+              TEApp(directLowerExpr(cg, ctx, otherFn), [TELocalVar(scopeVar, scopeTy)], fnEff, cResTy)
+            }
+          }
+          TELetIn(scopeVar, TEBuiltin("__scopeNew", [], scopeTy), scopeTy,
+            TELetIn(resVar, evalBody, cResTy,
+              TELetIn("_sc_cln", TEBuiltin("__scopeCleanup", [TELocalVar(scopeVar, scopeTy)], TUnit), TUnit,
+                TELocalVar(resVar, cResTy),
+                cResTy
+              ),
+              cResTy
+            ),
+            cResTy
+          )
+        }
+      } else if bName == "asyncSpawn" && arrLen(args) == 2 {
+        let dScope = directLowerExpr(cg, ctx, args[0])
+        let dThunk = directLowerExpr(cg, ctx, args[1])
+        let thunkInfo = match texprTy(args[1]) {
+          TArrow(_, vt, ef) => { vt: cpsTy(cg, vt), ef: cpsRow(cg, ef) },
+          _                 => { vt: TUnit, ef: REmpty }
+        }
+        let callExpr = TEApp(dThunk, [], thunkInfo.ef, thunkInfo.vt)
+        TEBuiltin("__taskNewDone", [dScope, boxAnyExpr(callExpr)], cpsTy(cg, t))
+      } else if bName == "asyncAwait" && arrLen(args) == 1 {
+        let cResTy = cpsTy(cg, t)
+        unboxAnyExpr(TEBuiltin("__taskGetSync", [directLowerExpr(cg, ctx, args[0])], TVar(-1)), cResTy)
+      } else if bName == "asyncCancel" && arrLen(args) == 1 {
+        TEBuiltin("__taskCancel", [directLowerExpr(cg, ctx, args[0])], TUnit)
+      } else if bName == "asyncRaceIndex" && arrLen(args) == 2 {
+        TEBuiltin("__taskRaceSync", [directLowerExpr(cg, ctx, args[0]), directLowerExpr(cg, ctx, args[1])], TInt)
+      } else if bName == "asyncSpawnBg" && arrLen(args) == 1 {
+        let dThunk = directLowerExpr(cg, ctx, args[0])
+        let thunkEff = match texprTy(args[0]) {
+          TArrow(_, _, ef) => cpsRow(cg, ef),
+          _                => REmpty
+        }
+        TEApp(dThunk, [], thunkEff, TUnit)
       } else {
         TEBuiltin(bName, arrMap(args, fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
       }
@@ -3722,6 +3919,106 @@ fn cpsLowerExpr(cg: CGState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
             TELam(_, body, _, _) => cpsLowerExpr(cg, ctx, body, k),
             thunk => cpsLowerExpr(cg, ctx, TEApp(thunk, [], REmpty, resTy), k)
           }
+        } else if bName == "asyncScope" && arrLen(args) == 1 {
+          cpsLowerAsyncScope(cg, ctx, args[0], resTy, k)
+        } else if bName == "asyncSpawn" && arrLen(args) == 2 {
+          cpsEvalOne(cg, ctx, args[0], fn(dScope) => {
+            cpsEvalOne(cg, ctx, args[1], fn(dThunk) => {
+              let thunkInfo = match texprTy(args[1]) {
+                TArrow(_, vt, ef) => { vt: cpsTy(cg, vt), ef: cpsRow(cg, ef) },
+                _                 => { vt: TUnit, ef: REmpty }
+              }
+              let cTaskTy = cpsTy(cg, resTy)
+              if rowHasDeepEff(cg, thunkInfo.ef) {
+                if arrContainsStr(cg.deepEffs, "AsyncScope") {
+                  let savedFidVar = freshCpsName(cg, "__pfid")
+                  let cellVar = freshCpsName(cg, "__tcell")
+                  let rawDoneParam = freshCpsName(cg, "__tdone_v")
+                  let kTaskDone = TELam(
+                    [{ name: rawDoneParam, ty: TVar(-2) }],
+                    TEBuiltin("__taskComplete", [TELocalVar(cellVar, cTaskTy), TELocalVar(rawDoneParam, TVar(-1))], TVar(-1)),
+                    REmpty,
+                    kClosureTy()
+                  )
+                  TELetIn(savedFidVar, TEBuiltin("__getCurrFiber", [], TInt), TInt,
+                    TELetIn(cellVar, TEBuiltin("__taskNewPending", [dScope], cTaskTy), cTaskTy,
+                      TELetIn("_start", TEApp(dThunk, [kTaskDone], thunkInfo.ef, TVar(-1)), TVar(-1),
+                        TELetIn("_rfid", TEBuiltin("__setCurrFiber", [TELocalVar(savedFidVar, TInt)], TUnit), TUnit,
+                          applyCont(k, TELocalVar(cellVar, cTaskTy)),
+                          TVar(-1)
+                        ),
+                        TVar(-1)
+                      ),
+                      TVar(-1)
+                    ),
+                    TVar(-1)
+                  )
+                } else {
+                  let kAfterThunk = mkKContClosure(cg, thunkInfo.vt, fn(vExpr) => {
+                    applyCont(k, TEBuiltin("__taskNewDone", [dScope, boxAnyExpr(vExpr)], cTaskTy))
+                  })
+                  TEApp(dThunk, [kAfterThunk], thunkInfo.ef, TVar(-1))
+                }
+              } else {
+                let callExpr = TEApp(dThunk, [], thunkInfo.ef, thunkInfo.vt)
+                applyCont(k, TEBuiltin("__taskNewDone", [dScope, boxAnyExpr(callExpr)], cTaskTy))
+              }
+            })
+          })
+        } else if bName == "asyncAwait" && arrLen(args) == 1 {
+          cpsEvalOne(cg, ctx, args[0], fn(dTask) => {
+            let ret1 = cpsTy(cg, resTy)
+            if arrContainsStr(cg.deepEffs, "AsyncScope") {
+              let kClos = reifyCont(cg, k, ret1)
+              TEBuiltin("__taskAwait$cps", [dTask, kClos], TVar(-1))
+            } else {
+              applyCont(k, unboxAnyExpr(TEBuiltin("__taskGetSync", [dTask], TVar(-1)), ret1))
+            }
+          })
+        } else if bName == "asyncCancel" && arrLen(args) == 1 {
+          cpsEvalOne(cg, ctx, args[0], fn(dTask) => {
+            applyCont(k, TEBuiltin("__taskCancel", [dTask], TUnit))
+          })
+        } else if bName == "asyncRaceIndex" && arrLen(args) == 2 {
+          cpsEvalOne(cg, ctx, args[0], fn(d1) => {
+            cpsEvalOne(cg, ctx, args[1], fn(d2) => {
+              if arrContainsStr(cg.deepEffs, "AsyncScope") {
+                let kClos = reifyCont(cg, k, TInt)
+                TEBuiltin("__taskRace$cps", [d1, d2, kClos], TVar(-1))
+              } else {
+                applyCont(k, TEBuiltin("__taskRaceSync", [d1, d2], TInt))
+              }
+            })
+          })
+        } else if bName == "asyncSpawnBg" && arrLen(args) == 1 {
+          cpsEvalOne(cg, ctx, args[0], fn(dThunk) => {
+            let thunkEff = match texprTy(args[0]) {
+              TArrow(_, _, ef) => cpsRow(cg, ef),
+              _                => REmpty
+            }
+            if rowHasDeepEff(cg, thunkEff) && arrContainsStr(cg.deepEffs, "Async") {
+              let savedFidVar = freshCpsName(cg, "__bg_pfid")
+              let rawDoneParam = freshCpsName(cg, "__bg_done")
+              let kBgDone = TELam(
+                [{ name: rawDoneParam, ty: TVar(-2) }],
+                TEBuiltin("__bgFiberDone", [], TVar(-1)),
+                REmpty,
+                kClosureTy()
+              )
+              TELetIn(savedFidVar, TEBuiltin("__enterBgFiber", [], TInt), TInt,
+                TELetIn("_bg_start", TEApp(dThunk, [kBgDone], thunkEff, TVar(-1)), TVar(-1),
+                  TELetIn("_bg_rfid", TEBuiltin("__setCurrFiber", [TELocalVar(savedFidVar, TInt)], TUnit), TUnit,
+                    applyCont(k, TELitUnit),
+                    TVar(-1)
+                  ),
+                  TVar(-1)
+                ),
+                TVar(-1)
+              )
+            } else {
+              TELetIn("_bg_sync", TEApp(dThunk, [], thunkEff, TUnit), TUnit, applyCont(k, TELitUnit), TVar(-1))
+            }
+          })
         } else if (bName == "streamReadBytes" || bName == "streamWriteBytes" || bName == "futureAwait" || bName == "futureWrite") && arrContainsStr(cg.deepEffs, "Async") {
           cpsEvalList(cg, ctx, args, 0, [], fn(dArgs) => {
             let ret1 = cpsTy(cg, resTy)
@@ -3832,7 +4129,7 @@ fn drainWorklist(cg: CGState) -> Unit {
     let rm = zipSubstRowLoop(item.decl.rowVars, item.rowArgs, 0, [])
     let specBody0 = substAndCloseTExpr(tm, rm, item.decl.body)
 
-    let isDeepFn = arrAny(item.effNames, fn(en) => arrContainsStr(cg.deepEffs, en))
+    let isDeepFn = item.hasDeepEff
     let cpsParamTys = arrMap(item.paramTys, fn(pt) => cpsTy(cg, pt))
     let baseDeclParams = arrMapIdx(item.decl.params, fn(idx, p) => { name: p.name, ty: cpsParamTys[idx] })
     let lowered = if arrLen(cg.deepEffs) == 0 {
@@ -3917,6 +4214,9 @@ pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
       if arrAny(flattenRow(closedEffRow).items, fn(it) => it.label == "St") {
         fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled state effect 'St' (wrap in 'runSt(fn() => ...)')"))
       }
+      if arrAny(flattenRow(closedEffRow).items, fn(it) => it.label == "AsyncScope") {
+        fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled concurrency scope effect 'AsyncScope' (wrap in 'asyncScope(fn(s) => ...)')"))
+      }
       let effNames = canonEffNames(closedEffRow)
       if arrLen(effNames) > 0 {
         fail(formatDiagnostic(pf.filePath, pf.src, pf.span, "exported 'pub fn " ++ pf.name ++ "' has unhandled effect(s): " ++ strJoin(effNames, ", ") ++ " (handle them with 'handle' or declare 'world \"...\"' at the top of the component root)"))
@@ -3974,6 +4274,452 @@ pub fn compileProgramToWasm(tprogRaw: TProgram) -> Bytes {
 // ============================================================================
 // WebAssembly Component Model + WASI 0.3 Stackless Async Canonical ABI Engine
 // ============================================================================
+
+fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
+  match refGet(cg.asyncRtOpt) {
+    SomeVal(cached) => cached,
+    NoneVal => {
+      let tys = ensureAsyncGcTypes(cg)
+      let cIdx = tys.taskCellIdx
+      let tnIdx = tys.taskNodeIdx
+      let scIdx = tys.scopeCellIdx
+      let cVt = VTRefNull(cIdx)
+      let tnVt = VTRefNull(tnIdx)
+      let scVt = VTRefNull(scIdx)
+      let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+      let kVt = VTRefNull(kLay.closBaseIdx)
+
+      let compAsyncOpt = match refGet(cg.compRtOpt) {
+        SomeVal(rt) => if rt.wsNewIdx > 0 { SomeVal(rt) } else { NoneVal },
+        NoneVal     => NoneVal
+      }
+      let waitRetCode = match compAsyncOpt {
+        SomeVal(_) => bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]),
+        NoneVal    => bcat(insI32Const(0), insRefI31())
+      }
+
+      let scopeNewF = allocFuncIdx(cg)
+      let scopeCleanupF = allocFuncIdx(cg)
+      let taskNewDoneF = allocFuncIdx(cg)
+      let taskNewPendingF = allocFuncIdx(cg)
+      let taskCompleteF = allocFuncIdx(cg)
+      let taskGetSyncF = allocFuncIdx(cg)
+      let taskAwaitCpsF = allocFuncIdx(cg)
+      let taskCancelF = allocFuncIdx(cg)
+      let taskRaceSyncF = allocFuncIdx(cg)
+      let taskRaceCpsF = allocFuncIdx(cg)
+
+      let built: AsyncRtFuncs = {
+        scopeNewIdx: scopeNewF,
+        scopeCleanupIdx: scopeCleanupF,
+        taskNewDoneIdx: taskNewDoneF,
+        taskNewPendingIdx: taskNewPendingF,
+        taskCompleteIdx: taskCompleteF,
+        taskGetSyncIdx: taskGetSyncF,
+        taskAwaitCpsIdx: taskAwaitCpsF,
+        taskCancelIdx: taskCancelF,
+        taskRaceSyncIdx: taskRaceSyncF,
+        taskRaceCpsIdx: taskRaceCpsF
+      }
+      refSet(cg.asyncRtOpt, SomeVal(built))
+
+      // 1. `taskCancel(cell) -> i32`
+      let cancelHostCode = match compAsyncOpt {
+        SomeVal(rt) => {
+          if rt.cancelFiberFuncIdx > 0 {
+            bcatAll([
+              insLocalGet(0), insStructGet(cIdx, 1), insI32Const(0), insI32GtS(),
+              insIfElse(BTEmpty, bcatAll([insLocalGet(0), insStructGet(cIdx, 1), insCall(rt.cancelFiberFuncIdx)]), NoneVal)
+            ])
+          } else {
+            BEmpty
+          }
+        },
+        NoneVal => BEmpty
+      }
+      putCompiledFunc(cg, taskCancelF, {
+        typeIdx: internFuncSig(cg, [cVt], [VTI32]),
+        locals: [],
+        code: bcatAll([
+          insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
+          insIfElse(
+            BTEmpty,
+            bcatAll([
+              insLocalGet(0), insI32Const(2), insStructSet(cIdx, 0),
+              insLocalGet(0), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
+              cancelHostCode
+            ]),
+            NoneVal
+          ),
+          insI32Const(0)
+        ])
+      })
+
+      // 2. `scopeNew() -> $ScopeCell`
+      putCompiledFunc(cg, scopeNewF, {
+        typeIdx: internFuncSig(cg, [], [scVt]),
+        locals: [],
+        code: bcat(insRefNullType(tnIdx), insStructNew(scIdx))
+      })
+
+      // 3. `scopeCleanup(scope) -> i32`
+      let clnLoop = bcatAll([
+        insLocalGet(1), insRefIsNull(), insBrIf(1),
+        insLocalGet(1), insStructGet(tnIdx, 0), insCall(taskCancelF), insDrop(),
+        insLocalGet(1), insStructGet(tnIdx, 1), insLocalSet(1),
+        insBr(0)
+      ])
+      putCompiledFunc(cg, scopeCleanupF, {
+        typeIdx: internFuncSig(cg, [scVt], [VTI32]),
+        locals: [tnVt],
+        code: bcatAll([
+          insLocalGet(0), insStructGet(scIdx, 0), insLocalSet(1),
+          insBlock(BTEmpty, insLoop(BTEmpty, clnLoop)),
+          insLocalGet(0), insRefNullType(tnIdx), insStructSet(scIdx, 0),
+          insI32Const(0)
+        ])
+      })
+
+      // 4. `taskNewDone(scope, val) -> $TaskCell`
+      putCompiledFunc(cg, taskNewDoneF, {
+        typeIdx: internFuncSig(cg, [scVt, VTAnyRef], [cVt]),
+        locals: [cVt],
+        code: bcatAll([
+          insI32Const(1), insI32Const(0), insLocalGet(1), insRefNullType(kLay.closBaseIdx), insI32Const(0),
+          insStructNew(cIdx), insLocalSet(2),
+          insLocalGet(0),
+          insLocalGet(2),
+          insLocalGet(0), insStructGet(scIdx, 0),
+          insStructNew(tnIdx),
+          insStructSet(scIdx, 0),
+          insLocalGet(2)
+        ])
+      })
+
+      // 5. `taskNewPending(scope) -> $TaskCell`
+      let allocFidCode = match compAsyncOpt {
+        SomeVal(_) => bcatAll([
+          insGlobalGet(3), insLocalTee(1), insI32Const(1), insI32Add(), insGlobalSet(3),
+          insLocalGet(1), insGlobalSet(2)
+        ]),
+        NoneVal => BEmpty
+      }
+      putCompiledFunc(cg, taskNewPendingF, {
+        typeIdx: internFuncSig(cg, [scVt], [cVt]),
+        locals: [VTI32, cVt],
+        code: bcatAll([
+          allocFidCode,
+          insI32Const(0), insLocalGet(1), insRefNullAny(), insRefNullType(kLay.closBaseIdx), insI32Const(0),
+          insStructNew(cIdx), insLocalSet(2),
+          insLocalGet(0),
+          insLocalGet(2),
+          insLocalGet(0), insStructGet(scIdx, 0),
+          insStructNew(tnIdx),
+          insStructSet(scIdx, 0),
+          insLocalGet(2)
+        ])
+      })
+
+      // 6. `taskComplete(cell, val) -> anyref`
+      let fnStTC = newDummyFnSt(2)
+      let wLocTC = allocTempLocal(fnStTC, kVt)
+      let restoreWaiterFidTC = match compAsyncOpt {
+        SomeVal(_) => bcatAll([insLocalGet(0), insStructGet(cIdx, 4), insGlobalSet(2)]),
+        NoneVal    => BEmpty
+      }
+      let codeTC = bcatAll([
+        insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
+        insIfElse(
+          BTVal(VTAnyRef),
+          bcatAll([
+            insLocalGet(0), insLocalGet(1), insStructSet(cIdx, 2),
+            insLocalGet(0), insI32Const(1), insStructSet(cIdx, 0),
+            insLocalGet(0), insStructGet(cIdx, 3), insLocalTee(wLocTC), insRefIsNull(),
+            insIfElse(
+              BTVal(VTAnyRef),
+              waitRetCode,
+              SomeVal(bcatAll([
+                insLocalGet(0), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
+                restoreWaiterFidTC,
+                emitInvokeKCont(cg, fnStTC, insLocalGet(wLocTC), insLocalGet(1))
+              ]))
+            )
+          ]),
+          SomeVal(waitRetCode)
+        )
+      ])
+      putCompiledFunc(cg, taskCompleteF, {
+        typeIdx: internFuncSig(cg, [cVt, VTAnyRef], [VTAnyRef]),
+        locals: refGet(fnStTC.extraLocals),
+        code: codeTC
+      })
+
+      // 7. `taskGetSync(cell) -> anyref`
+      putCompiledFunc(cg, taskGetSyncF, {
+        typeIdx: internFuncSig(cg, [cVt], [VTAnyRef]),
+        locals: [],
+        code: bcatAll([
+          insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Ne(),
+          insIfElse(BTEmpty, insUnreachable(), NoneVal),
+          insLocalGet(0), insStructGet(cIdx, 2)
+        ])
+      })
+
+      // 8. `taskAwait$cps(cell, k) -> anyref`
+      let fnStAw = newDummyFnSt(2)
+      let stLocAw = allocTempLocal(fnStAw, VTI32)
+      let setWaiterFidAw = match compAsyncOpt {
+        SomeVal(_) => bcatAll([insLocalGet(0), insGlobalGet(2), insStructSet(cIdx, 4)]),
+        NoneVal    => BEmpty
+      }
+      let codeAw = bcatAll([
+        insLocalGet(0), insStructGet(cIdx, 0), insLocalTee(stLocAw), insI32Const(1), insI32Eq(),
+        insIfElse(
+          BTVal(VTAnyRef),
+          emitInvokeKCont(cg, fnStAw, insLocalGet(1), bcat(insLocalGet(0), insStructGet(cIdx, 2))),
+          SomeVal(bcatAll([
+            insLocalGet(stLocAw), insI32Eqz(),
+            insIfElse(
+              BTVal(VTAnyRef),
+              bcatAll([
+                insLocalGet(0), insLocalGet(1), insStructSet(cIdx, 3),
+                setWaiterFidAw,
+                waitRetCode
+              ]),
+              SomeVal(insUnreachable())
+            )
+          ]))
+        )
+      ])
+      putCompiledFunc(cg, taskAwaitCpsF, {
+        typeIdx: internFuncSig(cg, [cVt, kVt], [VTAnyRef]),
+        locals: refGet(fnStAw.extraLocals),
+        code: codeAw
+      })
+
+      // 9. `taskRaceSync(c1, c2) -> i32`
+      putCompiledFunc(cg, taskRaceSyncF, {
+        typeIdx: internFuncSig(cg, [cVt, cVt], [VTI32]),
+        locals: [],
+        code: bcatAll([
+          insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
+          insIfElse(
+            BTVal(VTI32),
+            bcatAll([insLocalGet(1), insCall(taskCancelF), insDrop(), insI32Const(0)]),
+            SomeVal(bcatAll([
+              insLocalGet(1), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
+              insIfElse(
+                BTVal(VTI32),
+                bcatAll([insLocalGet(0), insCall(taskCancelF), insDrop(), insI32Const(1)]),
+                SomeVal(insUnreachable())
+              )
+            ]))
+          )
+        ])
+      })
+
+      // 10. `taskRace$cps(c1, c2, k) -> anyref`
+      let flagRefIdx = getRefLayout(cg, TInt)
+      let raceClosSubIdx = addRecDef(cg, STStructSubFinal([kLay.closBaseIdx], [
+        { vt: VTRefNonNull(kLay.codeSigIdx), isMut: false },
+        { vt: VTRefNull(flagRefIdx), isMut: false },
+        { vt: cVt, isMut: false },
+        { vt: kVt, isMut: false },
+        { vt: VTI32, isMut: false },
+        { vt: VTI32, isMut: false }
+      ]))
+      let onRaceWinF = allocFuncIdx(cg)
+      declareRefFunc(cg, onRaceWinF)
+      let fnStRW = newDummyFnSt(2)
+      let envLocRW = allocTempLocal(fnStRW, VTRefNull(raceClosSubIdx))
+      let restoreFidRW = match compAsyncOpt {
+        SomeVal(_) => bcatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 4), insGlobalSet(2)]),
+        NoneVal    => BEmpty
+      }
+      let codeRW = bcatAll([
+        insLocalGet(0), insRefCastNonNull(raceClosSubIdx), insLocalTee(envLocRW),
+        insStructGet(raceClosSubIdx, 1), insStructGet(flagRefIdx, 0),
+        insIfElse(
+          BTVal(VTAnyRef),
+          waitRetCode,
+          SomeVal(bcatAll([
+            insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 1), insI32Const(1), insStructSet(flagRefIdx, 0),
+            insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 2), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
+            insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 2), insCall(taskCancelF), insDrop(),
+            restoreFidRW,
+            emitInvokeKCont(
+              cg,
+              fnStRW,
+              bcat(insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 3)),
+              bcatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 5), insRefI31()])
+            )
+          ]))
+        )
+      ])
+      putCompiledFunc(cg, onRaceWinF, {
+        typeIdx: kLay.codeSigIdx,
+        locals: refGet(fnStRW.extraLocals),
+        code: codeRW
+      })
+
+      let fnStRC = newDummyFnSt(3)
+      let flagLocRC = allocTempLocal(fnStRC, VTRefNull(flagRefIdx))
+      let fidLocRC = allocTempLocal(fnStRC, VTI32)
+      let getCurrFidRC = match compAsyncOpt {
+        SomeVal(_) => insGlobalGet(2),
+        NoneVal    => insI32Const(0)
+      }
+      let codeRC = bcatAll([
+        insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
+        insIfElse(
+          BTVal(VTAnyRef),
+          bcatAll([
+            insLocalGet(1), insCall(taskCancelF), insDrop(),
+            emitInvokeKCont(cg, fnStRC, insLocalGet(2), bcat(insI32Const(0), insRefI31()))
+          ]),
+          SomeVal(bcatAll([
+            insLocalGet(1), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
+            insIfElse(
+              BTVal(VTAnyRef),
+              bcatAll([
+                insLocalGet(0), insCall(taskCancelF), insDrop(),
+                emitInvokeKCont(cg, fnStRC, insLocalGet(2), bcat(insI32Const(1), insRefI31()))
+              ]),
+              SomeVal(bcatAll([
+                insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
+                insLocalGet(1), insStructGet(cIdx, 0), insI32Eqz(),
+                insI32Or(), insI32Eqz(),
+                insIfElse(BTEmpty, insUnreachable(), NoneVal),
+                insI32Const(0), insStructNew(flagRefIdx), insLocalSet(flagLocRC),
+                getCurrFidRC, insLocalSet(fidLocRC),
+                insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
+                insIfElse(
+                  BTEmpty,
+                  bcatAll([
+                    insLocalGet(0),
+                    insRefFunc(onRaceWinF), insLocalGet(flagLocRC), insLocalGet(1), insLocalGet(2), insLocalGet(fidLocRC), insI32Const(0),
+                    insStructNew(raceClosSubIdx),
+                    insStructSet(cIdx, 3),
+                    insLocalGet(0), insLocalGet(fidLocRC), insStructSet(cIdx, 4)
+                  ]),
+                  NoneVal
+                ),
+                insLocalGet(1), insStructGet(cIdx, 0), insI32Eqz(),
+                insIfElse(
+                  BTEmpty,
+                  bcatAll([
+                    insLocalGet(1),
+                    insRefFunc(onRaceWinF), insLocalGet(flagLocRC), insLocalGet(0), insLocalGet(2), insLocalGet(fidLocRC), insI32Const(1),
+                    insStructNew(raceClosSubIdx),
+                    insStructSet(cIdx, 3),
+                    insLocalGet(1), insLocalGet(fidLocRC), insStructSet(cIdx, 4)
+                  ]),
+                  NoneVal
+                ),
+                waitRetCode
+              ]))
+            )
+          ]))
+        )
+      ])
+      putCompiledFunc(cg, taskRaceCpsF, {
+        typeIdx: internFuncSig(cg, [cVt, cVt, kVt], [VTAnyRef]),
+        locals: refGet(fnStRC.extraLocals),
+        code: codeRC
+      })
+
+      built
+    }
+  }
+}
+
+fn emitAsyncTaskBuiltin(
+  cg: CGState,
+  fnSt: FnCG,
+  inTail: Bool,
+  bName: String,
+  args: Array<TExpr>
+) -> ByteSeq {
+  if bName == "__getCurrFiber" {
+    match refGet(cg.compRtOpt) {
+      SomeVal(rt) => if rt.wsNewIdx > 0 { insGlobalGet(2) } else { insI32Const(0) },
+      NoneVal     => insI32Const(0)
+    }
+  } else if bName == "__setCurrFiber" {
+    let fCode = emitExpr(cg, fnSt, args[0])
+    match refGet(cg.compRtOpt) {
+      SomeVal(rt) => if rt.wsNewIdx > 0 { bcatAll([fCode, insGlobalSet(2), insI32Const(0)]) } else { bcatAll([fCode, insDrop(), insI32Const(0)]) },
+      NoneVal     => bcatAll([fCode, insDrop(), insI32Const(0)])
+    }
+  } else if bName == "__enterBgFiber" {
+    match refGet(cg.compRtOpt) {
+      SomeVal(rt) => {
+        if rt.wsNewIdx > 0 {
+          let oldLoc = allocTempLocal(fnSt, VTI32)
+          let fidLoc = allocTempLocal(fnSt, VTI32)
+          bcatAll([
+            insGlobalGet(2), insLocalSet(oldLoc),
+            insGlobalGet(3), insLocalTee(fidLoc), insI32Const(1), insI32Add(), insGlobalSet(3),
+            insLocalGet(fidLoc), insGlobalSet(2),
+            insLocalGet(oldLoc)
+          ])
+        } else {
+          insI32Const(0)
+        }
+      },
+      NoneVal => insI32Const(0)
+    }
+  } else if bName == "__bgFiberDone" {
+    match refGet(cg.compRtOpt) {
+      SomeVal(rt) => {
+        if rt.wsNewIdx > 0 {
+          bcatAll([
+            insGlobalGet(4), insI32Const(0), insI32Ne(),
+            insGlobalGet(1), insRefIsNull(),
+            insI32And(),
+            insIfElse(
+              BTVal(VTAnyRef),
+              bcatAll([
+                insI32Const(0), insGlobalSet(4),
+                insGlobalGet(0), insI32Const(0), insI32Ne(),
+                insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(rt.wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+                insI32Const(0), insRefI31()
+              ]),
+              SomeVal(bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]))
+            )
+          ])
+        } else {
+          bcat(insI32Const(0), insRefI31())
+        }
+      },
+      NoneVal => bcat(insI32Const(0), insRefI31())
+    }
+  } else {
+    let ar = ensureAsyncRtFuncs(cg)
+    let callOp = fn(fIdx: Int) => if inTail { insReturnCall(fIdx) } else { insCall(fIdx) }
+    if bName == "__scopeNew" {
+      callOp(ar.scopeNewIdx)
+    } else if bName == "__scopeCleanup" {
+      bcat(emitExpr(cg, fnSt, args[0]), callOp(ar.scopeCleanupIdx))
+    } else if bName == "__taskNewDone" {
+      bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), callOp(ar.taskNewDoneIdx)])
+    } else if bName == "__taskNewPending" {
+      bcat(emitExpr(cg, fnSt, args[0]), callOp(ar.taskNewPendingIdx))
+    } else if bName == "__taskComplete" {
+      bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), callOp(ar.taskCompleteIdx)])
+    } else if bName == "__taskGetSync" {
+      bcat(emitExpr(cg, fnSt, args[0]), callOp(ar.taskGetSyncIdx))
+    } else if bName == "__taskAwait$cps" {
+      bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), callOp(ar.taskAwaitCpsIdx)])
+    } else if bName == "__taskCancel" {
+      bcat(emitExpr(cg, fnSt, args[0]), callOp(ar.taskCancelIdx))
+    } else if bName == "__taskRaceSync" {
+      bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), callOp(ar.taskRaceSyncIdx)])
+    } else {
+      bcatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), emitExpr(cg, fnSt, args[2]), callOp(ar.taskRaceCpsIdx)])
+    }
+  }
+}
 
 fn extractFutureElemTy(t: Ty) -> Ty {
   match closeTy(t) {
@@ -4928,7 +5674,9 @@ fn emitCabiByteHelpers(cg: CGState, reallocIdx: Int) -> { lowerBytesIdx: Int, li
 }
 
 // Allocate `$WaitNode` & `$WaitHandlerSig` in the WasmGC recursive type group!
-// Global 0 = `$g_ws : (mut i32)`, Global 1 = `$g_wait_head : (mut anyref)`
+// Global 0 = `$g_ws : (mut i32)`, Global 1 = `$g_wait_head : (mut anyref)`,
+// Global 2 = `$g_curr_fiber_id : (mut i32)`, Global 3 = `$g_next_fiber_id : (mut i32)`,
+// Global 4 = `$g_exiting : (mut i32)`
 fn allocWaitNodeTypes(cg: CGState) -> { waitNodeTypeIdx: Int, waitHandlerSigIdx: Int } {
   let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
   let nodeSlot = reserveRecSlot(cg)
@@ -4941,9 +5689,146 @@ fn allocWaitNodeTypes(cg: CGState) -> { waitNodeTypeIdx: Int, waitHandlerSigIdx:
     { vt: VTI32, isMut: false },                            // 3: off
     { vt: VTI32, isMut: false },                            // 4: len
     { vt: VTRefNull(kLay.closBaseIdx), isMut: false },      // 5: k
-    { vt: VTRefNull(nodeSlot.typeIdx), isMut: true }        // 6: next
+    { vt: VTRefNull(nodeSlot.typeIdx), isMut: true },       // 6: next
+    { vt: VTI32, isMut: false },                            // 7: fiberId (-1 = cancel-reap node)
+    { vt: VTI32, isMut: false }                             // 8: waitKind (0 = subtask, 1..4 = stream/future)
   ]))
   { waitNodeTypeIdx: nodeSlot.typeIdx, waitHandlerSigIdx: sigSlot.typeIdx }
+}
+
+fn emitAsyncCancelHelpers(
+  cg: CGState,
+  waitNodeTypeIdx: Int,
+  waitHandlerSigIdx: Int,
+  wsDropIdx: Int,
+  wJoinIdx: Int,
+  subtaskDropIdx: Int,
+  subtaskCancelIdx: Int
+) -> { cancelFiberFuncIdx: Int, cancelAllActiveIdx: Int } {
+  let nIdx = waitNodeTypeIdx
+  let nVt = VTRefNull(nIdx)
+  let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+  let waitRet = bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()])
+
+  // 1. `$on_cancel_reap(node: (ref $WaitNode), ev: i32, code: i32) -> anyref`
+  let onCancelReapF = allocFuncIdx(cg)
+  declareRefFunc(cg, onCancelReapF)
+  let onReapCode = bcatAll([
+    insLocalGet(2), insI32Const(2), insI32LtS(),
+    insIfElse(
+      BTVal(VTAnyRef),
+      bcatAll([
+        insLocalGet(0),
+        insGlobalGet(1), insRefCastNull(nIdx),
+        insStructSet(nIdx, 6),
+        insLocalGet(0), insGlobalSet(1),
+        waitRet
+      ]),
+      SomeVal(bcatAll([
+        insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(wJoinIdx),
+        insLocalGet(0), insStructGet(nIdx, 0), insCall(subtaskDropIdx),
+        insGlobalGet(4), insI32Const(0), insI32Ne(),
+        insGlobalGet(1), insRefIsNull(),
+        insI32And(),
+        insIfElse(
+          BTVal(VTAnyRef),
+          bcatAll([
+            insI32Const(0), insGlobalSet(4),
+            insGlobalGet(0), insI32Const(0), insI32Ne(),
+            insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+            insI32Const(0), insRefI31()
+          ]),
+          SomeVal(waitRet)
+        )
+      ]))
+    )
+  ])
+  putCompiledFunc(cg, onCancelReapF, { typeIdx: waitHandlerSigIdx, locals: [], code: onReapCode })
+
+  // 2. `$rt_cancel_matching(modeAll: i32, targetFid: i32) -> ()`
+  // locals: 2=prev, 3=cur, 4=next, 5=w, 6=rc, 7=reapNode
+  let cancelMatchF = allocFuncIdx(cg)
+  let matchLoopBody = bcatAll([
+    insLocalGet(3), insRefIsNull(), insBrIf(1),
+    insLocalGet(3), insStructGet(nIdx, 6), insLocalSet(4),
+    insLocalGet(0),
+    insIfElse(
+      BTVal(VTI32),
+      bcatAll([insLocalGet(3), insStructGet(nIdx, 7), insI32Const(0), insI32GeS()]),
+      SomeVal(bcatAll([insLocalGet(3), insStructGet(nIdx, 7), insLocalGet(1), insI32Eq()]))
+    ),
+    insIfElse(
+      BTEmpty,
+      bcatAll([
+        insLocalGet(2), insRefIsNull(),
+        insIfElse(
+          BTEmpty,
+          bcat(insLocalGet(4), insGlobalSet(1)),
+          SomeVal(bcatAll([insLocalGet(2), insLocalGet(4), insStructSet(nIdx, 6)]))
+        ),
+        insLocalGet(3), insStructGet(nIdx, 0), insLocalTee(5), insI32Const(0), insCall(wJoinIdx),
+        insLocalGet(3), insStructGet(nIdx, 8), insI32Eqz(),
+        insIfElse(
+          BTEmpty,
+          bcatAll([
+            insLocalGet(5), insCall(subtaskCancelIdx), insLocalTee(6), insI32Const(-1), insI32Eq(),
+            insIfElse(
+              BTEmpty,
+              bcatAll([
+                insLocalGet(5), insGlobalGet(0), insCall(wJoinIdx),
+                insLocalGet(5),
+                insRefFunc(onCancelReapF),
+                insI32Const(0), insI32Const(0), insI32Const(0),
+                insRefNullType(kLay.closBaseIdx),
+                insGlobalGet(1), insRefCastNull(nIdx),
+                insI32Const(-1),
+                insI32Const(0),
+                insStructNew(nIdx),
+                insLocalTee(7),
+                insGlobalSet(1),
+                insLocalGet(2), insRefIsNull(),
+                insIfElse(BTEmpty, bcat(insLocalGet(7), insLocalSet(2)), NoneVal)
+              ]),
+              SomeVal(bcat(insLocalGet(5), insCall(subtaskDropIdx)))
+            )
+          ]),
+          NoneVal
+        ),
+        insLocalGet(4), insLocalSet(3),
+        insBr(1)
+      ]),
+      SomeVal(bcatAll([
+        insLocalGet(3), insLocalSet(2),
+        insLocalGet(4), insLocalSet(3),
+        insBr(1)
+      ]))
+    )
+  ])
+  putCompiledFunc(cg, cancelMatchF, {
+    typeIdx: internFuncSig(cg, [VTI32, VTI32], []),
+    locals: [nVt, nVt, nVt, VTI32, VTI32, nVt],
+    code: bcatAll([
+      insRefNullType(nIdx), insLocalSet(2),
+      insGlobalGet(1), insRefCastNull(nIdx), insLocalSet(3),
+      insBlock(BTEmpty, insLoop(BTEmpty, matchLoopBody))
+    ])
+  })
+
+  let cancelFiberF = allocFuncIdx(cg)
+  putCompiledFunc(cg, cancelFiberF, {
+    typeIdx: internFuncSig(cg, [VTI32], []),
+    locals: [],
+    code: bcatAll([insI32Const(0), insLocalGet(0), insCall(cancelMatchF)])
+  })
+
+  let cancelAllF = allocFuncIdx(cg)
+  putCompiledFunc(cg, cancelAllF, {
+    typeIdx: internFuncSig(cg, [], []),
+    locals: [],
+    code: bcatAll([insI32Const(1), insI32Const(0), insCall(cancelMatchF)])
+  })
+
+  { cancelFiberFuncIdx: cancelFiberF, cancelAllActiveIdx: cancelAllF }
 }
 
 // Emit instructions to push a `$WaitNode` onto Global 1 (`$g_wait_head`), call `waitable.join(w, $g_ws)`,
@@ -4956,6 +5841,7 @@ fn emitSuspendOnWaitable(
   offCode: ByteSeq,
   lenCode: ByteSeq,
   kCode: ByteSeq,
+  waitKind: Int,
   fnSt: FnCG
 ) -> ByteSeq {
   let wLoc = allocTempLocal(fnSt, VTI32)
@@ -4970,6 +5856,8 @@ fn emitSuspendOnWaitable(
     lenCode,
     kCode,
     insGlobalGet(1), insRefCastNull(rt.waitNodeTypeIdx),
+    insGlobalGet(2),
+    insI32Const(waitKind),
     insStructNew(rt.waitNodeTypeIdx),
     insGlobalSet(1),
     insI32Const(2),
@@ -5032,6 +5920,9 @@ fn emitStreamU8RtHelpers(
     wsDropIdx: rtBaseInfo.wsDropIdx,
     wJoinIdx: rtBaseInfo.wJoinIdx,
     subtaskDropIdx: rtBaseInfo.subtaskDropIdx,
+    subtaskCancelIdx: 0,
+    cancelFiberFuncIdx: 0,
+    cancelAllActiveIdx: 0,
     waitNodeTypeIdx: rtBaseInfo.waitNodeTypeIdx,
     waitHandlerSigIdx: rtBaseInfo.waitHandlerSigIdx,
     streamU8NewFuncIdx: 0,
@@ -5116,7 +6007,7 @@ fn emitStreamU8RtHelpers(
     insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
     insIfElse(
       BTVal(VTAnyRef),
-      emitSuspendOnWaitable(tmpRt, insLocalGet(rxLoc), onReadF, insLocalGet(bufLoc), insI32Const(0), insLocalGet(1), insLocalGet(2), fnStR),
+      emitSuspendOnWaitable(tmpRt, insLocalGet(rxLoc), onReadF, insLocalGet(bufLoc), insI32Const(0), insLocalGet(1), insLocalGet(2), 1, fnStR),
       SomeVal(emitInvokeKCont(cg, fnStR, insLocalGet(2), bcatAll([insLocalGet(bufLoc), insLocalGet(rcLoc), insCall(decodeReadRcF)])))
     )
   ])
@@ -5142,7 +6033,7 @@ fn emitStreamU8RtHelpers(
     insIfElse(
       BTEmpty,
       bcat(
-        emitSuspendOnWaitable(tmpRt, insLocalGet(0), onWriteF, insLocalGet(1), insLocalGet(2), insLocalGet(3), insLocalGet(4), fnStDW),
+        emitSuspendOnWaitable(tmpRt, insLocalGet(0), onWriteF, insLocalGet(1), insLocalGet(2), insLocalGet(3), insLocalGet(4), 2, fnStDW),
         insRet()
       ),
       NoneVal
@@ -5327,7 +6218,7 @@ fn emitFutureRtHelpersForType(
         insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
         insIfElse(
           BTVal(VTAnyRef),
-          emitSuspendOnWaitable(rt, insLocalGet(rxLoc), onReadF, insLocalGet(retPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(1), fnSt),
+          emitSuspendOnWaitable(rt, insLocalGet(rxLoc), onReadF, insLocalGet(retPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(1), 3, fnSt),
           SomeVal(emitInvokeKCont(cg, fnSt, insLocalGet(1), liftSync))
         )
       ])
@@ -5373,7 +6264,7 @@ fn emitFutureRtHelpersForType(
         insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
         insIfElse(
           BTVal(VTAnyRef),
-          emitSuspendOnWaitable(rt, insLocalGet(txLoc), onWriteF, insLocalGet(valPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(2), fnSt),
+          emitSuspendOnWaitable(rt, insLocalGet(txLoc), onWriteF, insLocalGet(valPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(2), 4, fnSt),
           SomeVal(emitInvokeKCont(cg, fnSt, insLocalGet(2), bcatAll([insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])))
         )
       ])
@@ -5548,6 +6439,7 @@ fn emitWitHostOpClosure(
                   insI32Const(0),
                   insI32Const(0),
                   insLocalGet(kParamLoc),
+                  0,
                   fnSt
                 ))
               )
@@ -5645,6 +6537,8 @@ fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: Int) -
         insI32Or()
       ]),
       SomeVal(bcatAll([
+        insLocalGet(5), insStructGet(nIdx, 7), insI32Const(0), insI32GeS(),
+        insIfElse(BTEmpty, bcatAll([insLocalGet(5), insStructGet(nIdx, 7), insGlobalSet(2)]), NoneVal),
         insLocalGet(5), insRefCastNonNull(nIdx),
         insLocalGet(0),
         insLocalGet(2),
@@ -5666,6 +6560,7 @@ fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: Int) -
 type CompReachResult = {
   usedEffOps: Array<{ effName: String, opName: String }>,
   usesStreamU8: Bool,
+  usesAsyncTasks: Bool,
   futSpecs: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
   specBodies: Array<TExpr>
 }
@@ -5689,6 +6584,7 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
 
   let mut usedOps: Array<{ effName: String, opName: String }> = []
   let mut usesStream = false
+  let mut usesTasks = false
   let mut futList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }> = []
   let mut specBodies: Array<TExpr> = []
 
@@ -5786,6 +6682,8 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
                   futList = touchFut(futList, extractFutureElemTy(texprTy(args[0])), 3)
                 } else if bNm == "futureDropWritable" {
                   futList = touchFut(futList, extractFutureElemTy(texprTy(args[0])), 4)
+                } else if bNm == "asyncScope" || bNm == "asyncSpawn" || bNm == "asyncAwait" || bNm == "asyncCancel" || bNm == "asyncRaceIndex" {
+                  usesTasks = true
                 } else { () }
                 let mut ai = 0
                 while ai < arrLen(args) { exprWork = arrPush(exprWork, args[ai]); ai = ai + 1 }
@@ -5844,7 +6742,7 @@ fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) ->
     } else { () }
   }
 
-  { usedEffOps: usedOps, usesStreamU8: usesStream, futSpecs: futList, specBodies: specBodies }
+  { usedEffOps: usedOps, usesStreamU8: usesStream, usesAsyncTasks: usesTasks, futSpecs: futList, specBodies: specBodies }
 }
 
 fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impName: String) -> Opt<UsedWitImportItem> {
@@ -5967,8 +6865,12 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
   }
 
   let usesAsyncRuntime = anyAsyncExport || anyAsyncImport || reach.usesStreamU8 || arrLen(reach.futSpecs) > 0
+  let usesTaskCancel = usesAsyncRuntime && reach.usesAsyncTasks
   if usesAsyncRuntime {
     extraDeepSeeds = pushUniqueStr(extraDeepSeeds, "Async")
+    if reach.usesAsyncTasks {
+      extraDeepSeeds = pushUniqueStr(extraDeepSeeds, "AsyncScope")
+    } else { () }
   } else { () }
 
   let compDeepEffs = computeDeepEffsOverExprs(reach.specBodies, extraDeepSeeds)
@@ -6015,11 +6917,15 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
     let mut wsDropIdx = 0
     let mut wJoinIdx = 0
     let mut subtaskDropIdx = 0
+    let mut subtaskCancelIdx = 0
     if usesAsyncRuntime {
       let a1 = addCoreImp(coreImports, "cm", "ws_new", [], [VTI32]); coreImports = a1.imps; wsNewIdx = a1.idx
       let a2 = addCoreImp(coreImports, "cm", "ws_drop", [VTI32], []); coreImports = a2.imps; wsDropIdx = a2.idx
       let a3 = addCoreImp(coreImports, "cm", "w_join", [VTI32, VTI32], []); coreImports = a3.imps; wJoinIdx = a3.idx
       let a4 = addCoreImp(coreImports, "cm", "subtask_drop", [VTI32], []); coreImports = a4.imps; subtaskDropIdx = a4.idx
+      if usesTaskCancel {
+        let a5 = addCoreImp(coreImports, "cm", "subtask_cancel", [VTI32], [VTI32]); coreImports = a5.imps; subtaskCancelIdx = a5.idx
+      } else { () }
     } else { () }
 
     let mut sNewImp = 0
@@ -6211,6 +7117,19 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
     } else {
       { waitNodeTypeIdx: 0, waitHandlerSigIdx: 0 }
     }
+    let cancelHelpers = if usesTaskCancel {
+      emitAsyncCancelHelpers(
+        cg,
+        waitTypes.waitNodeTypeIdx,
+        waitTypes.waitHandlerSigIdx,
+        wsDropIdx,
+        wJoinIdx,
+        subtaskDropIdx,
+        subtaskCancelIdx
+      )
+    } else {
+      { cancelFiberFuncIdx: 0, cancelAllActiveIdx: 0 }
+    }
 
     let streamH = if reach.usesStreamU8 {
       emitStreamU8RtHelpers(
@@ -6240,6 +7159,9 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       wsDropIdx: wsDropIdx,
       wJoinIdx: wJoinIdx,
       subtaskDropIdx: subtaskDropIdx,
+      subtaskCancelIdx: subtaskCancelIdx,
+      cancelFiberFuncIdx: cancelHelpers.cancelFiberFuncIdx,
+      cancelAllActiveIdx: cancelHelpers.cancelAllActiveIdx,
       waitNodeTypeIdx: waitTypes.waitNodeTypeIdx,
       waitHandlerSigIdx: waitTypes.waitHandlerSigIdx,
       streamU8NewFuncIdx: streamH.newFuncIdx,
@@ -6346,7 +7268,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
         let rm0 = zipSubstRowLoop(fDecl.rowVars, defaultRAs, 0, [])
         let closedParams = arrMap(fDecl.params, fn(p) => closeTy(substVarsTy(tm0, rm0, p.ty)))
         let closedRet = closeTy(substVarsTy(tm0, rm0, fDecl.retTy))
-        let isDeepMono = arrAny(mono.effNames, fn(en) => arrContainsStr(cg.deepEffs, en))
+        let isDeepMono = mono.hasDeepEff
 
         let entryFuncIdx = allocFuncIdx(cg)
         let fnSt = newDummyFnSt(arrLen(fp.liftSig.coreParams))
@@ -6419,22 +7341,38 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
               }
             }
           }
-          let dropWsCode = if usesAsyncRuntime {
+          let finishTopCode = if usesAsyncRuntime {
             bcatAll([
-              insGlobalGet(0), insI32Const(0), insI32Ne(),
-              insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal)
+              insGlobalGet(1), insRefIsNull(),
+              insIfElse(
+                BTVal(VTAnyRef),
+                bcatAll([
+                  insGlobalGet(0), insI32Const(0), insI32Ne(),
+                  insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+                  insI32Const(0), insRefI31()
+                ]),
+                SomeVal(bcatAll([
+                  insI32Const(1), insGlobalSet(4),
+                  insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()
+                ]))
+              )
             ])
-          } else { BEmpty }
+          } else {
+            bcat(insI32Const(0), insRefI31())
+          }
           putCompiledFunc(cg, kTopFuncIdx, {
             typeIdx: kLay.codeSigIdx,
             locals: refGet(fnStK.extraLocals),
-            code: bcatAll([callTaskReturn, dropWsCode, insI32Const(0), insRefI31()])
+            code: bcat(callTaskReturn, finishTopCode)
           })
 
           let initWsCode = if usesAsyncRuntime {
             bcatAll([
               insCall(wsNewIdx), insGlobalSet(0),
-              insRefNullAny(), insGlobalSet(1)
+              insRefNullAny(), insGlobalSet(1),
+              insI32Const(0), insGlobalSet(2),
+              insI32Const(1), insGlobalSet(3),
+              insI32Const(0), insGlobalSet(4)
             ])
           } else { BEmpty }
 
@@ -6534,7 +7472,10 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
     let coreGlobals: Array<GlobalEntry> = if usesAsyncRuntime {
       [
         { vt: VTI32, isMut: true, initCode: insI32Const(0) },
-        { vt: VTAnyRef, isMut: true, initCode: insRefNullAny() }
+        { vt: VTAnyRef, isMut: true, initCode: insRefNullAny() },
+        { vt: VTI32, isMut: true, initCode: insI32Const(0) },
+        { vt: VTI32, isMut: true, initCode: insI32Const(1) },
+        { vt: VTI32, isMut: true, initCode: insI32Const(0) }
       ]
     } else {
       []
@@ -6561,6 +7502,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       usedFutures: usedFutSpecs,
       usesStreamU8: reach.usesStreamU8,
       usesAsyncRuntime: usesAsyncRuntime,
+      usesTaskCancel: usesTaskCancel,
       witExports: witExportSpecs,
       mainCoreBytes: mainCoreBytes
     })

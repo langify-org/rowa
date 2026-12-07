@@ -1,0 +1,63 @@
+import { Opt, NoneVal, SomeVal } from "std/option"
+import { Json, JBool, JInt, JStr, JArr, JObj } from "std/json"
+import { parMap } from "std/async"
+import {
+  HttpResponseSpec,
+  methodToStr,
+  splitPathAndQuery,
+  specText,
+  specJson,
+  specNotFound
+} from "std/http"
+import { Method } from "wasi:http/types@0.3.0"
+import { MonotonicClock } from "wasi:clocks@0.3.0"
+
+// examples/http_service/router.rowa — Pure effect-polymorphic WASI 0.3 HTTP router!
+// Testable offline with `handle` mocks in <1ms AND deployable directly on `wasmtime serve -S p3=y`.
+
+pub fn routeRequest(
+  method: Method,
+  pathWithQuery: String,
+  tagHeaderOpt: Opt<String>,
+  bodyText: String
+) -> HttpResponseSpec {
+  let pq = splitPathAndQuery(pathWithQuery)
+  let tag = match tagHeaderOpt {
+    SomeVal(v) => v,
+    NoneVal    => "none"
+  }
+
+  match (method, pq.path) {
+    (Get, "/health") => specText(200, "ok:rowa-wasi03"),
+
+    (Get, "/json") => {
+      specJson(200, JObj([
+        { key: "service", val: JStr("rowa-http") },
+        { key: "wasi", val: JStr("0.3.0") },
+        { key: "query", val: JStr(pq.query) },
+        { key: "tag", val: JStr(tag) },
+        { key: "ok", val: JBool(true) }
+      ]))
+    },
+
+    (Post, "/echo") => {
+      specJson(200, JObj([
+        { key: "method", val: JStr(methodToStr(method)) },
+        { key: "len", val: JInt(bodyText.len()) },
+        { key: "echo", val: JStr(bodyText) }
+      ]))
+    },
+
+    (Get, "/parallel") => {
+      let cubes = parMap([2, 3, 4], fn(n) => {
+        MonotonicClock.waitFor(10000000L)
+        JInt(n * n * n)
+      })
+      specJson(200, JObj([
+        { key: "cubes", val: JArr(cubes) }
+      ]))
+    },
+
+    _ => specNotFound("not found: " ++ methodToStr(method) ++ " " ++ pq.path)
+  }
+}

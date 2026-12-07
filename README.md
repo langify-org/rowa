@@ -23,8 +23,10 @@ Instead of piling on ad-hoc syntax, **rowa** unifies three orthogonal axes under
 3. **Pure Rowa WIT Frontend & Component Model Binary Encoder (`src/wit.rowa`, `src/component.rowa`)**:
    - Parses multi-file `.wit` packages (`interface`, `world`, `resource`, `record`, `variant`, `enum`, `flags`, `result`, `option`, `tuple`, `list`, `stream`, `future`, `async func`, `use`, `include`) directly in Rowa with zero external Rust/`wasm-tools` build dependency.
    - Emits valid Component Model `\0asm\x0d\0\x01\0` binaries with Canonical ABI linear-memory lift/lower (`cabi_realloc`) and stackless WASI 0.3 `async` (`canon lower ... async`, `canon lift ... async (callback ...)`, `task.return`, `waitable-set`, `stream<u8>`, `future<T>`, `resource.drop`).
-4. **Direct-Style Async, Generators & Multi-Shot Deep Effect Handlers**:
+4. **Direct-Style Structured Concurrency, Async, Generators & Multi-Shot Deep Effect Handlers**:
    - No `async`/`await`, `yield`, or `?` keywords (`PHILOSOPHY.md` Law 1).
+   - Rank-2 region-scoped structured concurrency (`asyncScope(fn(s) => ...)`, `AsyncScope<h>`, `Task<h, a>`, `s.spawn(...)`, `t.await()`, `t.cancel()`, plus `std/async` combinators `both`, `both3`, `all`, `parMap`, `race`, `raceEither`) multiplexes concurrent fibers over WASI 0.3 `waitable-set` + `subtask.cancel async` and executes deterministically with zero host in pure Core Wasm 3.0 / `handle`-mocked tests.
+   - Explicit effect annotations on functions (`fn foo() -> T / { E1, E2 }` or `/ {}`) are strictly verified against inferred body effects with automatic call-site sub-effecting.
    - Parameterized `Fail<e>` (`tryOpt`, `tryResult`, `.orFail()`) unifies error propagation at scope boundaries, while selective CPS + Danvy-Filinski prompt-cell lowering supports WASI 0.3 async suspension, generators, and multi-shot continuations without penalizing pure synchronous code.
 5. **Effect-Sound Mutability (`let mut` + Region-Scoped `Ref<h, T>` / `runSt`)**:
    - `let mut` & `while` / `break` / `continue` track lexical `Local(x)$h` effects; heap `Ref<h, T>` tracks region-indexed `St<h>` discharged via Rank-2 `runSt(fn() => ...)`.
@@ -46,6 +48,7 @@ nix develop
 ./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
 ./bin/rowac run examples/showcase.rowa
 ./bin/rowac run tests/wasi_p3_cli.rowa alpha /tmp/p3_demo.txt
+./bin/rowac build examples/http_service/server.rowa -o build/http_service.wasm
 ./bin/rowac test tests
 ./bin/rowac lsp
 
@@ -75,6 +78,8 @@ lake build Rowa.Soundness
 - `src/lsp.rowa` — Self-hosted LSP 3.17 engine over algebraic `Fs` overlay
 
 ### Official Standard Library (`std/` — 100% Pure Rowa)
+- `std/async.rowa` — Function-color-free structured concurrency (`AsyncScope<h>.spawn`, `Task<h, a>.await`/`.cancel`, `Stream`/`Future` methods, and `both`, `both3`, `all`, `parMap`, `race`, `raceEither`)
+- `std/http.rowa` — Pure Rowa WASI 0.3 (`wasi:http@0.3.0`) HTTP request/response builders, chunked body readers, and post-return background stream/trailers writers (demonstrated in `examples/http_service/`)
 - `std/wasi.rowa` — Standard WASI 0.3 (`@0.3.0`) capability wrappers (`Environment`, async `Stdin`/`Stdout`/`Stderr` streams, LSP framing, preopen path resolution & streaming `Descriptor` file I/O)
 - `std/traits.rowa`, `std/cmp.rowa`, `std/option.rowa`, `std/result.rowa` — Core traits, `Opt<a>`, `Result<a, e>`, `Fail<e>` & `tryOpt`/`tryResult`
 - `std/array.rowa`, `std/string.rowa`, `std/bytes.rowa` — Immutable `Array<a>`, UTF-8 `String`, `Bytes` & `ByteSeq` combinators

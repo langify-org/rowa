@@ -1,0 +1,38 @@
+world "wasi:http/service@0.3.0"
+
+import { Result, OkVal, ErrVal } from "std/result"
+import {
+  requestPathWithQuery,
+  requestHeader,
+  readRequestBodyStr,
+  intoWasiResponse
+} from "std/http"
+import { Method, Request, Response, ErrorCode } from "wasi:http/types@0.3.0"
+import { Handler } from "wasi:http/handler@0.3.0"
+import { routeRequest } from "./router.rowa"
+
+// examples/http_service/server.rowa — Standalone WASI 0.3 (`wasi:http/service@0.3.0`) HTTP Service Component!
+// Build: `./bin/rowac build examples/http_service/server.rowa -o server.wasm`
+// Run:   `wasmtime serve -S p3=y -W component-model-async=y,component-model-more-async-builtins=y,gc=y,function-references=y,tail-call=y,exceptions=y server.wasm`
+
+pub impl Handler {
+  fn handle_(req: Request) -> Result<Response, ErrorCode> {
+    let method = req.getMethod()
+    let pathWithQuery = requestPathWithQuery(req)
+    let tagOpt = requestHeader(req, "x-rowa-tag")
+    let bodyRes = match method {
+      Post | Put | Patch => readRequestBodyStr(req),
+      _ => {
+        req.drop()
+        OkVal("")
+      }
+    }
+    match bodyRes {
+      ErrVal(err) => ErrVal(err),
+      OkVal(bodyText) => {
+        let spec = routeRequest(method, pathWithQuery, tagOpt, bodyText)
+        intoWasiResponse(spec)
+      }
+    }
+  }
+}

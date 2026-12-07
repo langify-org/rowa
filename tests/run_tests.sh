@@ -84,6 +84,19 @@ grep -q 'testWitDisjointErrorEnums() => fs:no-entry|cli:io,fs:io|cli:pipe' <<<"$
 grep -q 'testWitHttpAndClocksMock() => https-post:57' <<<"$OUT2I"
 grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|OkVal(42)' <<<"$OUT2I"
 
+echo "=== 2j. Function-Color-Free Structured Concurrency (asyncScope, Task<h, a>, std/async) E2E ==="
+OUT2J="$($ROWA run tests/async_concur.rowa)"
+echo "$OUT2J"
+grep -q 'testStructuredScopeAndCombinators() => 144|123|rowa=42|42|\[1, 4, 9, 16\]|a,b,c|77|L:99' <<<"$OUT2J"
+grep -q 'testMockedWasiClockInParMap() => \[10, 35, 40\]|done:10;done:25;done:5' <<<"$OUT2J"
+grep -q 'testAsyncConcurBool() => true' <<<"$OUT2J"
+
+echo "=== 2k. Pure Zero-Host WASI 0.3 HTTP Router & std/http Mock E2E ==="
+OUT2K="$($ROWA run tests/http_test.rowa)"
+echo "$OUT2K"
+grep -q 'testHttpHelpersAndRouterMock() => /api/items?limit=10&sort=asc|POST|200:ok:rowa-wasi03|{"service":"rowa-http","wasi":"0.3.0","query":"mode=fast","tag":"edge-1","ok":true}|{"method":"POST","len":8,"echo":"hello-p3"}|{"cubes":\[8,27,64\]}|404' <<<"$OUT2K"
+grep -q 'testHttpRouterBool() => true' <<<"$OUT2K"
+
 echo "=== 3. Multi-Module WIT Component + Resource Handle + Async Mock E2E ==="
 TMP_WEBAPP_WASM="$(mktemp "${TMPDIR:-/tmp}/rowa-webapp-XXXXXX.wasm")"
 $ROWA build examples/webapp/app.rowa -o "$TMP_WEBAPP_WASM"
@@ -444,6 +457,61 @@ if $ROWA check "$TMPDIR_TEST/bad_world_missing_impl.rowa" 2>"$TMPDIR_TEST/err30.
 grep -q "requires 'pub impl Worker'" "$TMPDIR_TEST/err30.txt"
 echo "✓ Caught component world missing exported interface impl: $(cat "$TMPDIR_TEST/err30.txt")"
 
+# 4ze. Explicit `fn` effect row annotations (`/ {}`, `/ { Log }`, `/ { NoSuchEff }`) strictly verified!
+cat > "$TMPDIR_TEST/bad_fn_pure_eff.rowa" <<'EOF'
+effect Audit { fn emit(msg: String) -> Unit }
+fn pureHelper() -> Int / {} {
+  Audit.emit("sneak")
+  42
+}
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_fn_pure_eff.rowa" 2>"$TMPDIR_TEST/err31.txt"; then exit 1; fi
+grep -q "unexpected effect 'Audit'" "$TMPDIR_TEST/err31.txt"
+echo "✓ Caught unlisted effect inside '/ {}' fn: $(cat "$TMPDIR_TEST/err31.txt")"
+
+cat > "$TMPDIR_TEST/bad_fn_partial_eff.rowa" <<'EOF'
+effect Log { fn info(msg: String) -> Unit }
+effect Db { fn query() -> Int }
+fn onlyLog() -> Int / { Log } {
+  Log.info("start")
+  Db.query()
+}
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_fn_partial_eff.rowa" 2>"$TMPDIR_TEST/err32.txt"; then exit 1; fi
+grep -q "unexpected effect 'Db'" "$TMPDIR_TEST/err32.txt"
+echo "✓ Caught unlisted effect inside '/ { Log }' fn: $(cat "$TMPDIR_TEST/err32.txt")"
+
+cat > "$TMPDIR_TEST/bad_fn_unknown_eff.rowa" <<'EOF'
+fn bogus() -> Int / { NoSuchEff } { 1 }
+pub fn main() -> Int { bogus() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_fn_unknown_eff.rowa" 2>"$TMPDIR_TEST/err33.txt"; then exit 1; fi
+grep -q "unknown effect 'NoSuchEff'" "$TMPDIR_TEST/err33.txt"
+echo "✓ Caught unknown effect in fn annotation: $(cat "$TMPDIR_TEST/err33.txt")"
+
+# 4zf. Escaping region-scoped `Task<h, a>` or `AsyncScope<h>` out of `asyncScope` rejected!
+cat > "$TMPDIR_TEST/bad_task_escape.rowa" <<'EOF'
+pub fn main() -> Int {
+  let leaked = asyncScope(fn(s) => s.spawn(fn() => 42))
+  asyncScope(fn(_) => leaked.await())
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_task_escape.rowa" 2>"$TMPDIR_TEST/err34.txt"; then exit 1; fi
+grep -q "region-scoped 'Task' or 'AsyncScope' cannot escape 'asyncScope'" "$TMPDIR_TEST/err34.txt"
+echo "✓ Caught escaping Task<h, a> from asyncScope: $(cat "$TMPDIR_TEST/err34.txt")"
+
+cat > "$TMPDIR_TEST/bad_unhandled_async_scope.rowa" <<'EOF'
+pub fn leakScope(s: AsyncScope<h>) -> Int {
+  let t = s.spawn(fn() => 1)
+  t.await()
+}
+EOF
+if $ROWA build "$TMPDIR_TEST/bad_unhandled_async_scope.rowa" 2>"$TMPDIR_TEST/err35.txt"; then exit 1; fi
+grep -q "unhandled concurrency scope effect 'AsyncScope'" "$TMPDIR_TEST/err35.txt"
+echo "✓ Caught unhandled 'AsyncScope' on exported pub fn: $(cat "$TMPDIR_TEST/err35.txt")"
+
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build src/cli.rowa -o "$TMPDIR_TEST/stage1.wasm"
 ./bootstrap/verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
@@ -464,6 +532,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   $ROWA build tests/primitives_num.rowa -o "$TMPDIR_TEST/wt_num.wasm"
   $ROWA build tests/json_test.rowa -o "$TMPDIR_TEST/wt_json.wasm"
   $ROWA build tests/deep_effects.rowa -o "$TMPDIR_TEST/wt_deep.wasm"
+  $ROWA build tests/async_concur.rowa -o "$TMPDIR_TEST/wt_concur.wasm"
 
   WT_FLAGS="-W gc=y,function-references=y,tail-call=y,exceptions=y"
   WT1="$(wasmtime run $WT_FLAGS --invoke demoClosuresAndRec "$TMPDIR_TEST/wt_showcase.wasm" 2>/dev/null)"
@@ -472,6 +541,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   WT4="$(wasmtime run $WT_FLAGS --invoke testDirectFloat "$TMPDIR_TEST/wt_num.wasm" 2>/dev/null)"
   WT5="$(wasmtime run $WT_FLAGS --invoke testWasmtimeNativeChecksum "$TMPDIR_TEST/wt_json.wasm" 2>/dev/null)"
   WT6="$(wasmtime run $WT_FLAGS --invoke testWasmtimeDeepEffects "$TMPDIR_TEST/wt_deep.wasm" 2>/dev/null)"
+  WT7="$(wasmtime run $WT_FLAGS --invoke testAsyncConcurBool "$TMPDIR_TEST/wt_concur.wasm" 2>/dev/null)"
 
   [ "$WT1" = "140" ] || { echo "FAIL: wasmtime demoClosuresAndRec => $WT1"; exit 1; }
   [ "$WT2" = "45" ] || { echo "FAIL: wasmtime testHigherOrderEffect => $WT2"; exit 1; }
@@ -479,7 +549,8 @@ if command -v wasmtime >/dev/null 2>&1; then
   [ "$WT4" = "6.25" ] || { echo "FAIL: wasmtime testDirectFloat => $WT4"; exit 1; }
   [ "$WT5" = "164" ] || { echo "FAIL: wasmtime testWasmtimeNativeChecksum => $WT5"; exit 1; }
   [ "$WT6" = "42" ] || { echo "FAIL: wasmtime testWasmtimeDeepEffects => $WT6"; exit 1; }
-  echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5 | $WT6"
+  [ "$WT7" = "1" ] || { echo "FAIL: wasmtime testAsyncConcurBool => $WT7"; exit 1; }
+  echo "✓ Wasmtime ($(wasmtime --version)) executed Rowa Pure Core Wasm 3.0 binaries natively: $WT1 | $WT2 | $WT3 | $WT4 | $WT5 | $WT6 | $WT7"
 
   echo "=== 6b. WASI 0.3 ('@0.3.0') Component Model + Async Canonical ABI Native Execution ==="
   $ROWA build tests/wasi_p3_cli.rowa -o "$TMPDIR_TEST/wasi_p3_cli.wasm"
@@ -489,6 +560,58 @@ if command -v wasmtime >/dev/null 2>&1; then
   grep -q 'FS=wasi03-fs:alpha:42' <<<"$WT_P3"
   grep -q 'TAG=pure-wit|SUM=42|CLOCK=monotonic|RND=ok' <<<"$WT_P3"
   echo "✓ Wasmtime P3 executed Rowa WASI 0.3 Component (Stream, Future, Async Clocks, Async FS, CLI) natively!"
+
+  echo "=== 6c. WASI 0.3 Parallel Fibers (asyncScope, parMap) & Subtask Cancellation (race) E2E ==="
+  $ROWA build tests/wasi_p3_concur.rowa -o "$TMPDIR_TEST/wasi_p3_concur.wasm"
+  wasm-tools validate --features all "$TMPDIR_TEST/wasi_p3_concur.wasm"
+  WT_CONC="$(wasmtime run -S p3=y -W component-model-async=y,component-model-more-async-builtins=y,gc=y,function-references=y,tail-call=y,exceptions=y "$TMPDIR_TEST/wasi_p3_concur.wasm")"
+  echo "$WT_CONC"
+  grep -q 'PURE=42|SQS=\[4, 9, 25, 49\]|PAR_OK=true' <<<"$WT_CONC"
+  grep -q 'OOO=ABC:true' <<<"$WT_CONC"
+  grep -q 'RACE=fast-left,R:fast-right|NURSERY=42|CANCEL_OK=true' <<<"$WT_CONC"
+  echo "✓ Wasmtime P3 multiplexed concurrent Rowa fibers & cancelled losing 10s subtasks in <100ms!"
+
+  echo "=== 6d. Live WASI 0.3 HTTP Service ('wasi:http/service@0.3.0') on 'wasmtime serve -S p3=y' ==="
+  $ROWA build examples/http_service/server.rowa -o "$TMPDIR_TEST/http_service.wasm"
+  wasm-tools validate --features all "$TMPDIR_TEST/http_service.wasm"
+  SRV_LOG="$TMPDIR_TEST/wt_serve.log"
+  wasmtime serve -S p3=y -W component-model-async=y,component-model-more-async-builtins=y,gc=y,function-references=y,tail-call=y,exceptions=y --addr 127.0.0.1:0 "$TMPDIR_TEST/http_service.wasm" >"$SRV_LOG" 2>&1 &
+  SRV_PID=$!
+  PORT=""
+  for _ in $(seq 1 80); do
+    if grep -q "Serving HTTP on http://127.0.0.1:" "$SRV_LOG" 2>/dev/null; then
+      PORT="$(sed -n 's/.*http:\/\/127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "$SRV_LOG" | head -n 1)"
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ -z "$PORT" ]]; then
+    cat "$SRV_LOG" >&2
+    kill "$SRV_PID" 2>/dev/null || true
+    echo "FAIL: wasmtime serve did not start" >&2
+    exit 1
+  fi
+  http_raw_req() {
+    local payload="$1"
+    exec 3<>"/dev/tcp/127.0.0.1/$PORT"
+    printf "%b" "$payload" >&3
+    timeout 5 cat <&3
+    exec 3<&-
+  }
+  H_HEALTH="$(http_raw_req "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  H_JSON="$(http_raw_req "GET /json?mode=live HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nX-Rowa-Tag: wasmtime-p3\r\nConnection: close\r\n\r\n")"
+  H_ECHO="$(http_raw_req "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nContent-Length: 11\r\nConnection: close\r\n\r\nrowa+wasi03")"
+  H_PAR="$(http_raw_req "GET /parallel HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  H_404="$(http_raw_req "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n\r\n")"
+  kill "$SRV_PID" 2>/dev/null || true
+  wait "$SRV_PID" 2>/dev/null || true
+
+  grep -q "200 OK" <<<"$H_HEALTH" && grep -q "ok:rowa-wasi03" <<<"$H_HEALTH"
+  grep -q '"service":"rowa-http","wasi":"0.3.0","query":"mode=live","tag":"wasmtime-p3","ok":true' <<<"$H_JSON"
+  grep -q '"method":"POST","len":11,"echo":"rowa+wasi03"' <<<"$H_ECHO"
+  grep -q '"cubes":\[8,27,64\]' <<<"$H_PAR"
+  grep -q "404 Not Found" <<<"$H_404" && grep -q "not found: GET /nope" <<<"$H_404"
+  echo "✓ Wasmtime serve P3 handled live HTTP/1.1 GET, POST body stream, headers, parallel fibers & 404!"
 else
   echo "SKIP: wasmtime not in PATH (run inside 'nix develop')"
 fi
@@ -496,7 +619,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "0 failed across 9 file(s)" <<<"$TEST_OUT"
+grep -q "0 failed across 11 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }
