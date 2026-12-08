@@ -26,18 +26,26 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 ### コンパイラ注釈の非信頼化
 
-検証器 `Boundary.translationValidator`（`rowa-certify`）は、`rowac dump-core` が出力した全関数（セルフホストコンパイラ自身の全関数を含む）について、式ノードに付与されたコンパイラの型注釈を信頼せずゼロから再検証する。
+検証器 `Boundary.translationValidator`（`rowa-certify`）は、`rowac dump-core` が出力した全関数（セルフホストコンパイラ自身の全関数を含む）について、式ノードに付与されたコンパイラの型注釈を信頼せず再検査する。再検査は未証明の検査器 `checkDumpExpr` と、降下結果に対する証明済み検査器 `checkCalculusExpr` の二重で行う。
 
 - `Boundary.pureCoercion`: `CoreExpr` への降下時に用いる型整合関数 `coerceAnn` が状態モナドを持たない純粋な `Except` 型であることを型レベルで固定する。厳密一致・証明済み行置換（`.conv`）・カーネル検査される高階関数/直積の η 展開のみで成功し、未検証の外部仮定を捏造する経路を持たない。
 - `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: 不正な型強制、`perform` の戻り値偽装、`recUpdate` の非更新フィールド型改ざん、`traitCall` の宣言不整合、および負の型変数（操作多相スコーレム `TVar(-1)`）をワイルドカードとして悪用する改ざん Core IR を検証器が確実に拒否することのカーネル計算証明
 
-### 閉じた外部仮定代数
+### 外部仮定と検証段階
 
-関数本体の `checkCalculusExpr` 検証において外部文脈 `Γ_ext` に入る仮定は、`Boundary.TrustClass` と網羅分類関数 `Boundary.classifyAssumption` によって次の 3 類（全 9 コンストラクタ）のみに制限される。
+関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
 
-- **相互検証される宣言参照**（`mutuallyCertifiedDecl`: `topFnRef`, `nominalIntro`, `effectOp`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`effects`・`traits` 宣言表に対して型引数・行引数・トレイト制約を単一化照合した参照であり、参照先関数の本体自身も同一パスでカーネル検証される。
-- **分解検証される除去・局所規則**（`coreEliminatorRule`: `matchElim`, `handleElim`, `resumeCont`, `lexicalMutCap`）: パターン束縛・全分岐腕・エフェクト引数（`$args`）・操作多相スコーレム・`resume` 継続・`let mut` セルの読み書きが、すべて個別に検証されたうえで合成される構造規則
-- **組み込みバックエンド契約**（`trustedBackendPrimitive`: `primIntrinsic`）: ワイルドカード抜け穴を持たない 75 個の閉じた `PrimOp` 型規則（Rank-2 `runSt`/`asyncScope` 非漏洩境界および `Stream`/`Future` チャネル操作を含む）
+- **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
+- **未降下ギャップ**（`undischargedGap`: `matchElim`, `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がまだカーネル構文で表現していない制御・状態の意味論。分岐腕・ハンドラ節の本体は個別に検査されるが、分岐の選択・エフェクトの除去・継続の再開・可変セルの読み書きそのものは仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
+- **組み込みバックエンド契約**（`trustedBackendPrimitive`: `primIntrinsic`）: ワイルドカード抜け穴を持たない閉じた `PrimOp` 型規則
+
+`Boundary.certificationTier` は各関数を `Γ_ext` のみから次の 3 段階に分類し、`rowa-certify check` が段階別の関数数を報告する。
+
+- **A**（`closed`）: 仮定なし。`Boundary.theorem_certified_effect_soundness` が直接適用できる。
+- **B**（`declOnly`）: 宣言インターフェースと組み込み契約のみを仮定した `HasType`
+- **C**（`hasGap`）: 未降下ギャップを 1 つ以上含む。`Boundary.tier_hasGap_iff` がこの判定を固定し、`Boundary.gap_classification_agrees` が報告側の判定と `Boundary.classifyAssumption` の一致を固定する。
+
+`nix/checks.nix` の `certifyMaxGap` が C の関数数の上限を固定し、超過すると `checks.certify` が失敗する。
 
 ## 信頼境界
 
@@ -50,10 +58,11 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 ### TCB に残る構成要素
 
-`Boundary.TrustedComponent` に列挙される 4 要素が TCB に残る境界であり、それぞれ独立した検査で補完する。
+`Boundary.TrustedComponent` に列挙される 5 要素が TCB に残る境界であり、それぞれ独立した検査で補完する。
 
 - **表面意図と宣言表の構築**（`surfaceIntentAndDecls`: `src/frontend/`・宣言表・`PrimOp` 規則）: 構文解析結果と `fns`・`enums`・`effects`・`traits` 宣言表および組み込み `PrimOp` 型規則が言語仕様の意図を正しく反映していること
 - **Core JSON ブリッジ**（`coreJsonBridge`: `src/core/lower.rowa` の `coreProgramToJson` と `proof/Bridge.lean`）: `CoreProgram` と Lean `DumpProgram` の 1 対 1 直列化・逆直列化
+- **カーネル構文への降下**（`kernelLowering`: `proof/Check.lean` の `lowerExprInfer`）: `DumpExpr` から `AnnotatedExpr` への降下が元の関数を忠実に表すこと。証明済み検査器が保証するのは降下後の項の型付けであり、降下の意味保存は証明していない。
 - **Core から Wasm へのコード生成**（`coreToWasmBackend`: `src/codegen/`）: 選択的 CPS・WasmGC レイアウト・Component ABI 生成。独立した Lean 参照評価器 `Boundary.differentialOracle`（`proof/Eval.lean`）と Wasmtime P3 実機実行の出力を照合する Differential Conformance（`checks.conformance`）によって継続検証する。
 - **基盤実行エンジン**（`foundationalEngines`）: Lean 4 カーネル（Nix 評価時の `sorry` / `axiom` / `admit` ゼロ検査付き）、Wasmtime WASI 0.3 ランタイム、および 3 ステージ自己ホスト不動点（`stage2.wasm == stage3.wasm`）を検証する Nix サンドボックス
 

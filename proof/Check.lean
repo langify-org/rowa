@@ -9,10 +9,14 @@ import Bridge
    scoped row projections/restrictions/variants, delimited `handle`/`handleTail`, polymorphism,
    and Leijen row-permutation `conv` backed by `checkTyEquiv_sound`) whose `.ok τ` result is
    mechanically proved (`0` unproven assumptions) to imply `HasType sig emptyStore Γ ε e.erase τ`.
-2. **Whole-Program `rowac dump-core` Translation Validator & Universal Kernel Lowering (`certifyDumpProgram`)**:
-   Validates every `CoreFnDecl` and every `PrimOp` (including unified `Stream`/`Future` channels
-   and Rank-2 `runSt`/`asyncScope` region non-escape) with zero wildcard fallthrough, and lowers
-   every function body (including all `match` arms and `handle` clauses) through `checkCalculusExpr`.
+2. **Whole-Program `rowac dump-core` Translation Validator (`certifyDumpProgram`)**:
+   Validates every `CoreFnDecl` and every `PrimOp` with zero wildcard fallthrough, lowers every
+   function body to an `AnnotatedExpr`, and requires `checkCalculusExpr` to accept it under an
+   explicit assumption context `Γ_ext : List VerifiedAssumption`. The resulting `HasType` is
+   therefore relative to `Γ_ext`. `classifyTier` reports per function whether `Γ_ext` is empty
+   (tier A), holds only declaration/link interface assumptions `Δ` (tier B), or still holds
+   undischarged core-semantics gaps `Ω` such as `matchElim` / `handleElim` (tier C).
+   The lowering itself is not proved to preserve the meaning of the dumped function.
 -/
 
 namespace Rowa.Check
@@ -2311,6 +2315,78 @@ def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
   | .traitMethod _ _ t
   | .lexicalMutCap _ _ t => t
 
+/-- `true` for the undischarged-gap constructors (`Ω`): core control/state semantics that the
+    lowering has not yet expressed in kernel syntax and therefore still assumes. `false` for the
+    declaration/link interface constructors (`Δ`): other certified functions, nominal constructors,
+    trait methods and backend primitive contracts. -/
+def VerifiedAssumption.isGap : VerifiedAssumption → Bool
+  | .matchElim _ _ _
+  | .handleElim _ _
+  | .effectOp _ _ _
+  | .resumeCont _ _ _
+  | .lexicalMutCap _ _ _ => true
+  | .topFnRef _ _
+  | .primIntrinsic _ _
+  | .nominalIntro _ _ _
+  | .traitMethod _ _ _ => false
+
+/-- Certification tier of one `CoreFnDecl`, determined solely by its assumption context.
+    - `closed`   (A): no assumptions at all; `HasType` holds in the empty external context.
+    - `declOnly` (B): only `Δ` interface assumptions; `HasType` holds relative to declarations.
+    - `hasGap`   (C): at least one `Ω` gap assumption; core semantics is assumed, not proved. -/
+inductive CertTier where
+  | closed
+  | declOnly
+  | hasGap
+  deriving DecidableEq, Repr
+
+def classifyTier (assumptions : List VerifiedAssumption) : CertTier :=
+  if assumptions.isEmpty then .closed
+  else if assumptions.any VerifiedAssumption.isGap then .hasGap
+  else .declOnly
+
+/-- Whole-program certification report. Function counts per tier, plus the number of functions
+    that use each `Ω` gap constructor at least once (a function may appear under several). -/
+structure CertReport where
+  total            : Nat := 0
+  tierA            : Nat := 0
+  tierB            : Nat := 0
+  tierC            : Nat := 0
+  fnsWithMatchElim : Nat := 0
+  fnsWithHandleElim : Nat := 0
+  fnsWithEffectOp  : Nat := 0
+  fnsWithResumeCont : Nat := 0
+  fnsWithMutCap    : Nat := 0
+  deriving Repr, DecidableEq
+
+def CertReport.add (a b : CertReport) : CertReport :=
+  {
+    total := a.total + b.total
+    tierA := a.tierA + b.tierA
+    tierB := a.tierB + b.tierB
+    tierC := a.tierC + b.tierC
+    fnsWithMatchElim := a.fnsWithMatchElim + b.fnsWithMatchElim
+    fnsWithHandleElim := a.fnsWithHandleElim + b.fnsWithHandleElim
+    fnsWithEffectOp := a.fnsWithEffectOp + b.fnsWithEffectOp
+    fnsWithResumeCont := a.fnsWithResumeCont + b.fnsWithResumeCont
+    fnsWithMutCap := a.fnsWithMutCap + b.fnsWithMutCap
+  }
+
+def CertReport.record (r : CertReport) (assumptions : List VerifiedAssumption) : CertReport :=
+  let b2n (b : Bool) : Nat := if b then 1 else 0
+  let tier := classifyTier assumptions
+  {
+    total := r.total + 1
+    tierA := r.tierA + b2n (tier == .closed)
+    tierB := r.tierB + b2n (tier == .declOnly)
+    tierC := r.tierC + b2n (tier == .hasGap)
+    fnsWithMatchElim := r.fnsWithMatchElim + b2n (assumptions.any (fun a => match a with | .matchElim _ _ _ => true | _ => false))
+    fnsWithHandleElim := r.fnsWithHandleElim + b2n (assumptions.any (fun a => match a with | .handleElim _ _ => true | _ => false))
+    fnsWithEffectOp := r.fnsWithEffectOp + b2n (assumptions.any (fun a => match a with | .effectOp _ _ _ => true | _ => false))
+    fnsWithResumeCont := r.fnsWithResumeCont + b2n (assumptions.any (fun a => match a with | .resumeCont _ _ _ => true | _ => false))
+    fnsWithMutCap := r.fnsWithMutCap + b2n (assumptions.any (fun a => match a with | .lexicalMutCap _ _ _ => true | _ => false))
+  }
+
 structure MutCellCap where
   name   : String
   cellTy : CoreTy
@@ -2849,9 +2925,9 @@ def defaultUserSig : EffSig :=
     `handle` clauses) into `AnnotatedExpr` under the closed `VerifiedAssumption` algebra (with
     **zero** unverified coercions), requiring acceptance by the kernel-proved `checkCalculusExpr`
     (`checkCalculusExpr_sound` -> `HasType`).
-    Returns `(assumptions, isStandaloneClosed)` where `isStandaloneClosed` holds when `assumptions = []`. -/
+    Returns the assumption context `Γ_ext`; `classifyTier` derives the function's `CertTier` from it. -/
 def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
-    Except String (List VerifiedAssumption × Bool) := do
+    Except String (List VerifiedAssumption) := do
   let ctx : ValidatorCtx := {
     fnName := decl.name
     constraints := decl.constraints
@@ -2889,11 +2965,11 @@ def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
   | .ok checkedTy =>
       if !checkTyEquiv checkedTy cRet then
         throw s!"[{decl.name}] kernel calculus return type mismatch after lowering"
-      return (assumptions, assumptions.isEmpty)
+      return assumptions
   | .error msg =>
       throw s!"[{decl.name}] kernel calculus checker rejected lowered body: {msg}"
 
-def certifyDumpProgram (prog : DumpProgram) : Except String (Nat × Nat × Nat) := do
+def certifyDumpProgram (prog : DumpProgram) : Except String CertReport := do
   let g : ValidatorGlobal := {
     enums := prog.enums
     effects := prog.effects
@@ -2901,15 +2977,10 @@ def certifyDumpProgram (prog : DumpProgram) : Except String (Nat × Nat × Nat) 
     impls := prog.impls
     fns := prog.fns
   }
-  let mut total := 0
-  let mut kernelCount := 0
-  let mut closedCount := 0
+  let mut report : CertReport := {}
   for decl in prog.fns do
-    let (_, isClosed) ← certifyDumpFn g decl
-    total := total + 1
-    kernelCount := kernelCount + 1
-    if isClosed then
-      closedCount := closedCount + 1
-  return (total, kernelCount, closedCount)
+    let assumptions ← certifyDumpFn g decl
+    report := report.record assumptions
+  return report
 
 end Rowa.Check

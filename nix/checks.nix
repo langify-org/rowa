@@ -504,6 +504,10 @@ let
   lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
     ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=/ --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
+  # Upper bound on tier C: functions whose kernel `HasType` still relies on undischarged
+  # core-semantics gap assumptions (`matchElim` / `handleElim` / `effectOp` / `resumeCont` /
+  # `lexicalMutCap`). Lower it whenever the lowering in `proof/Check.lean` discharges more.
+  certifyMaxGap = 1518;
 in
 {
   seed = seedTc.runComponent {
@@ -519,7 +523,7 @@ in
   proof = proofPkg;
 
   certify = pkgs.runCommand "rowa-check-certify" { } ''
-    ${proofPkg}/bin/rowa-certify check \
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
       ${compilerCoreJson} \
       ${showcaseCoreJson} \
       ${edgeCoreJson} \

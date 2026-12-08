@@ -13,7 +13,8 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
    fails `lake build Boundary`.
 2. **Closed Assumption & Pure Coercion Witnesses**: Witnesses at the type level that `coerceAnn`
    is stateless (`Except`, unable to fabricate external context entries) and exhaustively
-   classifies all 9 `VerifiedAssumption` constructors into explicit trust classes.
+   classifies all 9 `VerifiedAssumption` constructors into explicit trust classes, separating
+   declaration interfaces (`Δ`) from undischarged core-semantics gaps (`Ω`).
 3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
    compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, and negative `TVar(-1)`
    skolems are rejected by `certifyDumpProgram`.
@@ -131,28 +132,56 @@ theorem theorem_certified_effect_soundness :
 def pureCoercion : Nat → CoreTy → CoreTy → AnnotatedExpr → Except String AnnotatedExpr :=
   @Rowa.Check.coerceAnn
 
-/-- Origin class of each verified assumption slot in `Γ_ext` during `certifyDumpFn`. -/
+/-- Trust class of each assumption slot in `Γ_ext` during `certifyDumpFn`.
+    - `declaredInterface` (`Δ`): a declaration the function links against. Legitimate in a
+      function-at-a-time check; the referenced function bodies are certified in the same pass.
+    - `undischargedGap` (`Ω`): core control/state semantics that the lowering does not yet express
+      in kernel syntax. The kernel proof says nothing about these; they are to be eliminated.
+    - `trustedBackendPrimitive`: the type contract of a built-in `PrimOp`. -/
 inductive TrustClass where
-  | mutuallyCertifiedDecl
-  | coreEliminatorRule
+  | declaredInterface
+  | undischargedGap
   | trustedBackendPrimitive
   deriving DecidableEq, Repr
 
 /-- Exhaustive classification of all 9 `VerifiedAssumption` constructors. Adding any new
     constructor to `VerifiedAssumption` forces a compile-time update here and in the docs. -/
 def classifyAssumption : VerifiedAssumption → TrustClass
-  | .topFnRef _ _       => .mutuallyCertifiedDecl
-  | .nominalIntro _ _ _ => .mutuallyCertifiedDecl
-  | .effectOp _ _ _     => .mutuallyCertifiedDecl
-  | .traitMethod _ _ _  => .mutuallyCertifiedDecl
-  | .matchElim _ _ _    => .coreEliminatorRule
-  | .handleElim _ _     => .coreEliminatorRule
-  | .resumeCont _ _ _   => .coreEliminatorRule
-  | .lexicalMutCap _ _ _ => .coreEliminatorRule
+  | .topFnRef _ _       => .declaredInterface
+  | .nominalIntro _ _ _ => .declaredInterface
+  | .traitMethod _ _ _  => .declaredInterface
+  | .effectOp _ _ _     => .undischargedGap
+  | .matchElim _ _ _    => .undischargedGap
+  | .handleElim _ _     => .undischargedGap
+  | .resumeCont _ _ _   => .undischargedGap
+  | .lexicalMutCap _ _ _ => .undischargedGap
   | .primIntrinsic _ _  => .trustedBackendPrimitive
 
+/-- `classifyAssumption` and the tier predicate `VerifiedAssumption.isGap` used by the
+    `rowa-certify` report agree on which constructors are undischarged gaps. -/
+theorem gap_classification_agrees :
+    ∀ a : VerifiedAssumption, a.isGap = (classifyAssumption a == .undischargedGap) := by
+  intro a; cases a <;> rfl
+
+/-- Per-function certification tier (A `closed` / B `declOnly` / C `hasGap`) derived from `Γ_ext`. -/
+def certificationTier : List VerifiedAssumption → CertTier :=
+  @Rowa.Check.classifyTier
+
+/-- A function is reported as tier C exactly when its `Γ_ext` contains an undischarged gap. -/
+theorem tier_hasGap_iff :
+    ∀ as : List VerifiedAssumption,
+      certificationTier as = .hasGap ↔ as.any VerifiedAssumption.isGap = true := by
+  intro as
+  unfold certificationTier classifyTier
+  cases as with
+  | nil => simp
+  | cons a rest =>
+      by_cases h : (a :: rest).any VerifiedAssumption.isGap = true
+      · simp [h]
+      · simp [h]
+
 /-- Whole-program Core IR translation validator (`rowa-certify` entrypoint). -/
-def translationValidator : DumpProgram → Except String (Nat × Nat × Nat) :=
+def translationValidator : DumpProgram → Except String CertReport :=
   @Rowa.Check.certifyDumpProgram
 
 /-- Independent Lean 4 reference evaluator for differential conformance against Wasmtime P3. -/
@@ -172,6 +201,7 @@ inductive UntrustedVerifiedPass where
 inductive TrustedComponent where
   | surfaceIntentAndDecls
   | coreJsonBridge
+  | kernelLowering
   | coreToWasmBackend
   | foundationalEngines
   deriving DecidableEq, Repr

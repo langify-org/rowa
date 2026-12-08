@@ -26,18 +26,26 @@ Bridges the declarative `HasType` judgment to a total, terminating executable ce
 
 ### Untrusted Compiler Annotations
 
-`Boundary.translationValidator` (`rowa-certify`) re-verifies every function emitted by `rowac dump-core` (including every function of the self-hosted compiler itself) from scratch without trusting compiler-attached expression type annotations.
+`Boundary.translationValidator` (`rowa-certify`) re-verifies every function emitted by `rowac dump-core` (including every function of the self-hosted compiler itself) without trusting compiler-attached expression type annotations. The re-check runs twice: through the unproved validator `checkDumpExpr`, and through the proved checker `checkCalculusExpr` on the lowered term.
 
 - `Boundary.pureCoercion`: Pins `coerceAnn` at the type level as a stateless `Except` function incapable of accessing `StateM` or minting external context assumptions; coercions succeed strictly via syntactic equality, proved row permutation (`.conv`), or kernel-checked higher-order arrow/pair eta-expansion.
 - `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: Kernel-computed proofs (`rfl`) that `translationValidator` rejects forged coercions, forged `perform` return annotations, forged untouched field types on `recUpdate`, forged `traitCall` return types, and attempts to abuse negative skolem variables (`TVar(-1)`) as wildcards
 
-### Closed External Assumption Algebra
+### External Assumptions and Certification Tiers
 
-Every external context entry in `Γ_ext` introduced while lowering a function into `checkCalculusExpr` belongs to the closed 9-constructor `VerifiedAssumption` inductive, partitioned exhaustively by `Boundary.TrustClass` and `Boundary.classifyAssumption`.
+Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalculusExpr` under an external context `Γ_ext`. The resulting `HasType` is relative to `Γ_ext`, whose entries are restricted to the closed 9-constructor `VerifiedAssumption` inductive. `Boundary.TrustClass` and `Boundary.classifyAssumption` partition them exhaustively into three classes.
 
-- **Mutually certified declarations** (`mutuallyCertifiedDecl`: `topFnRef`, `nominalIntro`, `effectOp`, `traitMethod`): Cross-declaration references unified against `CoreProgram`'s `fns`, `enums`, `effects`, and `traits` tables, where referenced function bodies are themselves certified in the same validation pass
-- **Decomposed eliminator and local rules** (`coreEliminatorRule`: `matchElim`, `handleElim`, `resumeCont`, `lexicalMutCap`): Structural rules whose pattern bindings, match arms, `$args` effect payloads, rigid operation-polymorphic skolems, `resume` continuations, and `let mut` reads/writes are each individually checked through `checkCalculusExpr`
-- **Trusted backend primitive contracts** (`trustedBackendPrimitive`: `primIntrinsic`): 75 closed `PrimOp` typing rules with zero wildcard fallthrough, enforcing Rank-2 `runSt`/`asyncScope` region non-escape and dual `Stream`/`Future` channel contracts
+- **Declared interfaces** (`declaredInterface`: `topFnRef`, `nominalIntro`, `traitMethod`): References unified against `CoreProgram`'s `fns`, `enums`, and `traits` tables. These remain inherently in a function-at-a-time check, and the referenced function bodies are checked in the same pass.
+- **Undischarged gaps** (`undischargedGap`: `matchElim`, `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering does not yet express in kernel syntax. Arm and clause bodies are checked individually, but arm selection, effect discharge, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
+- **Trusted backend primitive contracts** (`trustedBackendPrimitive`: `primIntrinsic`): Closed `PrimOp` typing rules with zero wildcard fallthrough
+
+`Boundary.certificationTier` classifies each function from `Γ_ext` alone into three tiers, and `rowa-certify check` reports the function count per tier.
+
+- **A** (`closed`): No assumptions. `Boundary.theorem_certified_effect_soundness` applies directly.
+- **B** (`declOnly`): `HasType` assuming only declared interfaces and primitive contracts
+- **C** (`hasGap`): At least one undischarged gap. `Boundary.tier_hasGap_iff` pins this criterion, and `Boundary.gap_classification_agrees` pins the agreement between the reported criterion and `Boundary.classifyAssumption`.
+
+`certifyMaxGap` in `nix/checks.nix` pins an upper bound on the tier C function count; exceeding it fails `checks.certify`.
 
 ## Trust Boundary
 
@@ -50,10 +58,11 @@ Compiler passes enumerated in `Boundary.UntrustedVerifiedPass` sit outside the t
 
 ### Components Inside the TCB
 
-`Boundary.TrustedComponent` enumerates the four irreducible components that remain inside the TCB and their corresponding mitigations.
+`Boundary.TrustedComponent` enumerates the five components that remain inside the TCB and their corresponding mitigations.
 
 - **Surface intent and declaration tables** (`surfaceIntentAndDecls`: `src/frontend/`, declaration table construction, and `PrimOp` contracts): Trusting that parsed surface declarations (`fns`, `enums`, `effects`, `traits`) and built-in primitive typing rules faithfully capture language intent
 - **Core JSON bridge** (`coreJsonBridge`: `coreProgramToJson` in `src/core/lower.rowa` and `proof/Bridge.lean`): 1:1 serialization and deserialization between `CoreProgram` and Lean `DumpProgram`
+- **Lowering to kernel syntax** (`kernelLowering`: `lowerExprInfer` in `proof/Check.lean`): That lowering `DumpExpr` to `AnnotatedExpr` faithfully represents the original function. The proved checker guarantees typing of the lowered term; meaning preservation of the lowering is not proved.
 - **Core-to-Wasm backend** (`coreToWasmBackend`: `src/codegen/`): Selective CPS lowering, WasmGC layouts, and Component Model Canonical ABI emission, continuously cross-checked via Differential Conformance (`checks.conformance`) comparing live Wasmtime P3 execution against the independent Lean reference evaluator `Boundary.differentialOracle` (`proof/Eval.lean`)
 - **Foundational execution engines** (`foundationalEngines`): The Lean 4 kernel (guarded by Nix evaluation-time zero-hole scanning), the Wasmtime WASI 0.3 runtime, and the Nix derivation sandbox enforcing the 3-stage self-hosting fixed point (`stage2.wasm == stage3.wasm`)
 
