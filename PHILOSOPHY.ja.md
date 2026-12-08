@@ -38,4 +38,5 @@
 ## 領域別の思想
 
 - [`docs/language.ja.md`](./docs/language.ja.md): プログラミング言語およびコンパイラの設計思想
+- [`docs/verification.ja.md`](./docs/verification.ja.md): 機械証明される定理・ゼロトラスト翻訳検証・信頼境界（TCB）
 - [`docs/documentation.ja.md`](./docs/documentation.ja.md): ディレクトリおよび Markdown 文書の設計思想

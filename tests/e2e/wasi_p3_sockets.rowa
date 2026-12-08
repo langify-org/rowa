@@ -1,0 +1,125 @@
+world "wasi:cli/command@0.3.0"
+
+import { Result(..), Fail, tryResult } from "std"
+import { both, println, eprintln } from "std/wasi"
+import {
+  IpAddressFamily,
+  TcpSocket,
+  UdpSocket,
+  socketErrorToStr,
+  lookupErrorToStr,
+  ipv4SocketAddr,
+  socketAddrPort,
+  formatIpAddress,
+  resolveHost,
+  tcpConnect,
+  tcpSendStr,
+  tcpRecvAllStr,
+  udpBind,
+  udpSendTo,
+  udpRecvFrom
+} from "std/wasi/sockets"
+import { Run } from "wasi:cli@0.3.0"
+
+// tests/e2e/wasi_p3_sockets.rowa — Live Wasmtime P3 (`wasi:sockets@0.3.0`) End-to-End TCP, UDP & IP Lookup Test
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+        // 1. Numeric IP lookup via `wasi:sockets/ip-name-lookup@0.3.0`
+        let ips = match resolveHost("127.0.0.1") {
+          Ok(xs) => xs,
+          Err(e) => Fail.fail("resolveHost failed: " ++ lookupErrorToStr(e))
+        }
+        if ips.len() == 0 || formatIpAddress(ips[0]) != "127.0.0.1" {
+          Fail.fail("unexpected resolveHost('127.0.0.1') output")
+        } else { () }
+
+        // 2. Live TCP loopback (`bind(127.0.0.1:0)` -> `listen()` -> `Stream<TcpSocket>` + `tcpConnect` across `both`)
+        let listener = match TcpSocket.create(IpAddressFamily.Ipv4) {
+          Ok(s) => s,
+          Err(e) => Fail.fail("TcpSocket.create failed: " ++ socketErrorToStr(e))
+        }
+        match listener.bind(ipv4SocketAddr(127, 0, 0, 1, 0)) {
+          Ok(_) => (),
+          Err(e) => Fail.fail("TcpSocket.bind failed: " ++ socketErrorToStr(e))
+        }
+        let listenAddr = match listener.getLocalAddress() {
+          Ok(a) => a,
+          Err(e) => Fail.fail("TcpSocket.getLocalAddress failed: " ++ socketErrorToStr(e))
+        }
+        let acceptRx = match listener.listen() {
+          Ok(rx) => rx,
+          Err(e) => Fail.fail("TcpSocket.listen failed: " ++ socketErrorToStr(e))
+        }
+
+        let (serverReceived, clientReceived) = both(
+          fn() => {
+            match acceptRx.readOne() {
+              None => "accept-eof",
+              Some(peerSock) => {
+                let req = tcpRecvAllStr(peerSock).unwrapOr("recv-err")
+                let _ = tcpSendStr(peerSock, "P3-TCP-ECHO:" ++ req)
+                peerSock.drop()
+                req
+              }
+            }
+          },
+          fn() => {
+            match tcpConnect(listenAddr) {
+              Err(e) => "connect-err:" ++ socketErrorToStr(e),
+              Ok(clientSock) => {
+                let _ = tcpSendStr(clientSock, "ping-wasi03")
+                let rep = tcpRecvAllStr(clientSock).unwrapOr("client-recv-err")
+                clientSock.drop()
+                rep
+              }
+            }
+          }
+        )
+        acceptRx.drop()
+        listener.drop()
+
+        if serverReceived != "ping-wasi03" || clientReceived != "P3-TCP-ECHO:ping-wasi03" {
+          Fail.fail(`TCP loopback mismatch: server='${serverReceived}' client='${clientReceived}'`)
+        } else { () }
+
+        // 3. Live UDP loopback (`udpBind(127.0.0.1:0)` x2 -> `udpSendTo` -> `udpRecvFrom`)
+        let udpA = match udpBind(ipv4SocketAddr(127, 0, 0, 1, 0)) {
+          Ok(s) => s,
+          Err(e) => Fail.fail("udpBind A failed: " ++ socketErrorToStr(e))
+        }
+        let udpB = match udpBind(ipv4SocketAddr(127, 0, 0, 1, 0)) {
+          Ok(s) => s,
+          Err(e) => Fail.fail("udpBind B failed: " ++ socketErrorToStr(e))
+        }
+        let addrB = match udpB.getLocalAddress() {
+          Ok(a) => a,
+          Err(e) => Fail.fail("udpB.getLocalAddress failed: " ++ socketErrorToStr(e))
+        }
+        match udpSendTo(udpA, Bytes.fromStr("udp-datagram-42"), addrB) {
+          Ok(_) => (),
+          Err(e) => Fail.fail("udpSendTo failed: " ++ socketErrorToStr(e))
+        }
+        let (pkt, senderAddr) = match udpRecvFrom(udpB) {
+          Ok(pair) => pair,
+          Err(e) => Fail.fail("udpRecvFrom failed: " ++ socketErrorToStr(e))
+        }
+        udpA.drop()
+        udpB.drop()
+        if pkt.toStr() != "udp-datagram-42" || socketAddrPort(senderAddr) <= 0 {
+          Fail.fail("UDP loopback payload mismatch")
+        } else { () }
+
+        println("WASI03_SOCKETS=ok")
+    })
+
+    match outcome {
+      Ok(_) => Ok(()),
+      Err(msg) => {
+        eprintln("ERR: " ++ msg)
+        Err(())
+      }
+    }
+  }
+}

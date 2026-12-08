@@ -5,7 +5,7 @@ import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
   Ty(..), Row(..),
   TPat(..), TExpr(..), THandlerClause(..),
-  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TImplInfo, TFnDecl, TProgram,
+  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TFnDecl, TProgram,
   texprTy, flattenRow, ppTy, tyHeadKeyOpt,
   collectVarsTy, substVarsTy, substVarsRow
 } from "../infer/types.rowa"
@@ -632,6 +632,7 @@ pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
       {
         enums: tprog.enums,
         effects: tprog.effects,
+        traits: tprog.traits,
         impls: tprog.impls,
         fns: cFns
       }
@@ -888,6 +889,37 @@ pub fn coreProgramToJson(cprog: CoreProgram) -> Json {
                   jkv("ret", tyToJson(op.retTy))
         ]))))
   ]))
+  let traitsJson = cprog.traits.map(fn(tr: TTraitInfo) => JObj([
+        jkv("name", JStr(tr.name)),
+        jkv("paramVar", JInt(tr.paramVar)),
+        jkv("methods", JArr(tr.methods.map(fn(m: TTraitMethodInfo) => JObj([
+                  jkv("name", JStr(m.name)),
+                  jkv("selfTyVar", JInt(m.selfTyVar)),
+                  jkv("extraTyVars", JArr(m.extraTyVars.map(fn(v) => JInt(v)))),
+                  jkv("extraBounds", JArr(m.extraBounds.map(fn(c: TraitConstraint) => JObj([
+                            jkv("trait", JStr(c.traitName)),
+                            jkv("tyVar", JInt(c.tyVar))
+                  ])))),
+                  jkv("rowVars", JArr(m.rowVars.map(fn(v) => JInt(v)))),
+                  jkv("params", JArr(m.paramTys.map(tyToJson))),
+                  jkv("ret", tyToJson(m.retTy)),
+                  jkv("eff", rowToJson(m.effRow))
+        ]))))
+  ]))
+  let implsJson = cprog.impls.map(fn(imp: TImplInfo) => JObj([
+        jkv("trait", JStr(imp.traitName)),
+        jkv("headKey", JStr(imp.headKey)),
+        jkv("tyVars", JArr(imp.tyVars.map(fn(v) => JInt(v)))),
+        jkv("constraints", JArr(imp.constraints.map(fn(c: TraitConstraint) => JObj([
+                  jkv("trait", JStr(c.traitName)),
+                  jkv("tyVar", JInt(c.tyVar))
+        ])))),
+        jkv("targetTy", tyToJson(imp.targetTy)),
+        jkv("methods", JArr(imp.methods.map(fn(mm: TImplMethodMap) => JObj([
+                  jkv("method", JStr(mm.methodName)),
+                  jkv("implFn", JStr(mm.implFnName))
+        ]))))
+  ]))
   let fnsJson = cprog.fns.map(fn(f: CoreFnDecl) => JObj([
         jkv("isPub", JBool(f.isPub)),
         jkv("name", JStr(f.name)),
@@ -905,6 +937,8 @@ pub fn coreProgramToJson(cprog: CoreProgram) -> Json {
   JObj([
       jkv("enums", JArr(enumsJson)),
       jkv("effects", JArr(effsJson)),
+      jkv("traits", JArr(traitsJson)),
+      jkv("impls", JArr(implsJson)),
       jkv("fns", JArr(fnsJson))
   ])
 }

@@ -36,10 +36,14 @@ let
     "Syntax.lean"
     "Step.lean"
     "Typing.lean"
+    "Preservation.lean"
+    "Frames.lean"
+    "Config.lean"
     "Soundness.lean"
     "Bridge.lean"
     "Check.lean"
     "Eval.lean"
+    "Boundary.lean"
     "Certify.lean"
   ];
   proofText =
@@ -49,14 +53,54 @@ let
   proofHasNoSorry =
     builtins.length (builtins.split "[^A-Za-z0-9_](sorry|axiom|admit)[^A-Za-z0-9_]" proofText) == 1;
 
+  # Pure Nix evaluation-time bidirectional drift lock between `proof/Boundary.lean` and `docs/verification.{ja.,}md`.
+  boundaryLines = lib.splitString "\n" (builtins.readFile "${sources.proofSrc}/Boundary.lean");
+  leanBoundaryIdents = lib.unique (
+    lib.naturalSort (
+      lib.concatMap (
+        line:
+        let
+          m = builtins.match "^(theorem|def|abbrev|inductive) ([A-Za-z0-9_]+).*" line;
+        in
+        if m == null then [ ] else [ (builtins.elemAt m 1) ]
+      ) boundaryLines
+    )
+  );
+  extractDocBoundaryIdents =
+    docPath:
+    let
+      parts = builtins.split "`Boundary\\.([A-Za-z0-9_]+)`" (builtins.readFile docPath);
+    in
+    lib.unique (
+      lib.naturalSort (map (m: builtins.elemAt m 0) (builtins.filter builtins.isList parts))
+    );
+  jaBoundaryIdents = extractDocBoundaryIdents "${sources.verificationDocsSrc}/docs/verification.ja.md";
+  enBoundaryIdents = extractDocBoundaryIdents "${sources.verificationDocsSrc}/docs/verification.md";
+  missingInJa = lib.subtractLists jaBoundaryIdents leanBoundaryIdents;
+  extraInJa = lib.subtractLists leanBoundaryIdents jaBoundaryIdents;
+  missingInEn = lib.subtractLists enBoundaryIdents leanBoundaryIdents;
+  extraInEn = lib.subtractLists leanBoundaryIdents enBoundaryIdents;
+  docBoundarySyncHolds =
+    leanBoundaryIdents != [ ]
+    && missingInJa == [ ]
+    && extraInJa == [ ]
+    && missingInEn == [ ]
+    && extraInEn == [ ];
+
   proofPkg =
     if !proofHasNoSorry then
       throw "proof/*.lean contains a forbidden sorry, axiom, or admit"
+    else if !docBoundarySyncHolds then
+      throw (
+        "Boundary.lean <-> docs/verification.{ja.,}md drift detected: "
+        + "missingInJa=${builtins.toJSON missingInJa} extraInJa=${builtins.toJSON extraInJa} "
+        + "missingInEn=${builtins.toJSON missingInEn} extraInEn=${builtins.toJSON extraInEn}"
+      )
     else
       pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
         export HOME="$TMPDIR"
         cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
-        lake build Soundness rowa-certify
+        lake build Soundness Boundary rowa-certify
         mkdir -p "$out/bin"
         cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
       '';
@@ -270,6 +314,11 @@ let
         export = "testUnifiedChannelsAndMethods";
         expected = "1";
       }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testVirtualSocketsTcpUdpDnsAndChaos";
+        expected = "1";
+      }
     ];
   };
 
@@ -380,6 +429,16 @@ let
     name = "wasi-p3-concur";
     src = sources.wasiSrc;
     entry = "tests/e2e/wasi_p3_concur.rowa";
+  };
+  wasiSocketsWasm = stage2Tc.build {
+    name = "wasi-p3-sockets";
+    src = sources.wasiSrc;
+    entry = "tests/e2e/wasi_p3_sockets.rowa";
+  };
+  wasiSocketsCheck = stage2Tc.runComponent {
+    name = "rowa-check-wasi-sockets";
+    wasm = wasiSocketsWasm;
+    network = true;
   };
   wasiMockProviderWasm = stage2Tc.build {
     name = "wasi-mock-provider";
@@ -539,6 +598,7 @@ in
       webappWasm
       coreExportsCheck
       wasiCliCheck
+      wasiSocketsCheck
       wasiMockComposedCheck
     ];
   };

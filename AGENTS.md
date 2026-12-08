@@ -8,6 +8,7 @@
 
 - **基底思想**: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md)（English: [`PHILOSOPHY.md`](./PHILOSOPHY.md)）
 - **言語の思想**: [`docs/language.ja.md`](./docs/language.ja.md)（English: [`docs/language.md`](./docs/language.md)）
+- **検証と信頼境界**: [`docs/verification.ja.md`](./docs/verification.ja.md)（English: [`docs/verification.md`](./docs/verification.md)、型ロック: [`proof/Boundary.lean`](./proof/Boundary.lean)）
 - **文書の思想**: [`docs/documentation.ja.md`](./docs/documentation.ja.md)（English: [`docs/documentation.md`](./docs/documentation.md)）
 - **全体構造とコマンド**: [`README.ja.md`](./README.ja.md)（English: [`README.md`](./README.md)）
 - **仕様の正本**: `src/`・`std/`・`tests/`・`proof/` のコード自身および各モジュール先頭の設計コメント

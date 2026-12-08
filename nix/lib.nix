@@ -128,6 +128,7 @@ let
           args ? [ ],
           env ? { },
           http ? false,
+          network ? false,
           writableWorkdir ? false,
           captureStdout ? false,
           expectFailure ? false,
@@ -139,6 +140,7 @@ let
             lib.mapAttrsToList (k: v: "--env ${lib.escapeShellArg "${k}=${v}"}") env
           );
           httpFlag = lib.optionalString http "-S http=y";
+          netFlag = lib.optionalString network "-S inherit-network=y -S allow-ip-name-lookup=y";
           cdCmd =
             if src == null then
               ""
@@ -148,7 +150,7 @@ let
               "cd ${src}";
            redirect = if captureStdout then "> \"$out\"" else "";
           touchCmd = lib.optionalString (!captureStdout) "touch \"$out\"";
-          invoc = "${wasmtimeBin} run --allow-precompiled -S p3=y ${httpFlag} ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ ${envFlags} ${cwasm} ${lib.escapeShellArgs args} ${redirect}";
+          invoc = "${wasmtimeBin} run --allow-precompiled -S p3=y ${httpFlag} ${netFlag} ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ ${envFlags} ${cwasm} ${lib.escapeShellArgs args} ${redirect}";
         in
         pkgs.runCommand name { deps = extraDeps; } ''
           ${cdCmd}

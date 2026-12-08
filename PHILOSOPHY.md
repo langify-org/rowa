@@ -38,4 +38,5 @@ Separates timeless core invariants from the surface mechanisms currently chosen 
 ## Domain Philosophies
 
 - [`docs/language.md`](./docs/language.md): Language and compiler design philosophy
+- [`docs/verification.md`](./docs/verification.md): Mechanized proofs, zero-trust translation validation, and trust boundary (TCB)
 - [`docs/documentation.md`](./docs/documentation.md): Directory and Markdown documentation philosophy

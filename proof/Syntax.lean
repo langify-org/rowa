@@ -11,13 +11,21 @@ namespace Rowa.Soundness
 inductive CoreTy where
   | unit
   | int
+  | int64
+  | float
   | bool
+  | str
+  | bytes
   | tvar      (α : Nat)
   | region    (h : Nat)
   | pair      (fst snd : CoreTy)
   | arrow     (dom cod : CoreTy) (eff : Row CoreTy)
   | record    (fields : Row CoreTy)
   | variant   (cases : Row CoreTy)
+  | array     (elemTy : CoreTy)
+  | chanR     (elemTy : CoreTy)
+  | chanW     (elemTy : CoreTy)
+  | nominal   (tag : String)
   | stCap     (h : Nat)
   | ref       (h : Nat) (valTy : CoreTy)
   | scope     (h : Nat)
@@ -231,15 +239,13 @@ mutual
       rows (`RegionFreeRow h eff`), as well as record rows, variant rows, `St<h>`/`Ref<h, τ>`,
       `AsyncScope<h>`/`Task<h, τ>`, region witnesses, and polymorphic bodies. -/
   def RegionFreeTy (h : Nat) : CoreTy → Bool
-    | .unit          => true
-    | .int           => true
-    | .bool          => true
-    | .tvar _        => true
+    | .unit | .int | .int64 | .float | .bool | .str | .bytes | .tvar _ | .nominal _ => true
     | .region h'     => h != h'
     | .pair t₁ t₂    => RegionFreeTy h t₁ && RegionFreeTy h t₂
     | .arrow d c eff => RegionFreeTy h d && RegionFreeTy h c && RegionFreeRow h eff
     | .record r      => RegionFreeRow h r
     | .variant r     => RegionFreeRow h r
+    | .array t | .chanR t | .chanW t => RegionFreeTy h t
     | .stCap h'      => h != h'
     | .ref h' t      => (h != h') && RegionFreeTy h t
     | .scope h'      => h != h'
@@ -258,15 +264,13 @@ end
 mutual
   /-- Every concrete region constant `h` in `t` belongs to the allocated region list `regs`. -/
   def WfTy (regs : List Nat) : CoreTy → Bool
-    | .unit          => true
-    | .int           => true
-    | .bool          => true
-    | .tvar _        => true
+    | .unit | .int | .int64 | .float | .bool | .str | .bytes | .tvar _ | .nominal _ => true
     | .region h      => regs.contains h
     | .pair t₁ t₂    => WfTy regs t₁ && WfTy regs t₂
     | .arrow d c eff => WfTy regs d && WfTy regs c && WfRow regs eff
     | .record r      => WfRow regs r
     | .variant r     => WfRow regs r
+    | .array t | .chanR t | .chanW t => WfTy regs t
     | .stCap h       => regs.contains h
     | .ref h t       => regs.contains h && WfTy regs t
     | .scope h       => regs.contains h
@@ -292,7 +296,7 @@ mutual
       (hFresh : h ∉ regs) (hwf : WfTy regs t = true) :
       RegionFreeTy h t = true := by
     cases t with
-    | unit | int | bool | tvar _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | tvar _ | nominal _ => rfl
     | region h' => exact not_mem_ne hFresh hwf
     | stCap h' => exact not_mem_ne hFresh hwf
     | scope h' => exact not_mem_ne hFresh hwf
@@ -315,6 +319,7 @@ mutual
       simp only [WfTy, Bool.and_eq_true] at hwf
       simp only [RegionFreeTy, Bool.and_eq_true]
       exact ⟨not_mem_ne hFresh hwf.1, wfTy_regionFree sub hFresh hwf.2⟩
+    | array sub | chanR sub | chanW sub => exact wfTy_regionFree sub hFresh hwf
     | forallTy b => exact wfTy_regionFree b hFresh hwf
     | forallRow b => exact wfTy_regionFree b hFresh hwf
 
@@ -334,7 +339,7 @@ mutual
       (hsub : ∀ x ∈ regs₁, x ∈ regs₂) (hwf : WfTy regs₁ t = true) :
       WfTy regs₂ t = true := by
     cases t with
-    | unit | int | bool | tvar _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | tvar _ | nominal _ => rfl
     | region h | stCap h | scope h =>
       exact List.contains_iff_mem.mpr (hsub h (List.contains_iff_mem.mp hwf))
     | pair t₁ t₂ =>
@@ -348,7 +353,7 @@ mutual
       simp only [WfTy, Bool.and_eq_true] at hwf ⊢
       exact ⟨List.contains_iff_mem.mpr (hsub h (List.contains_iff_mem.mp hwf.1)),
              wfTy_mono sub hsub hwf.2⟩
-    | forallTy b | forallRow b => exact wfTy_mono b hsub hwf
+    | array sub | chanR sub | chanW sub | forallTy sub | forallRow sub => exact wfTy_mono sub hsub hwf
 
   theorem wfRow_mono {regs₁ regs₂ : List Nat} (r : Row CoreTy)
       (hsub : ∀ x ∈ regs₁, x ∈ regs₂) (hwf : WfRow regs₁ r = true) :
@@ -391,6 +396,12 @@ inductive TyEquiv : CoreTy → CoreTy → Prop where
       RowEquiv r₁ r₂ → TyEquiv (.record r₁) (.record r₂)
   | variant {r₁ r₂ : Row CoreTy} :
       RowEquiv r₁ r₂ → TyEquiv (.variant r₁) (.variant r₂)
+  | array {t₁ t₂ : CoreTy} :
+      TyEquiv t₁ t₂ → TyEquiv (.array t₁) (.array t₂)
+  | chanR {t₁ t₂ : CoreTy} :
+      TyEquiv t₁ t₂ → TyEquiv (.chanR t₁) (.chanR t₂)
+  | chanW {t₁ t₂ : CoreTy} :
+      TyEquiv t₁ t₂ → TyEquiv (.chanW t₁) (.chanW t₂)
   | ref {h : Nat} {t₁ t₂ : CoreTy} :
       TyEquiv t₁ t₂ → TyEquiv (.ref h t₁) (.ref h t₂)
   | task {h : Nat} {t₁ t₂ : CoreTy} :
@@ -418,7 +429,7 @@ theorem TyEquiv.regionFreeTy {h : Nat} {t₁ t₂ : CoreTy} (heq : TyEquiv t₁ 
   | pair _ _ ih₁ ih₂ => simp [RegionFreeTy, ih₁, ih₂]
   | arrow _ _ hre ih₁ ih₂ => simp [RegionFreeTy, ih₁, ih₂, hre.regionFreeRow]
   | record hre | variant hre => simp [RegionFreeTy, hre.regionFreeRow]
-  | ref _ ih | task _ ih | forallTy _ ih | forallRow _ ih => simp [RegionFreeTy, ih]
+  | array _ ih | chanR _ ih | chanW _ ih | ref _ ih | task _ ih | forallTy _ ih | forallRow _ ih => simp [RegionFreeTy, ih]
 
 /-! ### Parametric Type & Row Renaming and Parallel Simultaneous Substitution -/
 
@@ -430,13 +441,21 @@ mutual
   def renameTy (ξ_ty ξ_row : Nat → Nat) : CoreTy → CoreTy
     | .unit          => .unit
     | .int           => .int
+    | .int64         => .int64
+    | .float         => .float
     | .bool          => .bool
+    | .str           => .str
+    | .bytes         => .bytes
     | .tvar α        => .tvar (ξ_ty α)
     | .region h      => .region h
     | .pair t₁ t₂    => .pair (renameTy ξ_ty ξ_row t₁) (renameTy ξ_ty ξ_row t₂)
     | .arrow d c eff => .arrow (renameTy ξ_ty ξ_row d) (renameTy ξ_ty ξ_row c) (renameRow ξ_ty ξ_row eff)
     | .record r      => .record (renameRow ξ_ty ξ_row r)
     | .variant r     => .variant (renameRow ξ_ty ξ_row r)
+    | .array t       => .array (renameTy ξ_ty ξ_row t)
+    | .chanR t       => .chanR (renameTy ξ_ty ξ_row t)
+    | .chanW t       => .chanW (renameTy ξ_ty ξ_row t)
+    | .nominal tag   => .nominal tag
     | .stCap h       => .stCap h
     | .ref h t       => .ref h (renameTy ξ_ty ξ_row t)
     | .scope h       => .scope h
@@ -467,13 +486,21 @@ mutual
   def substTy (σ_ty : Nat → CoreTy) (σ_row : Nat → Row CoreTy) : CoreTy → CoreTy
     | .unit          => .unit
     | .int           => .int
+    | .int64         => .int64
+    | .float         => .float
     | .bool          => .bool
+    | .str           => .str
+    | .bytes         => .bytes
     | .tvar α        => σ_ty α
     | .region h      => .region h
     | .pair t₁ t₂    => .pair (substTy σ_ty σ_row t₁) (substTy σ_ty σ_row t₂)
     | .arrow d c eff => .arrow (substTy σ_ty σ_row d) (substTy σ_ty σ_row c) (substRow σ_ty σ_row eff)
     | .record r      => .record (substRow σ_ty σ_row r)
     | .variant r     => .variant (substRow σ_ty σ_row r)
+    | .array t       => .array (substTy σ_ty σ_row t)
+    | .chanR t       => .chanR (substTy σ_ty σ_row t)
+    | .chanW t       => .chanW (substTy σ_ty σ_row t)
+    | .nominal tag   => .nominal tag
     | .stCap h       => .stCap h
     | .ref h t       => .ref h (substTy σ_ty σ_row t)
     | .scope h       => .scope h
@@ -510,13 +537,13 @@ mutual
       (hty : ∀ α, ξ_ty α = α) (hrow : ∀ rv, ξ_row rv = rv) :
       renameTy ξ_ty ξ_row t = t := by
     cases t with
-    | unit | int | bool | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | region _ | stCap _ | scope _ => rfl
     | tvar α => simp [renameTy, hty]
     | pair a b => simp [renameTy, renameTy_id a hty hrow, renameTy_id b hty hrow]
     | arrow d c eff =>
       simp [renameTy, renameTy_id d hty hrow, renameTy_id c hty hrow, renameRow_id eff hty hrow]
     | record r | variant r => simp [renameTy, renameRow_id r hty hrow]
-    | ref _ s | task _ s => simp [renameTy, renameTy_id s hty hrow]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [renameTy, renameTy_id s hty hrow]
     | forallTy b =>
       simp only [renameTy, CoreTy.forallTy.injEq]
       exact renameTy_id b (fun | 0 => rfl | n + 1 => congrArg (· + 1) (hty n)) hrow
@@ -537,11 +564,11 @@ mutual
   theorem renameTy_comp (t : CoreTy) (ξ₁ ζ₁ ξ₂ ζ₂ : Nat → Nat) :
       renameTy ξ₂ ζ₂ (renameTy ξ₁ ζ₁ t) = renameTy (ξ₂ ∘ ξ₁) (ζ₂ ∘ ζ₁) t := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => rfl
     | pair a b => simp [renameTy, renameTy_comp a, renameTy_comp b]
     | arrow d c eff => simp [renameTy, renameTy_comp d, renameTy_comp c, renameRow_comp eff]
     | record r | variant r => simp [renameTy, renameRow_comp r]
-    | ref _ s | task _ s => simp [renameTy, renameTy_comp s]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [renameTy, renameTy_comp s]
     | forallTy b =>
       simp only [renameTy, CoreTy.forallTy.injEq]
       rw [renameTy_comp b]
@@ -567,13 +594,13 @@ mutual
       (hty : ∀ α, σ_ty α = .tvar α) (hrow : ∀ rv, σ_row rv = .var rv) :
       substTy σ_ty σ_row t = t := by
     cases t with
-    | unit | int | bool | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | region _ | stCap _ | scope _ => rfl
     | tvar α => exact hty α
     | pair a b => simp [substTy, substTy_id a hty hrow, substTy_id b hty hrow]
     | arrow d c eff =>
       simp [substTy, substTy_id d hty hrow, substTy_id c hty hrow, substRow_id eff hty hrow]
     | record r | variant r => simp [substTy, substRow_id r hty hrow]
-    | ref _ s | task _ s => simp [substTy, substTy_id s hty hrow]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [substTy, substTy_id s hty hrow]
     | forallTy b =>
       simp only [substTy, CoreTy.forallTy.injEq]
       apply substTy_id b
@@ -604,12 +631,12 @@ mutual
       substTy σ_ty σ_row (renameTy ξ_ty ξ_row t) =
       substTy (σ_ty ∘ ξ_ty) (σ_row ∘ ξ_row) t := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => rfl
     | pair a b => simp [renameTy, substTy, substTy_renameTy a, substTy_renameTy b]
     | arrow d c eff =>
       simp [renameTy, substTy, substTy_renameTy d, substTy_renameTy c, substRow_renameRow eff]
     | record r | variant r => simp [renameTy, substTy, substRow_renameRow r]
-    | ref _ s | task _ s => simp [renameTy, substTy, substTy_renameTy s]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [renameTy, substTy, substTy_renameTy s]
     | forallTy b =>
       simp only [renameTy, substTy, CoreTy.forallTy.injEq]
       rw [substTy_renameTy b]
@@ -640,12 +667,12 @@ mutual
       renameTy ξ_ty ξ_row (substTy σ_ty σ_row t) =
       substTy (fun α => renameTy ξ_ty ξ_row (σ_ty α)) (fun rv => renameRow ξ_ty ξ_row (σ_row rv)) t := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => rfl
     | pair a b => simp [substTy, renameTy, renameTy_substTy a, renameTy_substTy b]
     | arrow d c eff =>
       simp [substTy, renameTy, renameTy_substTy d, renameTy_substTy c, renameRow_substRow eff]
     | record r | variant r => simp [substTy, renameTy, renameRow_substRow r]
-    | ref _ s | task _ s => simp [substTy, renameTy, renameTy_substTy s]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [substTy, renameTy, renameTy_substTy s]
     | forallTy b =>
       simp only [substTy, renameTy, CoreTy.forallTy.injEq]
       rw [renameTy_substTy b]
@@ -687,11 +714,11 @@ mutual
       substTy σ₂ ρ₂ (substTy σ₁ ρ₁ t) =
       substTy (fun α => substTy σ₂ ρ₂ (σ₁ α)) (fun rv => substRow σ₂ ρ₂ (ρ₁ rv)) t := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => rfl
     | pair a b => simp [substTy, substTy_comp a, substTy_comp b]
     | arrow d c eff => simp [substTy, substTy_comp d, substTy_comp c, substRow_comp eff]
     | record r | variant r => simp [substTy, substRow_comp r]
-    | ref _ s | task _ s => simp [substTy, substTy_comp s]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [substTy, substTy_comp s]
     | forallTy b =>
       simp only [substTy, CoreTy.forallTy.injEq]
       rw [substTy_comp b]
@@ -825,6 +852,9 @@ theorem TyEquiv.substTyRow {t₁ t₂ : CoreTy}
     exact .arrow (ih₁ σ_ty σ_row) (ih₂ σ_ty σ_row) (hre.substTyRow σ_ty σ_row)
   | record hre => exact .record (hre.substTyRow σ_ty σ_row)
   | variant hre => exact .variant (hre.substTyRow σ_ty σ_row)
+  | array _ ih => exact .array (ih σ_ty σ_row)
+  | chanR _ ih => exact .chanR (ih σ_ty σ_row)
+  | chanW _ ih => exact .chanW (ih σ_ty σ_row)
   | ref _ ih => exact .ref (ih σ_ty σ_row)
   | task _ ih => exact .task (ih σ_ty σ_row)
   | forallTy _ ih => exact .forallTy (ih _ _)
@@ -834,11 +864,11 @@ mutual
   theorem wfTy_renameTy {regs : List Nat} (t : CoreTy) (ξ_ty ξ_row : Nat → Nat) :
       WfTy regs (renameTy ξ_ty ξ_row t) = WfTy regs t := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => rfl
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => rfl
     | pair a b => simp [renameTy, WfTy, wfTy_renameTy a, wfTy_renameTy b]
     | arrow d c eff => simp [renameTy, WfTy, wfTy_renameTy d, wfTy_renameTy c, wfRow_renameRow eff]
     | record r | variant r => simp [renameTy, WfTy, wfRow_renameRow r]
-    | ref _ s | task _ s => simp [renameTy, WfTy, wfTy_renameTy s]
+    | array s | chanR s | chanW s | ref _ s | task _ s => simp [renameTy, WfTy, wfTy_renameTy s]
     | forallTy b => simp [renameTy, WfTy, wfTy_renameTy b]
     | forallRow b => simp [renameTy, WfTy, wfTy_renameTy b]
 
@@ -857,7 +887,7 @@ mutual
       (hwf : WfTy regs t = true) :
       WfTy regs (substTy σ_ty σ_row t) = true := by
     cases t with
-    | unit | int | bool | region _ | stCap _ | scope _ => exact hwf
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | region _ | stCap _ | scope _ => exact hwf
     | tvar α => exact hty α
     | pair a b =>
       simp only [WfTy, Bool.and_eq_true] at hwf
@@ -869,6 +899,7 @@ mutual
       exact ⟨⟨wfTy_substTy d hty hrow hwf.1.1, wfTy_substTy c hty hrow hwf.1.2⟩,
              wfRow_substRow eff hty hrow hwf.2⟩
     | record r | variant r => exact wfRow_substRow r hty hrow hwf
+    | array s | chanR s | chanW s => exact wfTy_substTy s hty hrow hwf
     | ref _ s | task _ s =>
       simp only [WfTy, Bool.and_eq_true] at hwf
       simp only [substTy, WfTy, Bool.and_eq_true]
@@ -1133,8 +1164,12 @@ theorem SpawnSafeFor.renameTyRow {h : Nat} {sig : EffSig} {r : Row CoreTy}
 inductive CoreExpr where
   | unit
   | lit         (n : Int)
+  | int64Lit    (s : String)
+  | floatLit    (s : String)
   | boolLit     (b : Bool)
+  | strLit      (s : String)
   | add         (lhs rhs : CoreExpr)
+  | ifElse      (cond thenBr elseBr : CoreExpr)
   | var         (idx : Nat)
   | pair        (fst snd : CoreExpr)
   | fst         (p : CoreExpr)
@@ -1176,7 +1211,10 @@ inductive CoreExpr where
 inductive IsValue : CoreExpr → Prop where
   | unit                     : IsValue .unit
   | lit        (n : Int)     : IsValue (.lit n)
+  | int64Lit   (s : String)  : IsValue (.int64Lit s)
+  | floatLit   (s : String)  : IsValue (.floatLit s)
   | boolLit    (b : Bool)    : IsValue (.boolLit b)
+  | strLit     (s : String)  : IsValue (.strLit s)
   | pair       {v₁ v₂}       : IsValue v₁ → IsValue v₂ → IsValue (.pair v₁ v₂)
   | lam        (b)           : IsValue (.lam b)
   | tyLam      (b)           : IsValue (.tyLam b)
@@ -1208,8 +1246,12 @@ def liftRen (ρ : Nat → Nat) : Nat → Nat
 def rename (ρ : Nat → Nat) : CoreExpr → CoreExpr
   | .unit                     => .unit
   | .lit n                    => .lit n
+  | .int64Lit s               => .int64Lit s
+  | .floatLit s               => .floatLit s
   | .boolLit b                => .boolLit b
+  | .strLit s                 => .strLit s
   | .add e₁ e₂                => .add (rename ρ e₁) (rename ρ e₂)
+  | .ifElse c tb eb           => .ifElse (rename ρ c) (rename ρ tb) (rename ρ eb)
   | .var i                    => .var (ρ i)
   | .pair e₁ e₂               => .pair (rename ρ e₁) (rename ρ e₂)
   | .fst p                    => .fst (rename ρ p)
@@ -1253,8 +1295,12 @@ def liftSubst (σs : Nat → CoreExpr) : Nat → CoreExpr
 def subst (σs : Nat → CoreExpr) : CoreExpr → CoreExpr
   | .unit                     => .unit
   | .lit n                    => .lit n
+  | .int64Lit s               => .int64Lit s
+  | .floatLit s               => .floatLit s
   | .boolLit b                => .boolLit b
+  | .strLit s                 => .strLit s
   | .add e₁ e₂                => .add (subst σs e₁) (subst σs e₂)
+  | .ifElse c tb eb           => .ifElse (subst σs c) (subst σs tb) (subst σs eb)
   | .var i                    => σs i
   | .pair e₁ e₂               => .pair (subst σs e₁) (subst σs e₂)
   | .fst p                    => .fst (subst σs p)
@@ -1303,7 +1349,10 @@ theorem isValue_rename {v : CoreExpr} (ρ : Nat → Nat) (hv : IsValue v) : IsVa
   induction hv generalizing ρ with
   | unit => exact .unit
   | lit n => exact .lit n
+  | int64Lit s => exact .int64Lit s
+  | floatLit s => exact .floatLit s
   | boolLit b => exact .boolLit b
+  | strLit s => exact .strLit s
   | pair _ _ ih₁ ih₂ => exact .pair (ih₁ ρ) (ih₂ ρ)
   | lam _ => exact .lam _
   | tyLam _ => exact .tyLam _
@@ -1321,7 +1370,10 @@ theorem isValue_subst {v : CoreExpr} (σs : Nat → CoreExpr) (hv : IsValue v)
   induction hv generalizing σs with
   | unit => exact .unit
   | lit n => exact .lit n
+  | int64Lit s => exact .int64Lit s
+  | floatLit s => exact .floatLit s
   | boolLit b => exact .boolLit b
+  | strLit s => exact .strLit s
   | pair _ _ ih₁ ih₂ => exact .pair (ih₁ σs hvar) (ih₂ σs hvar)
   | lam _ => exact .lam _
   | tyLam _ => exact .tyLam _
@@ -1337,7 +1389,7 @@ theorem isValue_subst {v : CoreExpr} (σs : Nat → CoreExpr) (hv : IsValue v)
 theorem subst_id (e : CoreExpr) {σs : Nat → CoreExpr} (hσ : ∀ i, σs i = .var i) :
     subst σs e = e := by
   induction e generalizing σs with
-  | unit | lit _ | boolLit _ | recEmpty | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => rfl
+  | unit | lit _ | int64Lit _ | floatLit _ | boolLit _ | strLit _ | recEmpty | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => rfl
   | var i => exact hσ i
   | add a b | pair a b | app a b | recExtend _ a b | refNew a b | refSet a b | spawn a b =>
     rename_i iha ihb
@@ -1371,7 +1423,7 @@ theorem subst_id (e : CoreExpr) {σs : Nat → CoreExpr} (hσ : ∀ i, σs i = .
       | zero => rfl
       | succ m => simp [liftSubst, hσ m, rename]
     simp [subst, ihs hσ, ihbr hLift, ihrest hLift]
-  | handle _ b retCl opCl ihb ihr iho =>
+  | handle _ b retCl opCl ihb ihr iho | ifElse b retCl opCl ihb ihr iho =>
     simp [subst, ihb hσ, ihr hσ, iho hσ]
   | handleTail _ b opCl ihb iho =>
     have hLift : ∀ n, liftSubst σs n = .var n := by
@@ -1383,7 +1435,7 @@ theorem subst_id (e : CoreExpr) {σs : Nat → CoreExpr} (hσ : ∀ i, σs i = .
 theorem subst_rename (e : CoreExpr) (ρ : Nat → Nat) (σs : Nat → CoreExpr) :
     subst σs (rename ρ e) = subst (σs ∘ ρ) e := by
   induction e generalizing ρ σs with
-  | unit | lit _ | boolLit _ | var _ | recEmpty | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => rfl
+  | unit | lit _ | int64Lit _ | floatLit _ | boolLit _ | strLit _ | var _ | recEmpty | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => rfl
   | add a b | pair a b | app a b | recExtend _ a b | refNew a b | refSet a b | spawn a b =>
     rename_i iha ihb
     simp [rename, subst, iha, ihb]
@@ -1404,7 +1456,7 @@ theorem subst_rename (e : CoreExpr) (ρ : Nat → Nat) (σs : Nat → CoreExpr) 
     have hLift : (liftSubst σs ∘ liftRen ρ) = liftSubst (σs ∘ ρ) := by
       funext n; cases n <;> rfl
     simp [rename, subst, ihs, ihbr, ihrest, hLift]
-  | handle _ b retCl opCl ihb ihr iho =>
+  | handle _ b retCl opCl ihb ihr iho | ifElse b retCl opCl ihb ihr iho =>
     simp [rename, subst, ihb, ihr, iho]
   | handleTail _ b opCl ihb iho =>
     have hLift : (liftSubst σs ∘ liftRen ρ) = liftSubst (σs ∘ ρ) := by

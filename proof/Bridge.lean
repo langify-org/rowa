@@ -111,6 +111,37 @@ structure DumpConstraint where
   tyVar     : Int
   deriving Repr, Inhabited
 
+structure DumpTraitMethod where
+  name        : String
+  selfTyVar   : Int
+  extraTyVars : List Int
+  extraBounds : List DumpConstraint
+  rowVars     : List Int
+  params      : List DumpTy
+  ret         : DumpTy
+  eff         : DumpRow DumpTy
+  deriving Repr, Inhabited
+
+structure DumpTraitInfo where
+  name     : String
+  paramVar : Int
+  methods  : List DumpTraitMethod
+  deriving Repr, Inhabited
+
+structure DumpImplMethodMap where
+  methodName : String
+  implFnName : String
+  deriving Repr, Inhabited
+
+structure DumpImplInfo where
+  traitName   : String
+  headKey     : String
+  tyVars      : List Int
+  constraints : List DumpConstraint
+  targetTy    : DumpTy
+  methods     : List DumpImplMethodMap
+  deriving Repr, Inhabited
+
 structure DumpFnDecl where
   isPub       : Bool
   name        : String
@@ -126,6 +157,8 @@ structure DumpFnDecl where
 structure DumpProgram where
   enums   : List DumpEnumInfo
   effects : List DumpEffectInfo
+  traits  : List DumpTraitInfo := []
+  impls   : List DumpImplInfo := []
   fns     : List DumpFnDecl
   deriving Repr, Inhabited
 
@@ -424,6 +457,49 @@ def parseDumpProgram (rawJson : String) : Except String DumpProgram := do
         ) (← jArr efj "ops")
       return { name := nm, tyParams := tps, ops := ops : DumpEffectInfo }
     ) (← jArr j "effects")
+  let traits ← match j.getObjVal? "traits" with
+    | .error _ => pure []
+    | .ok trArrJ =>
+        mapMList (fun tj => do
+            let nm ← jStr tj "name"
+            let pv ← jInt tj "paramVar"
+            let ms ← mapMList (fun mj => do
+                let mnm ← jStr mj "name"
+                let stv ← jInt mj "selfTyVar"
+                let etvs ← mapMList Json.getInt? (← jArr mj "extraTyVars")
+                let ebs ← mapMList (fun cj => do
+                    return { traitName := ← jStr cj "trait", tyVar := ← jInt cj "tyVar" : DumpConstraint }
+                  ) (← jArr mj "extraBounds")
+                let rvs ← mapMList Json.getInt? (← jArr mj "rowVars")
+                let ps ← mapMList (parseTy fuel) (← jArr mj "params")
+                let ret ← parseTy fuel (← jField mj "ret")
+                let eff ← parseRow fuel (← jField mj "eff")
+                return {
+                  name := mnm, selfTyVar := stv, extraTyVars := etvs, extraBounds := ebs,
+                  rowVars := rvs, params := ps, ret := ret, eff := eff : DumpTraitMethod
+                }
+              ) (← jArr tj "methods")
+            return { name := nm, paramVar := pv, methods := ms : DumpTraitInfo }
+          ) (← trArrJ.getArr?).toList
+  let impls ← match j.getObjVal? "impls" with
+    | .error _ => pure []
+    | .ok imArrJ =>
+        mapMList (fun ij => do
+            let tr ← jStr ij "trait"
+            let hk ← jStr ij "headKey"
+            let tvs ← mapMList Json.getInt? (← jArr ij "tyVars")
+            let cs ← mapMList (fun cj => do
+                return { traitName := ← jStr cj "trait", tyVar := ← jInt cj "tyVar" : DumpConstraint }
+              ) (← jArr ij "constraints")
+            let tgt ← parseTy fuel (← jField ij "targetTy")
+            let ms ← mapMList (fun mmj => do
+                return { methodName := ← jStr mmj "method", implFnName := ← jStr mmj "implFn" : DumpImplMethodMap }
+              ) (← jArr ij "methods")
+            return {
+              traitName := tr, headKey := hk, tyVars := tvs, constraints := cs,
+              targetTy := tgt, methods := ms : DumpImplInfo
+            }
+          ) (← imArrJ.getArr?).toList
   let fns ← mapMList (fun fj => do
       let isPub ← jBool fj "isPub"
       let nm ← jStr fj "name"
@@ -441,6 +517,6 @@ def parseDumpProgram (rawJson : String) : Except String DumpProgram := do
         constraints := cs, params := ps, ret := ret, eff := eff, body := body : DumpFnDecl
       }
     ) (← jArr j "fns")
-  return { enums := enums, effects := effects, fns := fns }
+  return { enums := enums, effects := effects, traits := traits, impls := impls, fns := fns }
 
 end Rowa.Bridge

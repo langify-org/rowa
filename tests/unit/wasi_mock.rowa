@@ -39,10 +39,32 @@ import {
   withVirtualCli,
   withVirtualStdio,
   withMemFs,
-  withMockHttp
+  withMockHttp,
+  MockSocketsConfig,
+  withMockSockets
 } from "std/wasi/mock"
+import {
+  socketErrorToStr,
+  lookupErrorToStr,
+  ipv4,
+  ipv4SocketAddr,
+  socketAddrPort,
+  formatSocketAddress,
+  resolveHost,
+  resolveFirstSocketAddr,
+  tcpConnect,
+  tcpListen,
+  tcpSendStr,
+  tcpRecvAllStr,
+  udpBind,
+  udpSendTo,
+  udpSendConnected,
+  udpRecvFrom
+} from "std/wasi/sockets"
 import { ErrorCode as FsError } from "wasi:filesystem/types@0.3.0"
 import { Method, Scheme, ErrorCode as HttpError } from "wasi:http/types@0.3.0"
+import { IpAddress, ErrorCode as SockError } from "wasi:sockets/types@0.3.0"
+import { ErrorCode as LookupError } from "wasi:sockets/ip-name-lookup@0.3.0"
 
 // tests/unit/wasi_mock.rowa — End-to-End In-Process Virtualization & Chaos Fault-Injection Tests for `std/wasi/mock`
 
@@ -332,4 +354,204 @@ pub fn testUnifiedChannelsAndMethods() -> Bool {
   joined == "row-wasm-gc" &&
   wroteManual &&
   awaitedManual == 145
+}
+
+pub fn testVirtualSocketsTcpUdpDnsAndChaos() -> Bool {
+  let cfg: MockSocketsConfig = {
+    dns: [
+      ("cache.virtual.internal", Ok([ipv4(10, 10, 0, 5)])),
+      ("flaky.virtual.internal", Err(LookupError.TemporaryResolverFailure))
+    ],
+    tcpPeers: [
+      ("10.10.0.5:6379", fn(req) => Ok(Bytes.fromStr("VAL:" ++ Bytes.toStr(req)))),
+      ("10.10.0.66:9000", fn(_req) => Ok(Bytes.fromStr("never-reached")))
+    ],
+    udpPeers: [
+      ("10.10.0.53:5353", fn(pkt) => Ok(Bytes.fromStr("DNS-UDP:" ++ Bytes.toStr(pkt))))
+    ],
+    faults: [
+      ("10.10.0.99:443", SockError.Timeout),
+      ("send:10.10.0.66:9000", SockError.ConnectionBroken)
+    ]
+  }
+
+  let run = withMockSockets(cfg, fn() => {
+      // 1. Virtual DNS resolution & error injection
+      let localhostOk = match resolveHost("localhost") {
+        Ok(ips) => ips.len() == 1 && formatSocketAddress(ipv4SocketAddr(127, 0, 0, 1, 80)) == "127.0.0.1:80",
+        Err(_) => false
+      }
+      let flakyErrOk = match resolveHost("flaky.virtual.internal") {
+        Err(e) => lookupErrorToStr(e).contains("temporary"),
+        Ok(_) => false
+      }
+      let missingDnsOk = match resolveHost("nonexistent.internal") {
+        Err(LookupError.NameUnresolvable) => true,
+        _ => false
+      }
+
+      // 2. Full-duplex in-memory TCP listener + client over `Stream<TcpSocket>` & concurrent `both` fibers
+      let listenAddr = ipv4SocketAddr(127, 0, 0, 1, 9100)
+      let tcpLoopbackOk = match tcpListen(listenAddr) {
+        Err(_) => false,
+        Ok((listener, acceptRx)) => {
+          let dupBlocked = match tcpListen(listenAddr) {
+            Err(SockError.AddressInUse) => true,
+            _ => false
+          }
+          let badHopRejected = match listener.setHopLimit(0) {
+            Err(SockError.InvalidArgument) => true,
+            _ => false
+          }
+          let _ = listener.setHopLimit(48)
+          let _ = listener.setKeepAliveEnabled(true)
+
+          let innerOk = match tcpConnect(listenAddr) {
+            Err(_) => false,
+            Ok(client) => {
+              match acceptRx.readOne() {
+                None => {
+                  client.drop()
+                  false
+                },
+                Some(serverConn) => {
+                  let inheritedOpts =
+                  serverConn.getHopLimit().unwrapOr(0) == 48 &&
+                  serverConn.getKeepAliveEnabled().unwrapOr(false) &&
+                  listener.getIsListening()
+
+                  let (clientInRx, clientInFut) = client.receive()
+                  let (clientOutRx, clientOutTx) = Stream.new()
+                  let clientSendFut = client.send(clientOutRx)
+
+                  let (serverInRx, serverInFut) = serverConn.receive()
+                  let (serverOutRx, serverOutTx) = Stream.new()
+                  let serverSendFut = serverConn.send(serverOutRx)
+
+                  let (clientReply, serverSentOk) = both(
+                    fn() => {
+                      let _ = clientOutTx.writeBytes(Bytes.fromStr("hello-"))
+                      let _ = clientOutTx.writeBytes(Bytes.fromStr("sockets"))
+                      clientOutTx.drop()
+                      let sRes = clientSendFut.intoVal()
+                      let replyStr = readAllBytesFromStream(clientInRx).toBytes().toStr()
+                      clientInRx.drop()
+                      let rRes = clientInFut.intoVal()
+                      if sRes.isOk() && rRes.isOk() { replyStr } else { "err" }
+                    },
+                    fn() => {
+                      let reqStr = readAllBytesFromStream(serverInRx).toBytes().toStr()
+                      serverInRx.drop()
+                      let rRes = serverInFut.intoVal()
+                      let _ = serverOutTx.writeBytes(Bytes.fromStr("ACK:" ++ reqStr))
+                      serverOutTx.drop()
+                      let sRes = serverSendFut.intoVal()
+                      rRes.isOk() && sRes.isOk()
+                    }
+                  )
+                  client.drop()
+                  serverConn.drop()
+                  inheritedOpts && serverSentOk && clientReply == "ACK:hello-sockets"
+                }
+              }
+            }
+          }
+          acceptRx.drop()
+          listener.drop()
+          dupBlocked && badHopRejected && innerOk
+        }
+      }
+
+      // 3. Outbound virtual TCP peer via virtual DNS + socket chaos fault injection
+      let peerOk = match resolveFirstSocketAddr("cache.virtual.internal", 6379) {
+        Err(_) => false,
+        Ok(cacheAddr) => {
+          match tcpConnect(cacheAddr) {
+            Err(_) => false,
+            Ok(sock) => {
+              let sOk = tcpSendStr(sock, "GET key1").isOk()
+              let body = tcpRecvAllStr(sock).unwrapOr("")
+              sock.drop()
+              sOk && body == "VAL:GET key1"
+            }
+          }
+        }
+      }
+
+      let timeoutOk = match tcpConnect(ipv4SocketAddr(10, 10, 0, 99, 443)) {
+        Err(e) => socketErrorToStr(e).contains("timed out"),
+        Ok(s) => {
+          s.drop()
+          false
+        }
+      }
+
+      let refusedOk = match tcpConnect(ipv4SocketAddr(127, 0, 0, 1, 9999)) {
+        Err(SockError.ConnectionRefused) => true,
+        _ => false
+      }
+
+      let brokenSendOk = match tcpConnect(ipv4SocketAddr(10, 10, 0, 66, 9000)) {
+        Err(_) => false,
+        Ok(sock) => {
+          let hit = match tcpSendStr(sock, "trigger-broken-pipe") {
+            Err(SockError.ConnectionBroken) => true,
+            _ => false
+          }
+          sock.drop()
+          hit
+        }
+      }
+
+      // 4. Virtual UDP loopback, ephemeral ports, connected peer filtering & virtual UDP peer
+      let addrA = ipv4SocketAddr(127, 0, 0, 1, 9201)
+      let addrB = ipv4SocketAddr(127, 0, 0, 1, 9202)
+      let udpOk = match (udpBind(addrA), udpBind(addrB), udpBind(ipv4SocketAddr(127, 0, 0, 1, 0))) {
+        (Ok(sockA), Ok(sockB), Ok(sockC)) => {
+          let ephemPortOk = match sockC.getLocalAddress() {
+            Ok(la) => socketAddrPort(la) >= 49152,
+            Err(_) => false
+          }
+          let _ = sockB.connect(addrA)
+          let _ = udpSendTo(sockC, Bytes.fromStr("spoofed-from-c"), addrB)
+          let _ = udpSendTo(sockA, Bytes.fromStr("authentic-from-a"), addrB)
+          let filteredOk = match udpRecvFrom(sockB) {
+            Ok((bs, sender)) => bs.toStr() == "authentic-from-a" && formatSocketAddress(sender) == "127.0.0.1:9201",
+            Err(_) => false
+          }
+          let replyToAOk = udpSendConnected(sockB, Bytes.fromStr("pong-to-a")).isOk() &&
+          (match udpRecvFrom(sockA) {
+              Ok((bs, _)) => bs.toStr() == "pong-to-a",
+              Err(_) => false
+          })
+          let discOk = sockB.disconnect().isOk()
+          let peerUdpAddr = ipv4SocketAddr(10, 10, 0, 53, 5353)
+          let udpPeerOk = udpSendTo(sockB, Bytes.fromStr("rowa.lang"), peerUdpAddr).isOk() &&
+          (match udpRecvFrom(sockB) {
+              Ok((bs, src)) => bs.toStr() == "DNS-UDP:rowa.lang" && formatSocketAddress(src) == "10.10.0.53:5353",
+              Err(_) => false
+          })
+          sockA.drop()
+          sockB.drop()
+          sockC.drop()
+          ephemPortOk && filteredOk && replyToAOk && discOk && udpPeerOk
+        },
+        _ => false
+      }
+
+      localhostOk &&
+      flakyErrOk &&
+      missingDnsOk &&
+      tcpLoopbackOk &&
+      peerOk &&
+      timeoutOk &&
+      refusedOk &&
+      brokenSendOk &&
+      udpOk
+  })
+
+  run.result &&
+  run.dnsQueries.len() == 4 &&
+  run.tcpConnections.len() == 5 &&
+  run.udpDatagrams == 4
 }

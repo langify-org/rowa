@@ -1,0 +1,377 @@
+import { Opt(..) } from "../control/option.rowa"
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+import { ByteSeq(..) } from "../collections/bytes.rowa"
+pub import {
+  ErrorCode,
+  IpAddressFamily,
+  Ipv4Address,
+  Ipv6Address,
+  IpAddress,
+  Ipv4SocketAddress,
+  Ipv6SocketAddress,
+  IpSocketAddress,
+  TcpSocket,
+  UdpSocket
+} from "wasi:sockets/types@0.3.0"
+pub import {
+  IpNameLookup,
+  ErrorCode as LookupErrorCode
+} from "wasi:sockets/ip-name-lookup@0.3.0"
+
+// std/wasi/sockets.rowa — Pure Rowa WASI 0.3 (`wasi:sockets@0.3.0`) TCP, UDP & DNS Library
+// Built 100% over vendored `std/wasi/wit/sockets.wit`, `Stream<u8>`, `Stream<TcpSocket>`, and `Future<T>`.
+
+pub fn socketErrorToStr(err: ErrorCode) -> String / {} {
+  match err {
+    ErrorCode.AccessDenied => "access denied",
+    ErrorCode.NotSupported => "operation not supported",
+    ErrorCode.InvalidArgument => "invalid argument",
+    ErrorCode.OutOfMemory => "out of memory",
+    ErrorCode.Timeout => "connection timed out",
+    ErrorCode.InvalidState => "invalid socket state",
+    ErrorCode.AddressNotBindable => "address not bindable",
+    ErrorCode.AddressInUse => "address already in use",
+    ErrorCode.RemoteUnreachable => "remote unreachable",
+    ErrorCode.ConnectionRefused => "connection refused",
+    ErrorCode.ConnectionBroken => "connection broken",
+    ErrorCode.ConnectionReset => "connection reset",
+    ErrorCode.ConnectionAborted => "connection aborted",
+    ErrorCode.DatagramTooLarge => "datagram too large",
+    ErrorCode.Other(Some(msg)) => msg,
+    ErrorCode.Other(None) => "socket error"
+  }
+}
+
+pub fn lookupErrorToStr(err: LookupErrorCode) -> String / {} {
+  match err {
+    LookupErrorCode.AccessDenied => "DNS lookup access denied",
+    LookupErrorCode.InvalidArgument => "invalid host name",
+    LookupErrorCode.NameUnresolvable => "name unresolvable",
+    LookupErrorCode.TemporaryResolverFailure => "temporary DNS resolver failure",
+    LookupErrorCode.PermanentResolverFailure => "permanent DNS resolver failure",
+    LookupErrorCode.Other(Some(msg)) => msg,
+    LookupErrorCode.Other(None) => "DNS lookup error"
+  }
+}
+
+// --- Pure IPv4 / IPv6 Address Constructors, Predicates & Formatting (`/ {}`) ---
+
+pub fn ipv4(a: Int, b: Int, c: Int, d: Int) -> IpAddress / {} {
+  IpAddress.Ipv4((a, b, c, d))
+}
+
+pub fn ipv6(
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+  f: Int,
+  g: Int,
+  h: Int
+) -> IpAddress / {} {
+  IpAddress.Ipv6((a, b, c, d, e, f, g, h))
+}
+
+pub fn ipv4SocketAddr(a: Int, b: Int, c: Int, d: Int, port: Int) -> IpSocketAddress / {} {
+  let v4: Ipv4SocketAddress = {
+    port: port,
+    address: (a, b, c, d)
+  }
+  IpSocketAddress.Ipv4(v4)
+}
+
+pub fn ipv6SocketAddr(
+  address: Ipv6Address,
+  port: Int
+) -> IpSocketAddress / {} {
+  let v6: Ipv6SocketAddress = {
+    port: port,
+    flowInfo: 0,
+    address: address,
+    scopeId: 0
+  }
+  IpSocketAddress.Ipv6(v6)
+}
+
+pub fn socketAddrFromIp(ip: IpAddress, port: Int) -> IpSocketAddress / {} {
+  match ip {
+    IpAddress.Ipv4(v4) => IpSocketAddress.Ipv4({ port: port, address: v4 }),
+    IpAddress.Ipv6(v6) => ipv6SocketAddr(v6, port)
+  }
+}
+
+pub fn socketAddrFamily(addr: IpSocketAddress) -> IpAddressFamily / {} {
+  match addr {
+    IpSocketAddress.Ipv4(_) => IpAddressFamily.Ipv4,
+    IpSocketAddress.Ipv6(_) => IpAddressFamily.Ipv6
+  }
+}
+
+pub fn socketAddrIp(addr: IpSocketAddress) -> IpAddress / {} {
+  match addr {
+    IpSocketAddress.Ipv4(s4) => IpAddress.Ipv4(s4.address),
+    IpSocketAddress.Ipv6(s6) => IpAddress.Ipv6(s6.address)
+  }
+}
+
+pub fn socketAddrPort(addr: IpSocketAddress) -> Int / {} {
+  match addr {
+    IpSocketAddress.Ipv4(s4) => s4.port,
+    IpSocketAddress.Ipv6(s6) => s6.port
+  }
+}
+
+pub fn socketAddrWithPort(addr: IpSocketAddress, port: Int) -> IpSocketAddress / {} {
+  match addr {
+    IpSocketAddress.Ipv4(s4) => IpSocketAddress.Ipv4({ ...s4, port: port }),
+    IpSocketAddress.Ipv6(s6) => IpSocketAddress.Ipv6({ ...s6, port: port })
+  }
+}
+
+pub fn isUnspecifiedIp(ip: IpAddress) -> Bool / {} {
+  match ip {
+    IpAddress.Ipv4(a) => a._0 == 0 && a._1 == 0 && a._2 == 0 && a._3 == 0,
+    IpAddress.Ipv6(a) => {
+      a._0 == 0 && a._1 == 0 && a._2 == 0 && a._3 == 0 &&
+      a._4 == 0 && a._5 == 0 && a._6 == 0 && a._7 == 0
+    }
+  }
+}
+
+pub fn ipAddressEq(x: IpAddress, y: IpAddress) -> Bool / {} {
+  match (x, y) {
+    (IpAddress.Ipv4(a), IpAddress.Ipv4(b)) => {
+      a._0 == b._0 && a._1 == b._1 && a._2 == b._2 && a._3 == b._3
+    },
+    (IpAddress.Ipv6(a), IpAddress.Ipv6(b)) => {
+      a._0 == b._0 && a._1 == b._1 && a._2 == b._2 && a._3 == b._3 &&
+      a._4 == b._4 && a._5 == b._5 && a._6 == b._6 && a._7 == b._7
+    },
+    _ => false
+  }
+}
+
+pub fn socketAddressEq(x: IpSocketAddress, y: IpSocketAddress) -> Bool / {} {
+  socketAddrPort(x) == socketAddrPort(y) && ipAddressEq(socketAddrIp(x), socketAddrIp(y))
+}
+
+fn hexDigitChar(n: Int) -> String / {} {
+  let d = n & 15
+  if d < 10 {
+    strFromByte(48 + d)
+  } else {
+    strFromByte(87 + d)
+  }
+}
+
+fn formatU16Hex(v: Int) -> String / {} {
+  let x = v & 65535
+  if x == 0 {
+    "0"
+  } else {
+    let d3 = (x >> 12) & 15
+    let d2 = (x >> 8) & 15
+    let d1 = (x >> 4) & 15
+    let d0 = x & 15
+    if d3 > 0 {
+      hexDigitChar(d3) ++ hexDigitChar(d2) ++ hexDigitChar(d1) ++ hexDigitChar(d0)
+    } else if d2 > 0 {
+      hexDigitChar(d2) ++ hexDigitChar(d1) ++ hexDigitChar(d0)
+    } else if d1 > 0 {
+      hexDigitChar(d1) ++ hexDigitChar(d0)
+    } else {
+      hexDigitChar(d0)
+    }
+  }
+}
+
+pub fn formatIpAddress(ip: IpAddress) -> String / {} {
+  match ip {
+    IpAddress.Ipv4(a) => {
+      intToStr(a._0) ++ "." ++ intToStr(a._1) ++ "." ++ intToStr(a._2) ++ "." ++ intToStr(a._3)
+    },
+    IpAddress.Ipv6(a) => {
+      if a._0 == 0 && a._1 == 0 && a._2 == 0 && a._3 == 0 &&
+      a._4 == 0 && a._5 == 0 && a._6 == 0 && a._7 == 0 {
+        "::"
+      } else if a._0 == 0 && a._1 == 0 && a._2 == 0 && a._3 == 0 &&
+      a._4 == 0 && a._5 == 0 && a._6 == 0 && a._7 == 1 {
+        "::1"
+      } else {
+        formatU16Hex(a._0) ++ ":" ++ formatU16Hex(a._1) ++ ":" ++
+        formatU16Hex(a._2) ++ ":" ++ formatU16Hex(a._3) ++ ":" ++
+        formatU16Hex(a._4) ++ ":" ++ formatU16Hex(a._5) ++ ":" ++
+        formatU16Hex(a._6) ++ ":" ++ formatU16Hex(a._7)
+      }
+    }
+  }
+}
+
+pub fn formatSocketAddress(addr: IpSocketAddress) -> String / {} {
+  match addr {
+    IpSocketAddress.Ipv4(s4) => {
+      formatIpAddress(IpAddress.Ipv4(s4.address)) ++ ":" ++ intToStr(s4.port)
+    },
+    IpSocketAddress.Ipv6(s6) => {
+      "[" ++ formatIpAddress(IpAddress.Ipv6(s6.address)) ++ "]:" ++ intToStr(s6.port)
+    }
+  }
+}
+
+// --- WASI 0.3 DNS Name Resolution (`wasi:sockets/ip-name-lookup@0.3.0`) ---
+
+pub fn resolveHost(name: String) -> Result<Array<IpAddress>, LookupErrorCode> {
+  IpNameLookup.resolveAddresses(name)
+}
+
+pub fn resolveFirstSocketAddr(
+  name: String,
+  port: Int
+) -> Result<IpSocketAddress, LookupErrorCode> {
+  match IpNameLookup.resolveAddresses(name) {
+    Err(err) => Err(err),
+    Ok(addrs) => {
+      if arrLen(addrs) == 0 {
+        Err(LookupErrorCode.NameUnresolvable)
+      } else {
+        Ok(socketAddrFromIp(addrs[0], port))
+      }
+    }
+  }
+}
+
+// --- WASI 0.3 TCP Client, Listener & Stream/Future Helpers (`wasi:sockets/types@0.3.0`) ---
+
+pub fn tcpConnect(remote: IpSocketAddress) -> Result<TcpSocket, ErrorCode> {
+  match TcpSocket.create(socketAddrFamily(remote)) {
+    Err(err) => Err(err),
+    Ok(sock) => {
+      match sock.connect(remote) {
+        Ok(_) => Ok(sock),
+        Err(err) => {
+          sock.drop()
+          Err(err)
+        }
+      }
+    }
+  }
+}
+
+pub fn tcpListen(
+  local: IpSocketAddress
+) -> Result<(TcpSocket, Stream<TcpSocket>), ErrorCode> {
+  match TcpSocket.create(socketAddrFamily(local)) {
+    Err(err) => Err(err),
+    Ok(sock) => {
+      match sock.bind(local) {
+        Err(err) => {
+          sock.drop()
+          Err(err)
+        },
+        Ok(_) => {
+          match sock.listen() {
+            Ok(acceptRx) => Ok((sock, acceptRx)),
+            Err(err) => {
+              sock.drop()
+              Err(err)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn tcpSendBytes(sock: TcpSocket, payload: Bytes) -> Result<Unit, ErrorCode> {
+  let (rx, tx) = streamNew()
+  let doneFut = sock.send(rx)
+  asyncSpawnBg(fn() => {
+      if bytesLen(payload) > 0 {
+        let _ = streamWriteBytes(tx, payload)
+      } else { () }
+      streamDropWritable(tx)
+  })
+  let res = futureAwait(doneFut)
+  futureDropReadable(doneFut)
+  res
+}
+
+pub fn tcpSendStr(sock: TcpSocket, text: String) -> Result<Unit, ErrorCode> {
+  tcpSendBytes(sock, strToBytes(text))
+}
+
+pub fn tcpRecvAllBytes(sock: TcpSocket) -> Result<Bytes, ErrorCode> {
+  let (rx, doneFut) = sock.receive()
+  let buf = loop(ByteSeq.empty(), fn(acc) => {
+      let chunk = streamReadBytes(rx, 16384)
+      if bytesLen(chunk) == 0 {
+        Done(acc)
+      } else {
+        Next(acc.concat(ByteSeq.fromStr(bytesToStr(chunk))))
+      }
+  })
+  streamDropReadable(rx)
+  let res = futureAwait(doneFut)
+  futureDropReadable(doneFut)
+  match res {
+    Ok(_) => Ok(buf.toBytes()),
+    Err(err) => Err(err)
+  }
+}
+
+pub fn tcpRecvAllStr(sock: TcpSocket) -> Result<String, ErrorCode> {
+  match tcpRecvAllBytes(sock) {
+    Ok(bs) => Ok(bytesToStr(bs)),
+    Err(err) => Err(err)
+  }
+}
+
+// --- WASI 0.3 UDP Datagram Helpers (`wasi:sockets/types@0.3.0`) ---
+
+pub fn udpBind(local: IpSocketAddress) -> Result<UdpSocket, ErrorCode> {
+  match UdpSocket.create(socketAddrFamily(local)) {
+    Err(err) => Err(err),
+    Ok(sock) => {
+      match sock.bind(local) {
+        Ok(_) => Ok(sock),
+        Err(err) => {
+          sock.drop()
+          Err(err)
+        }
+      }
+    }
+  }
+}
+
+pub fn udpConnect(local: IpSocketAddress, remote: IpSocketAddress) -> Result<UdpSocket, ErrorCode> {
+  match udpBind(local) {
+    Err(err) => Err(err),
+    Ok(sock) => {
+      match sock.connect(remote) {
+        Ok(_) => Ok(sock),
+        Err(err) => {
+          sock.drop()
+          Err(err)
+        }
+      }
+    }
+  }
+}
+
+pub fn udpSendTo(
+  sock: UdpSocket,
+  payload: Bytes,
+  remote: IpSocketAddress
+) -> Result<Unit, ErrorCode> {
+  sock.send(payload, Some(remote))
+}
+
+pub fn udpSendConnected(sock: UdpSocket, payload: Bytes) -> Result<Unit, ErrorCode> {
+  sock.send(payload, None)
+}
+
+pub fn udpRecvFrom(sock: UdpSocket) -> Result<(Bytes, IpSocketAddress), ErrorCode> {
+  sock.receive()
+}

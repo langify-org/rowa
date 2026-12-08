@@ -1,0 +1,306 @@
+import Soundness
+import Check
+import Eval
+
+/-!
+# Type-Locked Soundness & Trusted Computing Base Manifest (`Boundary.lean`)
+
+This module is the machine-checked contract between Rowa's Lean 4 proofs (`proof/`) and its
+verification architecture documentation (`docs/verification.ja.md`, `docs/verification.md`).
+
+1. **Type-Pinned Soundness Theorems**: Re-exports the core calculus, region isolation, concurrent
+   fiber, and executable kernel-checker theorems with explicit type signatures so any weakening
+   fails `lake build Boundary`.
+2. **Closed Assumption & Pure Coercion Witnesses**: Witnesses at the type level that `coerceAnn`
+   is stateless (`Except`, unable to fabricate external context entries) and exhaustively
+   classifies all 9 `VerifiedAssumption` constructors into explicit trust classes.
+3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
+   compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, and negative `TVar(-1)`
+   skolems are rejected by `certifyDumpProgram`.
+4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
+   public declaration in this file and every `` `Boundary.<ident>` `` reference in both
+   `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
+-/
+
+namespace Rowa.Boundary
+
+open Rowa.Soundness
+open Rowa.Bridge
+open Rowa.Check
+open Rowa.Eval
+
+/-! ## 1. Type-Pinned Core Calculus & Concurrent Runtime Theorems -/
+
+/-- Single-step expression subject reduction (`Step` preserves `HasType`). -/
+theorem theorem_preservation :
+    ∀ {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {e e' : CoreExpr} {τ : CoreTy},
+      HasType sig S [] ε e τ → Step e e' → HasType sig S [] ε e' τ :=
+  @Rowa.Soundness.preservation
+
+/-- Single-step expression progress with algebraic effects and region redexes. -/
+theorem theorem_progress :
+    ∀ {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {e : CoreExpr} {τ : CoreTy},
+      HasType sig S [] ε e τ → ProgressResult ε e :=
+  @Rowa.Soundness.progress_with_effects
+
+/-- Closed pure (`/ {}`) expressions never perform an unhandled user algebraic effect. -/
+theorem theorem_pure_effect_safety :
+    ∀ {sig : EffSig} {S : StoreCtx} {ctx : EvalCtx} {eff : String} {v : CoreExpr} {τ : CoreTy},
+      ctx.handles eff = false →
+      HasType sig S [] .empty (ctx.plug (.perform eff v)) τ →
+      False :=
+  @Rowa.Soundness.pure_no_unhandled_perform
+
+/-- Non-portable `.control` effects (0-shot abort or multi-shot capture) never cross `spawn`. -/
+theorem theorem_spawn_isolation :
+    ∀ {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {sc : CoreExpr}
+      {ctx : EvalCtx} {eff : String} {v : CoreExpr} {τ : CoreTy},
+      (sig eff).mode = .control →
+      ctx.handles eff = false →
+      HasType sig S [] ε (.spawn sc (.lam (ctx.plug (.perform eff v)))) τ →
+      False :=
+  @Rowa.Soundness.control_effect_never_crosses_spawn
+
+/-- Closed values of `h`-region-free types contain zero leaked `St<h>` or `AsyncScope<h>` handles. -/
+theorem theorem_region_isolation :
+    ∀ {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {h : Nat} {v : CoreExpr} {τ : CoreTy},
+      IsValue v →
+      HasType sig S [] ε v τ →
+      RegionFreeTy h τ = true →
+      NoLeakedRegionHandle h v = true :=
+  @Rowa.Soundness.value_no_leaked_region
+
+/-- Multi-step nondeterministic concurrent configuration preservation (`ConfigSteps`). -/
+theorem theorem_config_preservation :
+    ∀ {sig : EffSig} {S : StoreCtx} {c₁ c₂ : Config} {τ : CoreTy},
+      WfConfig sig S c₁ τ →
+      ConfigSteps c₁ c₂ →
+      ∃ S', StoreExt S S' ∧ WfConfig sig S' c₂ τ :=
+  @Rowa.Soundness.config_steps_preservation
+
+/-- Concurrent configuration progress without nursery deadlocks or retired-region faults. -/
+theorem theorem_config_progress :
+    ∀ {sig : EffSig} {S : StoreCtx} {cfg : Config} {τ : CoreTy},
+      WfConfig sig S cfg τ →
+      (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr) ∨ ∃ cfg', ConfigStep cfg cfg' :=
+  @Rowa.Soundness.config_progress
+
+/-- End-to-end concurrent delimited-effect and Rank-2 region soundness for `CoreExpr`. -/
+theorem theorem_effect_soundness :
+    ∀ {sig : EffSig} {prog : CoreExpr} {cfg : Config} {τ : CoreTy},
+      NoActiveFrames prog = true →
+      HasType sig emptyStore [] .empty prog τ →
+      ConfigSteps (initConfig prog) cfg →
+      (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+        ∃ S, HasType sig S [] .empty cfg.main τ) ∨
+      ∃ cfg', ConfigStep cfg cfg' :=
+  @Rowa.Soundness.effect_soundness
+
+/-- Soundness of decidable Leijen scoped row-permutation type equivalence (`checkTyEquiv`). -/
+theorem theorem_row_equiv_sound :
+    ∀ {t₁ t₂ : CoreTy}, checkTyEquiv t₁ t₂ = true → TyEquiv t₁ t₂ :=
+  @Rowa.Check.checkTyEquiv_sound
+
+/-- Soundness of decidable effect sub-row inclusion (`checkRowSub`). -/
+theorem theorem_row_sub_sound :
+    ∀ {r₁ r₂ : Row CoreTy}, checkRowSub r₁ r₂ = true → RowSub r₁ r₂ :=
+  @Rowa.Check.checkRowSub_sound
+
+/-- Soundness of the executable kernel calculus typechecker (`checkCalculusExpr`). -/
+theorem theorem_kernel_checker_sound :
+    ∀ {sig : EffSig} {Γ : Ctx} {ε : Row CoreTy} {e : AnnotatedExpr} {τ : CoreTy},
+      checkCalculusExpr sig Γ ε e = .ok τ →
+      HasType sig emptyStore Γ ε e.erase τ :=
+  @Rowa.Check.checkCalculusExpr_sound
+
+/-- End-to-end concurrent soundness for every closed program certified by `checkCalculusExpr`. -/
+theorem theorem_certified_effect_soundness :
+    ∀ {sig : EffSig} {e : AnnotatedExpr} {cfg : Config} {τ : CoreTy},
+      NoActiveFrames e.erase = true →
+      checkCalculusExpr sig [] .empty e = .ok τ →
+      ConfigSteps (initConfig e.erase) cfg →
+      (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+        ∃ S, HasType sig S [] .empty cfg.main τ) ∨
+      ∃ cfg', ConfigStep cfg cfg' :=
+  @Rowa.Check.checkCalculusExpr_effect_soundness
+
+/-! ## 2. Zero-Trust Translation Validation & Assumption Classification -/
+
+/-- Type-level witness that `coerceAnn` is a pure `Except` function (no `StateM` access):
+    it can never mint a `VerifiedAssumption` or trust an unproved compiler coercion. -/
+def pureCoercion : Nat → CoreTy → CoreTy → AnnotatedExpr → Except String AnnotatedExpr :=
+  @Rowa.Check.coerceAnn
+
+/-- Origin class of each verified assumption slot in `Γ_ext` during `certifyDumpFn`. -/
+inductive TrustClass where
+  | mutuallyCertifiedDecl
+  | coreEliminatorRule
+  | trustedBackendPrimitive
+  deriving DecidableEq, Repr
+
+/-- Exhaustive classification of all 9 `VerifiedAssumption` constructors. Adding any new
+    constructor to `VerifiedAssumption` forces a compile-time update here and in the docs. -/
+def classifyAssumption : VerifiedAssumption → TrustClass
+  | .topFnRef _ _       => .mutuallyCertifiedDecl
+  | .nominalIntro _ _ _ => .mutuallyCertifiedDecl
+  | .effectOp _ _ _     => .mutuallyCertifiedDecl
+  | .traitMethod _ _ _  => .mutuallyCertifiedDecl
+  | .matchElim _ _ _    => .coreEliminatorRule
+  | .handleElim _ _     => .coreEliminatorRule
+  | .resumeCont _ _ _   => .coreEliminatorRule
+  | .lexicalMutCap _ _ _ => .coreEliminatorRule
+  | .primIntrinsic _ _  => .trustedBackendPrimitive
+
+/-- Whole-program Core IR translation validator (`rowa-certify` entrypoint). -/
+def translationValidator : DumpProgram → Except String (Nat × Nat × Nat) :=
+  @Rowa.Check.certifyDumpProgram
+
+/-- Independent Lean 4 reference evaluator for differential conformance against Wasmtime P3. -/
+def differentialOracle : DumpProgram → String → Nat → Except String String :=
+  @Rowa.Eval.evalDumpProgram
+
+/-! ## 3. Explicit Trusted Computing Base (TCB) Partition -/
+
+/-- Compiler passes excluded from the type-and-effect safety TCB because their Core IR output is
+    re-verified from scratch on every certified build by `translationValidator`. -/
+inductive UntrustedVerifiedPass where
+  | rowTypeAndEffectInferencer
+  | coreLoweringAndSlackStripper
+  deriving DecidableEq, Repr
+
+/-- Components that remain inside Rowa's Trusted Computing Base (TCB). -/
+inductive TrustedComponent where
+  | surfaceIntentAndDecls
+  | coreJsonBridge
+  | coreToWasmBackend
+  | foundationalEngines
+  deriving DecidableEq, Repr
+
+/-! ## 4. Kernel-Proved Adversarial Tamper-Rejection Theorems -/
+
+private def mkSingleFnProg
+    (fn : DumpFnDecl)
+    (effects : List DumpEffectInfo := [])
+    (traits : List DumpTraitInfo := []) : DumpProgram :=
+  { enums := [], effects := effects, traits := traits, impls := [], fns := [fn] }
+
+private def fixtureForgedCoercion : DumpProgram :=
+  mkSingleFnProg {
+    isPub := true
+    name := "forgedCoercion"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := [("x", .int)]
+    ret := .str
+    eff := .empty
+    body := .var "x" .str
+  }
+
+private def fixtureForgedPerform : DumpProgram :=
+  mkSingleFnProg
+    (fn := {
+      isPub := true
+      name := "forgedPerform"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .str
+      eff := .extend "Ask" (.enumTy "$args" [.int]) .empty
+      body := .perform "Ask" "ask" [] .str
+    })
+    (effects := [{
+      name := "Ask"
+      tyParams := [10]
+      ops := [{
+        name := "ask"
+        tyVars := []
+        rowVars := []
+        params := []
+        ret := .var 10
+      }]
+    }])
+
+private def fixtureForgedRecUpdate : DumpProgram :=
+  let baseTy : DumpTy := .record (.extend "a" .int (.extend "b" .int .empty))
+  let forgedTy : DumpTy := .record (.extend "a" .int (.extend "b" .str .empty))
+  mkSingleFnProg {
+    isPub := true
+    name := "forgedRecUpdate"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := [("r", baseTy)]
+    ret := forgedTy
+    eff := .empty
+    body := .recUpdate (.var "r" baseTy) [("a", .lit (.int 1))] forgedTy
+  }
+
+private def fixtureForgedTraitCall : DumpProgram :=
+  mkSingleFnProg
+    (fn := {
+      isPub := true
+      name := "forgedTraitCall"
+      tyVars := [5]
+      rowVars := []
+      constraints := [{ traitName := "Eq", tyVar := 5 }]
+      params := [("x", .var 5), ("y", .var 5)]
+      ret := .int
+      eff := .empty
+      body := .traitCall "Eq" "eq" (.var 5) [] [] [.var "x" (.var 5), .var "y" (.var 5)] .empty .int
+    })
+    (traits := [{
+      name := "Eq"
+      paramVar := 1
+      methods := [{
+        name := "eq"
+        selfTyVar := 1
+        extraTyVars := []
+        extraBounds := []
+        rowVars := []
+        params := [.var 1, .var 1]
+        ret := .bool
+        eff := .empty
+      }]
+    }])
+
+private def fixtureForgedNegativeTVar : DumpProgram :=
+  mkSingleFnProg {
+    isPub := true
+    name := "forgedNegativeTVar"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := [("x", .var (-1))]
+    ret := .int
+    eff := .empty
+    body := .var "x" .int
+  }
+
+/-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
+theorem tamper_forged_coercion_rejected :
+    (certifyDumpProgram fixtureForgedCoercion).isOk = false :=
+  rfl
+
+/-- Forging the return annotation of `perform Ask.ask()` against `Ask<Int>` is rejected. -/
+theorem tamper_forged_perform_rejected :
+    (certifyDumpProgram fixtureForgedPerform).isOk = false :=
+  rfl
+
+/-- Forging an untouched field's type on `recUpdate` (`{ ...r, a = 1 }`) is rejected. -/
+theorem tamper_forged_recUpdate_rejected :
+    (certifyDumpProgram fixtureForgedRecUpdate).isOk = false :=
+  rfl
+
+/-- Forging a `traitCall` return annotation against its declared `DumpTraitInfo` is rejected. -/
+theorem tamper_forged_traitCall_rejected :
+    (certifyDumpProgram fixtureForgedTraitCall).isOk = false :=
+  rfl
+
+/-- Exploiting a negative skolem variable (`TVar(-1)`) as a wildcard for `Int` is rejected. -/
+theorem tamper_negative_tvar_rejected :
+    (certifyDumpProgram fixtureForgedNegativeTVar).isOk = false :=
+  rfl
+
+end Rowa.Boundary

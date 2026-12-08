@@ -36,6 +36,11 @@ in
 
   proofSrc = "${sourceOf [ proofFiles ]}/proof";
 
+  verificationDocsSrc = sourceOf [
+    ../docs/verification.ja.md
+    ../docs/verification.md
+  ];
+
   fmtSrc = sourceOf [
     ../src
     ../std
@@ -66,6 +71,7 @@ in
     ../tests/unit
     ../tests/e2e/wasi_p3_cli.rowa
     ../tests/e2e/wasi_p3_concur.rowa
+    ../tests/e2e/wasi_p3_sockets.rowa
     ../tests/e2e/wasi_mock_world.wit
     ../tests/e2e/wasi_mock_provider.rowa
     ../tests/e2e/wasi_mock_consumer.rowa

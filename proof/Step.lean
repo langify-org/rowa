@@ -9,6 +9,7 @@ inductive EvalCtx where
   | hole
   | addL            (ctx : EvalCtx) (rhs : CoreExpr)
   | addR            (lhs : CoreExpr) (hv : IsValue lhs) (ctx : EvalCtx)
+  | ifCtx           (ctx : EvalCtx) (thenBr elseBr : CoreExpr)
   | pairL           (ctx : EvalCtx) (snd : CoreExpr)
   | pairR           (fst : CoreExpr) (hv : IsValue fst) (ctx : EvalCtx)
   | fstCtx          (ctx : EvalCtx)
@@ -44,6 +45,7 @@ def EvalCtx.plug : EvalCtx → CoreExpr → CoreExpr
   | .hole, focus                           => focus
   | .addL c e₂, focus                      => .add (c.plug focus) e₂
   | .addR v₁ _ c, focus                    => .add v₁ (c.plug focus)
+  | .ifCtx c tb eb, focus                  => .ifElse (c.plug focus) tb eb
   | .pairL c e₂, focus                     => .pair (c.plug focus) e₂
   | .pairR v₁ _ c, focus                   => .pair v₁ (c.plug focus)
   | .fstCtx c, focus                       => .fst (c.plug focus)
@@ -80,6 +82,7 @@ def EvalCtx.comp : EvalCtx → EvalCtx → EvalCtx
   | .hole, c₂                         => c₂
   | .addL c₁ e₂, c₂                   => .addL (c₁.comp c₂) e₂
   | .addR v₁ hv c₁, c₂                => .addR v₁ hv (c₁.comp c₂)
+  | .ifCtx c₁ tb eb, c₂               => .ifCtx (c₁.comp c₂) tb eb
   | .pairL c₁ e₂, c₂                  => .pairL (c₁.comp c₂) e₂
   | .pairR v₁ hv c₁, c₂               => .pairR v₁ hv (c₁.comp c₂)
   | .fstCtx c₁, c₂                    => .fstCtx (c₁.comp c₂)
@@ -115,7 +118,7 @@ theorem EvalCtx.comp_plug (c₁ c₂ : EvalCtx) (focus : CoreExpr) :
     (c₁.comp c₂).plug focus = c₁.plug (c₂.plug focus) := by
   induction c₁ with
   | hole => rfl
-  | addL _ _ ih | addR _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
+  | addL _ _ ih | addR _ _ _ ih | ifCtx _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
   | appL _ _ ih | appR _ _ _ ih | letL _ _ ih | tailBindL _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
@@ -130,6 +133,7 @@ def EvalCtx.shift (ρ : Nat → Nat) : EvalCtx → EvalCtx
   | .hole                           => .hole
   | .addL c e₂                      => .addL (c.shift ρ) (rename ρ e₂)
   | .addR v₁ hv c                   => .addR (rename ρ v₁) (isValue_rename ρ hv) (c.shift ρ)
+  | .ifCtx c tb eb                  => .ifCtx (c.shift ρ) (rename ρ tb) (rename ρ eb)
   | .pairL c e₂                     => .pairL (c.shift ρ) (rename ρ e₂)
   | .pairR v₁ hv c                  => .pairR (rename ρ v₁) (isValue_rename ρ hv) (c.shift ρ)
   | .fstCtx c                       => .fstCtx (c.shift ρ)
@@ -165,7 +169,7 @@ theorem EvalCtx.rename_plug (ρ : Nat → Nat) (ctx : EvalCtx) (focus : CoreExpr
     rename ρ (ctx.plug focus) = (ctx.shift ρ).plug (rename ρ focus) := by
   induction ctx with
   | hole => rfl
-  | addL _ _ ih | addR _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
+  | addL _ _ ih | addR _ _ _ ih | ifCtx _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
   | appL _ _ ih | appR _ _ _ ih | letL _ _ ih | tailBindL _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
@@ -179,7 +183,7 @@ theorem EvalCtx.subst0_shift_plug (w : CoreExpr) (ctx : EvalCtx) (focus : CoreEx
   have hsh : ∀ e, subst (singleSubst w) (rename (· + 1) e) = e := subst0_shift w
   induction ctx with
   | hole => rfl
-  | addL _ _ ih | addR _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
+  | addL _ _ ih | addR _ _ _ ih | ifCtx _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
   | appL _ _ ih | appR _ _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
@@ -203,6 +207,7 @@ def EvalCtx.handles : EvalCtx → String → Bool
   | .hole, _                        => false
   | .addL c _, e                    => c.handles e
   | .addR _ _ c, e                  => c.handles e
+  | .ifCtx c _ _, e                 => c.handles e
   | .pairL c _, e                   => c.handles e
   | .pairR _ _ c, e                 => c.handles e
   | .fstCtx c, e                    => c.handles e
@@ -239,6 +244,7 @@ def EvalCtx.crossesRegionFrame : EvalCtx → Bool
   | .hole                      => false
   | .addL c _                  => c.crossesRegionFrame
   | .addR _ _ c                => c.crossesRegionFrame
+  | .ifCtx c _ _               => c.crossesRegionFrame
   | .pairL c _                 => c.crossesRegionFrame
   | .pairR _ _ c               => c.crossesRegionFrame
   | .fstCtx c                  => c.crossesRegionFrame
@@ -276,6 +282,7 @@ def EvalCtx.wrapTailHandlers : EvalCtx → CoreExpr → CoreExpr
   | .hole, d                        => d
   | .addL c _, d                    => c.wrapTailHandlers d
   | .addR _ _ c, d                  => c.wrapTailHandlers d
+  | .ifCtx c _ _, d                 => c.wrapTailHandlers d
   | .pairL c _, d                   => c.wrapTailHandlers d
   | .pairR _ _ c, d                 => c.wrapTailHandlers d
   | .fstCtx c, d                    => c.wrapTailHandlers d
@@ -314,6 +321,10 @@ def EvalCtx.wrapTailHandlers : EvalCtx → CoreExpr → CoreExpr
 inductive Step : CoreExpr → CoreExpr → Prop where
   | addLit {n₁ n₂ : Int} :
       Step (.add (.lit n₁) (.lit n₂)) (.lit (n₁ + n₂))
+  | ifTrue {tb eb : CoreExpr} :
+      Step (.ifElse (.boolLit true) tb eb) tb
+  | ifFalse {tb eb : CoreExpr} :
+      Step (.ifElse (.boolLit false) tb eb) eb
   | fstPair {v₁ v₂ : CoreExpr} :
       IsValue v₁ →
       IsValue v₂ →
@@ -385,6 +396,7 @@ inductive Step : CoreExpr → CoreExpr → Prop where
   -- Call-by-value congruence rules
   | addL {e₁ e₁' e₂} : Step e₁ e₁' → Step (.add e₁ e₂) (.add e₁' e₂)
   | addR {v₁ e₂ e₂'} : IsValue v₁ → Step e₂ e₂' → Step (.add v₁ e₂) (.add v₁ e₂')
+  | ifStep {c c' tb eb} : Step c c' → Step (.ifElse c tb eb) (.ifElse c' tb eb)
   | pairL {e₁ e₁' e₂} : Step e₁ e₁' → Step (.pair e₁ e₂) (.pair e₁' e₂)
   | pairR {v₁ e₂ e₂'} : IsValue v₁ → Step e₂ e₂' → Step (.pair v₁ e₂) (.pair v₁ e₂')
   | fstStep {p p'} : Step p p' → Step (.fst p) (.fst p')
@@ -436,6 +448,7 @@ theorem EvalCtx.plug_step (ctx : EvalCtx) {e e' : CoreExpr} (hs : Step e e') :
   | hole => exact hs
   | addL _ _ ih => exact .addL ih
   | addR _ hv _ ih => exact .addR hv ih
+  | ifCtx _ _ _ ih => exact .ifStep ih
   | pairL _ _ ih => exact .pairL ih
   | pairR _ hv _ ih => exact .pairR hv ih
   | fstCtx _ ih => exact .fstStep ih

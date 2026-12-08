@@ -1,17 +1,18 @@
-import Soundness
+import Config
 import Bridge
 
 /-!
 # Proved Core Calculus Typechecker & `rowac dump-core` Translation Validator (`Check.lean`)
 
-1. **Kernel-Proved Calculus Certifier (`checkCalculusExpr`, `checkCalculusExpr_sound`, `checkCalculusExpr_progress`)**:
-   A total, terminating executable typechecker over `AnnotatedExpr` whose `.ok τ` result is
-   mechanically proved (`0` unproven assumptions) to imply `HasType sig emptyStore Γ ε e.erase τ`,
-   and therefore `Steps`-invariant progress and unhandled-effect freedom (`effect_soundness`).
-2. **Whole-Program `rowac dump-core` Translation Validator (`certifyDumpProgram`)**:
-   Certifies every `CoreFnDecl` emitted by `rowac dump-core` (types, scoped rows, effect contracts,
-   handlers, Rank-2 `runSt`/`asyncScope` region non-escape, patterns, and primitives) and lowers
-   eligible core calculus functions directly through `checkCalculusExpr`.
+1. **Kernel-Proved Calculus Certifier (`checkCalculusExpr`, `checkCalculusExpr_sound`, `checkCalculusExpr_effect_soundness`)**:
+   A total, terminating executable typechecker over `AnnotatedExpr` (including `strLit`, `ifElse`,
+   scoped row projections/restrictions/variants, delimited `handle`/`handleTail`, polymorphism,
+   and Leijen row-permutation `conv` backed by `checkTyEquiv_sound`) whose `.ok τ` result is
+   mechanically proved (`0` unproven assumptions) to imply `HasType sig emptyStore Γ ε e.erase τ`.
+2. **Whole-Program `rowac dump-core` Translation Validator & Universal Kernel Lowering (`certifyDumpProgram`)**:
+   Validates every `CoreFnDecl` and every `PrimOp` (including unified `Stream`/`Future` channels
+   and Rank-2 `runSt`/`asyncScope` region non-escape) with zero wildcard fallthrough, and lowers
+   every function body (including all `match` arms and `handle` clauses) through `checkCalculusExpr`.
 -/
 
 namespace Rowa.Check
@@ -19,19 +20,27 @@ namespace Rowa.Check
 open Rowa.Soundness
 open Rowa.Bridge
 
-/-! ## Part 1: Executable Boolean Equalities & Decidable Row Judgments with Soundness Proofs -/
+/-! ## Part 1: Executable Equalities, Decidable `RowEquiv` / `TyEquiv` & `RowSub` with Soundness Proofs -/
 
 mutual
   def coreTyEq : CoreTy → CoreTy → Bool
     | .unit, .unit => true
     | .int, .int => true
+    | .int64, .int64 => true
+    | .float, .float => true
     | .bool, .bool => true
+    | .str, .str => true
+    | .bytes, .bytes => true
     | .tvar a₁, .tvar a₂ => a₁ == a₂
     | .region h₁, .region h₂ => h₁ == h₂
+    | .nominal n₁, .nominal n₂ => n₁ == n₂
     | .pair a₁ b₁, .pair a₂ b₂ => coreTyEq a₁ a₂ && coreTyEq b₁ b₂
     | .arrow d₁ c₁ e₁, .arrow d₂ c₂ e₂ => coreTyEq d₁ d₂ && coreTyEq c₁ c₂ && rowCoreTyEq e₁ e₂
     | .record r₁, .record r₂ => rowCoreTyEq r₁ r₂
     | .variant r₁, .variant r₂ => rowCoreTyEq r₁ r₂
+    | .array e₁, .array e₂ => coreTyEq e₁ e₂
+    | .chanR e₁, .chanR e₂ => coreTyEq e₁ e₂
+    | .chanW e₁, .chanW e₂ => coreTyEq e₁ e₂
     | .stCap h₁, .stCap h₂ => h₁ == h₂
     | .ref h₁ t₁, .ref h₂ t₂ => (h₁ == h₂) && coreTyEq t₁ t₂
     | .scope h₁, .scope h₂ => h₁ == h₂
@@ -51,10 +60,16 @@ mutual
   theorem coreTyEq_sound : ∀ {t₁ t₂ : CoreTy}, coreTyEq t₁ t₂ = true → t₁ = t₂
     | .unit, .unit, _ => rfl
     | .int, .int, _ => rfl
+    | .int64, .int64, _ => rfl
+    | .float, .float, _ => rfl
     | .bool, .bool, _ => rfl
+    | .str, .str, _ => rfl
+    | .bytes, .bytes, _ => rfl
     | .tvar a₁, .tvar a₂, h => by
         simp only [coreTyEq, beq_iff_eq] at h; rw [h]
     | .region h₁, .region h₂, h => by
+        simp only [coreTyEq, beq_iff_eq] at h; rw [h]
+    | .nominal n₁, .nominal n₂, h => by
         simp only [coreTyEq, beq_iff_eq] at h; rw [h]
     | .pair a₁ b₁, .pair a₂ b₂, h => by
         simp only [coreTyEq, Bool.and_eq_true] at h
@@ -68,6 +83,15 @@ mutual
     | .variant r₁, .variant r₂, h => by
         simp only [coreTyEq] at h
         rw [rowCoreTyEq_sound h]
+    | .array e₁, .array e₂, h => by
+        simp only [coreTyEq] at h
+        rw [coreTyEq_sound h]
+    | .chanR e₁, .chanR e₂, h => by
+        simp only [coreTyEq] at h
+        rw [coreTyEq_sound h]
+    | .chanW e₁, .chanW e₂, h => by
+        simp only [coreTyEq] at h
+        rw [coreTyEq_sound h]
     | .stCap h₁, .stCap h₂, h => by
         simp only [coreTyEq, beq_iff_eq] at h; rw [h]
     | .ref h₁ t₁, .ref h₂ t₂, h => by
@@ -114,14 +138,131 @@ theorem lookupRowDec_sound {l : String} {r : Row CoreTy} {v : CoreTy}
       · simp only [hEq, ↓reduceIte] at h
         exact .there hEq (ih h)
 
+/-- Decidable Leijen scoped row permutation checker (`RowEquiv`). -/
+def checkRowEquiv : Row CoreTy → Row CoreTy → Bool
+  | .empty, .empty => true
+  | .var v₁, .var v₂ => v₁ == v₂
+  | .extend l v tl, r₂ =>
+      match deleteFirst l r₂ with
+      | some (v₂, r₂') => coreTyEq v v₂ && checkRowEquiv tl r₂'
+      | none => false
+  | _, _ => false
+
+theorem checkRowEquiv_sound {r₁ r₂ : Row CoreTy}
+    (h : checkRowEquiv r₁ r₂ = true) : RowEquiv r₁ r₂ := by
+  induction r₁ generalizing r₂ with
+  | empty =>
+      cases r₂ <;> try cases h
+      exact .refl _
+  | var v₁ =>
+      cases r₂ <;> try cases h
+      simp only [checkRowEquiv, beq_iff_eq] at h
+      subst h
+      exact .refl _
+  | extend l v tl ih =>
+      simp only [checkRowEquiv] at h
+      cases hd : deleteFirst l r₂ with
+      | none => simp [hd] at h
+      | some pair =>
+          rcases pair with ⟨v₂, r₂'⟩
+          simp only [hd, Bool.and_eq_true] at h
+          have hvEq : v = v₂ := coreTyEq_sound h.1
+          subst hvEq
+          have hRem : RemoveRow l r₂ v r₂' := RemoveRow.iff_deleteFirst.mpr hd
+          exact .trans (.cong (ih h.2)) (.symm (RowEquiv.from_remove hRem))
+
+/-- Decidable type equivalence checker (`TyEquiv`) modulo Leijen scoped row permutations. -/
+def checkTyEquiv : CoreTy → CoreTy → Bool
+  | .unit, .unit => true
+  | .int, .int => true
+  | .int64, .int64 => true
+  | .float, .float => true
+  | .bool, .bool => true
+  | .str, .str => true
+  | .bytes, .bytes => true
+  | .tvar a₁, .tvar a₂ => a₁ == a₂
+  | .region h₁, .region h₂ => h₁ == h₂
+  | .nominal n₁, .nominal n₂ => n₁ == n₂
+  | .pair a₁ b₁, .pair a₂ b₂ => checkTyEquiv a₁ a₂ && checkTyEquiv b₁ b₂
+  | .arrow d₁ c₁ e₁, .arrow d₂ c₂ e₂ => checkTyEquiv d₁ d₂ && checkTyEquiv c₁ c₂ && checkRowEquiv e₁ e₂
+  | .record r₁, .record r₂ => checkRowEquiv r₁ r₂
+  | .variant r₁, .variant r₂ => checkRowEquiv r₁ r₂
+  | .array e₁, .array e₂ => checkTyEquiv e₁ e₂
+  | .chanR e₁, .chanR e₂ => checkTyEquiv e₁ e₂
+  | .chanW e₁, .chanW e₂ => checkTyEquiv e₁ e₂
+  | .stCap h₁, .stCap h₂ => h₁ == h₂
+  | .ref h₁ t₁, .ref h₂ t₂ => (h₁ == h₂) && checkTyEquiv t₁ t₂
+  | .scope h₁, .scope h₂ => h₁ == h₂
+  | .task h₁ t₁, .task h₂ t₂ => (h₁ == h₂) && checkTyEquiv t₁ t₂
+  | .forallTy b₁, .forallTy b₂ => checkTyEquiv b₁ b₂
+  | .forallRow b₁, .forallRow b₂ => checkTyEquiv b₁ b₂
+  | _, _ => false
+
+theorem checkTyEquiv_sound : ∀ {t₁ t₂ : CoreTy}, checkTyEquiv t₁ t₂ = true → TyEquiv t₁ t₂
+  | .unit, .unit, _ => .refl _
+  | .int, .int, _ => .refl _
+  | .int64, .int64, _ => .refl _
+  | .float, .float, _ => .refl _
+  | .bool, .bool, _ => .refl _
+  | .str, .str, _ => .refl _
+  | .bytes, .bytes, _ => .refl _
+  | .tvar a₁, .tvar a₂, h => by
+      simp only [checkTyEquiv, beq_iff_eq] at h; subst h; exact .refl _
+  | .region h₁, .region h₂, h => by
+      simp only [checkTyEquiv, beq_iff_eq] at h; subst h; exact .refl _
+  | .nominal n₁, .nominal n₂, h => by
+      simp only [checkTyEquiv, beq_iff_eq] at h; subst h; exact .refl _
+  | .pair a₁ b₁, .pair a₂ b₂, h => by
+      simp only [checkTyEquiv, Bool.and_eq_true] at h
+      exact .pair (checkTyEquiv_sound h.1) (checkTyEquiv_sound h.2)
+  | .arrow d₁ c₁ e₁, .arrow d₂ c₂ e₂, h => by
+      simp only [checkTyEquiv, Bool.and_eq_true] at h
+      exact .arrow (checkTyEquiv_sound h.1.1) (checkTyEquiv_sound h.1.2) (checkRowEquiv_sound h.2)
+  | .record r₁, .record r₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .record (checkRowEquiv_sound h)
+  | .variant r₁, .variant r₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .variant (checkRowEquiv_sound h)
+  | .array e₁, .array e₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .array (checkTyEquiv_sound h)
+  | .chanR e₁, .chanR e₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .chanR (checkTyEquiv_sound h)
+  | .chanW e₁, .chanW e₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .chanW (checkTyEquiv_sound h)
+  | .stCap h₁, .stCap h₂, h => by
+      simp only [checkTyEquiv, beq_iff_eq] at h; subst h; exact .refl _
+  | .ref h₁ t₁, .ref h₂ t₂, h => by
+      simp only [checkTyEquiv, Bool.and_eq_true, beq_iff_eq] at h
+      rw [h.1]
+      exact .ref (checkTyEquiv_sound h.2)
+  | .scope h₁, .scope h₂, h => by
+      simp only [checkTyEquiv, beq_iff_eq] at h; subst h; exact .refl _
+  | .task h₁ t₁, .task h₂ t₂, h => by
+      simp only [checkTyEquiv, Bool.and_eq_true, beq_iff_eq] at h
+      rw [h.1]
+      exact .task (checkTyEquiv_sound h.2)
+  | .forallTy b₁, .forallTy b₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .forallTy (checkTyEquiv_sound h)
+  | .forallRow b₁, .forallRow b₂, h => by
+      simp only [checkTyEquiv] at h
+      exact .forallRow (checkTyEquiv_sound h)
+
 def checkRowSub : Row CoreTy → Row CoreTy → Bool
   | .empty, _ => true
   | .var rv, r₂ => rowCoreTyEq (.var rv) r₂
   | .extend l v tl, r₂ =>
       rowCoreTyEq (.extend l v tl) r₂ ||
-      match deleteFirst l r₂ with
-      | some (v₂, r₂') => coreTyEq v v₂ && checkRowSub tl r₂'
-      | none => false
+      (match deleteFirst l r₂ with
+       | some (v₂, r₂') => coreTyEq v v₂ && checkRowSub tl r₂'
+       | none => false) ||
+      (match lookupRowDec l r₂ with
+       | some v₂ => coreTyEq v v₂ && checkRowSub tl r₂
+       | none => false)
 
 theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = true) : RowSub r₁ r₂ := by
   induction r₁ generalizing r₂ with
@@ -132,7 +273,7 @@ theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = 
       exact .refl _
   | extend l v tl ih =>
       simp only [checkRowSub, Bool.or_eq_true] at h
-      rcases h with hEq | hDel
+      rcases h with (hEq | hDel) | hDup
       · rw [← rowCoreTyEq_sound hEq]
         exact .refl _
       · cases hd : deleteFirst l r₂ with
@@ -145,6 +286,13 @@ theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = 
             have hRem : RemoveRow l r₂ v r₂' := RemoveRow.iff_deleteFirst.mpr hd
             have hEquiv : RowEquiv (.extend l v r₂') r₂ := .symm (RowEquiv.from_remove hRem)
             exact .trans (.lift (ih hDel.2)) (.equiv hEquiv)
+      · cases hlk : lookupRowDec l r₂ with
+        | none => simp [hlk] at hDup
+        | some v₂ =>
+            simp only [hlk, Bool.and_eq_true] at hDup
+            have hvEq : v = v₂ := coreTyEq_sound hDup.1
+            subst hvEq
+            exact .trans (.lift (ih hDup.2)) (.drop_dup (lookupRowDec_sound hlk))
 
 def checkFiberHandlerSafe (sig : EffSig) : Row CoreTy → Bool
   | .empty => true
@@ -168,8 +316,12 @@ theorem checkFiberHandlerSafe_sound {sig : EffSig} {r : Row CoreTy}
 inductive AnnotatedExpr where
   | unit
   | lit        (n : Int)
+  | int64Lit   (s : String)
+  | floatLit   (s : String)
   | boolLit    (b : Bool)
+  | strLit     (s : String)
   | add        (lhs rhs : AnnotatedExpr)
+  | ifElse     (cond thenBr elseBr : AnnotatedExpr)
   | var        (idx : Nat)
   | pair       (fst snd : AnnotatedExpr)
   | fst        (p : AnnotatedExpr)
@@ -193,13 +345,18 @@ inductive AnnotatedExpr where
   | handle     (eff : String) (τ : CoreTy) (body retClause opClause : AnnotatedExpr)
   | handleTail (eff : String) (ε_cl : Row CoreTy) (body opClause : AnnotatedExpr)
   | subEff     (ε₁ : Row CoreTy) (inner : AnnotatedExpr)
+  | conv       (τ_target : CoreTy) (inner : AnnotatedExpr)
   deriving Repr
 
 def AnnotatedExpr.erase : AnnotatedExpr → CoreExpr
   | .unit => .unit
   | .lit n => .lit n
+  | .int64Lit s => .int64Lit s
+  | .floatLit s => .floatLit s
   | .boolLit b => .boolLit b
+  | .strLit s => .strLit s
   | .add l r => .add l.erase r.erase
+  | .ifElse c t e => .ifElse c.erase t.erase e.erase
   | .var i => .var i
   | .pair a b => .pair a.erase b.erase
   | .fst p => .fst p.erase
@@ -223,11 +380,15 @@ def AnnotatedExpr.erase : AnnotatedExpr → CoreExpr
   | .handle eff _ b retCl opCl => .handle eff b.erase retCl.erase opCl.erase
   | .handleTail eff _ b opCl => .handleTail eff b.erase opCl.erase
   | .subEff _ e => e.erase
+  | .conv _ e => e.erase
 
 def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExpr → Except String CoreTy
   | .unit => .ok .unit
   | .lit _ => .ok .int
+  | .int64Lit _ => .ok .int64
+  | .floatLit _ => .ok .float
   | .boolLit _ => .ok .bool
+  | .strLit _ => .ok .str
   | .add e₁ e₂ =>
       match checkCalculusExpr sig Γ ε e₁, checkCalculusExpr sig Γ ε e₂ with
       | .ok t₁, .ok t₂ =>
@@ -235,6 +396,14 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
           else .error "add expects (int, int)"
       | .error msg, _ => .error msg
       | _, .error msg => .error msg
+  | .ifElse c tb eb =>
+      match checkCalculusExpr sig Γ ε c, checkCalculusExpr sig Γ ε tb, checkCalculusExpr sig Γ ε eb with
+      | .ok tc, .ok t₁, .ok t₂ =>
+          if coreTyEq tc .bool && checkTyEquiv t₂ t₁ then .ok t₁
+          else .error "ifElse condition not bool or branch types incompatible"
+      | .error msg, _, _ => .error msg
+      | _, .error msg, _ => .error msg
+      | _, _, .error msg => .error msg
   | .var i =>
       match lookupCtx Γ i with
       | some τ => .ok τ
@@ -261,7 +430,7 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
   | .app f a =>
       match checkCalculusExpr sig Γ ε f, checkCalculusExpr sig Γ ε a with
       | .ok (.arrow dom cod fnEff), .ok ta =>
-          if coreTyEq ta dom && checkRowSub fnEff ε then .ok cod
+          if checkTyEquiv ta dom && checkRowSub fnEff ε then .ok cod
           else .error "app domain or effect mismatch"
       | .ok _, .ok _ => .error "app expects arrow"
       | .error msg, _ => .error msg
@@ -334,7 +503,7 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
           if l == l' then
             match checkCalculusExpr sig (t₁ :: Γ) ε br, checkCalculusExpr sig (.variant row :: Γ) ε rest with
             | .ok tBr, .ok tRest =>
-                if coreTyEq tBr tRest then .ok tBr
+                if checkTyEquiv tRest tBr then .ok tBr
                 else .error "matchVar branch type mismatch"
             | .error msg, _ => .error msg
             | _, .error msg => .error msg
@@ -351,7 +520,7 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
       if IsUserEff eff then
         match lookupRowDec eff ε, checkCalculusExpr sig Γ ε a with
         | some p, .ok ta =>
-            if coreTyEq p .unit && coreTyEq ta (sig eff).paramTy then
+            if coreTyEq p .unit && checkTyEquiv ta (sig eff).paramTy then
               .ok (sig eff).retTy
             else
               .error "perform argument or effect payload mismatch"
@@ -393,6 +562,12 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
         checkCalculusExpr sig Γ ε₁ inner
       else
         .error "subEff checkRowSub failed"
+  | .conv τ_target inner =>
+      match checkCalculusExpr sig Γ ε inner with
+      | .ok t₁ =>
+          if checkTyEquiv t₁ τ_target then .ok τ_target
+          else .error "conv checkTyEquiv failed"
+      | .error msg => .error msg
 
 private theorem renameEmptyStore (ξ_ty ξ_row : Nat → Nat) :
     renameStore ξ_ty ξ_row emptyStore = emptyStore := rfl
@@ -411,9 +586,18 @@ theorem checkCalculusExpr_sound
   | lit n =>
       simp only [checkCalculusExpr, Except.ok.injEq] at hOk
       subst hOk; exact .lit
+  | int64Lit s =>
+      simp only [checkCalculusExpr, Except.ok.injEq] at hOk
+      subst hOk; exact .int64Lit
+  | floatLit s =>
+      simp only [checkCalculusExpr, Except.ok.injEq] at hOk
+      subst hOk; exact .floatLit
   | boolLit b =>
       simp only [checkCalculusExpr, Except.ok.injEq] at hOk
       subst hOk; exact .boolLit
+  | strLit s =>
+      simp only [checkCalculusExpr, Except.ok.injEq] at hOk
+      subst hOk; exact .strLit
   | add e₁ e₂ ih₁ ih₂ =>
       simp only [checkCalculusExpr] at hOk
       cases h₁ : checkCalculusExpr sig Γ ε e₁ with
@@ -431,6 +615,25 @@ theorem checkCalculusExpr_sound
                 have ht₁ := coreTyEq_sound hCond.1; subst ht₁
                 have ht₂ := coreTyEq_sound hCond.2; subst ht₂
                 exact .add (ih₁ h₁) (ih₂ h₂)
+  | ifElse c tb eb ihc iht ihe =>
+      simp only [checkCalculusExpr] at hOk
+      cases hc : checkCalculusExpr sig Γ ε c with
+      | error _ => simp [hc] at hOk
+      | ok tc =>
+          cases htb : checkCalculusExpr sig Γ ε tb with
+          | error _ => simp [hc, htb] at hOk
+          | ok t₁ =>
+              cases heb : checkCalculusExpr sig Γ ε eb with
+              | error _ => simp [hc, htb, heb] at hOk
+              | ok t₂ =>
+                  simp only [hc, htb, heb] at hOk
+                  cases hCond : (coreTyEq tc .bool && checkTyEquiv t₂ t₁)
+                  · simp [hCond] at hOk
+                  · simp only [hCond, ↓reduceIte, Except.ok.injEq] at hOk
+                    subst hOk
+                    simp only [Bool.and_eq_true] at hCond
+                    have htc := coreTyEq_sound hCond.1; subst htc
+                    exact .ifElse (ihc hc) (iht htb) (.conv (checkTyEquiv_sound hCond.2) (ihe heb))
   | var i =>
       simp only [checkCalculusExpr] at hOk
       cases hLk : lookupCtx Γ i with
@@ -481,13 +684,12 @@ theorem checkCalculusExpr_sound
               cases tf <;> try (simp at hOk; done)
               rename_i dom cod fnEff
               simp only at hOk
-              cases hCond : (coreTyEq ta dom && checkRowSub fnEff ε)
+              cases hCond : (checkTyEquiv ta dom && checkRowSub fnEff ε)
               · simp [hCond] at hOk
               · simp only [hCond, ↓reduceIte, Except.ok.injEq] at hOk
                 subst hOk
                 simp only [Bool.and_eq_true] at hCond
-                have hEq := coreTyEq_sound hCond.1; subst hEq
-                exact .app (checkRowSub_sound hCond.2) (ihf hf) (iha ha)
+                exact .app (checkRowSub_sound hCond.2) (ihf hf) (.conv (checkTyEquiv_sound hCond.1) (iha ha))
   | letIn v b ihv ihb =>
       simp only [checkCalculusExpr] at hOk
       cases hv : checkCalculusExpr sig Γ ε v with
@@ -617,12 +819,11 @@ theorem checkCalculusExpr_sound
                 | error _ => simp [hBr, hRest] at hOk
                 | ok tRest =>
                     simp only [hBr, hRest] at hOk
-                    cases hEqT : coreTyEq tBr tRest
+                    cases hEqT : checkTyEquiv tRest tBr
                     · simp [hEqT] at hOk
                     · simp only [hEqT, ↓reduceIte, Except.ok.injEq] at hOk
                       subst hOk
-                      have hSame := coreTyEq_sound hEqT; subst hSame
-                      exact .matchVar (ihs hs) (ihb hBr) (ihr hRest)
+                      exact .matchVar (ihs hs) (ihb hBr) (.conv (checkTyEquiv_sound hEqT) (ihr hRest))
   | absurdVar τ₀ s ih =>
       simp only [checkCalculusExpr] at hOk
       cases hs : checkCalculusExpr sig Γ ε s with
@@ -644,14 +845,13 @@ theorem checkCalculusExpr_sound
             | error _ => simp [hLk, ha] at hOk
             | ok ta =>
                 simp only [hLk, ha] at hOk
-                cases hC : (coreTyEq p .unit && coreTyEq ta (sig eff).paramTy)
+                cases hC : (coreTyEq p .unit && checkTyEquiv ta (sig eff).paramTy)
                 · simp [hC] at hOk
                 · simp only [hC, ↓reduceIte, Except.ok.injEq] at hOk
                   subst hOk
                   simp only [Bool.and_eq_true] at hC
                   have hp := coreTyEq_sound hC.1; subst hp
-                  have hta := coreTyEq_sound hC.2; subst hta
-                  exact .perform hU (lookupRowDec_sound hLk) (iha ha)
+                  exact .perform hU (lookupRowDec_sound hLk) (.conv (checkTyEquiv_sound hC.2) (iha ha))
   | handle eff τ₀ body retCl opCl ihb ihr iho =>
       simp only [checkCalculusExpr] at hOk
       cases hC0 : (IsUserEff eff && ((sig eff).mode == .control))
@@ -706,6 +906,17 @@ theorem checkCalculusExpr_sound
       · simp [hSub] at hOk
       · simp only [hSub, ↓reduceIte] at hOk
         exact .subEff (checkRowSub_sound hSub) (ih hOk)
+  | conv τ_target inner ih =>
+      simp only [checkCalculusExpr] at hOk
+      cases hi : checkCalculusExpr sig Γ ε inner with
+      | error _ => simp [hi] at hOk
+      | ok t₁ =>
+          simp only [hi] at hOk
+          cases hEq : checkTyEquiv t₁ τ_target
+          · simp [hEq] at hOk
+          · simp only [hEq, ↓reduceIte, Except.ok.injEq] at hOk
+            subst hOk
+            exact .conv (checkTyEquiv_sound hEq) (ih hi)
 
 /-- **End-to-End Certified Type Preservation (`checkCalculusExpr_steps_preservation`)**:
     Any closed term certified by `checkCalculusExpr` preserves its `HasType` derivation across
@@ -731,7 +942,7 @@ theorem checkCalculusExpr_effect_soundness
     ∃ cfg', ConfigStep cfg cfg' :=
   effect_soundness hSource (checkCalculusExpr_sound hCheck) hSteps
 
-/-! ## Part 3: Whole-Program `rowac dump-core` Translation Validator & Calculus Lowering Bridge -/
+/-! ## Part 3: Whole-Program `rowac dump-core` Translation Validator & Universal Kernel Lowering -/
 
 def flattenDumpRow (r : DumpRow DumpTy) : List (String × DumpTy) × Option Int :=
   match r with
@@ -741,12 +952,35 @@ def flattenDumpRow (r : DumpRow DumpTy) : List (String × DumpTy) × Option Int 
       let (rest, tailOpt) := flattenDumpRow tl
       ((l, t) :: rest, tailOpt)
 
+def insertSortedDumpField (item : String × DumpTy) : List (String × DumpTy) → List (String × DumpTy)
+  | [] => [item]
+  | hd :: tl =>
+      if decide (item.1 ≤ hd.1) then
+        item :: hd :: tl
+      else
+        hd :: insertSortedDumpField item tl
+
+def sortDumpRowFields : List (String × DumpTy) → List (String × DumpTy)
+  | [] => []
+  | hd :: tl => insertSortedDumpField hd (sortDumpRowFields tl)
+
 def canonDumpRowFields (r : DumpRow DumpTy) : List (String × DumpTy) :=
   let (items, _) := flattenDumpRow r
-  let dedup := items.foldl (fun acc (l, t) =>
-      if acc.any (fun (l', _) => l' == l) then acc else acc ++ [(l, t)]
-    ) []
-  dedup.mergeSort (fun a b => a.1 < b.1)
+  sortDumpRowFields items
+
+def deleteFirstDumpRow (target : String) : DumpRow DumpTy → Option (DumpTy × DumpRow DumpTy)
+  | .empty | .var _ => none
+  | .extend l t tl =>
+      if l == target then some (t, tl)
+      else (deleteFirstDumpRow target tl).map (fun (ft, tl') => (ft, .extend l t tl'))
+
+def applyDumpRecUpdates : DumpRow DumpTy → List (String × DumpTy) → Option (DumpRow DumpTy)
+  | rBase, ups => do
+      let stripped ← ups.foldlM (fun cur (l, _) => do
+          let (_, rest) ← deleteFirstDumpRow l cur
+          return rest
+        ) rBase
+      return ups.foldr (fun (l, ut) acc => .extend l ut acc) stripped
 
 def isPhantomEffName (l : String) : Bool :=
   l == "St" || l == "AsyncScope" || l.startsWith "Local("
@@ -754,11 +988,10 @@ def isPhantomEffName (l : String) : Bool :=
 mutual
   def dumpTyEq (fuel : Nat) (t₁ t₂ : DumpTy) : Bool :=
     match fuel with
-    | 0 => true
+    | 0 => false
     | fuel' + 1 =>
         match t₁, t₂ with
-        | .var id₁, _ => if id₁ < 0 then true else (match t₂ with | .var id₂ => id₁ == id₂ | _ => false)
-        | _, .var id₂ => if id₂ < 0 then true else false
+        | .var id₁, .var id₂ => id₁ == id₂
         | .int, .int => true
         | .int64, .int64 => true
         | .float, .float => true
@@ -768,7 +1001,7 @@ mutual
         | .unit, .unit => true
         | .region h₁, .region h₂ => h₁ == h₂
         | .array e₁, .array e₂ => dumpTyEq fuel' e₁ e₂
-        | .ref _ i₁, .ref _ i₂ => dumpTyEq fuel' i₁ i₂
+        | .ref h₁ i₁, .ref h₂ i₂ => dumpTyEq fuel' h₁ h₂ && dumpTyEq fuel' i₁ i₂
         | .enumTy n₁ as₁, .enumTy n₂ as₂ => n₁ == n₂ && dumpTyListEq fuel' as₁ as₂
         | .arrow ps₁ r₁ ef₁, .arrow ps₂ r₂ ef₂ =>
             dumpTyListEq fuel' ps₁ ps₂ && dumpTyEq fuel' r₁ r₂ && dumpEffCompat fuel' ef₁ ef₂
@@ -776,18 +1009,25 @@ mutual
         | .variant r₁, .variant r₂ => dumpRowEq fuel' r₁ r₂
         | _, _ => false
 
-  def dumpTyListEq (fuel : Nat) : List DumpTy → List DumpTy → Bool
-    | [], [] => true
-    | x :: xs, y :: ys => dumpTyEq fuel x y && dumpTyListEq fuel xs ys
-    | _, _ => false
+  def dumpTyListEq (fuel : Nat) (xs ys : List DumpTy) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        match xs, ys with
+        | [], [] => true
+        | x :: xt, y :: yt => dumpTyEq fuel' x y && dumpTyListEq fuel' xt yt
+        | _, _ => false
 
   def dumpRowEq (fuel : Nat) (r₁ r₂ : DumpRow DumpTy) : Bool :=
-    let (_, tl₁) := flattenDumpRow r₁
-    let (_, tl₂) := flattenDumpRow r₂
-    let fs₁ := canonDumpRowFields r₁
-    let fs₂ := canonDumpRowFields r₂
-    tl₁ == tl₂ && fs₁.length == fs₂.length &&
-      (fs₁.zip fs₂).all (fun ((l₁, t₁), (l₂, t₂)) => l₁ == l₂ && dumpTyEq fuel t₁ t₂)
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        let (_, tl₁) := flattenDumpRow r₁
+        let (_, tl₂) := flattenDumpRow r₂
+        let fs₁ := canonDumpRowFields r₁
+        let fs₂ := canonDumpRowFields r₂
+        tl₁ == tl₂ && fs₁.length == fs₂.length &&
+          (fs₁.zip fs₂).all (fun ((l₁, t₁), (l₂, t₂)) => l₁ == l₂ && dumpTyEq fuel' t₁ t₂)
 
   def dumpEffCompat (fuel : Nat) (ef₁ ef₂ : DumpRow DumpTy) : Bool :=
     let _ := fuel
@@ -879,6 +1119,8 @@ end
 structure ValidatorGlobal where
   enums   : List DumpEnumInfo
   effects : List DumpEffectInfo
+  traits  : List DumpTraitInfo := []
+  impls   : List DumpImplInfo := []
   fns     : List DumpFnDecl
 
 structure ValidatorCtx where
@@ -903,6 +1145,578 @@ def dumpExprTy : DumpExpr → DumpTy
   | .traitCall _ _ _ _ _ _ _ t | .perform _ _ _ t | .handle _ _ _ _ t
   | .resume _ t => t
   | .mutSet _ _ _ => .unit
+
+def isNumericDumpTy : DumpTy → Bool
+  | .int | .int64 | .float => true
+  | _ => false
+
+def isIntegralDumpTy : DumpTy → Bool
+  | .int | .int64 => true
+  | _ => false
+
+def isEqPrimDumpTy : DumpTy → Bool
+  | .int | .int64 | .float | .bool | .str | .bytes | .unit => true
+  | _ => false
+
+def requireAsyncEff (ctx : ValidatorCtx) (op : String) : Except String Unit :=
+  if effCoversLabel ctx.activeEff "Async" then .ok ()
+  else .error s!"[{ctx.fnName}] channel/async primitive '{op}' requires effect 'Async'"
+
+/-- Exhaustive typed validator for every `PrimOp` in `src/core/ir.rowa` (zero wildcard fallthrough). -/
+def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
+    (argTys : List DumpTy) (t : DumpTy) : Except String DumpTy := do
+  match op with
+  | "runSt" =>
+      match argTys with
+      | [.arrow [] ret innerEff] =>
+          if !dumpTyEq 128 ret t then
+            .error s!"[{ctx.fnName}] runSt return type mismatch"
+          let (innerItems, _) := flattenDumpRow innerEff
+          let stRegs := innerItems.filterMap (fun (l, p) =>
+              if l == "St" then
+                match p with | .region h => some h | _ => none
+              else none
+            )
+          let escaped := stRegs.any (fun h =>
+              !dumpRegionFreeTy 128 h t && !(
+                let (outItems, _) := flattenDumpRow ctx.activeEff
+                outItems.any (fun (l, p) =>
+                    l == "St" && (match p with | .region h' => h' == h | _ => false)
+                  )
+              )
+            )
+          if escaped then .error s!"[{ctx.fnName}] runSt Rank-2 region escape detected"
+          else .ok ret
+      | _ => .error s!"[{ctx.fnName}] runSt expects thunk argument"
+  | "refNew" =>
+      match argTys, t with
+      | [vTy], .ref hTy innerTy =>
+          if dumpTyEq 128 vTy innerTy then .ok (.ref hTy innerTy)
+          else .error s!"[{ctx.fnName}] refNew inner type mismatch"
+      | _, _ => .error s!"[{ctx.fnName}] refNew signature mismatch"
+  | "refGet" =>
+      match argTys with
+      | [.ref _ innerTy] =>
+          if dumpTyEq 128 innerTy t then .ok innerTy
+          else .error s!"[{ctx.fnName}] refGet return type mismatch"
+      | _ => .error s!"[{ctx.fnName}] refGet expects Ref<h, T>"
+  | "refSet" =>
+      match argTys with
+      | [.ref _ innerTy, vTy] =>
+          if dumpTyEq 128 innerTy vTy && dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] refSet type mismatch"
+      | _ => .error s!"[{ctx.fnName}] refSet expects (Ref<h, T>, T)"
+  | "asyncScope" =>
+      match argTys with
+      | [.arrow [.enumTy "AsyncScope" [hTy]] ret _] =>
+          if !dumpTyEq 128 ret t then
+            .error s!"[{ctx.fnName}] asyncScope return type mismatch"
+          match hTy with
+          | .region h =>
+              if !dumpRegionFreeTy 128 h t then
+                .error s!"[{ctx.fnName}] asyncScope Rank-2 region escape detected"
+              else .ok ret
+          | _ => .ok ret
+      | _ => .error s!"[{ctx.fnName}] asyncScope expects (AsyncScope<h>) -> T callback"
+  | "asyncSpawn" =>
+      match argTys, t with
+      | [.enumTy "AsyncScope" [h₁], .arrow [] ret _], .enumTy "Task" [h₂, tRet] =>
+          if dumpTyEq 128 h₁ h₂ && dumpTyEq 128 ret tRet then .ok (.enumTy "Task" [h₁, ret])
+          else .error s!"[{ctx.fnName}] asyncSpawn Task<h, T> mismatch"
+      | _, _ => .error s!"[{ctx.fnName}] asyncSpawn expects (AsyncScope<h>, () -> T)"
+  | "asyncAwait" =>
+      match argTys with
+      | [.enumTy "Task" [_, vTy]] =>
+          if dumpTyEq 128 vTy t then .ok vTy
+          else .error s!"[{ctx.fnName}] asyncAwait return type mismatch"
+      | _ => .error s!"[{ctx.fnName}] asyncAwait expects Task<h, T>"
+  | "asyncCancel" =>
+      match argTys with
+      | [.enumTy "Task" [_, _]] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] asyncCancel must return Unit"
+      | _ => .error s!"[{ctx.fnName}] asyncCancel expects Task<h, T>"
+  | "asyncRaceIndex" =>
+      match argTys with
+      | [.enumTy "Task" [h₁, _], .enumTy "Task" [h₂, _]] =>
+          if dumpTyEq 128 h₁ h₂ && dumpTyEq 128 t .int then .ok .int
+          else .error s!"[{ctx.fnName}] asyncRaceIndex Task region or return mismatch"
+      | _ => .error s!"[{ctx.fnName}] asyncRaceIndex expects (Task<h, A>, Task<h, B>)"
+  | "asyncSpawnBg" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.arrow [] .unit _] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] asyncSpawnBg must return Unit"
+      | _ => .error s!"[{ctx.fnName}] asyncSpawnBg expects () -> Unit"
+  -- Unified WasmGC Stream<a> & Future<a> channel primitives
+  | "streamNew" =>
+      requireAsyncEff ctx op
+      if !argTys.isEmpty then
+        .error s!"[{ctx.fnName}] streamNew takes 0 arguments"
+      match t with
+      | .record row =>
+          match flattenDumpRow row with
+          | (_, some _) => .error s!"[{ctx.fnName}] streamNew must return closed pair record"
+          | (_, none) =>
+              match canonDumpRowFields row with
+              | [("_0", .enumTy "Stream" [e₁]), ("_1", .enumTy "StreamWriter" [e₂])] =>
+                  if dumpTyEq 128 e₁ e₂ then .ok t
+                  else .error s!"[{ctx.fnName}] streamNew pair element mismatch"
+              | _ => .error s!"[{ctx.fnName}] streamNew must return (Stream<a>, StreamWriter<a>)"
+      | _ => .error s!"[{ctx.fnName}] streamNew must return tuple record"
+  | "streamReadBytes" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "Stream" [el], maxB] =>
+          if dumpTyEq 128 el .int && dumpTyEq 128 maxB .int && dumpTyEq 128 t .bytes then .ok .bytes
+          else .error s!"[{ctx.fnName}] streamReadBytes signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] streamReadBytes expects (Stream<Int>, Int)"
+  | "streamWriteBytes" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "StreamWriter" [el], bTy] =>
+          if dumpTyEq 128 el .int && dumpTyEq 128 bTy .bytes && dumpTyEq 128 t .int then .ok .int
+          else .error s!"[{ctx.fnName}] streamWriteBytes signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] streamWriteBytes expects (StreamWriter<Int>, Bytes)"
+  | "streamReadOne" =>
+      requireAsyncEff ctx op
+      match argTys, t with
+      | [.enumTy "Stream" [e₁]], .enumTy "Opt" [e₂] =>
+          if dumpTyEq 128 e₁ e₂ then .ok (.enumTy "Opt" [e₁])
+          else .error s!"[{ctx.fnName}] streamReadOne element mismatch"
+      | _, _ => .error s!"[{ctx.fnName}] streamReadOne expects Stream<a> -> Opt<a>"
+  | "streamWriteOne" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "StreamWriter" [e₁], e₂] =>
+          if dumpTyEq 128 e₁ e₂ && dumpTyEq 128 t .bool then .ok .bool
+          else .error s!"[{ctx.fnName}] streamWriteOne signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] streamWriteOne expects (StreamWriter<a>, a)"
+  | "streamDropReadable" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "Stream" [_]] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] streamDropReadable must return Unit"
+      | _ => .error s!"[{ctx.fnName}] streamDropReadable expects Stream<a>"
+  | "streamDropWritable" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "StreamWriter" [_]] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] streamDropWritable must return Unit"
+      | _ => .error s!"[{ctx.fnName}] streamDropWritable expects StreamWriter<a>"
+  | "futureNew" =>
+      requireAsyncEff ctx op
+      if !argTys.isEmpty then
+        .error s!"[{ctx.fnName}] futureNew takes 0 arguments"
+      match t with
+      | .record row =>
+          match flattenDumpRow row with
+          | (_, some _) => .error s!"[{ctx.fnName}] futureNew must return closed pair record"
+          | (_, none) =>
+              match canonDumpRowFields row with
+              | [("_0", .enumTy "Future" [e₁]), ("_1", .enumTy "FutureWriter" [e₂])] =>
+                  if dumpTyEq 128 e₁ e₂ then .ok t
+                  else .error s!"[{ctx.fnName}] futureNew pair element mismatch"
+              | _ => .error s!"[{ctx.fnName}] futureNew must return (Future<a>, FutureWriter<a>)"
+      | _ => .error s!"[{ctx.fnName}] futureNew must return tuple record"
+  | "futureAwait" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "Future" [e₁]] =>
+          if dumpTyEq 128 e₁ t then .ok e₁
+          else .error s!"[{ctx.fnName}] futureAwait return mismatch"
+      | _ => .error s!"[{ctx.fnName}] futureAwait expects Future<a>"
+  | "futureWrite" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "FutureWriter" [e₁], e₂] =>
+          if dumpTyEq 128 e₁ e₂ && dumpTyEq 128 t .bool then .ok .bool
+          else .error s!"[{ctx.fnName}] futureWrite signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] futureWrite expects (FutureWriter<a>, a)"
+  | "futureDropReadable" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "Future" [_]] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] futureDropReadable must return Unit"
+      | _ => .error s!"[{ctx.fnName}] futureDropReadable expects Future<a>"
+  | "futureDropWritable" =>
+      requireAsyncEff ctx op
+      match argTys with
+      | [.enumTy "FutureWriter" [_]] =>
+          if dumpTyEq 128 t .unit then .ok .unit
+          else .error s!"[{ctx.fnName}] futureDropWritable must return Unit"
+      | _ => .error s!"[{ctx.fnName}] futureDropWritable expects FutureWriter<a>"
+  -- Arrays & Bytes & Strings
+  | "arrLit" =>
+      match t with
+      | .array el =>
+          let elemOk := match elemTyOpt with
+            | some et => dumpTyEq 128 et el
+            | none => true
+          if elemOk && argTys.all (fun aty => dumpTyEq 128 aty el) then .ok (.array el)
+          else .error s!"[{ctx.fnName}] arrLit element type mismatch"
+      | _ => .error s!"[{ctx.fnName}] arrLit must have Array<T> type"
+  | "arrGet" =>
+      match argTys with
+      | [.array el, idxTy] =>
+          if dumpTyEq 128 idxTy .int && dumpTyEq 128 el t then .ok el
+          else .error s!"[{ctx.fnName}] arrGet signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] arrGet expects (Array<T>, Int)"
+  | "arrLen" =>
+      match argTys with
+      | [.array _] =>
+          if dumpTyEq 128 t .int then .ok .int
+          else .error s!"[{ctx.fnName}] arrLen must return Int"
+      | _ => .error s!"[{ctx.fnName}] arrLen expects Array<T>"
+  | "arrPush" =>
+      match argTys with
+      | [.array el, vTy] =>
+          if dumpTyEq 128 el vTy && dumpTyEq 128 (.array el) t then .ok (.array el)
+          else .error s!"[{ctx.fnName}] arrPush signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] arrPush expects (Array<T>, T)"
+  | "arrSet" =>
+      match argTys with
+      | [.array el, idxTy, vTy] =>
+          if dumpTyEq 128 idxTy .int && dumpTyEq 128 el vTy && dumpTyEq 128 (.array el) t then .ok (.array el)
+          else .error s!"[{ctx.fnName}] arrSet signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] arrSet expects (Array<T>, Int, T)"
+  | "bytesFromArray" =>
+      if dumpTyListEq 128 argTys [.array .int] && dumpTyEq 128 t .bytes then .ok .bytes
+      else .error s!"[{ctx.fnName}] bytesFromArray signature mismatch"
+  | "bytesToArray" =>
+      if dumpTyListEq 128 argTys [.bytes] && dumpTyEq 128 t (.array .int) then .ok (.array .int)
+      else .error s!"[{ctx.fnName}] bytesToArray signature mismatch"
+  | "bytesLen" =>
+      if dumpTyListEq 128 argTys [.bytes] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] bytesLen signature mismatch"
+  | "bytesGet" =>
+      if dumpTyListEq 128 argTys [.bytes, .int] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] bytesGet signature mismatch"
+  | "strToBytes" =>
+      if dumpTyListEq 128 argTys [.str] && dumpTyEq 128 t .bytes then .ok .bytes
+      else .error s!"[{ctx.fnName}] strToBytes signature mismatch"
+  | "bytesToStr" =>
+      if dumpTyListEq 128 argTys [.bytes] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] bytesToStr signature mismatch"
+  | "strLen" =>
+      if dumpTyListEq 128 argTys [.str] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] strLen signature mismatch"
+  | "strEq" =>
+      if dumpTyListEq 128 argTys [.str, .str] && dumpTyEq 128 t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] strEq signature mismatch"
+  | "strByteAt" =>
+      if dumpTyListEq 128 argTys [.str, .int] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] strByteAt signature mismatch"
+  | "strSlice" =>
+      if dumpTyListEq 128 argTys [.str, .int, .int] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] strSlice signature mismatch"
+  | "strFromByte" =>
+      if dumpTyListEq 128 argTys [.int] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] strFromByte signature mismatch"
+  | "strConcat" =>
+      if dumpTyListEq 128 argTys [.str, .str] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] strConcat signature mismatch"
+  -- Numeric conversions, unary & binary arithmetic/comparison/logical ops
+  | "intToStr" =>
+      if dumpTyListEq 128 argTys [.int] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] intToStr signature mismatch"
+  | "int64ToStr" =>
+      if dumpTyListEq 128 argTys [.int64] && dumpTyEq 128 t .str then .ok .str
+      else .error s!"[{ctx.fnName}] int64ToStr signature mismatch"
+  | "intToInt64" =>
+      if dumpTyListEq 128 argTys [.int] && dumpTyEq 128 t .int64 then .ok .int64
+      else .error s!"[{ctx.fnName}] intToInt64 signature mismatch"
+  | "int64ToInt" =>
+      if dumpTyListEq 128 argTys [.int64] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] int64ToInt signature mismatch"
+  | "intToFloat" =>
+      if dumpTyListEq 128 argTys [.int] && dumpTyEq 128 t .float then .ok .float
+      else .error s!"[{ctx.fnName}] intToFloat signature mismatch"
+  | "int64ToFloat" =>
+      if dumpTyListEq 128 argTys [.int64] && dumpTyEq 128 t .float then .ok .float
+      else .error s!"[{ctx.fnName}] int64ToFloat signature mismatch"
+  | "floatToInt" =>
+      if dumpTyListEq 128 argTys [.float] && dumpTyEq 128 t .int then .ok .int
+      else .error s!"[{ctx.fnName}] floatToInt signature mismatch"
+  | "floatToInt64" =>
+      if dumpTyListEq 128 argTys [.float] && dumpTyEq 128 t .int64 then .ok .int64
+      else .error s!"[{ctx.fnName}] floatToInt64 signature mismatch"
+  | "floatToBits" =>
+      if dumpTyListEq 128 argTys [.float] && dumpTyEq 128 t .int64 then .ok .int64
+      else .error s!"[{ctx.fnName}] floatToBits signature mismatch"
+  | "floatFromBits" =>
+      if dumpTyListEq 128 argTys [.int64] && dumpTyEq 128 t .float then .ok .float
+      else .error s!"[{ctx.fnName}] floatFromBits signature mismatch"
+  | "floatAbs" | "floatSqrt" | "floatFloor" | "floatCeil" | "floatTrunc" =>
+      if dumpTyListEq 128 argTys [.float] && dumpTyEq 128 t .float then .ok .float
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "neg" =>
+      match argTys with
+      | [a] =>
+          if isNumericDumpTy a && dumpTyEq 128 a t then .ok a
+          else .error s!"[{ctx.fnName}] neg type mismatch"
+      | _ => .error s!"[{ctx.fnName}] neg arity mismatch"
+  | "not" =>
+      if dumpTyListEq 128 argTys [.bool] && dumpTyEq 128 t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] not expects Bool"
+  | "and" | "or" =>
+      if dumpTyListEq 128 argTys [.bool, .bool] && dumpTyEq 128 t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] {op} expects (Bool, Bool) -> Bool"
+  | "add" | "sub" | "mul" | "div" =>
+      match argTys with
+      | [a, b] =>
+          if isNumericDumpTy a && dumpTyEq 128 a b && dumpTyEq 128 a t then .ok a
+          else .error s!"[{ctx.fnName}] {op} numeric operand mismatch"
+      | _ => .error s!"[{ctx.fnName}] {op} expects 2 numeric arguments"
+  | "mod" | "bitAnd" | "bitOr" | "bitXor" | "shl" | "shrU" =>
+      match argTys with
+      | [a, b] =>
+          if isIntegralDumpTy a && dumpTyEq 128 a b && dumpTyEq 128 a t then .ok a
+          else .error s!"[{ctx.fnName}] {op} integral operand mismatch"
+      | _ => .error s!"[{ctx.fnName}] {op} expects 2 integral arguments"
+  | "lt" | "le" | "gt" | "ge" =>
+      match argTys with
+      | [a, b] =>
+          if isNumericDumpTy a && dumpTyEq 128 a b && dumpTyEq 128 t .bool then .ok .bool
+          else .error s!"[{ctx.fnName}] {op} numeric comparison operand mismatch"
+      | _ => .error s!"[{ctx.fnName}] {op} expects 2 numeric arguments"
+  | "eq" | "neq" =>
+      match argTys with
+      | [a, b] =>
+          if isEqPrimDumpTy a && dumpTyEq 128 a b && dumpTyEq 128 t .bool then .ok .bool
+          else .error s!"[{ctx.fnName}] {op} scalar equality operand mismatch"
+      | _ => .error s!"[{ctx.fnName}] {op} expects 2 scalar arguments"
+  | other =>
+      .error s!"[{ctx.fnName}] unknown PrimOp '{other}'"
+
+def extractFirstDumpField (target : String) : List (String × DumpTy) → Option (DumpTy × List (String × DumpTy))
+  | [] => none
+  | (l, t) :: rest =>
+      if l == target then some (t, rest)
+      else (extractFirstDumpField target rest).map (fun (ft, rem) => (ft, (l, t) :: rem))
+
+def rebuildDumpRow (fields : List (String × DumpTy)) (tlOpt : Option Int) : DumpRow DumpTy :=
+  let base : DumpRow DumpTy := match tlOpt with | some rv => .var rv | none => .empty
+  fields.foldr (fun (l, t) acc => .extend l t acc) base
+
+def stripPhantomDumpRow (r : DumpRow DumpTy) : DumpRow DumpTy :=
+  let (items, tlOpt) := flattenDumpRow r
+  rebuildDumpRow (items.filter (fun (l, _) => !isPhantomEffName l)) tlOpt
+
+abbrev SchemeSubst := List (Int × DumpTy) × List (Int × DumpRow DumpTy)
+
+mutual
+  def unifySchemeTy (fuel : Nat) (flexTvs flexRvs : List Int)
+      (patTy actualTy : DumpTy) (st : SchemeSubst) : Except String SchemeSubst :=
+    match fuel with
+    | 0 => .error "unifySchemeTy: fuel exhausted"
+    | fuel' + 1 =>
+        match patTy with
+        | .var v =>
+            match st.1.find? (fun (k, _) => k == v) with
+            | some (_, boundTy) =>
+                if dumpTyEq 128 boundTy actualTy then .ok st
+                else .error s!"schematic type variable {v} mismatch"
+            | none =>
+                if flexTvs.contains v then .ok ((v, actualTy) :: st.1, st.2)
+                else if dumpTyEq 128 (.var v) actualTy then .ok st
+                else .error s!"rigid type variable {v} mismatch"
+        | .int => if dumpTyEq 128 .int actualTy then .ok st else .error "expected Int"
+        | .int64 => if dumpTyEq 128 .int64 actualTy then .ok st else .error "expected Int64"
+        | .float => if dumpTyEq 128 .float actualTy then .ok st else .error "expected Float"
+        | .bool => if dumpTyEq 128 .bool actualTy then .ok st else .error "expected Bool"
+        | .str => if dumpTyEq 128 .str actualTy then .ok st else .error "expected String"
+        | .bytes => if dumpTyEq 128 .bytes actualTy then .ok st else .error "expected Bytes"
+        | .unit => if dumpTyEq 128 .unit actualTy then .ok st else .error "expected Unit"
+        | .region h => if dumpTyEq 128 (.region h) actualTy then .ok st else .error "region mismatch"
+        | .array pEl =>
+            match actualTy with
+            | .array aEl => unifySchemeTy fuel' flexTvs flexRvs pEl aEl st
+            | _ => .error "expected Array"
+        | .ref pH pEl =>
+            match actualTy with
+            | .ref aH aEl => do
+                let st1 ← unifySchemeTy fuel' flexTvs flexRvs pH aH st
+                unifySchemeTy fuel' flexTvs flexRvs pEl aEl st1
+            | _ => .error "expected Ref"
+        | .enumTy pNm pArgs =>
+            match actualTy with
+            | .enumTy aNm aArgs =>
+                if pNm == aNm && pArgs.length == aArgs.length then
+                  unifySchemeTys fuel' flexTvs flexRvs pArgs aArgs st
+                else .error s!"expected enum {pNm}"
+            | _ => .error s!"expected enum {pNm}"
+        | .arrow pPs pRet pEff =>
+            match actualTy with
+            | .arrow aPs aRet aEff => do
+                if pPs.length != aPs.length then
+                  .error "arrow parameter count mismatch"
+                let st1 ← unifySchemeTys fuel' flexTvs flexRvs pPs aPs st
+                let st2 ← unifySchemeTy fuel' flexTvs flexRvs pRet aRet st1
+                unifySchemeRow fuel' true flexTvs flexRvs (stripPhantomDumpRow pEff) (stripPhantomDumpRow aEff) st2
+            | _ => .error "expected arrow type"
+        | .record pRow =>
+            match actualTy with
+            | .record aRow => unifySchemeRow fuel' false flexTvs flexRvs pRow aRow st
+            | _ => .error "expected record type"
+        | .variant pRow =>
+            match actualTy with
+            | .variant aRow => unifySchemeRow fuel' false flexTvs flexRvs pRow aRow st
+            | _ => .error "expected variant type"
+
+  def unifySchemeTys (fuel : Nat) (flexTvs flexRvs : List Int)
+      (pats actuals : List DumpTy) (st : SchemeSubst) : Except String SchemeSubst :=
+    match fuel with
+    | 0 => .error "unifySchemeTys: fuel exhausted"
+    | fuel' + 1 =>
+        match pats, actuals with
+        | [], [] => .ok st
+        | p :: ps, a :: as => do
+            let st1 ← unifySchemeTy fuel' flexTvs flexRvs p a st
+            unifySchemeTys fuel' flexTvs flexRvs ps as st1
+        | _, _ => .error "schematic type list length mismatch"
+
+  def unifySchemeRow (fuel : Nat) (isEff : Bool) (flexTvs flexRvs : List Int)
+      (patRow actualRow : DumpRow DumpTy) (st : SchemeSubst) : Except String SchemeSubst :=
+    match fuel with
+    | 0 => .error "unifySchemeRow: fuel exhausted"
+    | fuel' + 1 => do
+        let (pFields, pTail) := flattenDumpRow patRow
+        let (aFields, aTail) := flattenDumpRow actualRow
+        let (st1, remA) ← pFields.foldlM (fun (curSt, curA) (l, pFt) => do
+            match extractFirstDumpField l curA with
+            | some (aFt, nextA) =>
+                let nextSt ← unifySchemeTy fuel' flexTvs flexRvs pFt aFt curSt
+                return (nextSt, nextA)
+            | none => .error s!"missing row label '{l}'"
+          ) (st, aFields)
+        let remRow := rebuildDumpRow remA aTail
+        match pTail with
+        | none =>
+            if isEff then
+              if dumpEffCompat 128 (substDumpRow 128 st1.1 st1.2 patRow) actualRow then .ok st1
+              else .error "closed effect row mismatch"
+            else if remA.isEmpty && aTail.isNone then .ok st1
+            else .error "unexpected extra fields in closed row"
+        | some rv =>
+            match st1.2.find? (fun (k, _) => k == rv) with
+            | some (_, boundRow) =>
+                let ok := if isEff then dumpEffCompat 128 boundRow remRow else dumpRowEq 128 boundRow remRow
+                if ok then .ok st1 else .error s!"schematic row variable {rv} mismatch"
+            | none =>
+                if flexRvs.contains rv then .ok (st1.1, (rv, remRow) :: st1.2)
+                else if remA.isEmpty && aTail == some rv then .ok st1
+                else .error s!"rigid row variable {rv} mismatch"
+end
+
+def verifyPerformAgainstDecl (g : ValidatorGlobal) (ctx : ValidatorCtx)
+    (ef op : String) (argTys : List DumpTy) (t : DumpTy) : Except String Unit := do
+  if !effCoversLabel ctx.activeEff ef then
+    .error s!"[{ctx.fnName}] unhandled effect '{ef}.{op}' at perform"
+  let eInfo ← match g.effects.find? (fun e => e.name == ef) with
+    | some i => .ok i
+    | none => .error s!"[{ctx.fnName}] unknown effect '{ef}'"
+  let opInfo ← match eInfo.ops.find? (fun o => o.name == op) with
+    | some o => .ok o
+    | none => .error s!"[{ctx.fnName}] unknown operation '{ef}.{op}'"
+  if opInfo.params.length != argTys.length then
+    .error s!"[{ctx.fnName}] perform '{ef}.{op}' arity mismatch"
+  let (actItems, actTail) := flattenDumpRow ctx.activeEff
+  let (initTm, extraFlex) ← match actItems.find? (fun (l, _) => l == ef) with
+    | some (_, payTy) =>
+        if eInfo.tyParams.isEmpty then
+          if dumpTyEq 128 payTy .unit then .ok ([], [])
+          else .error s!"[{ctx.fnName}] effect '{ef}' takes 0 type arguments, got payload"
+        else
+          match payTy with
+          | .enumTy "$args" effArgs =>
+              if effArgs.length == eInfo.tyParams.length then
+                .ok (eInfo.tyParams.zip effArgs, [])
+              else .error s!"[{ctx.fnName}] effect '{ef}' type argument count mismatch"
+          | _ => .error s!"[{ctx.fnName}] parameterized effect '{ef}' missing $args payload"
+    | none =>
+        if actTail.isSome then .ok ([], eInfo.tyParams)
+        else .error s!"[{ctx.fnName}] effect '{ef}' absent from closed active effect row"
+  let _ ← unifySchemeTys 128 (extraFlex ++ opInfo.tyVars) opInfo.rowVars
+    (opInfo.params ++ [opInfo.ret]) (argTys ++ [t]) (initTm, [])
+  return ()
+
+def verifyHandleClausesAndPayloads (g : ValidatorGlobal) (fnName : String)
+    (handled : List String)
+    (clauses : List (String × String × List (String × DumpTy) × DumpTy × DumpExpr)) :
+    Except String (List (String × DumpTy)) := do
+  if clauses.isEmpty then
+    .error s!"[{fnName}] handle must have at least one clause"
+  if clauses.any (fun (ce, _, _, _, _) => !handled.contains ce) then
+    .error s!"[{fnName}] handler clause references effect outside handled list"
+  handled.mapM (fun en => do
+      let eInfo ← match g.effects.find? (fun e => e.name == en) with
+        | some i => .ok i
+        | none => .error s!"[{fnName}] handle references unknown effect '{en}'"
+      let _ ← eInfo.ops.mapM (fun op => do
+          if clauses.any (fun (ce, co, _, _, _) => ce == en && co == op.name) then .ok ()
+          else .error s!"[{fnName}] handler for '{en}' missing clause '{op.name}'"
+        )
+      let effClauses := clauses.filter (fun (ce, _, _, _, _) => ce == en)
+      let effTm ← effClauses.foldlM (fun curEffTm (_, on, ps, ort, _) => do
+          let opInfo ← match eInfo.ops.find? (fun o => o.name == on) with
+            | some o => .ok o
+            | none => .error s!"[{fnName}] handler for '{en}' has unknown operation '{on}'"
+          if ps.length != opInfo.params.length then
+            .error s!"[{fnName}] handler clause '{en}.{on}' arity mismatch"
+          let opRigidTm := opInfo.tyVars.map (fun tv => (tv, DumpTy.var (-1)))
+          let opRigidRm := opInfo.rowVars.map (fun rv => (rv, DumpRow.empty))
+          let (tmOut, _) ← unifySchemeTys 128 eInfo.tyParams []
+            (opInfo.params ++ [opInfo.ret]) (ps.map Prod.snd ++ [ort])
+            (curEffTm ++ opRigidTm, opRigidRm)
+          return tmOut.filter (fun (k, _) => eInfo.tyParams.contains k)
+        ) ([] : List (Int × DumpTy))
+      let payload : DumpTy :=
+        if eInfo.tyParams.isEmpty then .unit
+        else .enumTy "$args" (eInfo.tyParams.map (fun tv =>
+            match effTm.find? (fun (k, _) => k == tv) with
+            | some (_, bTy) => bTy
+            | none => .unit
+          ))
+      return (en, payload)
+    )
+
+def verifyTraitCallAgainstDecl (g : ValidatorGlobal) (ctx : ValidatorCtx)
+    (tr mn : String) (selfTy : DumpTy) (extraTys : List DumpTy) (rowArgs : List (DumpRow DumpTy))
+    (argTys : List DumpTy) (ef : DumpRow DumpTy) (t : DumpTy) :
+    Except String (List DumpTy × DumpTy × DumpRow DumpTy) := do
+  if !effCoversRow ctx.activeEff ef then
+    .error s!"[{ctx.fnName}] traitCall '{tr}.{mn}' effect not covered"
+  let _ ← match selfTy with
+    | .var tv =>
+        if ctx.constraints.any (fun c => c.tyVar == tv && c.traitName == tr) then .ok ()
+        else .error s!"[{ctx.fnName}] unresolved traitCall '{tr}.{mn}' on unconstrained type variable {tv}"
+    | _ => .ok ()
+  let trInfo ← match g.traits.find? (fun ti => ti.name == tr) with
+    | some ti => .ok ti
+    | none => .error s!"[{ctx.fnName}] unknown trait '{tr}' in traitCall"
+  let mInfo ← match trInfo.methods.find? (fun mi => mi.name == mn) with
+    | some mi => .ok mi
+    | none => .error s!"[{ctx.fnName}] unknown method '{tr}.{mn}' in traitCall"
+  if extraTys.length != mInfo.extraTyVars.length || rowArgs.length != mInfo.rowVars.length ||
+     argTys.length != mInfo.params.length then
+    .error s!"[{ctx.fnName}] traitCall '{tr}.{mn}' quantifier or argument arity mismatch"
+  let tm := (mInfo.selfTyVar, selfTy) :: (mInfo.extraTyVars.zip extraTys)
+  let rm := mInfo.rowVars.zip rowArgs
+  let expParams := mInfo.params.map (substDumpTy 128 tm rm)
+  let expRet := substDumpTy 128 tm rm mInfo.ret
+  let expEff := substDumpRow 128 tm rm mInfo.eff
+  if !dumpTyListEq 128 argTys expParams then
+    .error s!"[{ctx.fnName}] traitCall '{tr}.{mn}' argument types mismatch"
+  if !dumpTyEq 128 expRet t then
+    .error s!"[{ctx.fnName}] traitCall '{tr}.{mn}' return type mismatch"
+  if !effCoversRow ctx.activeEff expEff then
+    .error s!"[{ctx.fnName}] traitCall '{tr}.{mn}' declared method effect not covered"
+  return (expParams, expRet, expEff)
 
 def checkDumpPat (fuel : Nat) (g : ValidatorGlobal) (scrTy : DumpTy) (pat : DumpPat) :
     Except String (List (String × DumpTy)) :=
@@ -962,7 +1776,7 @@ def checkDumpPat (fuel : Nat) (g : ValidatorGlobal) (scrTy : DumpTy) (pat : Dump
           let cInfo ← match eInfo.ctors.find? (fun c => c.name == cn) with
             | some c => .ok c
             | none => .error s!"unknown constructor '{en}.{cn}' in pattern"
-          if cInfo.fields.length != subs.length then
+          if cInfo.fields.length != subs.length || eInfo.tyVars.length != tyArgs.length then
             .error s!"enum pattern '{en}.{cn}' arity mismatch"
           let tm := eInfo.tyVars.zip tyArgs
           (cInfo.fields.zip subs).foldlM (fun acc (cft, (subP, pft)) => do
@@ -977,8 +1791,14 @@ def checkDumpPat (fuel : Nat) (g : ValidatorGlobal) (scrTy : DumpTy) (pat : Dump
             .error "or-pattern type mismatch"
           let b₁ ← checkDumpPat fuel' g scrTy p₁
           let b₂ ← checkDumpPat fuel' g scrTy p₂
-          if b₁.length != b₂.length then
-            .error "or-pattern binding count mismatch"
+          let sameBinds :=
+            b₁.length == b₂.length &&
+            b₁.all (fun (n₁, t₁) =>
+              match b₂.find? (fun (n₂, _) => n₁ == n₂) with
+              | some (_, t₂) => dumpTyEq 128 t₁ t₂
+              | none => false)
+          if !sameBinds then
+            .error "or-pattern branch bindings mismatch"
           return b₁
 
 def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr : DumpExpr) :
@@ -991,13 +1811,13 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
       | .var x t =>
           match ctx.locals.find? (fun (k, _) => k == x) with
           | some (_, lt) =>
-              if dumpTyEq 128 lt t then .ok t
+              if dumpTyEq 128 lt t then .ok lt
               else .error s!"[{ctx.fnName}] local var '{x}' type mismatch"
           | none => .error s!"[{ctx.fnName}] unbound local variable '{x}'"
       | .mutGet x t =>
           match ctx.muts.find? (fun (k, _) => k == x) with
           | some (_, mt) =>
-              if dumpTyEq 128 mt t then .ok t
+              if dumpTyEq 128 mt t then .ok mt
               else .error s!"[{ctx.fnName}] mutGet '{x}' type mismatch"
           | none => .error s!"[{ctx.fnName}] unbound mutable variable '{x}'"
       | .mutSet x v vt => do
@@ -1019,72 +1839,30 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
             (decl.params.map (fun (_, pt) => substDumpTy 128 tm rm pt))
             (substDumpTy 128 tm rm decl.ret)
             (substDumpRow 128 tm rm decl.eff)
-          if dumpTyEq 128 expArrow t then .ok t
+          if dumpTyEq 128 expArrow t then .ok expArrow
           else .error s!"[{ctx.fnName}] topFn '{nm}' instantiated signature mismatch"
-      | .prim op _ args t => do
+      | .prim op elOpt args t => do
           let argTys ← args.mapM (checkDumpExpr fuel' g ctx)
-          match op with
-          | "runSt" =>
-              match argTys with
-              | [.arrow [] ret innerEff] =>
-                  if !dumpTyEq 128 ret t then
-                    .error s!"[{ctx.fnName}] runSt return type mismatch"
-                  let (innerItems, _) := flattenDumpRow innerEff
-                  let stRegs := innerItems.filterMap (fun (l, p) =>
-                      if l == "St" then
-                        match p with | .region h => some h | _ => none
-                      else none
-                    )
-                  let escaped := stRegs.any (fun h =>
-                      !dumpRegionFreeTy 128 h t && ! (
-                        let (outItems, _) := flattenDumpRow ctx.activeEff
-                        outItems.any (fun (l, p) =>
-                            l == "St" && (match p with | .region h' => h' == h | _ => false)
-                          )
-                      )
-                    )
-                  if escaped then
-                    .error s!"[{ctx.fnName}] runSt Rank-2 region escape detected"
-                  else
-                    .ok t
-              | _ => .error s!"[{ctx.fnName}] runSt expects thunk argument"
-          | "asyncScope" =>
-              match argTys with
-              | [.arrow [.enumTy "AsyncScope" [.region h]] ret _] =>
-                  if !dumpTyEq 128 ret t then
-                    .error s!"[{ctx.fnName}] asyncScope return type mismatch"
-                  if !dumpRegionFreeTy 128 h t then
-                    .error s!"[{ctx.fnName}] asyncScope Rank-2 region escape detected"
-                  else
-                    .ok t
-              | [_] => .ok t
-              | _ => .error s!"[{ctx.fnName}] asyncScope expects 1 callback argument"
-          | "neg" =>
-              if argTys.length == 1 && dumpTyEq 128 argTys.head! t then .ok t
-              else .error s!"[{ctx.fnName}] neg type mismatch"
-          | "not" =>
-              if argTys.length == 1 && dumpTyEq 128 argTys.head! .bool && dumpTyEq 128 t .bool then .ok .bool
-              else .error s!"[{ctx.fnName}] not expects bool"
-          | _ => .ok t
+          checkDumpPrim ctx op elOpt argTys t
       | .letIn x v vt b t => do
           let tv ← checkDumpExpr fuel' g ctx v
           if !dumpTyEq 128 tv vt then
             .error s!"[{ctx.fnName}] let '{x}' initializer type mismatch"
           let tb ← checkDumpExpr fuel' g { ctx with locals := (x, vt) :: ctx.locals } b
-          if dumpTyEq 128 tb t then .ok t
+          if dumpTyEq 128 tb t then .ok tb
           else .error s!"[{ctx.fnName}] let '{x}' body type mismatch"
       | .letMut x v vt b t => do
           let tv ← checkDumpExpr fuel' g ctx v
           if !dumpTyEq 128 tv vt then
             .error s!"[{ctx.fnName}] letMut '{x}' initializer type mismatch"
           let tb ← checkDumpExpr fuel' g { ctx with muts := (x, vt) :: ctx.muts } b
-          if dumpTyEq 128 tb t then .ok t
+          if dumpTyEq 128 tb t then .ok tb
           else .error s!"[{ctx.fnName}] letMut '{x}' body type mismatch"
       | .ifElse c tb eb t => do
           let tc ← checkDumpExpr fuel' g ctx c
           let t1 ← checkDumpExpr fuel' g ctx tb
           let t2 ← checkDumpExpr fuel' g ctx eb
-          if dumpTyEq 128 tc .bool && dumpTyEq 128 t1 t && dumpTyEq 128 t2 t then .ok t
+          if dumpTyEq 128 tc .bool && dumpTyEq 128 t1 t && dumpTyEq 128 t2 t then .ok t1
           else .error s!"[{ctx.fnName}] if branch or condition type mismatch"
       | .lam ps b eff t => do
           let tb ← checkDumpExpr fuel' g {
@@ -1093,7 +1871,7 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
               activeEff := eff
             } b
           let arrowTy := DumpTy.arrow (ps.map Prod.snd) tb eff
-          if dumpTyEq 128 arrowTy t then .ok t
+          if dumpTyEq 128 arrowTy t then .ok arrowTy
           else .error s!"[{ctx.fnName}] lam signature mismatch"
       | .app f args eff t => do
           let tf ← checkDumpExpr fuel' g ctx f
@@ -1104,27 +1882,31 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
                 .error s!"[{ctx.fnName}] app argument or return type mismatch"
               if !effCoversRow ctx.activeEff fnEff || !effCoversRow ctx.activeEff eff then
                 .error s!"[{ctx.fnName}] app effect row not covered by active effect row"
-              .ok t
-          | .var _ => .ok t
+              .ok ret
           | _ => .error s!"[{ctx.fnName}] app callee is not an arrow"
       | .recLit fs t => do
           let fTys ← fs.mapM (fun (l, e) => do return (l, ← checkDumpExpr fuel' g ctx e))
           let builtRow := fTys.foldr (fun (l, ft) acc => DumpRow.extend l ft acc) DumpRow.empty
-          if dumpTyEq 128 (.record builtRow) t then .ok t
+          if dumpTyEq 128 (.record builtRow) t then .ok (.record builtRow)
           else .error s!"[{ctx.fnName}] recLit type mismatch"
       | .recUpdate base ups t => do
           let tb ← checkDumpExpr fuel' g ctx base
-          let _ ← ups.mapM (fun (_, e) => checkDumpExpr fuel' g ctx e)
+          let upTys ← ups.mapM (fun (l, e) => do return (l, ← checkDumpExpr fuel' g ctx e))
           match tb, t with
-          | .record _, .record _ => .ok t
+          | .record rBase, .record rOut =>
+              match applyDumpRecUpdates rBase upTys with
+              | some expRow =>
+                  if dumpRowEq 128 expRow rOut then .ok (.record expRow)
+                  else .error s!"[{ctx.fnName}] recUpdate row mismatch against base record"
+              | none => .error s!"[{ctx.fnName}] recUpdate updates missing field in base record"
           | _, _ => .error s!"[{ctx.fnName}] recUpdate expects record types"
       | .field tg lbl t => do
           let tTg ← checkDumpExpr fuel' g ctx tg
           match tTg with
           | .record row =>
-              match (canonDumpRowFields row).find? (fun (l, _) => l == lbl) with
-              | some (_, ft) =>
-                  if dumpTyEq 128 ft t then .ok t
+              match deleteFirstDumpRow lbl row with
+              | some (ft, _) =>
+                  if dumpTyEq 128 ft t then .ok ft
                   else .error s!"[{ctx.fnName}] field '{lbl}' type mismatch"
               | none => .error s!"[{ctx.fnName}] missing field '{lbl}' in record"
           | _ => .error s!"[{ctx.fnName}] field projection on non-record"
@@ -1132,8 +1914,8 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
           let tp ← checkDumpExpr fuel' g ctx p
           match t with
           | .variant row =>
-              match (canonDumpRowFields row).find? (fun (l, _) => l == ctor) with
-              | some (_, cpt) =>
+              match deleteFirstDumpRow ctor row with
+              | some (cpt, _) =>
                   if dumpTyEq 128 tp cpt then .ok t
                   else .error s!"[{ctx.fnName}] variant '{ctor}' payload mismatch"
               | none => .error s!"[{ctx.fnName}] variant '{ctor}' absent from row"
@@ -1150,11 +1932,15 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
           let cInfo ← match eInfo.ctors.find? (fun c => c.name == cn) with
             | some c => .ok c
             | none => .error s!"[{ctx.fnName}] unknown constructor '{en}.{cn}'"
+          if tyArgs.length != eInfo.tyVars.length || args.length != cInfo.fields.length then
+            .error s!"[{ctx.fnName}] enumCtor '{en}.{cn}' arity mismatch"
           let tm := eInfo.tyVars.zip tyArgs
           let expFields := cInfo.fields.map (substDumpTy 128 tm [])
-          if dumpTyListEq 128 expFields tArgs then .ok t
+          if dumpTyListEq 128 expFields tArgs then .ok (.enumTy en tyArgs)
           else .error s!"[{ctx.fnName}] enumCtor '{en}.{cn}' field types mismatch"
       | .matchExpr scr arms t => do
+          if arms.isEmpty then
+            .error s!"[{ctx.fnName}] match must have at least one arm"
           let tScr ← checkDumpExpr fuel' g ctx scr
           let _ ← arms.mapM (fun (pat, gOpt, body) => do
               let binds ← checkDumpPat 128 g tScr pat
@@ -1170,45 +1956,22 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
                 throw s!"[{ctx.fnName}] match arm body type mismatch"
             )
           .ok t
-      | .traitCall tr _ selfTy _ _ args ef t => do
-          let _ ← args.mapM (checkDumpExpr fuel' g ctx)
-          if !effCoversRow ctx.activeEff ef then
-            .error s!"[{ctx.fnName}] traitCall '{tr}' effect not covered"
-          match selfTy with
-          | .var tv =>
-              if ctx.constraints.any (fun c => c.tyVar == tv && c.traitName == tr) then .ok t
-              else .error s!"[{ctx.fnName}] unresolved traitCall '{tr}' on unconstrained type variable {tv}"
-          | _ => .ok t
+      | .traitCall tr mn selfTy extraTys rowArgs args ef t => do
+          let argTys ← args.mapM (checkDumpExpr fuel' g ctx)
+          let (_, expRet, _) ← verifyTraitCallAgainstDecl g ctx tr mn selfTy extraTys rowArgs argTys ef t
+          .ok expRet
       | .perform ef op args t => do
-          let _ ← args.mapM (checkDumpExpr fuel' g ctx)
-          if !effCoversLabel ctx.activeEff ef then
-            .error s!"[{ctx.fnName}] unhandled effect '{ef}.{op}' at perform"
-          match g.effects.find? (fun e => e.name == ef) with
-          | none => .error s!"[{ctx.fnName}] unknown effect '{ef}'"
-          | some eInfo =>
-              match eInfo.ops.find? (fun o => o.name == op) with
-              | none => .error s!"[{ctx.fnName}] unknown operation '{ef}.{op}'"
-              | some opInfo =>
-                  if opInfo.params.length == args.length then .ok t
-                  else .error s!"[{ctx.fnName}] perform '{ef}.{op}' arity mismatch"
+          let argTys ← args.mapM (checkDumpExpr fuel' g ctx)
+          verifyPerformAgainstDecl g ctx ef op argTys t
+          .ok t
       | .handle handled body clauses outEff t => do
           if !effCoversRow ctx.activeEff outEff then
             .error s!"[{ctx.fnName}] handle outerEff not covered by active effect row"
-          let innerEff := handled.foldr (fun en acc => DumpRow.extend en .unit acc) outEff
+          let effPayloads ← verifyHandleClausesAndPayloads g ctx.fnName handled clauses
+          let innerEff := effPayloads.foldr (fun (en, pay) acc => DumpRow.extend en pay acc) outEff
           let tBody ← checkDumpExpr fuel' g { ctx with activeEff := innerEff } body
           if !dumpTyEq 128 tBody t then
             .error s!"[{ctx.fnName}] handle body type mismatch"
-          let _ ← handled.mapM (fun en => do
-              match g.effects.find? (fun e => e.name == en) with
-              | none => .error s!"[{ctx.fnName}] handle references unknown effect '{en}'"
-              | some eInfo =>
-                  eInfo.ops.mapM (fun op => do
-                      if clauses.any (fun (ce, co, _, _, _) => ce == en && co == op.name) then
-                        .ok ()
-                      else
-                        .error s!"[{ctx.fnName}] handler for '{en}' missing clause '{op.name}'"
-                    )
-            )
           let _ ← clauses.mapM (fun (en, on, ps, ort, cb) => do
               let clCtx : ValidatorCtx := {
                 ctx with
@@ -1220,97 +1983,875 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
               if !dumpTyEq 128 tCb t then
                 throw s!"[{ctx.fnName}] handler clause '{en}.{on}' result mismatch"
             )
-          .ok t
+          .ok tBody
       | .resume arg t => do
           match ctx.resumeOpt with
           | none => .error s!"[{ctx.fnName}] resume outside handler clause"
           | some (opRet, hRes) =>
               let tArg ← checkDumpExpr fuel' g ctx arg
-              if dumpTyEq 128 tArg opRet && dumpTyEq 128 hRes t then .ok t
+              if dumpTyEq 128 tArg opRet && dumpTyEq 128 hRes t then .ok hRes
               else .error s!"[{ctx.fnName}] resume argument or result type mismatch"
 
-/-! ### Automatic Lowering of Pure Core Functions into `AnnotatedExpr` (`checkCalculusExpr`) -/
+/-! ### Universal Lowering of Every `DumpFnDecl` into `AnnotatedExpr` (`checkCalculusExpr`) -/
+
+def findIntIdx : List Int → Int → Option Nat
+  | [], _ => none
+  | x :: xs, target => if x == target then some 0 else (findIntIdx xs target).map (· + 1)
+
+def tupleCoreTy : List CoreTy → CoreTy
+  | [] => .unit
+  | [t] => t
+  | t :: ts => .pair t (tupleCoreTy ts)
+
+def tupleAnnExpr : List AnnotatedExpr → AnnotatedExpr
+  | [] => .unit
+  | [e] => e
+  | e :: es => .pair e (tupleAnnExpr es)
 
 mutual
-  def lowerDumpTyToCalculus (fuel : Nat) (t : DumpTy) : Option CoreTy :=
+  def encodeCoreTyKey (fuel : Nat) (t : CoreTy) : String :=
     match fuel with
-    | 0 => none
+    | 0 => "_"
     | fuel' + 1 =>
         match t with
-        | .unit => some .unit
-        | .int => some .int
-        | .bool => some .bool
-        | .arrow [dom] cod eff => do
-            let d ← lowerDumpTyToCalculus fuel' dom
-            let c ← lowerDumpTyToCalculus fuel' cod
-            let e ← lowerDumpRowToCalculus fuel' eff
-            return .arrow d c e
-        | .arrow [] cod eff => do
-            let c ← lowerDumpTyToCalculus fuel' cod
-            let e ← lowerDumpRowToCalculus fuel' eff
-            return .arrow .unit c e
-        | .record row => return .record (← lowerDumpRowToCalculus fuel' row)
-        | .variant row => return .variant (← lowerDumpRowToCalculus fuel' row)
-        | _ => none
+        | .unit => "U"
+        | .int => "I"
+        | .int64 => "L"
+        | .float => "F"
+        | .bool => "B"
+        | .str => "S"
+        | .bytes => "Y"
+        | .tvar i => s!"v{i}"
+        | .region h => s!"r{h}"
+        | .nominal nm => s!"N({nm})"
+        | .pair a b => s!"P({encodeCoreTyKey fuel' a},{encodeCoreTyKey fuel' b})"
+        | .arrow d c e => s!"A({encodeCoreTyKey fuel' d},{encodeCoreTyKey fuel' c},{encodeRowKey fuel' e})"
+        | .record r => s!"R({encodeRowKey fuel' r})"
+        | .variant r => s!"V({encodeRowKey fuel' r})"
+        | .array el => s!"Arr({encodeCoreTyKey fuel' el})"
+        | .chanR el => s!"CR({encodeCoreTyKey fuel' el})"
+        | .chanW el => s!"CW({encodeCoreTyKey fuel' el})"
+        | .stCap h => s!"St({h})"
+        | .ref h el => s!"Ref({h},{encodeCoreTyKey fuel' el})"
+        | .scope h => s!"Sc({h})"
+        | .task h el => s!"Tk({h},{encodeCoreTyKey fuel' el})"
+        | .forallTy b => s!"FT({encodeCoreTyKey fuel' b})"
+        | .forallRow b => s!"FR({encodeCoreTyKey fuel' b})"
 
-  def lowerDumpRowToCalculus (fuel : Nat) (r : DumpRow DumpTy) : Option (Row CoreTy) :=
+  def encodeRowKey (fuel : Nat) (r : Row CoreTy) : String :=
     match fuel with
-    | 0 => none
+    | 0 => "_"
     | fuel' + 1 =>
         match r with
-        | .empty => some .empty
-        | .extend l ty tl => do
-            let p ← lowerDumpTyToCalculus fuel' ty
-            let rest ← lowerDumpRowToCalculus fuel' tl
-            return .extend l p rest
-        | .var _ => none
+        | .empty => "0"
+        | .var v => s!"rv{v}"
+        | .extend l p tl => s!"{l}:{encodeCoreTyKey fuel' p}|{encodeRowKey fuel' tl}"
 end
 
-def findDeBruijnIdx (env : List String) (target : String) : Option Nat :=
-  match env with
-  | [] => none
-  | x :: xs => if x == target then some 0 else (findDeBruijnIdx xs target).map (· + 1)
+structure LowerConfig where
+  tyVars  : List Int
+  rowVars : List Int
 
-def lowerDumpExprToCalculus (fuel : Nat) (env : List String) (e : DumpExpr) : Option AnnotatedExpr :=
+mutual
+  def lowerDumpTyFull (fuel : Nat) (cfg : LowerConfig) (t : DumpTy) : CoreTy :=
+    match fuel with
+    | 0 => .unit
+    | fuel' + 1 =>
+        match t with
+        | .unit => .unit
+        | .int => .int
+        | .int64 => .int64
+        | .float => .float
+        | .bool => .bool
+        | .str => .str
+        | .bytes => .bytes
+        | .var id =>
+            if id < 0 then .nominal s!"?w{id}"
+            else
+              match findIntIdx cfg.tyVars id with
+              | some idx => .tvar idx
+              | none => .nominal s!"?u{id}"
+        | .region h => .region h.toNat
+        | .array el => .array (lowerDumpTyFull fuel' cfg el)
+        | .ref (.region h) el =>
+            if h ≥ 0 then .ref h.toNat (lowerDumpTyFull fuel' cfg el)
+            else .nominal s!"Ref({h},{encodeCoreTyKey 32 (lowerDumpTyFull fuel' cfg el)})"
+        | .ref hTy el =>
+            .nominal s!"Ref({encodeCoreTyKey 32 (lowerDumpTyFull fuel' cfg hTy)},{encodeCoreTyKey 32 (lowerDumpTyFull fuel' cfg el)})"
+        | .enumTy "Stream" [el] => .chanR (lowerDumpTyFull fuel' cfg el)
+        | .enumTy "StreamWriter" [el] => .chanW (lowerDumpTyFull fuel' cfg el)
+        | .enumTy "Future" [el] => .chanR (lowerDumpTyFull fuel' cfg el)
+        | .enumTy "FutureWriter" [el] => .chanW (lowerDumpTyFull fuel' cfg el)
+        | .enumTy nm args =>
+            let argKeys := args.map (fun a => encodeCoreTyKey 32 (lowerDumpTyFull fuel' cfg a))
+            .nominal (nm ++ "<" ++ String.intercalate "," argKeys ++ ">")
+        | .arrow ps ret eff =>
+            .arrow
+              (tupleCoreTy (ps.map (lowerDumpTyFull fuel' cfg)))
+              (lowerDumpTyFull fuel' cfg ret)
+              (lowerEffRowFull fuel' cfg eff)
+        | .record row => .record (lowerDataRowFull fuel' cfg row)
+        | .variant row => .variant (lowerDataRowFull fuel' cfg row)
+
+  def lowerDataRowFull (fuel : Nat) (cfg : LowerConfig) (r : DumpRow DumpTy) : Row CoreTy :=
+    match fuel with
+    | 0 => .empty
+    | fuel' + 1 =>
+        let (_, tlOpt) := flattenDumpRow r
+        let base : Row CoreTy :=
+          match tlOpt with
+          | none => .empty
+          | some rv =>
+              match findIntIdx cfg.rowVars rv with
+              | some idx => .var idx
+              | none => .empty
+        let fields := canonDumpRowFields r
+        fields.foldr (fun (l, ft) acc => .extend l (lowerDumpTyFull fuel' cfg ft) acc) base
+
+  def lowerEffRowFull (fuel : Nat) (cfg : LowerConfig) (r : DumpRow DumpTy) : Row CoreTy :=
+    let _ := fuel
+    let (items, tlOpt) := flattenDumpRow r
+    let base : Row CoreTy :=
+      match tlOpt with
+      | none => .empty
+      | some rv =>
+          match findIntIdx cfg.rowVars rv with
+          | some idx => .var idx
+          | none => .empty
+    let names := (items.map Prod.fst).filter (fun n => !isPhantomEffName n && IsUserEff n)
+    let dedup := names.foldl (fun acc n => if acc.contains n then acc else acc ++ [n]) []
+    let sorted := dedup.mergeSort (fun a b => a < b)
+    sorted.foldr (fun l acc => .extend l .unit acc) base
+end
+
+mutual
+  def collectTyVarsInTy (fuel : Nat) (t : DumpTy) (acc : List Int) : List Int :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+        match t with
+        | .var id => if id ≥ 0 && !acc.contains id then acc ++ [id] else acc
+        | .array el => collectTyVarsInTy fuel' el acc
+        | .ref h inn => collectTyVarsInTy fuel' inn (collectTyVarsInTy fuel' h acc)
+        | .enumTy _ as => as.foldl (fun a x => collectTyVarsInTy fuel' x a) acc
+        | .arrow ps ret eff =>
+            let a1 := ps.foldl (fun a x => collectTyVarsInTy fuel' x a) acc
+            let a2 := collectTyVarsInTy fuel' ret a1
+            collectTyVarsInRow fuel' eff a2
+        | .record r | .variant r => collectTyVarsInRow fuel' r acc
+        | _ => acc
+
+  def collectTyVarsInRow (fuel : Nat) (r : DumpRow DumpTy) (acc : List Int) : List Int :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+        match r with
+        | .empty | .var _ => acc
+        | .extend _ ty tl => collectTyVarsInRow fuel' tl (collectTyVarsInTy fuel' ty acc)
+end
+
+mutual
+  def collectRowVarsInTy (fuel : Nat) (t : DumpTy) (acc : List Int) : List Int :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+        match t with
+        | .array el => collectRowVarsInTy fuel' el acc
+        | .ref h inn => collectRowVarsInTy fuel' inn (collectRowVarsInTy fuel' h acc)
+        | .enumTy _ as => as.foldl (fun a x => collectRowVarsInTy fuel' x a) acc
+        | .arrow ps ret eff =>
+            let a1 := ps.foldl (fun a x => collectRowVarsInTy fuel' x a) acc
+            let a2 := collectRowVarsInTy fuel' ret a1
+            collectRowVarsInRow fuel' eff a2
+        | .record r | .variant r => collectRowVarsInRow fuel' r acc
+        | _ => acc
+
+  def collectRowVarsInRow (fuel : Nat) (r : DumpRow DumpTy) (acc : List Int) : List Int :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+        match r with
+        | .empty => acc
+        | .var rv => if rv ≥ 0 && !acc.contains rv then acc ++ [rv] else acc
+        | .extend _ ty tl => collectRowVarsInRow fuel' tl (collectRowVarsInTy fuel' ty acc)
+end
+
+def collectPatVars (fuel : Nat) (p : DumpPat) (tvs rvs : List Int) : List Int × List Int :=
   match fuel with
-  | 0 => none
+  | 0 => (tvs, rvs)
   | fuel' + 1 =>
+      match p with
+      | .wild t | .var _ t => (collectTyVarsInTy 64 t tvs, collectRowVarsInTy 64 t rvs)
+      | .lit _ => (tvs, rvs)
+      | .record rt fs =>
+          let t1 := collectTyVarsInTy 64 rt tvs
+          let r1 := collectRowVarsInTy 64 rt rvs
+          fs.foldl (fun (ta, ra) (_, sp, ft) =>
+              let (tb, rb) := collectPatVars fuel' sp ta ra
+              (collectTyVarsInTy 64 ft tb, collectRowVarsInTy 64 ft rb)
+            ) (t1, r1)
+      | .variant vt _ sp pt =>
+          let (t1, r1) := collectPatVars fuel' sp (collectTyVarsInTy 64 vt tvs) (collectRowVarsInTy 64 vt rvs)
+          (collectTyVarsInTy 64 pt t1, collectRowVarsInTy 64 pt r1)
+      | .enumPat et _ _ subs =>
+          subs.foldl (fun (ta, ra) (sp, ft) =>
+              let (tb, rb) := collectPatVars fuel' sp ta ra
+              (collectTyVarsInTy 64 ft tb, collectRowVarsInTy 64 ft rb)
+            ) (collectTyVarsInTy 64 et tvs, collectRowVarsInTy 64 et rvs)
+      | .orPat p₁ p₂ t =>
+          let (t1, r1) := collectPatVars fuel' p₁ tvs rvs
+          let (t2, r2) := collectPatVars fuel' p₂ t1 r1
+          (collectTyVarsInTy 64 t t2, collectRowVarsInTy 64 t r2)
+
+def collectExprVars (fuel : Nat) (e : DumpExpr) (tvs rvs : List Int) : List Int × List Int :=
+  match fuel with
+  | 0 => (tvs, rvs)
+  | fuel' + 1 =>
+      let addTy (t : DumpTy) (p : List Int × List Int) :=
+        (collectTyVarsInTy 64 t p.1, collectRowVarsInTy 64 t p.2)
+      let addRow (r : DumpRow DumpTy) (p : List Int × List Int) :=
+        (collectTyVarsInRow 64 r p.1, collectRowVarsInRow 64 r p.2)
       match e with
-      | .lit .unit => some .unit
-      | .lit (.int n) => some (.lit n)
-      | .lit (.bool b) => some (.boolLit b)
-      | .var x _ => return .var (← findDeBruijnIdx env x)
-      | .prim "add" _ [a, b] .int => do
-          return .add (← lowerDumpExprToCalculus fuel' env a) (← lowerDumpExprToCalculus fuel' env b)
-      | .letIn x v _ b _ => do
-          let lv ← lowerDumpExprToCalculus fuel' env v
-          let lb ← lowerDumpExprToCalculus fuel' (x :: env) b
-          return .letIn lv lb
-      | .lam [(x, dom)] b eff _ => do
-          let cDom ← lowerDumpTyToCalculus 64 dom
-          let cEff ← lowerDumpRowToCalculus 64 eff
-          let lb ← lowerDumpExprToCalculus fuel' (x :: env) b
-          return .lam cDom cEff lb
-      | .lam [] b eff _ => do
-          let cEff ← lowerDumpRowToCalculus 64 eff
-          let lb ← lowerDumpExprToCalculus fuel' ("_unit" :: env) b
-          return .lam .unit cEff lb
-      | .app f [a] _ _ => do
-          return .app (← lowerDumpExprToCalculus fuel' env f) (← lowerDumpExprToCalculus fuel' env a)
-      | .app f [] _ _ => do
-          return .app (← lowerDumpExprToCalculus fuel' env f) .unit
-      | .recLit fs _ =>
-          fs.foldrM (fun (l, fe) acc => do
-              return .recExtend l (← lowerDumpExprToCalculus fuel' env fe) acc
-            ) AnnotatedExpr.recEmpty
-      | .field tg l _ => do
-          return .recSelect (← lowerDumpExprToCalculus fuel' env tg) l
-      | _ => none
+      | .lit _ => (tvs, rvs)
+      | .var _ t | .mutGet _ t => addTy t (tvs, rvs)
+      | .mutSet _ v vt => addTy vt (collectExprVars fuel' v tvs rvs)
+      | .topFn _ ts rs t =>
+          let p1 := ts.foldl (fun p x => addTy x p) (tvs, rvs)
+          let p2 := rs.foldl (fun p x => addRow x p) p1
+          addTy t p2
+      | .prim _ elOpt args t =>
+          let p0 := match elOpt with | some et => addTy et (tvs, rvs) | none => (tvs, rvs)
+          let p1 := args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) p0
+          addTy t p1
+      | .letIn _ v vt b t | .letMut _ v vt b t =>
+          let p1 := collectExprVars fuel' v tvs rvs
+          let p2 := addTy vt p1
+          addTy t (collectExprVars fuel' b p2.1 p2.2)
+      | .ifElse c tb eb t =>
+          let p1 := collectExprVars fuel' c tvs rvs
+          let p2 := collectExprVars fuel' tb p1.1 p1.2
+          addTy t (collectExprVars fuel' eb p2.1 p2.2)
+      | .lam ps b eff t =>
+          let p1 := ps.foldl (fun p (_, pt) => addTy pt p) (tvs, rvs)
+          let p2 := addRow eff p1
+          addTy t (collectExprVars fuel' b p2.1 p2.2)
+      | .app f args eff t =>
+          let p1 := collectExprVars fuel' f tvs rvs
+          let p2 := args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) p1
+          addTy t (addRow eff p2)
+      | .recLit fs t =>
+          addTy t (fs.foldl (fun p (_, fe) => collectExprVars fuel' fe p.1 p.2) (tvs, rvs))
+      | .recUpdate base ups t =>
+          let p1 := collectExprVars fuel' base tvs rvs
+          addTy t (ups.foldl (fun p (_, ue) => collectExprVars fuel' ue p.1 p.2) p1)
+      | .field tg _ t => addTy t (collectExprVars fuel' tg tvs rvs)
+      | .variant _ pay t => addTy t (collectExprVars fuel' pay tvs rvs)
+      | .enumCtor _ _ args t =>
+          addTy t (args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) (tvs, rvs))
+      | .matchExpr scr arms t =>
+          let p1 := collectExprVars fuel' scr tvs rvs
+          let p2 := arms.foldl (fun p (pat, gOpt, body) =>
+              let pa := collectPatVars 64 pat p.1 p.2
+              let pb := match gOpt with | some ge => collectExprVars fuel' ge pa.1 pa.2 | none => pa
+              collectExprVars fuel' body pb.1 pb.2
+            ) p1
+          addTy t p2
+      | .traitCall _ _ selfTy extraTys rowArgs args ef t =>
+          let p1 := addTy selfTy (tvs, rvs)
+          let p2 := extraTys.foldl (fun p x => addTy x p) p1
+          let p3 := rowArgs.foldl (fun p x => addRow x p) p2
+          let p4 := args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) p3
+          addTy t (addRow ef p4)
+      | .perform _ _ args t =>
+          addTy t (args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) (tvs, rvs))
+      | .handle _ body clauses outEff t =>
+          let p1 := collectExprVars fuel' body tvs rvs
+          let p2 := clauses.foldl (fun p (_, _, ps, ort, cb) =>
+              let pa := ps.foldl (fun q (_, pt) => addTy pt q) p
+              let pb := addTy ort pa
+              collectExprVars fuel' cb pb.1 pb.2
+            ) p1
+          addTy t (addRow outEff p2)
+      | .resume arg t => addTy t (collectExprVars fuel' arg tvs rvs)
+
+def collectPatBindings : Nat → DumpPat → List (String × DumpTy)
+  | 0, _ => []
+  | _ + 1, .wild _ | _ + 1, .lit _ => []
+  | _ + 1, .var x t => [(x, t)]
+  | fuel' + 1, .record _ fs => fs.foldl (fun acc (_, sp, _) => acc ++ collectPatBindings fuel' sp) []
+  | fuel' + 1, .variant _ _ sp _ => collectPatBindings fuel' sp
+  | fuel' + 1, .enumPat _ _ _ subs => subs.foldl (fun acc (sp, _) => acc ++ collectPatBindings fuel' sp) []
+  | fuel' + 1, .orPat p₁ _ _ => collectPatBindings fuel' p₁
+
+/-- Closed algebra of every external context assumption (`Γ_ext`) permitted during
+    Translation Validation lowering (`lowerExprInfer` -> `checkCalculusExpr`).
+    Crucially, there is **no** generic/unverified coercion constructor: every assumption's
+    `CoreTy` is derived from a verified declaration table entry (`g.fns`, `g.enums`,
+    `g.effects`, `g.traits`) or a verified primitive/pattern rule. -/
+inductive VerifiedAssumption where
+  | topFnRef      (fnName : String) (ty : CoreTy)
+  | primIntrinsic (opName : String) (ty : CoreTy)
+  | nominalIntro  (enumName ctorName : String) (ty : CoreTy)
+  | matchElim     (scrTy resTy : CoreTy) (ty : CoreTy)
+  | effectOp      (effName opName : String) (ty : CoreTy)
+  | handleElim    (handled : List String) (ty : CoreTy)
+  | resumeCont    (opRetTy resTy : CoreTy) (ty : CoreTy)
+  | traitMethod   (traitName methodName : String) (ty : CoreTy)
+  | lexicalMutCap (varName : String) (isSet : Bool) (ty : CoreTy)
+  deriving Repr
+
+def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
+  | .topFnRef _ t
+  | .primIntrinsic _ t
+  | .nominalIntro _ _ t
+  | .matchElim _ _ t
+  | .effectOp _ _ t
+  | .handleElim _ t
+  | .resumeCont _ _ t
+  | .traitMethod _ _ t
+  | .lexicalMutCap _ _ t => t
+
+structure MutCellCap where
+  name   : String
+  cellTy : CoreTy
+  dumpTy : DumpTy
+  getIdx : Nat
+  setIdx : Nat
+
+structure LowerEnv where
+  fnName        : String
+  constraints   : List DumpConstraint
+  cfg           : LowerConfig
+  locals        : List (String × CoreTy × DumpTy)
+  muts          : List MutCellCap
+  activeEff     : Row CoreTy
+  activeDumpEff : DumpRow DumpTy
+  resumeOpt     : Option (CoreTy × DumpTy × CoreTy × DumpTy × Row CoreTy × Nat)
+
+def LowerEnv.toValidatorCtx (env : LowerEnv) : ValidatorCtx :=
+  {
+    fnName := env.fnName
+    constraints := env.constraints
+    locals := env.locals.map (fun (nm, _, dt) => (nm, dt))
+    muts := env.muts.map (fun m => (m.name, m.dumpTy))
+    activeEff := env.activeDumpEff
+    resumeOpt := env.resumeOpt.map (fun (_, dOrt, _, dRes, _, _) => (dOrt, dRes))
+  }
+
+abbrev LowerM := ExceptT String (StateM (List VerifiedAssumption))
+
+def liftPure {α : Type} (r : Except String α) : LowerM α :=
+  match r with
+  | .ok v => pure v
+  | .error msg => throw msg
+
+def allocVerifiedSlot (a : VerifiedAssumption) : LowerM Nat := do
+  let exts ← get
+  let k := exts.length
+  set (exts ++ [a])
+  return k
+
+def allocVerifiedVar (dLen : Nat) (a : VerifiedAssumption) : LowerM AnnotatedExpr := do
+  let k ← allocVerifiedSlot a
+  return .var (dLen + k)
+
+/-- Pure, assumption-free kernel coercion (`Except String AnnotatedExpr` — cannot access `StateM`
+    or fabricate external assumptions!). Succeeds **only** via exact equality (`coreTyEq`),
+    proved Leijen scoped row permutation (`checkTyEquiv` -> `.conv`), or kernel-checked
+    higher-order arrow/pair eta-expansion (`checkRowSub` -> `.letIn` + `.lam` + `.app`). -/
+def coerceAnn : Nat → CoreTy → CoreTy → AnnotatedExpr → Except String AnnotatedExpr
+  | _, actual, expected, e =>
+      if coreTyEq actual expected then
+        .ok e
+      else if checkTyEquiv actual expected then
+        .ok (.conv expected e)
+      else
+        coerceEta 16 actual expected e
+where
+  coerceEta : Nat → CoreTy → CoreTy → AnnotatedExpr → Except String AnnotatedExpr
+    | 0, actual, expected, _ =>
+        .error s!"type mismatch: cannot coerce {repr actual} to {repr expected}"
+    | fuel' + 1, actual, expected, e =>
+        if coreTyEq actual expected then
+          .ok e
+        else if checkTyEquiv actual expected then
+          .ok (.conv expected e)
+        else
+          match actual, expected with
+          | .arrow d₁ c₁ ef₁, .arrow d₂ c₂ ef₂ => do
+              if !checkRowSub ef₁ ef₂ then
+                .error s!"arrow effect mismatch: {repr ef₁} is not a sub-row of {repr ef₂}"
+              let argCoerced ← coerceEta fuel' d₂ d₁ (.var 0)
+              let rawCall := AnnotatedExpr.app (.var 1) argCoerced
+              let resCoerced ← coerceEta fuel' c₁ c₂ rawCall
+              return .letIn e (.lam d₂ ef₂ resCoerced)
+          | .pair a₁ b₁, .pair a₂ b₂ => do
+              let ca ← coerceEta fuel' a₁ a₂ (.fst (.var 0))
+              let cb ← coerceEta fuel' b₁ b₂ (.snd (.var 0))
+              return .letIn e (.pair ca cb)
+          | _, _ =>
+              .error s!"type mismatch: cannot coerce {repr actual} to {repr expected}"
+
+def findLocalVar : List (String × CoreTy × DumpTy) → String → Option (Nat × CoreTy × DumpTy)
+  | [], _ => none
+  | (k, ct, dt) :: xs, target =>
+      if k == target then some (0, ct, dt)
+      else (findLocalVar xs target).map (fun (i, rct, rdt) => (i + 1, rct, rdt))
+
+/-- Build nested `.fst`/`.snd` `.letIn` bindings unpacking a right-nested tuple at `var tupleIdx`
+    into individual local parameters `ps`. -/
+def unpackTupleParams : List (String × CoreTy × DumpTy) →
+    (List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) →
+    List (String × CoreTy × DumpTy) → Nat → LowerM AnnotatedExpr
+  | [], kBody, env, _ => kBody env
+  | [(x, ct, dt)], kBody, env, tupleIdx => do
+      let body ← kBody ((x, ct, dt) :: env)
+      return .letIn (.var tupleIdx) body
+  | (x, ct, dt) :: rest, kBody, env, tupleIdx => do
+      let restTy := tupleCoreTy (rest.map (fun (_, c, _) => c))
+      let inner ← unpackTupleParams rest kBody (("_tl", restTy, .unit) :: (x, ct, dt) :: env) 0
+      return .letIn (.fst (.var tupleIdx)) (.letIn (.snd (.var (tupleIdx + 1))) inner)
+
+def wrapLamParams (ps : List (String × CoreTy × DumpTy)) (fnEff : Row CoreTy)
+    (env0 : List (String × CoreTy × DumpTy))
+    (kBody : List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) : LowerM AnnotatedExpr := do
+  match ps with
+  | [] =>
+      let b ← kBody (("_unit", .unit, .unit) :: env0)
+      return .lam .unit fnEff b
+  | [(x, ct, dt)] =>
+      let b ← kBody ((x, ct, dt) :: env0)
+      return .lam ct fnEff b
+  | _ =>
+      let domTy := tupleCoreTy (ps.map (fun (_, c, _) => c))
+      let unpacked ← unpackTupleParams ps kBody (("_tup", domTy, .unit) :: env0) 0
+      return .lam domTy fnEff unpacked
+
+def packSortedRecordLet : List (String × AnnotatedExpr × CoreTy) → Nat → List (String × Nat × CoreTy) → CoreTy →
+    LowerM AnnotatedExpr
+  | [], curDepth, boundRev, ct => do
+      let sorted := boundRev.mergeSort (fun a b => decide (a.1 ≤ b.1))
+      let recExpr := sorted.foldr (fun (lbl, depthAtBind, _) acc =>
+          let relIdx := curDepth - 1 - depthAtBind
+          AnnotatedExpr.recExtend lbl (.var relIdx) acc
+        ) AnnotatedExpr.recEmpty
+      let recRow := sorted.foldr (fun (lbl, _, fTy) acc =>
+          Row.extend lbl fTy acc
+        ) Row.empty
+      liftPure (coerceAnn 16 (.record recRow) ct recExpr)
+  | (lbl, lfe, fTy) :: rest, curDepth, boundRev, ct => do
+      let body ← packSortedRecordLet rest (curDepth + 1) ((lbl, curDepth, fTy) :: boundRev) ct
+      return .letIn lfe body
+
+def packRecUpdateLet : AnnotatedExpr → List (String × AnnotatedExpr × Nat × CoreTy) →
+    Nat → Nat → Row CoreTy → CoreTy → LowerM AnnotatedExpr
+  | lbase, ups, baseDepth, finalDepth, rBaseCore, ct => do
+      let rStripped ← liftPure (ups.foldlM (fun curRow (lbl, _, _, _) =>
+          match deleteFirst lbl curRow with
+          | some (_, restRow) => .ok restRow
+          | none => .error s!"recUpdate missing field '{lbl}' in lowered record row"
+        ) rBaseCore)
+      let baseRelIdx := finalDepth - 1 - baseDepth
+      let restrictedExpr := ups.foldl (fun acc (lbl, _, _, _) =>
+          AnnotatedExpr.recRestrict acc lbl
+        ) (.var baseRelIdx)
+      let extendedExpr := ups.foldr (fun (lbl, _, bindDepth, _) acc =>
+          AnnotatedExpr.recExtend lbl (.var (finalDepth - 1 - bindDepth)) acc
+        ) restrictedExpr
+      let rUpdated := ups.foldr (fun (lbl, _, _, utCore) acc =>
+          Row.extend lbl utCore acc
+        ) rStripped
+      let innerCoerced ← liftPure (coerceAnn 16 (.record rUpdated) ct extendedExpr)
+      let wrappedUps := ups.foldr (fun (_, lue, _, _) acc =>
+          AnnotatedExpr.letIn lue acc
+        ) innerCoerced
+      return .letIn lbase wrappedUps
+
+def primCoreEffect (env : LowerEnv) (op : String) : Row CoreTy :=
+  match op with
+  | "runSt" | "asyncScope" | "asyncSpawn" | "asyncAwait" | "asyncCancel" | "asyncRaceIndex" =>
+      env.activeEff
+  | "asyncSpawnBg"
+  | "streamNew" | "streamReadBytes" | "streamWriteBytes" | "streamReadOne"
+  | "streamWriteOne" | "streamDropReadable" | "streamDropWritable"
+  | "futureNew" | "futureAwait" | "futureWrite" | "futureDropReadable" | "futureDropWritable" =>
+      if checkRowSub (.extend "Async" .unit .empty) env.activeEff then
+        .extend "Async" .unit .empty
+      else
+        env.activeEff
+  | _ => .empty
+
+def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM (AnnotatedExpr × CoreTy × DumpTy)
+  | 0, _, env, _ =>
+      throw s!"[{env.fnName}] lowerExprInfer: fuel exhausted"
+  | fuel' + 1, g, env, e => do
+      let dLen := env.locals.length
+      let lTy (t : DumpTy) := lowerDumpTyFull 64 env.cfg t
+      let lEff (r : DumpRow DumpTy) := lowerEffRowFull 64 env.cfg r
+      let chk (env' : LowerEnv) (sub : DumpExpr) (expCore : CoreTy) (expDump : DumpTy) : LowerM AnnotatedExpr := do
+        let (ann, actCore, actDump) ← lowerExprInfer fuel' g env' sub
+        if !dumpTyEq 128 actDump expDump then
+          throw s!"[{env'.fnName}] subexpression DumpTy mismatch"
+        liftPure (coerceAnn 16 actCore expCore ann)
+      match e with
+      | .lit .unit => return (.unit, .unit, .unit)
+      | .lit (.int n) => return (.lit n, .int, .int)
+      | .lit (.int64 s) => return (.int64Lit s, .int64, .int64)
+      | .lit (.float s) => return (.floatLit s, .float, .float)
+      | .lit (.bool b) => return (.boolLit b, .bool, .bool)
+      | .lit (.str s) => return (.strLit s, .str, .str)
+      | .var x t =>
+          match findLocalVar env.locals x with
+          | some (idx, ltCore, ltDump) =>
+              if !dumpTyEq 128 ltDump t then
+                throw s!"[{env.fnName}] local variable '{x}' annotation mismatch"
+              let ct := lTy t
+              let c ← liftPure (coerceAnn 16 ltCore ct (.var idx))
+              return (c, ct, ltDump)
+          | none =>
+              throw s!"[{env.fnName}] unbound local variable '{x}'"
+      | .mutGet x t =>
+          match env.muts.find? (fun m => m.name == x) with
+          | some m =>
+              if !dumpTyEq 128 m.dumpTy t then
+                throw s!"[{env.fnName}] mutGet '{x}' annotation mismatch"
+              let ct := lTy t
+              let raw := AnnotatedExpr.app (.var (dLen + m.getIdx)) .unit
+              let c ← liftPure (coerceAnn 16 m.cellTy ct raw)
+              return (c, ct, m.dumpTy)
+          | none =>
+              throw s!"[{env.fnName}] unbound mutable variable '{x}' in mutGet"
+      | .mutSet x v vt =>
+          match env.muts.find? (fun m => m.name == x) with
+          | some m =>
+              if !dumpTyEq 128 m.dumpTy vt then
+                throw s!"[{env.fnName}] mutSet '{x}' type mismatch"
+              let lv ← chk env v m.cellTy m.dumpTy
+              return (.app (.var (dLen + m.setIdx)) lv, .unit, .unit)
+          | none =>
+              throw s!"[{env.fnName}] unbound mutable variable '{x}' in mutSet"
+      | .letIn x v vt b t =>
+          let cvt := lTy vt
+          let ct := lTy t
+          let lv ← chk env v cvt vt
+          let lb ← chk { env with locals := (x, cvt, vt) :: env.locals } b ct t
+          return (.letIn lv lb, ct, t)
+      | .letMut x v vt b t =>
+          let cvt := lTy vt
+          let ct := lTy t
+          let lv ← chk env v cvt vt
+          let getK ← allocVerifiedSlot (.lexicalMutCap x false (.arrow .unit cvt .empty))
+          let setK ← allocVerifiedSlot (.lexicalMutCap x true (.arrow cvt .unit .empty))
+          let setInit := AnnotatedExpr.app (.var (dLen + setK)) lv
+          let env' := {
+            env with
+            locals := ("_mutInit", .unit, .unit) :: env.locals
+            muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := getK, setIdx := setK } :: env.muts
+          }
+          let lb ← chk env' b ct t
+          return (.letIn setInit lb, ct, t)
+      | .ifElse c tb eb t =>
+          let ct := lTy t
+          let lc ← chk env c .bool .bool
+          let ltb ← chk env tb ct t
+          let leb ← chk env eb ct t
+          return (.ifElse lc ltb leb, ct, t)
+      | .lam ps b eff t =>
+          let cPs := ps.map (fun (nm, pt) => (nm, lTy pt, pt))
+          let cEff := lEff eff
+          let mut bDumpRef : DumpTy := .unit
+          let (lamAnn, bodyDumpTy) ← do
+            let stBefore ← get
+            -- Infer body once under parameter environment to obtain verified return type without trusting `t`
+            let probeLocs := match cPs with
+              | [] => ("_unit", .unit, .unit) :: env.locals
+              | [(x, pct, pdt)] => (x, pct, pdt) :: env.locals
+              | _ =>
+                  let domTy := tupleCoreTy (cPs.map (fun (_, c, _) => c))
+                  cPs.reverse ++ [("_tup", domTy, .unit)] ++ env.locals
+            let (_, _, inferredBodyDump) ← lowerExprInfer fuel' g
+              { env with locals := probeLocs, activeEff := cEff, activeDumpEff := eff } b
+            set stBefore
+            let cCod := lTy inferredBodyDump
+            let builtLam ← wrapLamParams cPs cEff env.locals (fun locs' =>
+                chk { env with locals := locs', activeEff := cEff, activeDumpEff := eff } b cCod inferredBodyDump
+              )
+            pure (builtLam, inferredBodyDump)
+          let _ := bDumpRef
+          let arrowDump := DumpTy.arrow (ps.map Prod.snd) bodyDumpTy eff
+          if !dumpTyEq 128 arrowDump t then
+            throw s!"[{env.fnName}] lam annotation does not match verified body type"
+          let builtCore := CoreTy.arrow (tupleCoreTy (cPs.map (fun (_, c, _) => c))) (lTy bodyDumpTy) cEff
+          let ct := lTy t
+          let out ← liftPure (coerceAnn 16 builtCore ct lamAnn)
+          return (out, ct, arrowDump)
+      | .app f args eff t =>
+          if !effCoversRow env.activeDumpEff eff then
+            throw s!"[{env.fnName}] app effect row not covered by active effect row"
+          let (lf, tfCore, tfDump) ← lowerExprInfer fuel' g env f
+          match tfDump, tfCore with
+          | .arrow psDump retDump fnEffDump, .arrow _ cRet _ =>
+              if psDump.length != args.length then
+                throw s!"[{env.fnName}] app argument count mismatch"
+              if !effCoversRow env.activeDumpEff fnEffDump || !dumpTyEq 128 retDump t then
+                throw s!"[{env.fnName}] app return or effect mismatch"
+              let cPs := psDump.map lTy
+              let lArgs ← (args.zip (cPs.zip psDump)).mapM (fun (a, (pCore, pDump)) =>
+                  chk env a pCore pDump
+                )
+              let callAnn := AnnotatedExpr.app lf (tupleAnnExpr lArgs)
+              let ct := lTy t
+              let out ← liftPure (coerceAnn 16 cRet ct callAnn)
+              return (out, ct, retDump)
+          | _, _ =>
+              throw s!"[{env.fnName}] app callee is not an arrow"
+      | .recLit fs t =>
+          let ct := lTy t
+          let (_, _, loweredRev, dumpFsRev) ← fs.foldlM
+            (fun (curLocs, idx, accCore, accDump) (lbl, fe) => do
+                let (lfe, fCore, fDump) ← lowerExprInfer fuel' g { env with locals := curLocs } fe
+                let nextLocs := (s!"_rf{idx}", fCore, fDump) :: curLocs
+                return (nextLocs, idx + 1, (lbl, lfe, fCore) :: accCore, (lbl, fDump) :: accDump)
+              ) (env.locals, 0, [], [])
+          let builtDumpRow := dumpFsRev.reverse.foldr (fun (l, ft) acc => DumpRow.extend l ft acc) DumpRow.empty
+          if !dumpTyEq 128 (.record builtDumpRow) t then
+            throw s!"[{env.fnName}] recLit annotation mismatch"
+          let out ← packSortedRecordLet loweredRev.reverse dLen [] ct
+          return (out, ct, .record builtDumpRow)
+      | .field tg lbl t =>
+          let (ltg, tTgCore, tTgDump) ← lowerExprInfer fuel' g env tg
+          let fieldDump ← match tTgDump with
+            | .record rDump =>
+                match deleteFirstDumpRow lbl rDump with
+                | some (fd, _) =>
+                    if dumpTyEq 128 fd t then pure fd
+                    else throw s!"[{env.fnName}] field '{lbl}' type mismatch"
+                | none => throw s!"[{env.fnName}] missing field '{lbl}' in DumpTy record"
+            | _ => throw s!"[{env.fnName}] field projection on non-record DumpTy"
+          match tTgCore with
+          | .record rowCore =>
+              match lookupRowDec lbl rowCore with
+              | some ftCore =>
+                  let ct := lTy t
+                  let out ← liftPure (coerceAnn 16 ftCore ct (.recSelect ltg lbl))
+                  return (out, ct, fieldDump)
+              | none => throw s!"[{env.fnName}] missing field '{lbl}' in lowered CoreTy record"
+          | _ => throw s!"[{env.fnName}] field projection on non-record CoreTy"
+      | .recUpdate base ups t =>
+          let ct := lTy t
+          let (lbase, tBaseCore, tBaseDump) ← lowerExprInfer fuel' g env base
+          let rBaseDump ← match tBaseDump with
+            | .record r => pure r
+            | _ => throw s!"[{env.fnName}] recUpdate base is not a record"
+          let rBaseCore ← match tBaseCore with
+            | .record r => pure r
+            | _ => throw s!"[{env.fnName}] recUpdate lowered base is not a record"
+          let startLocs := ("_ru_base", tBaseCore, tBaseDump) :: env.locals
+          let (finalLocs, _, upsRev, dumpUpsRev) ← ups.foldlM
+            (fun (curLocs, idx, accCore, accDump) (lbl, ue) => do
+                let bindDepth := curLocs.length
+                let (lue, utCore, utDump) ← lowerExprInfer fuel' g { env with locals := curLocs } ue
+                let nextLocs := (s!"_ru_{idx}", utCore, utDump) :: curLocs
+                return (nextLocs, idx + 1, (lbl, lue, bindDepth, utCore) :: accCore, (lbl, utDump) :: accDump)
+              ) (startLocs, 0, [], [])
+          let expDumpRow ← match applyDumpRecUpdates rBaseDump dumpUpsRev.reverse with
+            | some r => pure r
+            | none => throw s!"[{env.fnName}] recUpdate updates missing field in base record"
+          if !dumpTyEq 128 (.record expDumpRow) t then
+            throw s!"[{env.fnName}] recUpdate result annotation mismatch"
+          let out ← packRecUpdateLet lbase upsRev.reverse dLen finalLocs.length rBaseCore ct
+          return (out, ct, .record expDumpRow)
+      | .variant ctor pay t =>
+          let (lpay, tPayCore, tPayDump) ← lowerExprInfer fuel' g env pay
+          let _ ← match t with
+            | .variant rDump =>
+                match deleteFirstDumpRow ctor rDump with
+                | some (cptDump, _) =>
+                    if dumpTyEq 128 tPayDump cptDump then pure ()
+                    else throw s!"[{env.fnName}] variant '{ctor}' payload mismatch"
+                | none => throw s!"[{env.fnName}] variant '{ctor}' absent from DumpTy row"
+            | _ => throw s!"[{env.fnName}] variant injection expects variant DumpTy"
+          let ct := lTy t
+          match ct with
+          | .variant rowCore =>
+              match deleteFirst ctor rowCore with
+              | some (cptCore, restRow) =>
+                  let cPay ← liftPure (coerceAnn 16 tPayCore cptCore lpay)
+                  return (.conv ct (.inj restRow ctor cPay), ct, t)
+              | none => throw s!"[{env.fnName}] variant '{ctor}' absent from lowered CoreTy row"
+          | _ => throw s!"[{env.fnName}] variant injection expects variant CoreTy"
+      | .topFn nm ts rs t =>
+          let decl ← match g.fns.find? (fun f => f.name == nm) with
+            | some d => pure d
+            | none => throw s!"[{env.fnName}] unknown topFn '{nm}'"
+          if ts.length != decl.tyVars.length || rs.length != decl.rowVars.length then
+            throw s!"[{env.fnName}] topFn '{nm}' quantifier arity mismatch"
+          let tm := decl.tyVars.zip ts
+          let rm := decl.rowVars.zip rs
+          let declArrow := DumpTy.arrow
+            (decl.params.map (fun (_, pt) => substDumpTy 128 tm rm pt))
+            (substDumpTy 128 tm rm decl.ret)
+            (substDumpRow 128 tm rm decl.eff)
+          if !dumpTyEq 128 declArrow t then
+            throw s!"[{env.fnName}] topFn '{nm}' annotation mismatch against declaration table"
+          let declCoreTy := lTy declArrow
+          let ct := lTy t
+          let refVar ← allocVerifiedVar dLen (.topFnRef nm declCoreTy)
+          let out ← liftPure (coerceAnn 16 declCoreTy ct refVar)
+          return (out, ct, declArrow)
+      | .enumCtor en cn args t =>
+          let tyArgs ← match t with
+            | .enumTy nm as =>
+                if nm == en then pure as
+                else throw s!"[{env.fnName}] enumCtor '{en}' vs '{nm}'"
+            | _ => throw s!"[{env.fnName}] enumCtor expects enum type"
+          let eInfo ← match g.enums.find? (fun ei => ei.name == en) with
+            | some i => pure i
+            | none => throw s!"[{env.fnName}] unknown enum '{en}'"
+          let cInfo ← match eInfo.ctors.find? (fun ci => ci.name == cn) with
+            | some c => pure c
+            | none => throw s!"[{env.fnName}] unknown constructor '{en}.{cn}'"
+          if tyArgs.length != eInfo.tyVars.length || args.length != cInfo.fields.length then
+            throw s!"[{env.fnName}] enumCtor '{en}.{cn}' arity mismatch"
+          let tm := eInfo.tyVars.zip tyArgs
+          let expFieldDumps := cInfo.fields.map (substDumpTy 128 tm [])
+          let expFieldCores := expFieldDumps.map lTy
+          let lArgs ← (args.zip (expFieldCores.zip expFieldDumps)).mapM (fun (a, (fc, fd)) =>
+              chk env a fc fd
+            )
+          let verifiedEnumDump := DumpTy.enumTy en tyArgs
+          let verifiedEnumCore := lTy verifiedEnumDump
+          let domCore := tupleCoreTy expFieldCores
+          let ctorFn ← allocVerifiedVar dLen (.nominalIntro en cn (.arrow domCore verifiedEnumCore .empty))
+          return (.app ctorFn (tupleAnnExpr lArgs), verifiedEnumCore, verifiedEnumDump)
+      | .prim "add" none [a, b] .int =>
+          let la ← chk env a .int .int
+          let lb ← chk env b .int .int
+          return (.add la lb, .int, .int)
+      | .prim op elOpt args t =>
+          let lArgs ← args.mapM (lowerExprInfer fuel' g env)
+          let argDumps := lArgs.map (fun (_, _, dt) => dt)
+          let argCores := lArgs.map (fun (_, ct, _) => ct)
+          let verifiedRetDump ← liftPure (checkDumpPrim env.toValidatorCtx op elOpt argDumps t)
+          let verifiedRetCore := lTy verifiedRetDump
+          let domCore := tupleCoreTy argCores
+          let pEff := primCoreEffect env op
+          let primFn ← allocVerifiedVar dLen (.primIntrinsic op (.arrow domCore verifiedRetCore pEff))
+          let rawCall := AnnotatedExpr.app primFn (tupleAnnExpr (lArgs.map (fun (a, _, _) => a)))
+          let ct := lTy t
+          let out ← liftPure (coerceAnn 16 verifiedRetCore ct rawCall)
+          return (out, ct, verifiedRetDump)
+      | .traitCall tr mn selfTy extraTys rowArgs args ef t =>
+          let lArgs ← args.mapM (lowerExprInfer fuel' g env)
+          let argDumps := lArgs.map (fun (_, _, dt) => dt)
+          let (expParamsDump, expRetDump, expEffDump) ←
+            liftPure (verifyTraitCallAgainstDecl g env.toValidatorCtx tr mn selfTy extraTys rowArgs argDumps ef t)
+          let expParamCores := expParamsDump.map lTy
+          let coercedArgs ← (lArgs.zip expParamCores).mapM (fun ((ann, actC, _), expC) =>
+              liftPure (coerceAnn 16 actC expC ann)
+            )
+          let domCore := tupleCoreTy expParamCores
+          let verifiedRetCore := lTy expRetDump
+          let cEf := lEff expEffDump
+          let trFn ← allocVerifiedVar dLen (.traitMethod tr mn (.arrow domCore verifiedRetCore cEf))
+          let rawCall := AnnotatedExpr.app trFn (tupleAnnExpr coercedArgs)
+          let ct := lTy t
+          let out ← liftPure (coerceAnn 16 verifiedRetCore ct rawCall)
+          return (out, ct, expRetDump)
+      | .perform ef op args t =>
+          let lArgs ← args.mapM (lowerExprInfer fuel' g env)
+          let argDumps := lArgs.map (fun (_, _, dt) => dt)
+          let argCores := lArgs.map (fun (_, ct, _) => ct)
+          liftPure (verifyPerformAgainstDecl g env.toValidatorCtx ef op argDumps t)
+          let ct := lTy t
+          let domCore := tupleCoreTy argCores
+          let perfFn ← allocVerifiedVar dLen (.effectOp ef op (.arrow domCore ct env.activeEff))
+          return (.app perfFn (tupleAnnExpr (lArgs.map (fun (a, _, _) => a))), ct, t)
+      | .matchExpr scr arms t =>
+          if arms.isEmpty then
+            throw s!"[{env.fnName}] match must have at least one arm"
+          let ct := lTy t
+          let (lscr, tScrCore, tScrDump) ← lowerExprInfer fuel' g env scr
+          let armLambdas ← arms.mapM (fun (pat, gOpt, body) => do
+              let verifiedBinds ← liftPure (checkDumpPat 128 g tScrDump pat)
+              let binds := verifiedBinds.map (fun (nm, pt) => (nm, lTy pt, pt))
+              let armLam ← wrapLamParams binds env.activeEff env.locals (fun locs' => do
+                  let armEnv := { env with locals := locs' }
+                  match gOpt with
+                  | some ge =>
+                      let lge ← chk armEnv ge .bool .bool
+                      let lbodyShifted ← chk { armEnv with locals := ("_g", .bool, .bool) :: locs' } body ct t
+                      return .letIn lge lbodyShifted
+                  | none =>
+                      chk armEnv body ct t
+                )
+              let armTy := CoreTy.arrow (tupleCoreTy (binds.map (fun (_, c, _) => c))) ct env.activeEff
+              return (armLam, armTy)
+            )
+          let dom := tupleCoreTy (tScrCore :: armLambdas.map Prod.snd)
+          let elimExt ← allocVerifiedVar dLen (.matchElim tScrCore ct (.arrow dom ct env.activeEff))
+          return (.app elimExt (tupleAnnExpr (lscr :: armLambdas.map Prod.fst)), ct, t)
+      | .handle handled body clauses outEff t =>
+          if !effCoversRow env.activeDumpEff outEff then
+            throw s!"[{env.fnName}] handle outerEff not covered by active effect row"
+          let effPayloads ← liftPure (verifyHandleClausesAndPayloads g env.fnName handled clauses)
+          let innerDump := effPayloads.foldr (fun (en, pay) acc => DumpRow.extend en pay acc) outEff
+          let ct := lTy t
+          let cOut := lEff outEff
+          let cInner := lEff innerDump
+          let bodyThunk ← wrapLamParams [] cInner env.locals (fun locs' =>
+              chk { env with locals := locs', activeEff := cInner, activeDumpEff := innerDump } body ct t
+            )
+          let bodyThunkTy := CoreTy.arrow .unit ct cInner
+          let clauseLambdas ← clauses.mapM (fun (_, _, ps, ort, cb) => do
+              let cPs := ps.map (fun (nm, pt) => (nm, lTy pt, pt))
+              let cOrt := lTy ort
+              let resSlot ← allocVerifiedSlot (.resumeCont cOrt ct (.arrow cOrt ct cOut))
+              let clLam ← wrapLamParams cPs cOut env.locals (fun locs' =>
+                  chk {
+                    env with
+                    locals := locs'
+                    activeEff := cOut
+                    activeDumpEff := outEff
+                    resumeOpt := some (cOrt, ort, ct, t, cOut, resSlot)
+                  } cb ct t
+                )
+              let clTy := CoreTy.arrow (tupleCoreTy (cPs.map (fun (_, c, _) => c))) ct cOut
+              return (clLam, clTy)
+            )
+          let dom := tupleCoreTy (bodyThunkTy :: clauseLambdas.map Prod.snd)
+          let hExt ← allocVerifiedVar dLen (.handleElim handled (.arrow dom ct cOut))
+          return (.app hExt (tupleAnnExpr (bodyThunk :: clauseLambdas.map Prod.fst)), ct, t)
+      | .resume arg t =>
+          match env.resumeOpt with
+          | some (cOrt, dOrt, cRes, dRes, _, resSlot) =>
+              if !dumpTyEq 128 dRes t then
+                throw s!"[{env.fnName}] resume result type mismatch"
+              let larg ← chk env arg cOrt dOrt
+              let raw := AnnotatedExpr.app (.var (dLen + resSlot)) larg
+              let ct := lTy t
+              let out ← liftPure (coerceAnn 16 cRes ct raw)
+              return (out, ct, dRes)
+          | none =>
+              throw s!"[{env.fnName}] resume outside handler clause"
+
+def lowerExprChecked (fuel : Nat) (g : ValidatorGlobal) (env : LowerEnv)
+    (e : DumpExpr) (expCore : CoreTy) (expDump : DumpTy) : LowerM AnnotatedExpr := do
+  let (ann, actCore, actDump) ← lowerExprInfer fuel g env e
+  if !dumpTyEq 128 actDump expDump then
+    throw s!"[{env.fnName}] function body DumpTy does not match declared return type"
+  liftPure (coerceAnn 16 actCore expCore ann)
 
 def defaultUserSig : EffSig :=
   fun _ => { paramTy := .int, retTy := .int, mode := .oneShotTail }
 
-def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String Bool := do
+/-- Certifies `decl` via `checkDumpExpr` AND lowers its full body (including all `match` arms and
+    `handle` clauses) into `AnnotatedExpr` under the closed `VerifiedAssumption` algebra (with
+    **zero** unverified coercions), requiring acceptance by the kernel-proved `checkCalculusExpr`
+    (`checkCalculusExpr_sound` -> `HasType`).
+    Returns `(assumptions, isStandaloneClosed)` where `isStandaloneClosed` holds when `assumptions = []`. -/
+def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
+    Except String (List VerifiedAssumption × Bool) := do
   let ctx : ValidatorCtx := {
     fnName := decl.name
     constraints := decl.constraints
@@ -1322,35 +2863,53 @@ def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String Bool
   let bodyTy ← checkDumpExpr 4096 g ctx decl.body
   if !dumpTyEq 128 bodyTy decl.ret then
     throw s!"[{decl.name}] body type does not match declared return type"
-  -- If this function falls inside the pure first-order calculus fragment, ALSO run the kernel-proved checker!
-  if decl.tyVars.isEmpty && decl.rowVars.isEmpty then
-    let wrapped : DumpExpr :=
-      match decl.params with
-      | [] => decl.body
-      | [(x, pt)] => .lam [(x, pt)] decl.body decl.eff (.arrow [pt] decl.ret decl.eff)
-      | _ => decl.body
-    if decl.params.length ≤ 1 then
-      match lowerDumpExprToCalculus 256 [] wrapped, lowerDumpRowToCalculus 64 decl.eff with
-      | some ann, some cEff =>
-          let topEff := if decl.params.isEmpty then cEff else .empty
-          match checkCalculusExpr defaultUserSig [] topEff ann with
-          | .ok _ => return true
-          | .error msg => throw s!"[{decl.name}] kernel calculus checker rejected lowered term: {msg}"
-      | _, _ => return false
-    else
-      return false
-  else
-    return false
+  let tvs0 := decl.params.foldl (fun a (_, pt) => collectTyVarsInTy 64 pt a) decl.tyVars
+  let tvs1 := collectTyVarsInTy 64 decl.ret (collectTyVarsInRow 64 decl.eff tvs0)
+  let rvs0 := decl.params.foldl (fun a (_, pt) => collectRowVarsInTy 64 pt a) decl.rowVars
+  let rvs1 := collectRowVarsInTy 64 decl.ret (collectRowVarsInRow 64 decl.eff rvs0)
+  let (allTvs, allRvs) := collectExprVars 2048 decl.body tvs1 rvs1
+  let lcfg : LowerConfig := { tyVars := allTvs, rowVars := allRvs }
+  let cParams := decl.params.map (fun (nm, pt) => (nm, lowerDumpTyFull 64 lcfg pt, pt))
+  let cRet := lowerDumpTyFull 64 lcfg decl.ret
+  let cEff := lowerEffRowFull 64 lcfg decl.eff
+  let initEnv : LowerEnv := {
+    fnName := decl.name
+    constraints := decl.constraints
+    cfg := lcfg
+    locals := cParams.reverse
+    muts := []
+    activeEff := cEff
+    activeDumpEff := decl.eff
+    resumeOpt := none
+  }
+  let (resExcept, assumptions) := (lowerExprChecked 2048 g initEnv decl.body cRet decl.ret).run []
+  let ann ← resExcept
+  let fullCtx : Ctx := (cParams.reverse.map (fun (_, c, _) => c)) ++ (assumptions.map VerifiedAssumption.ty)
+  match checkCalculusExpr defaultUserSig fullCtx cEff ann with
+  | .ok checkedTy =>
+      if !checkTyEquiv checkedTy cRet then
+        throw s!"[{decl.name}] kernel calculus return type mismatch after lowering"
+      return (assumptions, assumptions.isEmpty)
+  | .error msg =>
+      throw s!"[{decl.name}] kernel calculus checker rejected lowered body: {msg}"
 
-def certifyDumpProgram (prog : DumpProgram) : Except String (Nat × Nat) := do
-  let g : ValidatorGlobal := { enums := prog.enums, effects := prog.effects, fns := prog.fns }
+def certifyDumpProgram (prog : DumpProgram) : Except String (Nat × Nat × Nat) := do
+  let g : ValidatorGlobal := {
+    enums := prog.enums
+    effects := prog.effects
+    traits := prog.traits
+    impls := prog.impls
+    fns := prog.fns
+  }
   let mut total := 0
   let mut kernelCount := 0
+  let mut closedCount := 0
   for decl in prog.fns do
-    let usedKernel ← certifyDumpFn g decl
+    let (_, isClosed) ← certifyDumpFn g decl
     total := total + 1
-    if usedKernel then
-      kernelCount := kernelCount + 1
-  return (total, kernelCount)
+    kernelCount := kernelCount + 1
+    if isClosed then
+      closedCount := closedCount + 1
+  return (total, kernelCount, closedCount)
 
 end Rowa.Check

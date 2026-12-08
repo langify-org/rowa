@@ -113,12 +113,23 @@ inductive HasType : EffSig → StoreCtx → Ctx → Row CoreTy → CoreExpr → 
       HasType sig S Γ ε .unit .unit
   | lit {sig S Γ ε n} :
       HasType sig S Γ ε (.lit n) .int
+  | int64Lit {sig S Γ ε s} :
+      HasType sig S Γ ε (.int64Lit s) .int64
+  | floatLit {sig S Γ ε s} :
+      HasType sig S Γ ε (.floatLit s) .float
   | boolLit {sig S Γ ε b} :
       HasType sig S Γ ε (.boolLit b) .bool
+  | strLit {sig S Γ ε s} :
+      HasType sig S Γ ε (.strLit s) .str
   | add {sig S Γ ε e₁ e₂} :
       HasType sig S Γ ε e₁ .int →
       HasType sig S Γ ε e₂ .int →
       HasType sig S Γ ε (.add e₁ e₂) .int
+  | ifElse {sig S Γ ε c tb eb τ} :
+      HasType sig S Γ ε c .bool →
+      HasType sig S Γ ε tb τ →
+      HasType sig S Γ ε eb τ →
+      HasType sig S Γ ε (.ifElse c tb eb) τ
   | var {sig S Γ ε i τ} :
       lookupCtx Γ i = some τ →
       HasType sig S Γ ε (.var i) τ
@@ -312,8 +323,12 @@ theorem HasType.weakenStore {sig : EffSig} {S₁ S₂ : StoreCtx} {Γ : Ctx} {ε
   induction ht generalizing S₂ with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | add _ _ ih₁ ih₂ => exact .add (ih₁ hext) (ih₂ hext)
+  | ifElse _ _ _ ihc iht ihe => exact .ifElse (ihc hext) (iht hext) (ihe hext)
   | var hlk => exact .var hlk
   | pair _ _ ih₁ ih₂ => exact .pair (ih₁ hext) (ih₂ hext)
   | fst _ ih => exact .fst (ih hext)
@@ -372,7 +387,7 @@ mutual
       (hrf : RegionFreeTy h t = true) :
       RegionFreeTy h (substTy σ_ty σ_row t) = true := by
     cases t with
-    | unit | int | bool | region _ | stCap _ | scope _ => exact hrf
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | region _ | stCap _ | scope _ => exact hrf
     | tvar α => exact hty α
     | pair a b =>
       simp only [RegionFreeTy, Bool.and_eq_true] at hrf
@@ -384,6 +399,7 @@ mutual
       exact ⟨⟨regionFreeTy_substTy d hty hrow hrf.1.1, regionFreeTy_substTy c hty hrow hrf.1.2⟩,
              regionFreeRow_substRow eff hty hrow hrf.2⟩
     | record r | variant r => exact regionFreeRow_substRow r hty hrow hrf
+    | array s | chanR s | chanW s => exact regionFreeTy_substTy s hty hrow hrf
     | ref _ s | task _ s =>
       simp only [RegionFreeTy, Bool.and_eq_true] at hrf
       simp only [substTy, RegionFreeTy, Bool.and_eq_true]
@@ -427,7 +443,7 @@ mutual
       (hrf : RegionFreeTy h t = true) :
       RegionFreeTy h (renameTy ξ_ty ξ_row t) = true := by
     cases t with
-    | unit | int | bool | tvar _ | region _ | stCap _ | scope _ => exact hrf
+    | unit | int | int64 | float | bool | str | bytes | nominal _ | tvar _ | region _ | stCap _ | scope _ => exact hrf
     | pair a b =>
       simp only [RegionFreeTy, Bool.and_eq_true] at hrf
       simp only [renameTy, RegionFreeTy, Bool.and_eq_true]
@@ -438,6 +454,7 @@ mutual
       exact ⟨⟨regionFreeTy_rename d ξ_ty ξ_row hrf.1.1, regionFreeTy_rename c ξ_ty ξ_row hrf.1.2⟩,
              regionFreeRow_rename eff ξ_ty ξ_row hrf.2⟩
     | record r | variant r => exact regionFreeRow_rename r ξ_ty ξ_row hrf
+    | array s | chanR s | chanW s => exact regionFreeTy_rename s ξ_ty ξ_row hrf
     | ref _ s | task _ s =>
       simp only [RegionFreeTy, Bool.and_eq_true] at hrf
       simp only [renameTy, RegionFreeTy, Bool.and_eq_true]
@@ -465,7 +482,7 @@ end
     (`activeFrameRegs e = []`), so that condition is 100% VACUOUS (`True`) on every `tyLam` / `rowLam`
     and every source expression! -/
 def NoActiveFrames : CoreExpr → Bool
-  | .unit | .lit _ | .boolLit _ | .var _ | .recEmpty
+  | .unit | .lit _ | .int64Lit _ | .floatLit _ | .boolLit _ | .strLit _ | .var _ | .recEmpty
   | .stToken _ | .refLoc _ _ | .scopeToken _ | .taskRef _ _ => true
   | .add a b | .pair a b | .app a b | .letIn a b | .tailBind a b
   | .recExtend _ a b | .refNew a b | .refSet a b | .spawn a b =>
@@ -474,7 +491,7 @@ def NoActiveFrames : CoreExpr → Bool
   | .recSelect p _ | .recRestrict p _ | .inj _ p | .absurdVar p
   | .perform _ p | .runSt p | .refGet p | .asyncScope p | .awaitTask p =>
       NoActiveFrames p
-  | .matchVar s _ br rest | .handle _ s br rest =>
+  | .ifElse s br rest | .matchVar s _ br rest | .handle _ s br rest =>
       NoActiveFrames s && NoActiveFrames br && NoActiveFrames rest
   | .handleTail _ b cl =>
       NoActiveFrames b && NoActiveFrames cl
@@ -567,9 +584,14 @@ theorem HasType.substTyRow {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε : Row Co
   induction ht generalizing σ_ty σ_row with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | add _ _ ih₁ ih₂ =>
     exact .add (ih₁ σ_ty σ_row hWfTy hWfRow) (ih₂ σ_ty σ_row hWfTy hWfRow)
+  | ifElse _ _ _ ihc iht ihe =>
+    exact .ifElse (ihc σ_ty σ_row hWfTy hWfRow) (iht σ_ty σ_row hWfTy hWfRow) (ihe σ_ty σ_row hWfTy hWfRow)
   | var hlk =>
     apply HasType.var
     rw [lookupCtx_map, hlk]
@@ -876,7 +898,10 @@ theorem value_any_eff {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε ε' : Row Cor
   induction ht generalizing ε' with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | pair _ _ ih₁ ih₂ =>
     cases hv with
     | pair hv₁ hv₂ => exact .pair (ih₁ hv₁) (ih₂ hv₂)
@@ -896,7 +921,7 @@ theorem value_any_eff {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε ε' : Row Cor
   | taskRef hIn hlk => exact .taskRef hIn hlk
   | subEff _ _ ih => exact ih hv
   | conv heq _ ih => exact .conv heq (ih hv)
-  | add _ _ | var _ | fst _ | snd _ | app _ _ _ | letIn _ _ | tailBind _ _ _ _ | tyApp _ _ _ | rowApp _ _ _
+  | add _ _ | ifElse _ _ _ | var _ | fst _ | snd _ | app _ _ _ | letIn _ _ | tailBind _ _ _ _ | tyApp _ _ _ | rowApp _ _ _
   | recSelect _ _ | recRestrict _ _ | matchVar _ _ _ | absurdVar _
   | perform _ _ _ | handle _ _ _ _ _ | handleTail _ _ _ _ _ _
   | runSt _ _ _ _ | refNew _ _ _ | refGet _ _ | refSet _ _ _ | stFrame _ _ _
@@ -1164,6 +1189,32 @@ theorem TyEquiv.task_inv {t valTy : CoreTy} {h : Nat} (heq : TyEquiv t (.task h 
     | _ => constructor <;> (intro _ hc; cases hc)
   exact (hBoth heq).1 valTy rfl
 
+theorem TyEquiv.bool_inv {t : CoreTy} (heq : TyEquiv t .bool) : t = .bool := by
+  have hBoth : ∀ {x y : CoreTy}, TyEquiv x y → ((y = .bool → x = .bool) ∧ (x = .bool → y = .bool)) := by
+    intro x y hxy
+    induction hxy with
+    | refl => exact ⟨id, id⟩
+    | symm _ ih => exact ⟨ih.2, ih.1⟩
+    | trans _ _ ih₁ ih₂ => exact ⟨ih₁.1 ∘ ih₂.1, ih₂.2 ∘ ih₁.2⟩
+    | _ => constructor <;> (intro h; cases h)
+  exact (hBoth heq).1 rfl
+
+theorem canonical_bool {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {v : CoreExpr}
+    (hv : IsValue v) (ht : HasType sig S [] ε v .bool) :
+    ∃ b : Bool, v = .boolLit b := by
+  generalize hΓ : ([] : Ctx) = Γ at ht
+  generalize hτ : CoreTy.bool = τ at ht
+  induction ht with
+  | boolLit => exact ⟨_, rfl⟩
+  | var hlk => subst hΓ; cases hlk
+  | subEff _ _ ih => exact ih hv hΓ hτ
+  | conv heq _ ih =>
+    subst hτ
+    exact ih hv hΓ (TyEquiv.bool_inv heq).symm
+  | unit | lit | int64Lit | floatLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
+  | _ => cases hv
+
 theorem canonical_int {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {v : CoreExpr}
     (hv : IsValue v) (ht : HasType sig S [] ε v .int) :
     ∃ n : Int, v = .lit n := by
@@ -1176,7 +1227,7 @@ theorem canonical_int {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {v : CoreE
   | conv heq _ ih =>
     subst hτ
     exact ih hv hΓ (TyEquiv.int_inv heq).symm
-  | unit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1203,7 +1254,7 @@ theorem canonical_pair {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨a, b, hEqP, ha, hb⟩ := TyEquiv.pair_inv heq
     obtain ⟨v₁, v₂, hv₁, hv₂, hveq, ht₁, ht₂⟩ := ih hv hΓ hEqP.symm
     exact ⟨v₁, v₂, hv₁, hv₂, hveq, .conv ha ht₁, .conv hb ht₂⟩
-  | unit | lit | boolLit | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1227,7 +1278,7 @@ theorem canonical_arrow {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨d₁, c₁, e₁, hEqA, hd₁, hc₁, he₁⟩ := TyEquiv.arrow_inv heq
     obtain ⟨d₀, c₀, e₀, body, hveq, hd₀, hc₀, he₀, hbody⟩ := ih hv hΓ hEqA.symm
     exact ⟨d₀, c₀, e₀, body, hveq, .trans hd₀ hd₁, .trans hc₀ hc₁, .trans he₀ he₁, hbody⟩
-  | unit | lit | boolLit | pair _ _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1250,7 +1301,7 @@ theorem canonical_forallTy {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨b₁, hEqF, hb₁⟩ := TyEquiv.forallTy_inv heq
     obtain ⟨b₀, exprBody, hveq, hb₀, hbody⟩ := ih hv hΓ hEqF.symm
     exact ⟨b₀, exprBody, hveq, .trans hb₀ hb₁, hbody⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1273,7 +1324,7 @@ theorem canonical_forallRow {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨b₁, hEqF, hb₁⟩ := TyEquiv.forallRow_inv heq
     obtain ⟨b₀, exprBody, hveq, hb₀, hbody⟩ := ih hv hΓ hEqF.symm
     exact ⟨b₀, exprBody, hveq, .trans hb₀ hb₁, hbody⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1308,7 +1359,7 @@ theorem canonical_record {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     rcases ih hv hΓ hEqR.symm with ⟨hveq, hre⟩ | ⟨l, val, recVal, t, tl, hv1, hv2, hveq, hre, ht1, ht2⟩
     · exact .inl ⟨hveq, .trans hre hr₀⟩
     · exact .inr ⟨l, val, recVal, t, tl, hv1, hv2, hveq, .trans hre hr₀, ht1, ht2⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1335,7 +1386,7 @@ theorem canonical_variant {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨r₀, hEqV, hr₀⟩ := TyEquiv.variant_inv heq
     obtain ⟨l, val, t, tl, hvVal, hveq, hre, hval⟩ := ih hv hΓ hEqV.symm
     exact ⟨l, val, t, tl, hvVal, hveq, .trans hre hr₀, hval⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1354,7 +1405,7 @@ theorem canonical_stCap {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
   | conv heq _ ih =>
     subst hτ
     exact ih hv hΓ (TyEquiv.stCap_inv heq).symm
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | refLoc _ _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1376,7 +1427,7 @@ theorem canonical_ref {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨v₁, hEqR, hv₁⟩ := TyEquiv.ref_inv heq
     obtain ⟨addr, τ₀, hveq, hIn, hlk, hv₀⟩ := ih hv hΓ hEqR.symm
     exact ⟨addr, τ₀, hveq, hIn, hlk, .trans hv₀ hv₁⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | scopeToken _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1395,7 +1446,7 @@ theorem canonical_scope {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
   | conv heq _ ih =>
     subst hτ
     exact ih hv hΓ (TyEquiv.scope_inv heq).symm
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | taskRef _ _ => cases hτ
   | _ => cases hv
 
@@ -1417,7 +1468,7 @@ theorem canonical_task {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy}
     obtain ⟨v₁, hEqT, hv₁⟩ := TyEquiv.task_inv heq
     obtain ⟨tid, τ₀, hveq, hIn, hlk, hv₀⟩ := ih hv hΓ hEqT.symm
     exact ⟨tid, τ₀, hveq, hIn, hlk, .trans hv₀ hv₁⟩
-  | unit | lit | boolLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
+  | unit | lit | int64Lit | floatLit | boolLit | strLit | pair _ _ | lam _ | tyLam _ | rowLam _ | recEmpty | recExtend _ _
   | inj _ | stToken _ | refLoc _ _ | scopeToken _ => cases hτ
   | _ => cases hv
 
@@ -1431,8 +1482,12 @@ theorem rename_typing {sig : EffSig} {S : StoreCtx} {Γ Γ' : Ctx} {ε : Row Cor
   induction ht generalizing Γ' ρ with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | add _ _ ih₁ ih₂ => exact .add (ih₁ hρ) (ih₂ hρ)
+  | ifElse _ _ _ ihc iht ihe => exact .ifElse (ihc hρ) (iht hρ) (ihe hρ)
   | var hlk => exact .var (hρ _ _ hlk)
   | pair _ _ ih₁ ih₂ => exact .pair (ih₁ hρ) (ih₂ hρ)
   | fst _ ih => exact .fst (ih hρ)
@@ -1618,6 +1673,9 @@ theorem TyEquiv.renameTyRow {t₁ t₂ : CoreTy}
   | arrow _ _ hre ih₁ ih₂ => exact .arrow (ih₁ ξ_ty ξ_row) (ih₂ ξ_ty ξ_row) (hre.renameTyRow ξ_ty ξ_row)
   | record hre => exact .record (hre.renameTyRow ξ_ty ξ_row)
   | variant hre => exact .variant (hre.renameTyRow ξ_ty ξ_row)
+  | array _ ih => exact .array (ih ξ_ty ξ_row)
+  | chanR _ ih => exact .chanR (ih ξ_ty ξ_row)
+  | chanW _ ih => exact .chanW (ih ξ_ty ξ_row)
   | ref _ ih => exact .ref (ih ξ_ty ξ_row)
   | task _ ih => exact .task (ih ξ_ty ξ_row)
   | forallTy _ ih => exact .forallTy (ih _ _)
@@ -1632,8 +1690,12 @@ theorem HasType.renameTyRow {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε : Row C
   induction ht generalizing ξ_ty ξ_row with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | add _ _ ih₁ ih₂ => exact .add (ih₁ ξ_ty ξ_row) (ih₂ ξ_ty ξ_row)
+  | ifElse _ _ _ ihc iht ihe => exact .ifElse (ihc ξ_ty ξ_row) (iht ξ_ty ξ_row) (ihe ξ_ty ξ_row)
   | var hlk =>
     apply HasType.var
     rw [lookupCtx_map, hlk]; rfl
@@ -1777,8 +1839,12 @@ theorem subst_typing {sig : EffSig} {S : StoreCtx} {Γ Γ' : Ctx} {ε : Row Core
   induction ht generalizing Γ' σs with
   | unit => exact .unit
   | lit => exact .lit
+  | int64Lit => exact .int64Lit
+  | floatLit => exact .floatLit
   | boolLit => exact .boolLit
+  | strLit => exact .strLit
   | add _ _ ih₁ ih₂ => exact .add (ih₁ hσ) (ih₂ hσ)
+  | ifElse _ _ _ ihc iht ihe => exact .ifElse (ihc hσ) (iht hσ) (ihe hσ)
   | var hlk => exact hσ _ _ hlk (StoreExt.refl _) _
   | pair _ _ ih₁ ih₂ => exact .pair (ih₁ hσ) (ih₂ hσ)
   | fst _ ih => exact .fst (ih hσ)

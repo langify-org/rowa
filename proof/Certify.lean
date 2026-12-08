@@ -7,8 +7,9 @@ import Eval
 
 Subcommands:
 - `rowa-certify check <core1.json> [<core2.json> ...]`:
-  Parses `rowac dump-core` JSON outputs and certifies every `CoreFnDecl` via `Rowa.Check.certifyDumpProgram`
-  (including lowering eligible pure calculus functions through the kernel-proved `checkCalculusExpr`).
+  Parses `rowac dump-core` JSON outputs and certifies every `CoreFnDecl` via `Rowa.Check.certifyDumpProgram`,
+  requiring 100% of functions to pass both `checkDumpExpr` and the kernel-proved `checkCalculusExpr`
+  (`checkCalculusExpr_sound` -> `HasType`).
 - `rowa-certify eval <core.json> <fnName>`:
   Evaluates `<fnName>` in Lean 4's independent delimited-continuation Core IR reference evaluator
   (`Rowa.Eval.evalDumpProgram`) and prints its canonical output for differential testing against Wasmtime.
@@ -26,6 +27,7 @@ def main (args : List String) : IO UInt32 := do
         return 1
       let mut grandTotal := 0
       let mut grandKernel := 0
+      let mut grandClosed := 0
       for path in files do
         let raw ← IO.FS.readFile path
         match parseDumpProgram raw with
@@ -37,11 +39,12 @@ def main (args : List String) : IO UInt32 := do
             | .error err =>
                 IO.eprintln s!"✗ [{path}] Core IR certification failed: {err}"
                 return 1
-            | .ok (tot, kern) =>
+            | .ok (tot, kern, closed) =>
                 grandTotal := grandTotal + tot
                 grandKernel := grandKernel + kern
-                IO.println s!"✓ [{path}] certified {tot} CoreFnDecl(s) ({kern} via kernel-proved calculus checker)"
-      IO.println s!"✓ Certified {grandTotal} total CoreFnDecl(s) ({grandKernel} kernel-lowered) across {files.length} target(s)"
+                grandClosed := grandClosed + closed
+                IO.println s!"✓ [{path}] certified {tot} CoreFnDecl(s) ({kern}/{tot} kernel-proved HasType, {closed} closed pure)"
+      IO.println s!"✓ Certified {grandTotal} total CoreFnDecl(s) ({grandKernel}/{grandTotal} kernel-proved HasType, {grandClosed} closed pure) across {files.length} target(s)"
       return 0
   | ["eval", path, fnName] =>
       let raw ← IO.FS.readFile path
