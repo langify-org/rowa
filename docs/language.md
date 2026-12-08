@@ -10,35 +10,36 @@ Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming lan
 
 Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
 
-- Introduces no single-purpose control keywords (`while`/`for`/`break`/`continue`, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring.
-- Expresses iteration solely through functions: coinductive combinators (`Step<s, a> { Next(s), Done(a) }`, `loop`), `Array` methods, and user-defined higher-order combinators compile to zero-allocation Wasm loops and tail calls.
-- Expresses error propagation, cross-closure early exit (0-shot `Break<a>`), dependency injection, generators, and async suspension uniformly via direct-style calls and `handle ... with`. Lexically scoped `let mut` declared inside a multi-shot `handle` is branch-local (restored on each `resume`), whereas `let mut` declared outside `handle` persists across branches.
-- Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic call-site sub-effecting; type variables and row variables in explicit signatures and operation-polymorphic `effect` handler clauses act as rigid parametric contracts (a body cannot instantiate a polymorphic parameter to a concrete type, widen a rigid effect row variable, or leak a skolem).
+- Introduces no single-purpose control keywords (dedicated loops, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring; iteration, early exit, error handling, dependency injection, and async suspension all reduce to direct-style functions and `handle ... with`.
+- Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic sub-effecting, enforcing type and row variables in explicit signatures and operation-polymorphic handler clauses as rigid parametric contracts.
+- Keeps lexically scoped mutable state and scoped resource lifetimes statically sound across multi-shot handler resumptions and concurrent fiber boundaries.
 
 ### WIT External Boundaries
 
 Declares every boundary with the host, OS, or sibling components in standard **`.wit` (WebAssembly Interface Types)**.
 
 - Provides no ad-hoc FFI (`extern fn`, `extern effect`) and no ambient host authority.
-- Compiles pure modules to freestanding Pure Core WebAssembly 3.0 and `world` roots to standards-compliant WebAssembly Components.
+- Compiles pure modules directly to freestanding Pure Core WebAssembly 3.0 and `world` roots to standards-compliant WebAssembly Components.
 
-### Pure Effect Mockability
+### Pure Effect Virtualization
 
 Treats external capabilities as ordinary algebraic effects rather than privileged host syscalls.
 
-- Maps WIT `import` symmetrically to `effect` and WIT `export` to implementation.
-- Enables deterministic in-memory testing of clocks, RNG, CLI/stdio, filesystems, and HTTP handlers via `handle ... with` (using `"std/wasi/mock"`) or link-time component virtualization via `rowac compose` with zero host authority.
+- Maps WIT `import` symmetrically to `effect` and WIT `export` to implementation, emitting host ABI glue strictly at unhandled external boundaries.
+- Enables deterministic, zero-authority testing of clocks, randomness, stdio, filesystems, and network protocols by closing effects via `handle ... with` or link-time component composition.
 
-### Mechanized Soundness and Compiler Bridge
+### Mechanically Verified Soundness
 
-Guarantees type and effect safety through machine-checked proofs, Core IR translation validation, differential conformance against a Lean reference evaluator, and deterministic self-hosting.
+Guarantees type and effect safety through machine-checked proofs, canonical IR verification, and deterministic self-hosting.
 
-- Proves preservation, progress, pure effect safety, and `SpawnSafe` in Lean 4 across a 5-layer unidirectional DAG (`proof/{Row,Syntax,Step,Typing,Soundness}.lean`, `0 sorry`) for the core scoped row-polymorphic calculus (records, variants, open/rigid effect rows, parametric substitution), outer-delimited deep effect handlers (0/1/multi-shot), and Rank-2 `St<h>` & `AsyncScope<h>` region isolation with concurrent fiber interleaving.
-- Connects `rowac dump-core` (`src/core/`) directly to the Lean 4 checker and Freer-monad delimited-continuation reference evaluator (`proof/{Bridge,Check,Eval,Certify}.lean`, `rowa-certify`), continuously certifying all functions of `rowac` itself (`checks.certify`) and verifying differential conformance against Wasmtime (`checks.conformance`).
-- Maintains the compiler in Rowa itself, verifying WasmGC binary emission and WIT Canonical ABI lowering/lifting via a bit-for-bit 3-stage self-hosting fixed point (`stage2.wasm == stage3.wasm`) and the Wasmtime E2E test suite.
+- Proves preservation, progress, and pure effect safety in Lean 4 (`0 sorry`) for the scoped row-polymorphic calculus, deep effect handlers, and concurrent region isolation.
+- Connects the compiler's canonical minimal Core IR directly to a Lean 4 type checker and reference evaluator, continuously verifying whole-compiler translation validation and differential conformance against Wasmtime.
+- Maintains the compiler and developer tooling in Rowa itself at a bit-for-bit 3-stage self-hosting fixed point (`stage2.wasm == stage3.wasm`).
 
 ## Evolving Surface
 
-- **Surface and module ergonomics**: Enum-scoped constructor imports and explicit re-exports (`import` / `pub import { Symbol, Enum(..) } from "..."`) with module-wide wildcards (`..`) forbidden, directory entrypoint resolution `<dir>/mod.rowa` (`"std"`, `"std/wasi"`, `"./pkg"`), dot-methods alongside static associated functions `Type.fn(...)`, `==` / `!=` and `<` / `<=` / `>` / `>=` resolving through `Eq` and `Ord` traits across all implementing types (compiling primitive comparisons to single Wasm instructions), and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
-- **WIT mapping and stdlib APIs**: Primitive/resource representation details, the 6-layer unidirectional DAG behind the public entrypoints (`"std"`, `"std/encoding/json"`, `"std/wasi"`, `"std/wasi/http"`, `"std/wasi/mock"`), confining raw compiler intrinsics strictly inside `std/` so only the 5 Rank-2 region-skolem primitives (`runSt`, `refNew`, `refGet`, `refSet`, `asyncScope`) remain in core scope, `std/wasi/` providing `clocks`, `random`, `async`, `cli`, `fs`, `http`, and the standard virtualization & chaos fault-injection kit `mock` (`withVirtualClock`, `withSeededRng`, `withVirtualCli`, `withVirtualStdio`, `withMemFs`, `withMockHttp`), method-only APIs with zero C-style prefix wrappers for unified `Map<k, v>`, `Set<k>`, and iteration combinators (`Step<s, a>`, `Break<a>`, `Array`), and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection) plus automatic structural derivation of `Eq`, `Ord`, `Hash`, and `Debug` for closed records, tuples, and possibly-empty structural variants whose fields/payloads implement the trait
-- **Compilation and runtime representation**: Clean separation between canonical minimal Core IR (`src/core/`) and backend-confined Low IR (`src/codegen/ir.rowa`), CPS, exception (`try_table`), WasmGC memory layouts including lossless 32-bit `Int` boxing and unified in-memory WasmGC `Stream<a>` / `Future<a>` channels with lazy Component Model `canon stream.*` / `canon future.*` bridging strictly at unhandled WIT boundaries, and general immediate-lambda beta-inlining, case-of-known-constructor `match` simplification, and self-tail-recursion-to-loop lowering without hardcoded stdlib names
+Working hypotheses simplified or replaced whenever practice exposes friction, provided the invariant core holds.
+
+- **Surface syntax and module ergonomics**: `import` and visibility forms, operator and trait-derivation sugar, entrypoint and package layout conventions
+- **Standard library and WIT mapping**: Primitive, resource, and async channel representation details, `std/` layering, and method API ergonomics
+- **Intermediate representations and runtime strategy**: Compiler IR staging, CPS and exception lowering, WasmGC memory and channel layouts, and optimization passes
