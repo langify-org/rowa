@@ -16,8 +16,8 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
    classifies all 9 `VerifiedAssumption` constructors into explicit trust classes, separating
    declaration interfaces (`Δ`) from undischarged core-semantics gaps (`Ω`).
 3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
-   compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, and negative `TVar(-1)`
-   skolems are rejected by `certifyDumpProgram`.
+   compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, negative `TVar(-1)`
+   skolems, and non-exhaustive `match` expressions are rejected by `certifyDumpProgram`.
 4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
    public declaration in this file and every `` `Boundary.<ident>` `` reference in both
    `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
@@ -149,9 +149,9 @@ inductive TrustClass where
 def classifyAssumption : VerifiedAssumption → TrustClass
   | .topFnRef _ _       => .declaredInterface
   | .nominalIntro _ _ _ => .declaredInterface
+  | .nominalElim _ _    => .declaredInterface
   | .traitMethod _ _ _  => .declaredInterface
   | .effectOp _ _ _     => .undischargedGap
-  | .matchElim _ _ _    => .undischargedGap
   | .handleElim _ _     => .undischargedGap
   | .resumeCont _ _ _   => .undischargedGap
   | .lexicalMutCap _ _ _ => .undischargedGap
@@ -308,6 +308,46 @@ private def fixtureForgedNegativeTVar : DumpProgram :=
     body := .var "x" .int
   }
 
+private def colorEnum : DumpEnumInfo :=
+  { name := "Color", tyVars := [], ctors := [{ name := "Red", fields := [] }, { name := "Green", fields := [.int] }] }
+
+private def colorTy : DumpTy := .enumTy "Color" []
+
+private def mkColorMatchProg (arms : List (DumpPat × Option DumpExpr × DumpExpr)) : DumpProgram :=
+  {
+    enums := [colorEnum]
+    effects := []
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "colorCode"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := [("c", colorTy)]
+      ret := .int
+      eff := .empty
+      body := .matchExpr (.var "c" colorTy) arms .int
+    }]
+  }
+
+private def redArm : DumpPat × Option DumpExpr × DumpExpr :=
+  (.enumPat colorTy "Color" "Red" [], none, .lit (.int 0))
+
+private def greenArm : DumpPat × Option DumpExpr × DumpExpr :=
+  (.enumPat colorTy "Color" "Green" [(.var "n" .int, .int)], none, .var "n" .int)
+
+private def fixtureExhaustiveMatch : DumpProgram := mkColorMatchProg [redArm, greenArm]
+
+private def fixtureMissingCtorMatch : DumpProgram := mkColorMatchProg [greenArm]
+
+private def fixtureGuardOnlyMatch : DumpProgram :=
+  mkColorMatchProg [
+    redArm,
+    (.enumPat colorTy "Color" "Green" [(.var "n" .int, .int)], some (.lit (.bool true)), .var "n" .int)
+  ]
+
 /-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
 theorem tamper_forged_coercion_rejected :
     (certifyDumpProgram fixtureForgedCoercion).isOk = false :=
@@ -331,6 +371,21 @@ theorem tamper_forged_traitCall_rejected :
 /-- Exploiting a negative skolem variable (`TVar(-1)`) as a wildcard for `Int` is rejected. -/
 theorem tamper_negative_tvar_rejected :
     (certifyDumpProgram fixtureForgedNegativeTVar).isOk = false :=
+  rfl
+
+/- Build-time evaluated (not kernel-reduced) positive control for the two rejection theorems
+   below: the exhaustive variant of the same fixture is certified, and its only assumption is
+   the declaration-derived unfold interface (`nominalElim`), so it is tier B with no gap. -/
+#guard (certifyDumpProgram fixtureExhaustiveMatch).toOption.map (fun r => (r.tierB, r.tierC)) == some (1, 0)
+
+/-- A `match` that omits a constructor has no kernel term and is rejected. -/
+theorem tamper_missing_ctor_match_rejected :
+    (certifyDumpProgram fixtureMissingCtorMatch).isOk = false :=
+  rfl
+
+/-- A constructor covered only by a guarded arm is not exhaustive and is rejected. -/
+theorem tamper_guard_only_match_rejected :
+    (certifyDumpProgram fixtureGuardOnlyMatch).isOk = false :=
   rfl
 
 end Rowa.Boundary

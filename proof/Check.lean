@@ -15,7 +15,7 @@ import Bridge
    explicit assumption context `Γ_ext : List VerifiedAssumption`. The resulting `HasType` is
    therefore relative to `Γ_ext`. `classifyTier` reports per function whether `Γ_ext` is empty
    (tier A), holds only declaration/link interface assumptions `Δ` (tier B), or still holds
-   undischarged core-semantics gaps `Ω` such as `matchElim` / `handleElim` (tier C).
+   undischarged core-semantics gaps `Ω` such as `handleElim` / `effectOp` (tier C).
    The lowering itself is not proved to preserve the meaning of the dumped function.
 -/
 
@@ -2296,7 +2296,7 @@ inductive VerifiedAssumption where
   | topFnRef      (fnName : String) (ty : CoreTy)
   | primIntrinsic (opName : String) (ty : CoreTy)
   | nominalIntro  (enumName ctorName : String) (ty : CoreTy)
-  | matchElim     (scrTy resTy : CoreTy) (ty : CoreTy)
+  | nominalElim   (enumName : String) (ty : CoreTy)
   | effectOp      (effName opName : String) (ty : CoreTy)
   | handleElim    (handled : List String) (ty : CoreTy)
   | resumeCont    (opRetTy resTy : CoreTy) (ty : CoreTy)
@@ -2308,7 +2308,7 @@ def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
   | .topFnRef _ t
   | .primIntrinsic _ t
   | .nominalIntro _ _ t
-  | .matchElim _ _ t
+  | .nominalElim _ t
   | .effectOp _ _ t
   | .handleElim _ t
   | .resumeCont _ _ t
@@ -2320,7 +2320,6 @@ def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
     declaration/link interface constructors (`Δ`): other certified functions, nominal constructors,
     trait methods and backend primitive contracts. -/
 def VerifiedAssumption.isGap : VerifiedAssumption → Bool
-  | .matchElim _ _ _
   | .handleElim _ _
   | .effectOp _ _ _
   | .resumeCont _ _ _
@@ -2328,6 +2327,7 @@ def VerifiedAssumption.isGap : VerifiedAssumption → Bool
   | .topFnRef _ _
   | .primIntrinsic _ _
   | .nominalIntro _ _ _
+  | .nominalElim _ _
   | .traitMethod _ _ _ => false
 
 /-- Certification tier of one `CoreFnDecl`, determined solely by its assumption context.
@@ -2352,7 +2352,6 @@ structure CertReport where
   tierA            : Nat := 0
   tierB            : Nat := 0
   tierC            : Nat := 0
-  fnsWithMatchElim : Nat := 0
   fnsWithHandleElim : Nat := 0
   fnsWithEffectOp  : Nat := 0
   fnsWithResumeCont : Nat := 0
@@ -2365,7 +2364,6 @@ def CertReport.add (a b : CertReport) : CertReport :=
     tierA := a.tierA + b.tierA
     tierB := a.tierB + b.tierB
     tierC := a.tierC + b.tierC
-    fnsWithMatchElim := a.fnsWithMatchElim + b.fnsWithMatchElim
     fnsWithHandleElim := a.fnsWithHandleElim + b.fnsWithHandleElim
     fnsWithEffectOp := a.fnsWithEffectOp + b.fnsWithEffectOp
     fnsWithResumeCont := a.fnsWithResumeCont + b.fnsWithResumeCont
@@ -2380,7 +2378,6 @@ def CertReport.record (r : CertReport) (assumptions : List VerifiedAssumption) :
     tierA := r.tierA + b2n (tier == .closed)
     tierB := r.tierB + b2n (tier == .declOnly)
     tierC := r.tierC + b2n (tier == .hasGap)
-    fnsWithMatchElim := r.fnsWithMatchElim + b2n (assumptions.any (fun a => match a with | .matchElim _ _ _ => true | _ => false))
     fnsWithHandleElim := r.fnsWithHandleElim + b2n (assumptions.any (fun a => match a with | .handleElim _ _ => true | _ => false))
     fnsWithEffectOp := r.fnsWithEffectOp + b2n (assumptions.any (fun a => match a with | .effectOp _ _ _ => true | _ => false))
     fnsWithResumeCont := r.fnsWithResumeCont + b2n (assumptions.any (fun a => match a with | .resumeCont _ _ _ => true | _ => false))
@@ -2556,6 +2553,315 @@ def primCoreEffect (env : LowerEnv) (op : String) : Row CoreTy :=
       else
         env.activeEff
   | _ => .empty
+
+/-! ### Decision-tree lowering of `match` into kernel `matchVar` / `absurdVar` / `ifElse`
+
+A `match` is lowered without any per-site eliminator assumption. Each scrutinee position is a
+named local ("occurrence"). Rows are refined by splitting on the first refutable pattern of the
+first row:
+
+- nominal `enum`: the occurrence is unfolded once through `nominalElim`, whose type
+  `Enum<args> -> [C1(fields) | ... | Cn(fields)]` is computed from the declaration table alone,
+  then every constructor in declaration order is tested with `matchVar`, ending in `absurdVar`
+  on the empty variant. A constructor with no applicable row yields no kernel term, so
+  exhaustiveness is enforced by construction.
+- structural variant: the same chain directly on the variant's row. On an open row the
+  residual value is left uninspected and only rows without a pattern there remain.
+- `Bool` literal: `ifElse` on the occurrence, both polarities refined.
+- other literal: `ifElse` on primitive `eq`; an uncovered default yields no kernel term.
+- record: irrefutable; fields are projected with `recSelect` into fresh occurrences.
+
+Each arm body is lowered exactly once, as a let-bound join-point lambda over the arm's pattern
+variables; a leaf of the tree applies the arm's join point to the bound occurrences, so rows
+duplicated by constructor splits never duplicate a body. Guards are lowered at the leaf by the
+caller-supplied `lowerSub`; a failed guard continues with the remaining rows through a let-bound
+thunk built outside the arm's bindings. -/
+
+structure MatchRow where
+  pats     : List (String × DumpPat)
+  binds    : List (String × String)
+  guard    : Option DumpExpr
+  join     : String
+  joinArgs : List String
+
+def dumpLitEq : DumpLit → DumpLit → Bool
+  | .int a, .int b => a == b
+  | .int64 a, .int64 b => a == b
+  | .float a, .float b => a == b
+  | .bool a, .bool b => a == b
+  | .str a, .str b => a == b
+  | .unit, .unit => true
+  | _, _ => false
+
+/-- Strips irrefutable `wild` / `var` / unit-literal patterns into bindings and expands
+    or-patterns into alternative rows. -/
+def normMatchPats : Nat → List (String × DumpPat) → List (String × DumpPat) → List (String × String) →
+    List (List (String × DumpPat) × List (String × String))
+  | 0, todo, done, binds => [(done.reverse ++ todo, binds)]
+  | _ + 1, [], done, binds => [(done.reverse, binds)]
+  | f + 1, (_, .wild _) :: rest, done, binds => normMatchPats f rest done binds
+  | f + 1, (_, .lit .unit) :: rest, done, binds => normMatchPats f rest done binds
+  | f + 1, (o, .var x _) :: rest, done, binds => normMatchPats f rest done ((x, o) :: binds)
+  | f + 1, (o, .orPat p q _) :: rest, done, binds =>
+      normMatchPats f ((o, p) :: rest) done binds ++ normMatchPats f ((o, q) :: rest) done binds
+  | f + 1, p :: rest, done, binds => normMatchPats f rest (p :: done) binds
+
+def normMatchRows (rows : List MatchRow) : List MatchRow :=
+  rows.flatMap (fun r =>
+    (normMatchPats 512 r.pats [] r.binds).map (fun (ps, bs) => { r with pats := ps, binds := bs }))
+
+def splitPatAt (o : String) : List (String × DumpPat) → Option (DumpPat × List (String × DumpPat))
+  | [] => none
+  | (o', p) :: rest =>
+      if o' == o then some (p, rest)
+      else (splitPatAt o rest).map (fun (q, r) => (q, (o', p) :: r))
+
+/-- Rows applicable when occurrence `o` holds constructor `c` with field occurrences `fieldOccs`. -/
+def specializeCtorRows (o c : String) (fieldOccs : List String) (rows : List MatchRow) :
+    Except String (List MatchRow) :=
+  rows.foldrM (fun r acc =>
+    match splitPatAt o r.pats with
+    | none => .ok (r :: acc)
+    | some (.enumPat _ _ c' subs, others) =>
+        if c' != c then .ok acc
+        else if subs.length != fieldOccs.length then .error s!"constructor '{c}' pattern arity mismatch"
+        else .ok ({ r with pats := fieldOccs.zip (subs.map Prod.fst) ++ others } :: acc)
+    | some (.variant _ c' sub _, others) =>
+        if c' != c then .ok acc
+        else
+          match fieldOccs with
+          | [fo] => .ok ({ r with pats := (fo, sub) :: others } :: acc)
+          | _ => .error s!"variant '{c}' pattern expects exactly one payload occurrence"
+    | some (_, _) => .error s!"non-constructor pattern at constructor occurrence '{o}'"
+  ) []
+
+/-- Rows applicable when occurrence `o` equals literal `l` (`isEq = true`) or differs from it. -/
+def specializeLitRows (o : String) (l : DumpLit) (isEq : Bool) (rows : List MatchRow) :
+    Except String (List MatchRow) :=
+  rows.foldrM (fun r acc =>
+    match splitPatAt o r.pats with
+    | none => .ok (r :: acc)
+    | some (.lit l', others) =>
+        if isEq then
+          if dumpLitEq l l' then .ok ({ r with pats := others } :: acc) else .ok acc
+        else
+          if dumpLitEq l l' then .ok acc else .ok (r :: acc)
+    | some (_, _) => .error s!"non-literal pattern at literal occurrence '{o}'"
+  ) []
+
+/-- Rows applicable when `Bool` occurrence `o` holds `b`. -/
+def specializeBoolRows (o : String) (b : Bool) (rows : List MatchRow) : Except String (List MatchRow) :=
+  rows.foldrM (fun r acc =>
+    match splitPatAt o r.pats with
+    | none => .ok (r :: acc)
+    | some (.lit (.bool b'), others) =>
+        if b == b' then .ok ({ r with pats := others } :: acc) else .ok acc
+    | some (_, _) => .error s!"non-Bool pattern at Bool occurrence '{o}'"
+  ) []
+
+/-- Replaces record patterns at `o` by their sub-patterns at the field occurrences `occOf`. -/
+def specializeRecordRows (o : String) (occOf : List (String × String)) (rows : List MatchRow) :
+    Except String (List MatchRow) :=
+  rows.mapM (fun r =>
+    match splitPatAt o r.pats with
+    | none => .ok r
+    | some (.record _ fs, others) => do
+        let subs ← fs.mapM (fun (lbl, sub, _) =>
+          match occOf.find? (fun (l, _) => l == lbl) with
+          | some (_, occ) => .ok (occ, sub)
+          | none => .error s!"record pattern field '{lbl}' has no occurrence")
+        .ok { r with pats := subs ++ others }
+    | some (_, _) => .error s!"non-record pattern at record occurrence '{o}'"
+  )
+
+def collectRecordPatLabels (o : String) (rows : List MatchRow) : List (String × DumpTy) :=
+  rows.foldl (fun acc r =>
+    match splitPatAt o r.pats with
+    | some (.record _ fs, _) =>
+        fs.foldl (fun acc' (lbl, _, ft) =>
+          if acc'.any (fun (l, _) => l == lbl) then acc' else acc' ++ [(lbl, ft)]) acc
+    | _ => acc
+  ) []
+
+def variantRowOfCtorSpecs (tail : Row CoreTy) : List (String × List (String × CoreTy × DumpTy)) → Row CoreTy
+  | [] => tail
+  | (c, fs) :: rest =>
+      .extend c (tupleCoreTy (fs.map (fun (_, ct, _) => ct))) (variantRowOfCtorSpecs tail rest)
+
+/-- `matchVar` chain over constructors in row order. The variant value under test is the
+    innermost local (`var 0`) of `locs`. On a closed row (`tail = .empty`) the chain ends in
+    `absurdVar` on the empty variant. On an open row the residual value is not inspected and
+    `onOpenTail` supplies the default branch. -/
+def lowerCtorChain (resTy : CoreTy) (tail : Row CoreTy)
+    (onCtor : String → List (String × CoreTy × DumpTy) → List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr)
+    (onOpenTail : List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) :
+    List (String × List (String × CoreTy × DumpTy)) → List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr
+  | [], locs =>
+      match tail with
+      | .empty => return .absurdVar resTy (.var 0)
+      | _ => onOpenTail locs
+  | (c, fields) :: rest, locs => do
+      let payTy := tupleCoreTy (fields.map (fun (_, ct, _) => ct))
+      let br ← unpackTupleParams fields (fun locs' => onCtor c fields locs') (("$pay", payTy, .unit) :: locs) 0
+      let restTree ← lowerCtorChain resTy tail onCtor onOpenTail rest
+        (("$var", .variant (variantRowOfCtorSpecs tail rest), .unit) :: locs)
+      return .matchVar (.var 0) c br restTree
+
+def bindMatchVars : List (String × String) → List (String × CoreTy × DumpTy) →
+    (List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) → LowerM AnnotatedExpr
+  | [], locs, k => k locs
+  | (x, o) :: bs, locs, k =>
+      match findLocalVar locs o with
+      | some (idx, ct, dt) => do
+          let b ← bindMatchVars bs ((x, ct, dt) :: locs) k
+          return .letIn (.var idx) b
+      | none => throw s!"match occurrence '{o}' is not in scope"
+
+def bindRecordFieldOccs (o : String) : List (String × String × CoreTy × DumpTy) →
+    List (String × CoreTy × DumpTy) →
+    (List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) → LowerM AnnotatedExpr
+  | [], locs, k => k locs
+  | (lbl, occ, ct, dt) :: fs, locs, k =>
+      match findLocalVar locs o with
+      | some (idx, _, _) => do
+          let b ← bindRecordFieldOccs o fs ((occ, ct, dt) :: locs) k
+          return .letIn (.recSelect (.var idx) lbl) b
+      | none => throw s!"match occurrence '{o}' is not in scope"
+
+/-- Constructor specs of a structural variant row in row order, with its tail (`.empty` or a row variable). -/
+def variantCtorSpecs (base : Nat) (dumpCases : List (String × DumpTy)) :
+    Nat → Row CoreTy → List (String × List (String × CoreTy × DumpTy)) × Row CoreTy
+  | _, .empty => ([], .empty)
+  | _, .var rv => ([], .var rv)
+  | i, .extend l pt tl =>
+      let dt := match dumpCases.find? (fun (l', _) => l' == l) with
+        | some (_, d) => d
+        | none => .unit
+      let (rest, tail) := variantCtorSpecs base dumpCases (i + 1) tl
+      ((l, [(s!"$f{base}_{i}_0", pt, dt)]) :: rest, tail)
+
+/-- Rows that do not inspect occurrence `o`: the default rows for an open variant's residual. -/
+def defaultRowsAt (o : String) (rows : List MatchRow) : List MatchRow :=
+  rows.filter (fun r => (splitPatAt o r.pats).isNone)
+
+def compileMatchRows
+    (lowerSub : LowerEnv → DumpExpr → CoreTy → DumpTy → LowerM AnnotatedExpr)
+    (g : ValidatorGlobal) (resTy : CoreTy) (resDump : DumpTy) :
+    Nat → LowerEnv → List MatchRow → LowerM AnnotatedExpr
+  | 0, env, _ => throw s!"[{env.fnName}] match lowering: fuel exhausted"
+  | fuel + 1, env, rows0 => do
+      let rows := normMatchRows rows0
+      match rows with
+      | [] => throw s!"[{env.fnName}] match is not exhaustive: an uncovered case has no kernel term"
+      | r :: restRows =>
+          match r.pats with
+          | [] =>
+              let callJoin := fun (locs : List (String × CoreTy × DumpTy)) => do
+                let args ← r.joinArgs.mapM (fun x =>
+                  match r.binds.find? (fun (nm, _) => nm == x) with
+                  | some (_, o) =>
+                      match findLocalVar locs o with
+                      | some (i, _, _) => pure (AnnotatedExpr.var i)
+                      | none => throw s!"[{env.fnName}] match occurrence '{o}' is not in scope"
+                  | none => throw s!"[{env.fnName}] pattern variable '{x}' is unbound on this alternative")
+                match findLocalVar locs r.join with
+                | some (ji, _, _) => pure (AnnotatedExpr.app (.var ji) (tupleAnnExpr args))
+                | none => throw s!"[{env.fnName}] match arm join point out of scope"
+              match r.guard with
+              | none => callJoin env.locals
+              | some ge => do
+                  let restThunkBody ← compileMatchRows lowerSub g resTy resDump fuel
+                    { env with locals := ("$unit", .unit, .unit) :: env.locals } restRows
+                  let kName := s!"$k{env.locals.length}"
+                  let kTy := CoreTy.arrow .unit resTy env.activeEff
+                  let inner ← bindMatchVars r.binds ((kName, kTy, .unit) :: env.locals) (fun locs' => do
+                    let lg ← lowerSub { env with locals := locs' } ge .bool .bool
+                    let call ← callJoin locs'
+                    match findLocalVar locs' kName with
+                    | some (ki, _, _) => return .ifElse lg call (.app (.var ki) .unit)
+                    | none => throw s!"[{env.fnName}] match guard continuation out of scope")
+                  return .letIn (.lam .unit env.activeEff restThunkBody) inner
+          | (o, p) :: _ =>
+              match findLocalVar env.locals o with
+              | none => throw s!"[{env.fnName}] match occurrence '{o}' is not in scope"
+              | some (oIdx, oCt, oDt) =>
+                  let base := env.locals.length
+                  let onCtor := fun (c : String) (fields : List (String × CoreTy × DumpTy))
+                      (locs' : List (String × CoreTy × DumpTy)) => do
+                    let rows' ← liftPure (specializeCtorRows o c (fields.map (fun (nm, _, _) => nm)) rows)
+                    compileMatchRows lowerSub g resTy resDump fuel { env with locals := locs' } rows'
+                  let onOpenTail := fun (locs' : List (String × CoreTy × DumpTy)) =>
+                    compileMatchRows lowerSub g resTy resDump fuel { env with locals := locs' } (defaultRowsAt o rows)
+                  match p with
+                  | .enumPat _ _ _ _ => do
+                      let (en, tyArgs) ← match oDt with
+                        | .enumTy nm as => pure (nm, as)
+                        | _ => throw s!"[{env.fnName}] enum pattern on non-enum occurrence"
+                      let eInfo ← match g.enums.find? (fun ei => ei.name == en) with
+                        | some i => pure i
+                        | none => throw s!"[{env.fnName}] unknown enum '{en}' in match"
+                      if eInfo.tyVars.length != tyArgs.length then
+                        throw s!"[{env.fnName}] enum '{en}' type argument arity mismatch in match"
+                      let tm := eInfo.tyVars.zip tyArgs
+                      let specs := eInfo.ctors.mapIdx (fun ci c =>
+                        (c.name, c.fields.mapIdx (fun fi f =>
+                          let fd := substDumpTy 128 tm [] f
+                          (s!"$f{base}_{ci}_{fi}", lowerDumpTyFull 64 env.cfg fd, fd))))
+                      let nominalCore := lowerDumpTyFull 64 env.cfg (.enumTy en tyArgs)
+                      if !coreTyEq nominalCore oCt then
+                        throw s!"[{env.fnName}] enum occurrence type does not match its declaration instance"
+                      let variantCore := CoreTy.variant (variantRowOfCtorSpecs .empty specs)
+                      let slot ← allocVerifiedSlot (.nominalElim en (.arrow nominalCore variantCore .empty))
+                      let chain ← lowerCtorChain resTy .empty onCtor onOpenTail specs
+                        (("$var", variantCore, .unit) :: env.locals)
+                      return .letIn (.app (.var (base + slot)) (.var oIdx)) chain
+                  | .variant _ _ _ _ => do
+                      let dumpCases := match oDt with
+                        | .variant row => canonDumpRowFields row
+                        | _ => []
+                      let (specs, tail) ← match oCt with
+                        | .variant row => pure (variantCtorSpecs base dumpCases 0 row)
+                        | _ => throw s!"[{env.fnName}] variant pattern on non-variant occurrence"
+                      let chain ← lowerCtorChain resTy tail onCtor onOpenTail specs
+                        (("$var", oCt, .unit) :: env.locals)
+                      return .letIn (.var oIdx) chain
+                  | .lit (.bool _) => do
+                      let rowsT ← liftPure (specializeBoolRows o true rows)
+                      let rowsF ← liftPure (specializeBoolRows o false rows)
+                      let treeT ← compileMatchRows lowerSub g resTy resDump fuel env rowsT
+                      let treeF ← compileMatchRows lowerSub g resTy resDump fuel env rowsF
+                      return .ifElse (.var oIdx) treeT treeF
+                  | .lit l => do
+                      let cond ← lowerSub env (.prim "eq" none [.var o oDt, .lit l] .bool) .bool .bool
+                      let rowsEq ← liftPure (specializeLitRows o l true rows)
+                      let rowsNe ← liftPure (specializeLitRows o l false rows)
+                      let treeEq ← compileMatchRows lowerSub g resTy resDump fuel env rowsEq
+                      let treeNe ← compileMatchRows lowerSub g resTy resDump fuel env rowsNe
+                      return .ifElse cond treeEq treeNe
+                  | .record _ _ => do
+                      let row ← match oCt with
+                        | .record rw => pure rw
+                        | _ => throw s!"[{env.fnName}] record pattern on non-record occurrence"
+                      let labels := collectRecordPatLabels o rows
+                      let fieldOccs ← (labels.zipIdx).mapM (fun ((lbl, ft), i) =>
+                        match lookupRowDec lbl row with
+                        | some fct => pure (lbl, s!"$r{base}_{i}", fct, ft)
+                        | none => throw s!"[{env.fnName}] record pattern field '{lbl}' absent from occurrence type")
+                      let rows' ← liftPure (specializeRecordRows o (fieldOccs.map (fun (lbl, occ, _, _) => (lbl, occ))) rows)
+                      bindRecordFieldOccs o fieldOccs env.locals (fun locs' =>
+                        compileMatchRows lowerSub g resTy resDump fuel { env with locals := locs' } rows')
+                  | _ => throw s!"[{env.fnName}] match lowering met an unnormalized pattern"
+
+/-- Binds one join-point lambda per `match` arm, innermost last. -/
+def bindArmJoins :
+    List (String × CoreTy × (List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr)) →
+    List (String × CoreTy × DumpTy) →
+    (List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) → LowerM AnnotatedExpr
+  | [], locs, k => k locs
+  | (jn, jTy, mkLam) :: rest, locs, k => do
+      let lam ← mkLam locs
+      let b ← bindArmJoins rest ((jn, jTy, .unit) :: locs) k
+      return .letIn lam b
 
 def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM (AnnotatedExpr × CoreTy × DumpTy)
   | 0, _, env, _ =>
@@ -2848,25 +3154,21 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
             throw s!"[{env.fnName}] match must have at least one arm"
           let ct := lTy t
           let (lscr, tScrCore, tScrDump) ← lowerExprInfer fuel' g env scr
-          let armLambdas ← arms.mapM (fun (pat, gOpt, body) => do
-              let verifiedBinds ← liftPure (checkDumpPat 128 g tScrDump pat)
-              let binds := verifiedBinds.map (fun (nm, pt) => (nm, lTy pt, pt))
-              let armLam ← wrapLamParams binds env.activeEff env.locals (fun locs' => do
-                  let armEnv := { env with locals := locs' }
-                  match gOpt with
-                  | some ge =>
-                      let lge ← chk armEnv ge .bool .bool
-                      let lbodyShifted ← chk { armEnv with locals := ("_g", .bool, .bool) :: locs' } body ct t
-                      return .letIn lge lbodyShifted
-                  | none =>
-                      chk armEnv body ct t
-                )
-              let armTy := CoreTy.arrow (tupleCoreTy (binds.map (fun (_, c, _) => c))) ct env.activeEff
-              return (armLam, armTy)
-            )
-          let dom := tupleCoreTy (tScrCore :: armLambdas.map Prod.snd)
-          let elimExt ← allocVerifiedVar dLen (.matchElim tScrCore ct (.arrow dom ct env.activeEff))
-          return (.app elimExt (tupleAnnExpr (lscr :: armLambdas.map Prod.fst)), ct, t)
+          let scrOcc := s!"$s{dLen}"
+          let armData ← (arms.zipIdx).mapM (fun ((pat, gOpt, body), i) => do
+            let verifiedBinds ← liftPure (checkDumpPat 128 g tScrDump pat)
+            let binds := verifiedBinds.map (fun (nm, pt) => (nm, lTy pt, pt))
+            let jn := s!"$j{dLen}_{i}"
+            let jTy := CoreTy.arrow (tupleCoreTy (binds.map (fun (_, c, _) => c))) ct env.activeEff
+            let mkLam := fun (locs : List (String × CoreTy × DumpTy)) =>
+              wrapLamParams binds env.activeEff locs (fun locs' => chk { env with locals := locs' } body ct t)
+            let row : MatchRow :=
+              { pats := [(scrOcc, pat)], binds := [], guard := gOpt, join := jn,
+                joinArgs := binds.map (fun (nm, _, _) => nm) }
+            return ((jn, jTy, mkLam), row))
+          let tree ← bindArmJoins (armData.map Prod.fst) ((scrOcc, tScrCore, tScrDump) :: env.locals)
+            (fun locs' => compileMatchRows chk g ct t 256 { env with locals := locs' } (armData.map Prod.snd))
+          return (.letIn lscr tree, ct, t)
       | .handle handled body clauses outEff t =>
           if !effCoversRow env.activeDumpEff outEff then
             throw s!"[{env.fnName}] handle outerEff not covered by active effect row"

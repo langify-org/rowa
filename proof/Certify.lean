@@ -21,7 +21,7 @@ open Rowa.Eval
 
 private def fmtReport (r : CertReport) : String :=
   s!"A(closed)={r.tierA} B(decl-only)={r.tierB} C(gap)={r.tierC} of {r.total}" ++
-  s!" | gap fns: match={r.fnsWithMatchElim} handle={r.fnsWithHandleElim} perform={r.fnsWithEffectOp}" ++
+  s!" | gap fns: handle={r.fnsWithHandleElim} perform={r.fnsWithEffectOp}" ++
   s!" resume={r.fnsWithResumeCont} letMut={r.fnsWithMutCap}"
 
 private def checkFiles (maxGap : Option Nat) (files : List String) : IO UInt32 := do

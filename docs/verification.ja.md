@@ -35,8 +35,8 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
 
-- **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
-- **未降下ギャップ**（`undischargedGap`: `matchElim`, `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がまだカーネル構文で表現していない制御・状態の意味論。分岐腕・ハンドラ節の本体は個別に検査されるが、分岐の選択・エフェクトの除去・継続の再開・可変セルの読み書きそのものは仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
+- **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。名目 `enum` は構築子 `nominalIntro` と、宣言表のみから型が決まる 1 段展開 `nominalElim`（`Enum<args> -> [C1(..) | ... | Cn(..)]`）を備えた抽象データ型として扱う。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
+- **未降下ギャップ**（`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がまだカーネル構文で表現していない制御・状態の意味論。ハンドラ節の本体は個別に検査されるが、エフェクトの送出と除去・継続の再開・可変セルの読み書きそのものは仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
 - **組み込みバックエンド契約**（`trustedBackendPrimitive`: `primIntrinsic`）: ワイルドカード抜け穴を持たない閉じた `PrimOp` 型規則
 
 `Boundary.certificationTier` は各関数を `Γ_ext` のみから次の 3 段階に分類し、`rowa-certify check` が段階別の関数数を報告する。
@@ -46,6 +46,14 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - **C**（`hasGap`）: 未降下ギャップを 1 つ以上含む。`Boundary.tier_hasGap_iff` がこの判定を固定し、`Boundary.gap_classification_agrees` が報告側の判定と `Boundary.classifyAssumption` の一致を固定する。
 
 `nix/checks.nix` の `certifyMaxGap` が C の関数数の上限を固定し、超過すると `checks.certify` が失敗する。
+
+### `match` の決定木降下
+
+`match` は分岐ごとの仮定を置かず、カーネル構文 `matchVar` / `absurdVar` / `ifElse` の決定木へ降下する。
+
+- 名目 `enum` は `nominalElim` で 1 段展開したうえで、宣言順の全構築子を `matchVar` で検査し、空バリアントへの `absurdVar` で終端する。網羅されない構築子にはカーネル項が存在しないため、網羅性は構成によって強制される。
+- 各分岐本体は合流点のラムダとして 1 度だけ降下され、決定木の葉がこれを適用する。ガード不成立は後続の行へ継続する。
+- `Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`: 構築子を欠く `match`、およびガード付き分岐のみで構築子を覆う `match` が拒否されることのカーネル計算証明
 
 ## 信頼境界
 

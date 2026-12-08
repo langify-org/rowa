@@ -35,8 +35,8 @@ Bridges the declarative `HasType` judgment to a total, terminating executable ce
 
 Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalculusExpr` under an external context `Γ_ext`. The resulting `HasType` is relative to `Γ_ext`, whose entries are restricted to the closed 9-constructor `VerifiedAssumption` inductive. `Boundary.TrustClass` and `Boundary.classifyAssumption` partition them exhaustively into three classes.
 
-- **Declared interfaces** (`declaredInterface`: `topFnRef`, `nominalIntro`, `traitMethod`): References unified against `CoreProgram`'s `fns`, `enums`, and `traits` tables. These remain inherently in a function-at-a-time check, and the referenced function bodies are checked in the same pass.
-- **Undischarged gaps** (`undischargedGap`: `matchElim`, `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering does not yet express in kernel syntax. Arm and clause bodies are checked individually, but arm selection, effect discharge, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
+- **Declared interfaces** (`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`): References unified against `CoreProgram`'s `fns`, `enums`, and `traits` tables. A nominal `enum` is treated as an abstract data type with constructors `nominalIntro` and a one-step unfold `nominalElim` (`Enum<args> -> [C1(..) | ... | Cn(..)]`) whose type is determined by the declaration table alone. These remain inherently in a function-at-a-time check, and the referenced function bodies are checked in the same pass.
+- **Undischarged gaps** (`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering does not yet express in kernel syntax. Handler clause bodies are checked individually, but performing and discharging effects, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
 - **Trusted backend primitive contracts** (`trustedBackendPrimitive`: `primIntrinsic`): Closed `PrimOp` typing rules with zero wildcard fallthrough
 
 `Boundary.certificationTier` classifies each function from `Γ_ext` alone into three tiers, and `rowa-certify check` reports the function count per tier.
@@ -46,6 +46,14 @@ Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalcul
 - **C** (`hasGap`): At least one undischarged gap. `Boundary.tier_hasGap_iff` pins this criterion, and `Boundary.gap_classification_agrees` pins the agreement between the reported criterion and `Boundary.classifyAssumption`.
 
 `certifyMaxGap` in `nix/checks.nix` pins an upper bound on the tier C function count; exceeding it fails `checks.certify`.
+
+### Decision-Tree Lowering of `match`
+
+A `match` is lowered without any per-site assumption into a decision tree of the kernel constructs `matchVar` / `absurdVar` / `ifElse`.
+
+- A nominal `enum` is unfolded once through `nominalElim`, every constructor in declaration order is tested with `matchVar`, and the chain ends in `absurdVar` on the empty variant. An uncovered constructor has no kernel term, so exhaustiveness is enforced by construction.
+- Each arm body is lowered exactly once as a join-point lambda that the leaves of the tree apply. A failed guard continues with the following rows.
+- `Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`: Kernel-computed proofs that a `match` omitting a constructor, and a `match` covering a constructor only by a guarded arm, are rejected
 
 ## Trust Boundary
 

@@ -505,9 +505,9 @@ let
     ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=/ --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
   # Upper bound on tier C: functions whose kernel `HasType` still relies on undischarged
-  # core-semantics gap assumptions (`matchElim` / `handleElim` / `effectOp` / `resumeCont` /
-  # `lexicalMutCap`). Lower it whenever the lowering in `proof/Check.lean` discharges more.
-  certifyMaxGap = 1518;
+  # core-semantics gap assumptions (`handleElim` / `effectOp` / `resumeCont` / `lexicalMutCap`).
+  # Lower it whenever the lowering in `proof/Check.lean` discharges more.
+  certifyMaxGap = 675;
 in
 {
   seed = seedTc.runComponent {
