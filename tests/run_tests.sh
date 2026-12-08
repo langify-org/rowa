@@ -45,14 +45,15 @@ echo "$OUT2D"
 grep -q 'testLoopCombinatorsAndBreak() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
 grep -q 'testRunStRegions() => 35:230' <<<"$OUT2D"
-grep -q 'testBreakEffectAndTemplates() => v=5,hit=1:-7,r=14..16,inner=\[OkVal("ok")\]' <<<"$OUT2D"
+grep -q 'testBreakEffectAndTemplates() => v=5,hit=1:-7,r=14..16,inner=\[Ok("ok")\]' <<<"$OUT2D"
 grep -q 'testUserDefinedCombinatorInlining() => 45:15|127:12|55:15' <<<"$OUT2D"
 
 echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
 OUT2E="$($ROWA run tests/unit/traits_and_methods.rowa)"
 echo "$OUT2E"
-grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|SomeVal(\[1, 2\])~OkVal(true)|H(9)|rowa=42' <<<"$OUT2E"
+grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|Some(\[1, 2\])~Ok(true)|H(9)|rowa=42' <<<"$OUT2E"
 grep -q 'testUnifiedMapAndSet() => Map{L(2): "readme", H(1): "lint", H(3): "deploy"}|read:missing|Set{"gc", "rowa", "wasm"}|Set{10, 20, 30}' <<<"$OUT2E"
+grep -q 'testOperatorEqAndOrd() => true' <<<"$OUT2E"
 
 echo "=== 2f. 64-Bit Primitives (Int64 & IEEE-754 Float) E2E ==="
 OUT2F="$($ROWA run tests/unit/primitives_num.rowa)"
@@ -66,7 +67,7 @@ echo "=== 2g. Official std/json RFC 8259 Parser & Serializer E2E ==="
 OUT2G="$($ROWA run tests/unit/json.rowa)"
 echo "$OUT2G"
 grep -q 'testJsonParseQueryAndRoundtrip() => rowa#3|3.1425|true,true|effects|18|true' <<<"$OUT2G"
-grep -q 'testParameterizedFailEffect() => SomeVal(42)|NoneVal|OkVal("localhost:8080")|ErrVal(BadPort(99999))|ErrVal(MissingHost)' <<<"$OUT2G"
+grep -q 'testParameterizedFailEffect() => Some(42)|None|Ok("localhost:8080")|Err(BadPort(99999))|Err(MissingHost)' <<<"$OUT2G"
 grep -q 'testJsonStrictErrors() => \["ERR", "ERR", "ERR", "ERR", "ERR"\]' <<<"$OUT2G"
 
 echo "=== 2h. General Non-Tail-Resumptive & Multi-Shot Deep Effect Handlers E2E ==="
@@ -75,7 +76,7 @@ echo "$OUT2H"
 grep -q 'testGeneratorLoop() => \[10, 30, 50\]' <<<"$OUT2H"
 grep -q 'testNonTailWrap() => 709' <<<"$OUT2H"
 grep -q 'testPythagoreanMultiShot() => true' <<<"$OUT2H"
-grep -q 'testNestedDeepAndFail() => \[11, 12, 21, 22\] | ErrVal("boom")' <<<"$OUT2H"
+grep -q 'testNestedDeepAndFail() => \[11, 12, 21, 22\] | Err("boom")' <<<"$OUT2H"
 grep -q 'testFirstClassCont() => 92' <<<"$OUT2H"
 grep -q 'testWasmtimeDeepEffects() => 42' <<<"$OUT2H"
 
@@ -84,7 +85,7 @@ OUT2I="$($ROWA run tests/unit/wit_frontend.rowa)"
 echo "$OUT2I"
 grep -q 'testWitDisjointErrorEnums() => fs:no-entry|cli:io,fs:io|cli:pipe' <<<"$OUT2I"
 grep -q 'testWitHttpAndClocksMock() => https-post:57' <<<"$OUT2I"
-grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|OkVal(42)' <<<"$OUT2I"
+grep -q 'testWitResourceAndAsyncMock() => create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|Ok(42)' <<<"$OUT2I"
 
 echo "=== 2j. Function-Color-Free Structured Concurrency (asyncScope, Task<h, a>, std/async) E2E ==="
 OUT2J="$($ROWA run tests/unit/async_concur.rowa)"
@@ -737,7 +738,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   WT_P3="$(wasmtime run -S p3=y -W component-model-async=y,gc=y,function-references=y,tail-call=y,exceptions=y --dir=. --dir="$TMPDIR_TEST" --env ROWA_P3_TAG=pure-wit "$TMPDIR_TEST/wasi_p3_cli.wasm" alpha "$TMPDIR_TEST/p3_fs.txt")"
   echo "$WT_P3"
   grep -q 'FS=wasi03-fs:alpha:42' <<<"$WT_P3"
-  grep -q 'TAG=pure-wit|SUM=42|CLOCK=monotonic|RND=ok' <<<"$WT_P3"
+  grep -q 'TAG=pure-wit|SUM=42|CLOCK=monotonic|RND=ok|RNDBYTES=8' <<<"$WT_P3"
   echo "✓ Wasmtime P3 executed Rowa WASI 0.3 Component (Stream, Future, Async Clocks, Async FS, CLI) natively!"
 
   echo "=== 6c. WASI 0.3 Parallel Fibers (asyncScope, parMap) & Subtask Cancellation (race) E2E ==="
@@ -833,7 +834,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "0 failed across 11 file(s)" <<<"$TEST_OUT"
+grep -q "0 failed across 12 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }
@@ -850,7 +851,7 @@ echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 
 echo "=== 9. Comment-Preserving Formatter ('./bin/rowac fmt [--check]') E2E ==="
 cat > "$TMPDIR_TEST/messy_fmt.rowa" <<'EOF'
 // Header comment preserved
-import {Eq,Opt,NoneVal,  SomeVal} from "std"
+import {Eq,Opt,None,  Some} from "std"
 
 
 /* Multi-line block comment

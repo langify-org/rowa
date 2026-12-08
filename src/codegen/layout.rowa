@@ -210,8 +210,8 @@ pub fn mkCGStateWithExactDeep(tprog: TProgram, exactDeepEffs: Array<String>) -> 
     taskCellTypeIdx: refNew(-1),
     taskNodeTypeIdx: refNew(-1),
     scopeCellTypeIdx: refNew(-1),
-    asyncRtOpt: refNew(NoneVal),
-    compRtOpt: refNew(NoneVal)
+    asyncRtOpt: refNew(None),
+    compRtOpt: refNew(None)
   }
 }
 
@@ -271,8 +271,8 @@ pub fn valTypeKey(vt: ValType) -> String {
 pub fn internHostFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
   let key = `host:(${String.join(params.map(valTypeKey), ",")})->(${String.join(results.map(valTypeKey), ",")})`
   match refGet(cg.hostSigCache).get(key) {
-    SomeVal(idx) => idx,
-    NoneVal => {
+    Some(idx) => idx,
+    None => {
       let idx = addPreSingleType(cg, STFunc(params, results))
       refSet(cg.hostSigCache, refGet(cg.hostSigCache).set(key, idx))
       idx
@@ -283,8 +283,8 @@ pub fn internHostFuncSig(cg: CGState, params: Array<ValType>, results: Array<Val
 pub fn internFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType>) -> Int {
   let key = `(${String.join(params.map(valTypeKey), ",")})->(${String.join(results.map(valTypeKey), ",")})`
   match refGet(cg.funcSigCache).get(key) {
-    SomeVal(idx) => idx,
-    NoneVal => {
+    Some(idx) => idx,
+    None => {
       let idx = addRecDef(cg, STFunc(params, results))
       refSet(cg.funcSigCache, refGet(cg.funcSigCache).set(key, idx))
       idx
@@ -295,16 +295,16 @@ pub fn internFuncSig(cg: CGState, params: Array<ValType>, results: Array<ValType
 pub fn internStringData(cg: CGState, str: String) -> { segOpt: Opt<Int>, byteLen: Int } {
   let n = strLen(str)
   if n == 0 {
-    { segOpt: NoneVal, byteLen: 0 }
+    { segOpt: None, byteLen: 0 }
   } else {
     match refGet(cg.strDataMap).get(str) {
-      SomeVal(hit) => { segOpt: SomeVal(hit.segIdx), byteLen: hit.byteLen },
-      NoneVal => {
+      Some(hit) => { segOpt: Some(hit.segIdx), byteLen: hit.byteLen },
+      None => {
         let segs = refGet(cg.dataSegments)
         let segIdx = arrLen(segs)
         refSet(cg.dataSegments, arrPush(segs, str))
         refSet(cg.strDataMap, refGet(cg.strDataMap).set(str, { segIdx: segIdx, byteLen: n }))
-        { segOpt: SomeVal(segIdx), byteLen: n }
+        { segOpt: Some(segIdx), byteLen: n }
       }
     }
   }
@@ -358,8 +358,8 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
   let closedElem = closeTy(elemTy)
   let key = tyKey(TArray(closedElem))
   match refGet(cg.arrCache).get(key) {
-    SomeVal(lay) => lay,
-    NoneVal => {
+    Some(lay) => lay,
+    None => {
       let viewSlot = reserveRecSlot(cg)
       let bufSlot = reserveRecSlot(cg)
       let rawSlot = reserveRecSlot(cg)
@@ -412,9 +412,9 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
                 insLocalGet(3),
                 insStructNew(viewSlot.typeIdx)
             ]),
-            SomeVal(ByteSeq.concatAll([
+            Some(ByteSeq.concatAll([
                   insLocalGet(2), insI32Const(4), insI32LtS(),
-                  insIfElse(BTVal(VTI32), insI32Const(8), SomeVal(ByteSeq.concatAll([insLocalGet(2), insI32Const(1), insI32Shl()]))),
+                  insIfElse(BTVal(VTI32), insI32Const(8), Some(ByteSeq.concatAll([insLocalGet(2), insI32Const(1), insI32Shl()]))),
                   insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
                   insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(2),
                   insArrayCopy(rawSlot.typeIdx, rawSlot.typeIdx),
@@ -439,7 +439,7 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
       let setCode = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(viewSlot.typeIdx, 0), insLocalSet(3),
           insLocalGet(1), insLocalGet(3), insI32GeU(),
-          insIfElse(BTEmpty, insUnreachable(), NoneVal),
+          insIfElse(BTEmpty, insUnreachable(), None),
           insLocalGet(0), insStructGet(viewSlot.typeIdx, 1), insStructGet(bufSlot.typeIdx, 1), insLocalSet(4),
           insLocalGet(3), insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
           insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(3),
@@ -466,8 +466,8 @@ pub fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
   let closedInner = closeTy(innerTy)
   let key = `ref<${tyKey(closedInner)}>`
   match refGet(cg.refCache).get(key) {
-    SomeVal(idx) => idx,
-    NoneVal => {
+    Some(idx) => idx,
+    None => {
       let res = reserveRecSlot(cg)
       refSet(cg.refCache, refGet(cg.refCache).set(key, res.typeIdx))
       let innerVt = toValType(cg, closedInner)
@@ -481,8 +481,8 @@ pub fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{
   let fields = canonRowFields(r)
   let key = tyKey(TRecord(r))
   match refGet(cg.recCache).get(key) {
-    SomeVal(info) => info,
-    NoneVal => {
+    Some(info) => info,
+    None => {
       let res = reserveRecSlot(cg)
       let info = { structIdx: res.typeIdx, fields: fields }
       refSet(cg.recCache, refGet(cg.recCache).set(key, info))
@@ -497,8 +497,8 @@ pub fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
   let cases = canonRowFields(r)
   let key = tyKey(TVariant(r))
   match refGet(cg.varCache).get(key) {
-    SomeVal(lay) => lay,
-    NoneVal => {
+    Some(lay) => lay,
+    None => {
       let baseIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
       let caseLayouts = cases.map(fn(c) => {
           let pVt = toValType(cg, c.ty)
@@ -516,8 +516,8 @@ pub fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
   let closedArgs = tyArgs.map(closeTy)
   let key = tyKey(TEnum(enumName, closedArgs))
   match refGet(cg.enumBaseCache).get(key) {
-    SomeVal(bIdx) => bIdx,
-    NoneVal => getEnumLayout(cg, enumName, closedArgs).baseTypeIdx
+    Some(bIdx) => bIdx,
+    None => getEnumLayout(cg, enumName, closedArgs).baseTypeIdx
   }
 }
 
@@ -525,15 +525,15 @@ pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLa
   let closedArgs = tyArgs.map(closeTy)
   let key = tyKey(TEnum(enumName, closedArgs))
   match refGet(cg.enumFullCache).get(key) {
-    SomeVal(lay) => lay,
-    NoneVal => {
+    Some(lay) => lay,
+    None => {
       let eInfo = match cg.prog.enums.find(fn(e) => e.name == enumName) {
-        SomeVal(info) => info,
-        NoneVal => fail(`codegen error: unknown enum '${enumName}'`)
+        Some(info) => info,
+        None => fail(`codegen error: unknown enum '${enumName}'`)
       }
       let baseIdx = match refGet(cg.enumBaseCache).get(key) {
-        SomeVal(bIdx) => bIdx,
-        NoneVal => {
+        Some(bIdx) => bIdx,
+        None => {
           let bIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
           refSet(cg.enumBaseCache, refGet(cg.enumBaseCache).set(key, bIdx))
           bIdx
@@ -557,8 +557,8 @@ pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLa
 pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> ClosureLayout {
   let key = tyKey(TArrow(params, ret, eff))
   match refGet(cg.closCache).get(key) {
-    SomeVal(lay) => lay,
-    NoneVal => {
+    Some(lay) => lay,
+    None => {
       let closSlot = reserveRecSlot(cg)
       let codeSlot = reserveRecSlot(cg)
       let lay = { closBaseIdx: closSlot.typeIdx, codeSigIdx: codeSlot.typeIdx }
@@ -586,11 +586,11 @@ pub fn normEvOpTy(polyTvs: Array<Int>, t: Ty) -> Ty {
 
 pub fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
   match refGet(cg.evCache).get(effName) {
-    SomeVal(lay) => lay,
-    NoneVal => {
+    Some(lay) => lay,
+    None => {
       let effInfo = match cg.prog.effects.find(fn(e) => e.name == effName) {
-        SomeVal(info) => info,
-        NoneVal => fail(`codegen error: unknown effect '${effName}'`)
+        Some(info) => info,
+        None => fail(`codegen error: unknown effect '${effName}'`)
       }
       let isDeepEff = cg.deepEffs.contains(effName)
       let built = effInfo.ops.fold({ ops: [], fields: [] }, fn(acc, op) => {
@@ -724,11 +724,11 @@ pub fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Arr
   let keyParts = tyArgs.map(tyKey).concat(rowArgs.map(rowKey))
   let key = `${fnName}<${String.join(keyParts, ",")}>`
   match refGet(cg.monoCache).get(key) {
-    SomeVal(cached) => cached,
-    NoneVal => {
+    Some(cached) => cached,
+    None => {
       let decl = match cg.fnMap.get(fnName) {
-        SomeVal(d) => d,
-        NoneVal => fail(`codegen error: unknown function '${fnName}'`)
+        Some(d) => d,
+        None => fail(`codegen error: unknown function '${fnName}'`)
       }
       let closedTAs = tyArgs.map(closeTy)
       let closedRAs = rowArgs.map(closeRow)
@@ -806,8 +806,8 @@ pub fn collectFreeLocals(bound: Array<String>, e: TExpr, acc: Array<{ name: Stri
           let pVars = collectTPatBoundVars(arm.pat, []).map(fn(v) => v.name)
           let bnd = pVars.concat(bound)
           let a2 = match arm.guard {
-            SomeVal(ge) => collectFreeLocals(bnd, ge, a),
-            NoneVal => a
+            Some(ge) => collectFreeLocals(bnd, ge, a),
+            None => a
           }
           collectFreeLocals(bnd, arm.body, a2)
       })
@@ -868,8 +868,8 @@ pub fn isCapturedByClosure(varName: String, inClos: Bool, e: TExpr) -> Bool {
             false
           } else {
             let gCap = match arm.guard {
-              SomeVal(ge) => isCapturedByClosure(varName, inClos, ge),
-              NoneVal => false
+              Some(ge) => isCapturedByClosure(varName, inClos, ge),
+              None => false
             }
             gCap || isCapturedByClosure(varName, inClos, arm.body)
           }
@@ -933,8 +933,8 @@ pub fn mapRemoveStr(m: Array<{ k: String, v: Int }>, key: String) -> Array<{ k: 
 
 pub fn captureValType(cg: CGState, parentCells: Array<{ k: String, v: Int }>, c: { name: String, ty: Ty }) -> ValType {
   match mapGetStr(parentCells, c.name) {
-    SomeVal(refIdx) => VTRefNull(refIdx),
-    NoneVal => toValType(cg, c.ty)
+    Some(refIdx) => VTRefNull(refIdx),
+    None => toValType(cg, c.ty)
   }
 }
 
@@ -949,8 +949,8 @@ pub fn emitPushEvArgs(fnSt: FnCG, effNames: Array<String>) -> ByteSeq {
   let evs = refGet(fnSt.evMap)
   effNames.fold(BEmpty, fn(code, en) => {
       match mapGetStr(evs, en) {
-        SomeVal(lIdx) => code.concat(insLocalGet(lIdx)),
-        NoneVal => fail(`codegen internal error: missing active evidence for effect '${en}'`)
+        Some(lIdx) => code.concat(insLocalGet(lIdx)),
+        None => fail(`codegen internal error: missing active evidence for effect '${en}'`)
       }
   })
 }
@@ -1015,14 +1015,14 @@ pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
       insLocalGet(0), insLocalGet(3), insArrayGetU(bArrIdx),
       insLocalGet(1), insLocalGet(3), insArrayGetU(bArrIdx),
       insI32Ne(),
-      insIfElse(BTEmpty, insI32Const(0).concat(insRet()), NoneVal),
+      insIfElse(BTEmpty, insI32Const(0).concat(insRet()), None),
       insLocalGet(3), insI32Const(1), insI32Add(), insLocalSet(3),
       insBr(0)
   ])
   let codeEq = ByteSeq.concatAll([
       insLocalGet(0), insArrayLen(), insLocalTee(2),
       insLocalGet(1), insArrayLen(), insI32Ne(),
-      insIfElse(BTEmpty, insI32Const(0).concat(insRet()), NoneVal),
+      insIfElse(BTEmpty, insI32Const(0).concat(insRet()), None),
       insI32Const(0), insLocalSet(3),
       insBlock(BTEmpty, insLoop(BTEmpty, eqLoop)),
       insI32Const(1)
@@ -1031,7 +1031,7 @@ pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
   let sigSlice = internFuncSig(cg, [byteVt, VTI32, VTI32], [byteVt])
   let codeSlice = ByteSeq.concatAll([
       insLocalGet(2), insLocalGet(1), insI32GtS(),
-      insIfElse(BTVal(VTI32), ByteSeq.concatAll([insLocalGet(2), insLocalGet(1), insI32Sub()]), SomeVal(insI32Const(0))),
+      insIfElse(BTVal(VTI32), ByteSeq.concatAll([insLocalGet(2), insLocalGet(1), insI32Sub()]), Some(insI32Const(0))),
       insLocalTee(3),
       insArrayNewDefault(bArrIdx), insLocalTee(4),
       insI32Const(0), insLocalGet(0), insLocalGet(1), insLocalGet(3),
@@ -1051,11 +1051,11 @@ pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
   let sigIntToStr = internFuncSig(cg, [VTI32], [byteVt])
   let zeroCheck = ByteSeq.concatAll([
       insLocalGet(0), insI32Eqz(),
-      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), NoneVal)
+      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), None)
   ])
   let initVars = ByteSeq.concatAll([
       insLocalGet(0), insI32Const(0), insI32LtS(), insLocalTee(1),
-      insIfElse(BTVal(VTI32), ByteSeq.concatAll([insI32Const(0), insLocalGet(0), insI32Sub()]), SomeVal(insLocalGet(0))),
+      insIfElse(BTVal(VTI32), ByteSeq.concatAll([insI32Const(0), insLocalGet(0), insI32Sub()]), Some(insLocalGet(0))),
       insLocalSet(2),
       insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
   ])
@@ -1071,18 +1071,18 @@ pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
   let signFix = insLocalGet(1).concat(insIfElse(
       BTEmpty,
       ByteSeq.concatAll([insI32Const(45), insCall(rtFromByte), insLocalGet(3), insCall(rtConcat), insLocalSet(3)]),
-      NoneVal
+      None
   ))
   let codeIntToStr = ByteSeq.concatAll([zeroCheck, initVars, insLoop(BTEmpty, i2sLoop), signFix, insLocalGet(3)])
 
   let sigInt64ToStr = internFuncSig(cg, [VTI64], [byteVt])
   let zeroCheck64 = ByteSeq.concatAll([
       insLocalGet(0), insI64Eqz(),
-      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), NoneVal)
+      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), None)
   ])
   let initVars64 = ByteSeq.concatAll([
       insLocalGet(0), insI64ConstSmall(0), insI64LtS(), insLocalTee(1),
-      insIfElse(BTVal(VTI64), ByteSeq.concatAll([insI64ConstSmall(0), insLocalGet(0), insI64Sub()]), SomeVal(insLocalGet(0))),
+      insIfElse(BTVal(VTI64), ByteSeq.concatAll([insI64ConstSmall(0), insLocalGet(0), insI64Sub()]), Some(insLocalGet(0))),
       insLocalSet(2),
       insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
   ])
@@ -1111,8 +1111,8 @@ pub fn extractFutureElemTy(t: Ty) -> Ty {
     TRecord(row) => {
       let items = flattenRow(row).items
       match items.find(fn(it) => it.label == "_0") {
-        SomeVal(f0) => extractFutureElemTy(f0.ty),
-        NoneVal => TUnit
+        Some(f0) => extractFutureElemTy(f0.ty),
+        None => TUnit
       }
     },
     _ => TUnit
@@ -1126,7 +1126,7 @@ pub fn newDummyFnSt(numParams: Int) -> FnCG {
     localMap: refNew([]),
     cellMap: refNew([]),
     evMap: refNew([]),
-    handlerTgt: NoneVal,
+    handlerTgt: None,
     blockDepth: refNew(0),
     tailLoops: refNew([])
   }

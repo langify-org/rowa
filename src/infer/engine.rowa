@@ -75,20 +75,20 @@ fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkEx
 fn resolveTypeHeadKeyByName(ctx: InferCtx, upperName: String) -> Opt<String> {
   match upperName {
     "Int" | "Int64" | "Float" | "Bool" | "String" | "Bytes" | "Array" | "Unit" | "Ref" |
-    "Stream" | "StreamWriter" | "Future" | "FutureWriter" | "AsyncScope" | "Task" => SomeVal(upperName),
+    "Stream" | "StreamWriter" | "Future" | "FutureWriter" | "AsyncScope" | "Task" => Some(upperName),
     _ => {
       if ctx.enums.has(upperName) {
-        SomeVal(upperName)
+        Some(upperName)
       } else {
         match ctx.typeAliases.get(upperName) {
-          SomeVal(a) => {
+          Some(a) => {
             match a.body {
-              TyCon(hk) => SomeVal(hk),
-              TyApp(hk, _) => SomeVal(hk),
-              _ => NoneVal
+              TyCon(hk) => Some(hk),
+              TyApp(hk, _) => Some(hk),
+              _ => None
             }
           },
-          NoneVal => NoneVal
+          None => None
         }
       }
     }
@@ -104,7 +104,7 @@ fn inferStaticOrUfcsInherentCall(
 ) -> Opt<TExpr> {
   let sccFnName = "__inh$" ++ headKey ++ "$" ++ opName
   match ctx.env.get(sccFnName) {
-    SomeVal(EnvScc(monoTy)) => {
+    Some(EnvScc(monoTy)) => {
       let tFn = TESccFnRef(sccFnName, zonkTy(st, monoTy))
       match zonkTy(st, monoTy) {
         TArrow(expPs, _, _) => {
@@ -116,7 +116,7 @@ fn inferStaticOrUfcsInherentCall(
             let callEff = freshRowVar(st)
             unifyTy(st, monoTy, TArrow(tArgs.map(texprTy), retTy, callEff))
             dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
-            SomeVal(TEApp(tFn, tArgs, zonkRow(st, callEff), zonkTy(st, retTy)))
+            Some(TEApp(tFn, tArgs, zonkRow(st, callEff), zonkTy(st, retTy)))
           }
         },
         _ => fail("internal error: non-arrow inherent SCC function")
@@ -124,7 +124,7 @@ fn inferStaticOrUfcsInherentCall(
     },
     _ => {
       match ctx.inherents.get(headKey ++ "$" ++ opName) {
-        SomeVal(inh) => {
+        Some(inh) => {
           let inst = instantiateScheme(st, inh.scheme)
           match zonkTy(st, inst.ty) {
             TArrow(expPs, expRet, expEff) => {
@@ -140,13 +140,13 @@ fn inferStaticOrUfcsInherentCall(
                   inst.rowArgs.map(fn(r) => zonkRow(st, r)),
                   zFnTy
                 )
-                SomeVal(TEApp(tFn, tArgs, zonkRow(st, expEff), zonkTy(st, expRet)))
+                Some(TEApp(tFn, tArgs, zonkRow(st, expEff), zonkTy(st, expRet)))
               }
             },
             _ => fail("internal error: non-arrow inherent scheme")
           }
         },
-        NoneVal => NoneVal
+        None => None
       }
     }
   }
@@ -161,16 +161,16 @@ fn propagateSubRow(st: InferSt, activeLocals: Array<String>, currEff: Row, subEf
       } else { () }
   })
   match flatSub.tail {
-    NoneVal => (),
-    SomeVal(subTail) => {
+    None => (),
+    Some(subTail) => {
       let flatCurr = flattenRow(zonkRow(st, currEff))
       match flatCurr.tail {
-        SomeVal(currTail) => {
+        Some(currTail) => {
           if currTail != subTail {
             unifyRow(st, "effect", RVar(currTail), RVar(subTail))
           } else { () }
         },
-        NoneVal => bindRowVar(st, subTail, REmpty)
+        None => bindRowVar(st, subTail, REmpty)
       }
     }
   }
@@ -495,7 +495,7 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
             let env1 = indexed.fold(ctx.env, fn(e, it) => e.set(it.name, EnvLocal(it.ty)))
             let lamEff = freshRowVar(st)
             let reqTails = refNew([])
-            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails) }, body)
+            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: Some(reqTails) }, body)
             finalizeLamRowTails(st, lamEff, refGet(reqTails))
             let retTy = zonkTy(st, texprTy(tBody))
             let effRow = zonkRow(st, lamEff)
@@ -541,8 +541,8 @@ fn findTraitsWithMethod(
 ) -> Array<{ tr: TTraitInfo, m: TTraitMethodInfo }> {
   traits.fold([], fn(acc, _, tr) => {
       match tr.methods.find(fn(m) => m.name == mName) {
-        SomeVal(m) => acc.push({ tr: tr, m: m }),
-        NoneVal => acc
+        Some(m) => acc.push({ tr: tr, m: m }),
+        None => acc
       }
   })
 }
@@ -551,8 +551,8 @@ fn dischargeLocalEffs(st: InferSt, activeLocals: Array<String>, currEff: Row, ca
   let flat = flattenRow(zonkRow(st, callEffRaw))
   let keptItems = flat.items.filter(fn(it) => !activeLocals.contains(it.label))
   let tailRow = match flat.tail {
-    NoneVal => freshRowVar(st),
-    SomeVal(rv) => RVar(rv)
+    None => freshRowVar(st),
+    Some(rv) => RVar(rv)
   }
   let rebuilt = keptItems.reverse().fold(tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
   unifyRow(st, "effect", currEff, rebuilt)
@@ -562,8 +562,8 @@ fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, 
   let flat = flattenRow(zonkRow(st, callEff))
   let keptItems = flat.items.filter(fn(it) => !activeLocals.contains(it.label))
   let tailRow = match flat.tail {
-    NoneVal => freshRowVar(st),
-    SomeVal(rv) => RVar(rv)
+    None => freshRowVar(st),
+    Some(rv) => RVar(rv)
   }
   let rebuilt = keptItems.reverse().fold(tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
   unifyRow(st, "effect", currEff, rebuilt)
@@ -578,16 +578,16 @@ fn finalizeLamRowTails(st: InferSt, lamEff: Row, reqTails: Array<Int>) -> Unit {
           unifyRow(st, "effect", lamEff, RExtend(it.label, it.ty, rest))
       })
       match flatRv.tail {
-        NoneVal => (),
-        SomeVal(rvFinal) => {
+        None => (),
+        Some(rvFinal) => {
           let flatLam = flattenRow(zonkRow(st, lamEff))
           match flatLam.tail {
-            SomeVal(lamTail) => {
+            Some(lamTail) => {
               if lamTail != rvFinal {
                 unifyRow(st, "effect", RVar(lamTail), RVar(rvFinal))
               } else { () }
             },
-            NoneVal => unifyRow(st, "effect", RVar(rvFinal), REmpty)
+            None => unifyRow(st, "effect", RVar(rvFinal), REmpty)
           }
         }
       }
@@ -602,7 +602,7 @@ fn inferTraitMethodCall(
   recvOpt: Opt<TExpr>,
   rawArgs: Array<Expr>
 ) -> TExpr {
-  let hasRecv = match recvOpt { SomeVal(_) => 1, NoneVal => 0 }
+  let hasRecv = match recvOpt { Some(_) => 1, None => 0 }
   let totalGot = hasRecv + rawArgs.len()
   let totalExp = mInfo.paramTys.len()
   if totalGot != totalExp {
@@ -625,13 +625,13 @@ fn inferTraitMethodCall(
     let instEff = substVarsRow(exBuild.tm, rBuild.rm, mInfo.effRow)
 
     let allTArgs = match recvOpt {
-      SomeVal(tRecv) => {
+      Some(tRecv) => {
         unifyTy(st, texprTy(tRecv), instParams[0])
         let restExp = instParams.drop(1)
         let tRest = inferArgsWithHintsLoop(st, ctx, rawArgs, restExp, 0, [])
         [tRecv].concat(tRest)
       },
-      NoneVal => inferArgsWithHintsLoop(st, ctx, rawArgs, instParams, 0, [])
+      None => inferArgsWithHintsLoop(st, ctx, rawArgs, instParams, 0, [])
     }
 
     addWanted(st, trInfo.name, zonkTy(st, selfTy))
@@ -657,36 +657,36 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELitBool(b) => TELitBool(b),
     ELitStr(s) => TELitStr(s),
     ETemplate(head, parts) => {
-      let initOpt = if head.len() > 0 { SomeVal(TELitStr(head)) } else { NoneVal }
+      let initOpt = if head.len() > 0 { Some(TELitStr(head)) } else { None }
       let builtOpt = parts.fold(initOpt, fn(accOpt, p) => {
           let tSub = inferExpr(st, ctx, p.expr)
           let subTy = zonkTy(st, texprTy(tSub))
           addWanted(st, "Display", subTy)
           let dispCall = TETraitCall("Display", "display", subTy, [], [], [tSub], REmpty, TStr)
           let withExpr = match accOpt {
-            SomeVal(prev) => SomeVal(TEBinOp(OpStrConcat, prev, dispCall, TStr)),
-            NoneVal => SomeVal(dispCall)
+            Some(prev) => Some(TEBinOp(OpStrConcat, prev, dispCall, TStr)),
+            None => Some(dispCall)
           }
           if p.suffix.len() > 0 {
             let sufLit = TELitStr(p.suffix)
             match withExpr {
-              SomeVal(prev2) => SomeVal(TEBinOp(OpStrConcat, prev2, sufLit, TStr)),
-              NoneVal => SomeVal(sufLit)
+              Some(prev2) => Some(TEBinOp(OpStrConcat, prev2, sufLit, TStr)),
+              None => Some(sufLit)
             }
           } else {
             withExpr
           }
       })
       match builtOpt {
-        SomeVal(res) => res,
-        NoneVal => TELitStr("")
+        Some(res) => res,
+        None => TELitStr("")
       }
     },
     ELitUnit => TELitUnit,
 
     EVar(name) => {
       match ctx.env.get(name) {
-        SomeVal(entry) => {
+        Some(entry) => {
           match entry {
             EnvLocal(t) => TELocalVar(name, zonkTy(st, t)),
             EnvMutLocal(t, effLbl, declFrame) => {
@@ -704,7 +704,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             EnvBuiltin(_, _) => fail("builtin '" ++ name ++ "' must be called directly as a function")
           }
         },
-        NoneVal => fail("unbound variable '" ++ name ++ "'")
+        None => fail("unbound variable '" ++ name ++ "'")
       }
     },
 
@@ -760,9 +760,27 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           TEBinOp(op, tl, tr, intTarget)
         },
         OpLt | OpLe | OpGt | OpGe => {
-          unifyTy(st, texprTy(tl), numTarget)
-          unifyTy(st, texprTy(tr), numTarget)
-          TEBinOp(op, tl, tr, TBool)
+          unifyTy(st, texprTy(tl), texprTy(tr))
+          let zOrd = zonkTy(st, texprTy(tl))
+          match zOrd {
+            TInt | TInt64 | TFloat => TEBinOp(op, tl, tr, TBool),
+            TStr | TBytes | TBool | TUnit | TArray(_) | TEnum(_, _) => {
+              addWanted(st, "Ord", zOrd)
+              let cmpCall = TETraitCall("Ord", "cmp", zOrd, [], [], [tl, tr], REmpty, TInt)
+              TEBinOp(op, cmpCall, TELitInt(0), TBool)
+            },
+            TVar(_) => {
+              if ctx.traits.has("Ord") {
+                addWanted(st, "Ord", zOrd)
+                let cmpCall = TETraitCall("Ord", "cmp", zOrd, [], [], [tl, tr], REmpty, TInt)
+                TEBinOp(op, cmpCall, TELitInt(0), TBool)
+              } else {
+                unifyTy(st, zOrd, TInt)
+                TEBinOp(op, tl, tr, TBool)
+              }
+            },
+            _ => fail("type error: ordering operator requires an 'Ord' implementation (got '" ++ ppTy(zOrd) ++ "')")
+          }
         },
         OpAnd | OpOr => {
           unifyTy(st, texprTy(tl), TBool)
@@ -779,8 +797,28 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           unifyTy(st, eqTy, texprTy(tr))
           let zEq = zonkTy(st, eqTy)
           match zEq {
-            TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TVar(_) => TEBinOp(op, tl, tr, TBool),
-            _ => fail("type error: '==' and '!=' only support primitive types (got '" ++ ppTy(zEq) ++ "'; use '.eq(...)' from 'std/traits')")
+            TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit => TEBinOp(op, tl, tr, TBool),
+            TArray(_) | TEnum(_, _) => {
+              addWanted(st, "Eq", zEq)
+              let eqCall = TETraitCall("Eq", "eq", zEq, [], [], [tl, tr], REmpty, TBool)
+              match op {
+                OpNeq => TEUnaryNot(eqCall),
+                _ => eqCall
+              }
+            },
+            TVar(_) => {
+              if ctx.traits.has("Eq") {
+                addWanted(st, "Eq", zEq)
+                let eqCall = TETraitCall("Eq", "eq", zEq, [], [], [tl, tr], REmpty, TBool)
+                match op {
+                  OpNeq => TEUnaryNot(eqCall),
+                  _ => eqCall
+                }
+              } else {
+                TEBinOp(op, tl, tr, TBool)
+              }
+            },
+            _ => fail("type error: '==' and '!=' require an 'Eq' implementation (got '" ++ ppTy(zEq) ++ "')")
           }
         }
       }
@@ -797,11 +835,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELetMut(name, tyOpt, val, body) => {
       let tVal = inferExpr(st, ctx, val)
       let _ = match tyOpt {
-        SomeVal(te) => {
+        Some(te) => {
           let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, mkTyNameEnv([]), te)
           unifyTy(st, texprTy(tVal), annTy)
         },
-        NoneVal => ()
+        None => ()
       }
       let varTy = zonkTy(st, texprTy(tVal))
       let regionId = freshId(st)
@@ -826,7 +864,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EAssign(name, rhs) => {
       match ctx.env.get(name) {
-        SomeVal(EnvMutLocal(varTy, effLbl, declFrame)) => {
+        Some(EnvMutLocal(varTy, effLbl, declFrame)) => {
           let tRhs = inferExpr(st, ctx, rhs)
           unifyTy(st, texprTy(tRhs), varTy)
           let _ = if ctx.frameId != declFrame {
@@ -835,8 +873,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           } else { () }
           TEMutAssign(name, tRhs, zonkTy(st, varTy))
         },
-        SomeVal(_) => fail("type error: cannot assign to immutable binding '" ++ name ++ "' (declare with 'let mut " ++ name ++ " = ...')"),
-        NoneVal => fail("unbound variable '" ++ name ++ "'")
+        Some(_) => fail("type error: cannot assign to immutable binding '" ++ name ++ "' (declare with 'let mut " ++ name ++ " = ...')"),
+        None => fail("unbound variable '" ++ name ++ "'")
       }
     },
 
@@ -856,7 +894,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       })
       let lamEff = freshRowVar(st)
       let reqTails = refNew([])
-      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails) }, body)
+      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: Some(reqTails) }, body)
       finalizeLamRowTails(st, lamEff, refGet(reqTails))
       let retTy = zonkTy(st, texprTy(tBody))
       let effRow = zonkRow(st, lamEff)
@@ -869,15 +907,15 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let isBuiltin = match stripExprSpan(fnExpr) {
         EVar(fnName) => {
           match ctx.env.get(fnName) {
-            SomeVal(EnvBuiltin(bName, arity)) => SomeVal({ bName: bName, arity: arity }),
-            _ => NoneVal
+            Some(EnvBuiltin(bName, arity)) => Some({ bName: bName, arity: arity }),
+            _ => None
           }
         },
-        _ => NoneVal
+        _ => None
       }
       match isBuiltin {
-        SomeVal(bi) => inferBuiltinCall(st, ctx, bi.bName, bi.arity, args),
-        NoneVal => {
+        Some(bi) => inferBuiltinCall(st, ctx, bi.bName, bi.arity, args),
+        None => {
           let tFn = inferExpr(st, ctx, fnExpr)
           let zFnTy = zonkTy(st, texprTy(tFn))
           let tArgs = match zFnTy {
@@ -959,10 +997,10 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tRecv = inferExpr(st, ctx, recvExpr)
       let zRecv = zonkTy(st, texprTy(tRecv))
       match tyHeadKeyOpt(zRecv) {
-        SomeVal(headKey) => {
+        Some(headKey) => {
           let sccFnName = "__inh$" ++ headKey ++ "$" ++ mName
           match ctx.env.get(sccFnName) {
-            SomeVal(EnvScc(monoTy)) => {
+            Some(EnvScc(monoTy)) => {
               if ctx.staticInhFns.contains(sccFnName) {
                 fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
               } else { () }
@@ -986,7 +1024,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             },
             _ => {
               match ctx.inherents.get(headKey ++ "$" ++ mName) {
-                SomeVal(inh) => {
+                Some(inh) => {
                   if !inh.hasSelf {
                     fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
                   } else { () }
@@ -1012,10 +1050,10 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     _ => fail("internal error: non-arrow inherent scheme")
                   }
                 },
-                NoneVal => {
+                None => {
                   let hits = findTraitsWithMethod(ctx.traits, mName)
                   if hits.len() == 1 {
-                    inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, SomeVal(tRecv), args)
+                    inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
                   } else if hits.len() > 1 {
                     fail("ambiguous trait method '" ++ mName ++ "' (qualify as 'Trait." ++ mName ++ "(...)')")
                   } else {
@@ -1026,11 +1064,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             }
           }
         },
-        NoneVal => {
+        None => {
           let isUnknownVar = match zRecv { TVar(_) => true, _ => false }
           let hits = if isUnknownVar { findTraitsWithMethod(ctx.traits, mName) } else { [] }
           if isUnknownVar && hits.len() == 1 {
-            inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, SomeVal(tRecv), args)
+            inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
           } else if isUnknownVar && hits.len() > 1 {
             fail("ambiguous trait method '" ++ mName ++ "' on type variable; qualify as 'Trait." ++ mName ++ "(...)'")
           } else {
@@ -1051,9 +1089,9 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EQualVar(upperName, mName) => {
       match ctx.traits.get(upperName) {
-        SomeVal(trInfo) => {
+        Some(trInfo) => {
           match trInfo.methods.find(fn(m) => m.name == mName) {
-            SomeVal(mInfo) => {
+            Some(mInfo) => {
               let arity = mInfo.paramTys.len()
               let pNames = mInfo.paramTys.mapIdx(fn(i, _) => "__qv" ++ intToStr(i))
               let pExprs = pNames.map(fn(nm) => EVar(nm))
@@ -1063,41 +1101,41 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               })
               let lamEff = freshRowVar(st)
               let lamCtx = { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st) }
-              let tCall = inferTraitMethodCall(st, lamCtx, trInfo, mInfo, NoneVal, pExprs)
+              let tCall = inferTraitMethodCall(st, lamCtx, trInfo, mInfo, None, pExprs)
               let retTy = zonkTy(st, texprTy(tCall))
               let effRow = zonkRow(st, lamEff)
               let paramPairs = built.pairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
               let fnTy = TArrow(paramPairs.map(fn(p) => p.ty), retTy, effRow)
               TELam(paramPairs, tCall, effRow, fnTy)
             },
-            NoneVal => fail("trait '" ++ upperName ++ "' has no method '" ++ mName ++ "'")
+            None => fail("trait '" ++ upperName ++ "' has no method '" ++ mName ++ "'")
           }
         },
-        NoneVal => {
+        None => {
           match resolveTypeHeadKeyByName(ctx, upperName) {
-            SomeVal(hk) => {
+            Some(hk) => {
               let sccFnName = "__inh$" ++ hk ++ "$" ++ mName
               let arityOpt = match ctx.env.get(sccFnName) {
-                SomeVal(EnvScc(monoTy)) => {
+                Some(EnvScc(monoTy)) => {
                   match zonkTy(st, monoTy) {
-                    TArrow(ps, _, _) => SomeVal(ps.len()),
-                    _ => NoneVal
+                    TArrow(ps, _, _) => Some(ps.len()),
+                    _ => None
                   }
                 },
                 _ => {
                   match ctx.inherents.get(hk ++ "$" ++ mName) {
-                    SomeVal(inh) => {
+                    Some(inh) => {
                       match inh.scheme.ty {
-                        TArrow(ps, _, _) => SomeVal(ps.len()),
-                        _ => NoneVal
+                        TArrow(ps, _, _) => Some(ps.len()),
+                        _ => None
                       }
                     },
-                    NoneVal => NoneVal
+                    None => None
                   }
                 }
               }
               match arityOpt {
-                SomeVal(arity) => {
+                Some(arity) => {
                   let pNames = rangeMapLocal(arity)
                   let pExprs = pNames.map(fn(nm) => EVar(nm))
                   let built = pNames.fold({ pairs: [], env: ctx.env }, fn(acc, nm) => {
@@ -1107,20 +1145,20 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   let lamEff = freshRowVar(st)
                   let lamCtx = { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st) }
                   match inferStaticOrUfcsInherentCall(st, lamCtx, hk, mName, pExprs) {
-                    SomeVal(tCall) => {
+                    Some(tCall) => {
                       let retTy = zonkTy(st, texprTy(tCall))
                       let effRow = zonkRow(st, lamEff)
                       let paramPairs = built.pairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
                       let fnTy = TArrow(paramPairs.map(fn(p) => p.ty), retTy, effRow)
                       TELam(paramPairs, tCall, effRow, fnTy)
                     },
-                    NoneVal => fail("type '" ++ hk ++ "' has no associated function '" ++ mName ++ "'")
+                    None => fail("type '" ++ hk ++ "' has no associated function '" ++ mName ++ "'")
                   }
                 },
-                NoneVal => fail("type '" ++ hk ++ "' has no associated function '" ++ mName ++ "'")
+                None => fail("type '" ++ hk ++ "' has no associated function '" ++ mName ++ "'")
               }
             },
-            NoneVal => fail("unknown trait or type '" ++ upperName ++ "' in '" ++ upperName ++ "." ++ mName ++ "'")
+            None => fail("unknown trait or type '" ++ upperName ++ "' in '" ++ upperName ++ "." ++ mName ++ "'")
           }
         }
       }
@@ -1128,10 +1166,10 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     ECtor(enumOpt, ctorName, args) => {
       match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, enumOpt, ctorName) {
-        SomeVal(eInfo) => {
+        Some(eInfo) => {
           let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
-            SomeVal(c) => c,
-            NoneVal => fail("unknown constructor '" ++ ctorName ++ "'")
+            Some(c) => c,
+            None => fail("unknown constructor '" ++ ctorName ++ "'")
           }
           if args.len() != ctorEntry.fields.len() {
             fail("constructor '" ++ eInfo.name ++ "." ++ ctorName ++ "' expects " ++ intToStr(ctorEntry.fields.len()) ++ " argument(s), got " ++ intToStr(args.len()))
@@ -1147,7 +1185,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             TEEnumCtor(eInfo.name, ctorName, tArgs, resTy)
           }
         },
-        NoneVal => {
+        None => {
           if args.len() == 0 {
             let restRow = freshRowVar(st)
             TETag(ctorName, TELitUnit, TVariant(RExtend(ctorName, TUnit, restRow)))
@@ -1174,12 +1212,12 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             let armEnv = pRes.binds.fold(ctx.env, fn(e, b) => e.set(b.name, EnvLocal(zonkTy(st, b.ty))))
             let armCtx = { ...ctx, env: armEnv }
             let tGuard = match arm.guard {
-              SomeVal(ge) => {
+              Some(ge) => {
                 let tg = inferExpr(st, armCtx, ge)
                 unifyTy(st, texprTy(tg), TBool)
-                SomeVal(tg)
+                Some(tg)
               },
-              NoneVal => NoneVal
+              None => None
             }
             let tBody = inferExpr(st, armCtx, arm.body)
             unifyTy(st, texprTy(tBody), resTy)
@@ -1189,12 +1227,12 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let unguardedArms = tArms.filter(fn(ta) => ta.guard.isNone())
         let patMatrix = unguardedArms.map(fn(ta) => [zonkTPat(st, ta.pat)])
         match checkExhaustiveMatrix(st, ctx.enums, patMatrix, [zonkTy(st, scrTy)]) {
-          SomeVal(errMsg) => fail("type error: " ++ errMsg),
-          NoneVal => ()
+          Some(errMsg) => fail("type error: " ++ errMsg),
+          None => ()
         }
         let zScr = zonkTExpr(st, tScr)
         let zArms = tArms.map(fn(ta) => {
-            let zg = match ta.guard { SomeVal(ge) => SomeVal(zonkTExpr(st, ge)), NoneVal => NoneVal }
+            let zg = match ta.guard { Some(ge) => Some(zonkTExpr(st, ge)), None => None }
             { pat: zonkTPat(st, ta.pat), guard: zg, body: zonkTExpr(st, ta.body) }
         })
         TEMatch(zScr, zArms, zonkTy(st, resTy))
@@ -1203,10 +1241,10 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EPerform(effName, opName, args) => {
       match ctx.effects.get(effName) {
-        SomeVal(effInfo) => {
+        Some(effInfo) => {
           let opInfo = match effInfo.ops.find(fn(o) => o.name == opName) {
-            SomeVal(op) => op,
-            NoneVal => fail("effect '" ++ effName ++ "' has no operation '" ++ opName ++ "'")
+            Some(op) => op,
+            None => fail("effect '" ++ effName ++ "' has no operation '" ++ opName ++ "'")
           }
           if args.len() != opInfo.paramTys.len() {
             fail("effect operation '" ++ effName ++ "." ++ opName ++ "' expects " ++ intToStr(opInfo.paramTys.len()) ++ " argument(s), got " ++ intToStr(args.len()))
@@ -1230,25 +1268,25 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             TEPerform(effInfo.name, opName, tArgs, zonkTy(st, instRet))
           }
         },
-        NoneVal => {
+        None => {
           match ctx.traits.get(effName) {
-            SomeVal(trInfo) => {
+            Some(trInfo) => {
               match trInfo.methods.find(fn(m) => m.name == opName) {
-                SomeVal(mInfo) => inferTraitMethodCall(st, ctx, trInfo, mInfo, NoneVal, args),
-                NoneVal => fail("trait '" ++ effName ++ "' has no method '" ++ opName ++ "'")
+                Some(mInfo) => inferTraitMethodCall(st, ctx, trInfo, mInfo, None, args),
+                None => fail("trait '" ++ effName ++ "' has no method '" ++ opName ++ "'")
               }
             },
-            NoneVal => {
+            None => {
               let inhCallOpt = match resolveTypeHeadKeyByName(ctx, effName) {
-                SomeVal(hk) => inferStaticOrUfcsInherentCall(st, ctx, hk, opName, args),
-                NoneVal => NoneVal
+                Some(hk) => inferStaticOrUfcsInherentCall(st, ctx, hk, opName, args),
+                None => None
               }
               match inhCallOpt {
-                SomeVal(tCall) => tCall,
-                NoneVal => {
-                  match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, NoneVal, effName) {
-                    SomeVal(_) => inferExpr(st, ctx, EMethodCall(ECtor(NoneVal, effName, []), opName, args)),
-                    NoneVal => fail("unknown effect, trait, or associated function '" ++ effName ++ "." ++ opName ++ "'")
+                Some(tCall) => tCall,
+                None => {
+                  match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, None, effName) {
+                    Some(_) => inferExpr(st, ctx, EMethodCall(ECtor(None, effName, []), opName, args)),
+                    None => fail("unknown effect, trait, or associated function '" ++ effName ++ "." ++ opName ++ "'")
                   }
                 }
               }
@@ -1267,8 +1305,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         })
         let _ = handledEffs.fold((), fn(_, effName) => {
             let effInfo = match ctx.effects.get(effName) {
-              SomeVal(info) => info,
-              NoneVal => fail("unknown effect '" ++ effName ++ "' in handler")
+              Some(info) => info,
+              None => fail("unknown effect '" ++ effName ++ "' in handler")
             }
             let _ = effInfo.ops.fold((), fn(_, op) => {
                 let covered = clauses.any(fn(cl) => match cl { HClause(en, on, _, _) => en == effName && on == op.name })
@@ -1289,8 +1327,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let outerEff = ctx.currEff
         let effSetup = handledEffs.reverse().fold({ row: outerEff, instMaps: Map.empty(), canonEffs: [] }, fn(acc, eff) => {
             let eInfo = match ctx.effects.get(eff) {
-              SomeVal(info) => info,
-              NoneVal => fail("unknown effect '" ++ eff ++ "'")
+              Some(info) => info,
+              None => fail("unknown effect '" ++ eff ++ "'")
             }
             let inst = eInfo.tyParams.fold({ tm: [], tys: [] }, fn(ia, tv) => {
                 let ft = freshTyVar(st)
@@ -1311,12 +1349,12 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             match cl {
               HClause(en, on, pNames, cb) => {
                 let effInfo = match ctx.effects.get(en) {
-                  SomeVal(info) => info,
-                  NoneVal => fail("unknown effect '" ++ en ++ "'")
+                  Some(info) => info,
+                  None => fail("unknown effect '" ++ en ++ "'")
                 }
                 let opInfo = match effInfo.ops.find(fn(o) => o.name == on) {
-                  SomeVal(op) => op,
-                  NoneVal => fail("unknown op '" ++ on ++ "'")
+                  Some(op) => op,
+                  None => fail("unknown op '" ++ on ++ "'")
                 }
                 if pNames.len() != opInfo.paramTys.len() {
                   fail("handler clause '" ++ en ++ "." ++ on ++ "' expects " ++ intToStr(opInfo.paramTys.len()) ++ " parameter(s), got " ++ intToStr(pNames.len()))
@@ -1331,7 +1369,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     ...ctx,
                     env: pBuild.env,
                     currEff: outerEff,
-                    resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId })
+                    resumeCtx: Some({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId })
                   }
                   let tClauseBody = inferExpr(st, clCtx, cb)
                   unifyTy(st, texprTy(tClauseBody), resTy)
@@ -1347,8 +1385,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     EResume(arg) => {
       match ctx.resumeCtx {
-        NoneVal => fail("'resume(...)' can only be used inside a 'handle ... with' clause"),
-        SomeVal(rc) => {
+        None => fail("'resume(...)' can only be used inside a 'handle ... with' clause"),
+        Some(rc) => {
           let tArg = inferExpr(st, ctx, arg)
           unifyTy(st, texprTy(tArg), rc.opRet)
           let _ = if ctx.frameId != rc.clauseFrame {
@@ -1358,16 +1396,16 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                 unifyRow(st, "effect", ctx.currEff, RExtend(it.label, it.ty, rest))
             })
             match flatOuter.tail {
-              NoneVal => (),
-              SomeVal(rv) => {
+              None => (),
+              Some(rv) => {
                 match ctx.lamRowTails {
-                  SomeVal(rtRef) => {
+                  Some(rtRef) => {
                     let cur = refGet(rtRef)
                     if !cur.any(fn(x) => x == rv) {
                       refSet(rtRef, cur.push(rv))
                     } else { () }
                   },
-                  NoneVal => ()
+                  None => ()
                 }
               }
             }
@@ -1450,8 +1488,8 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
       arms.fold(acc1, fn(a, arm) => {
           let bvs = collectPatBoundVars(arm.pat, bound)
           let a2 = match arm.guard {
-            SomeVal(ge) => collectCallsExpr(bvs, ge, a),
-            NoneVal => a
+            Some(ge) => collectCallsExpr(bvs, ge, a),
+            None => a
           }
           collectCallsExpr(bvs, arm.body, a2)
       })
@@ -1527,20 +1565,20 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: Map<String, Array<String>>) -> A
           if r.startsWith("__dot$") {
             let mName = r.slice(6, r.len())
             match dotInhMap.get(mName) {
-              SomeVal(fnNames) => {
+              Some(fnNames) => {
                 fnNames.fold(acc, fn(a2, fnNm) => {
                     match nameToIdx.get(fnNm) {
-                      SomeVal(idx) => if a2.contains(idx) { a2 } else { a2.push(idx) },
-                      NoneVal => a2
+                      Some(idx) => if a2.contains(idx) { a2 } else { a2.push(idx) },
+                      None => a2
                     }
                 })
               },
-              NoneVal => acc
+              None => acc
             }
           } else {
             match nameToIdx.get(r) {
-              SomeVal(idx) => if acc.contains(idx) { acc } else { acc.push(idx) },
-              NoneVal => acc
+              Some(idx) => if acc.contains(idx) { acc } else { acc.push(idx) },
+              None => acc
             }
           }
       })
@@ -1723,7 +1761,7 @@ fn collectTyExprVars(te: TyExpr, acc: Array<String>) -> Array<String> {
     TyVar(v) => acc.pushUnique(v),
     TyApp(_, args) => args.fold(acc, fn(a, x) => collectTyExprVars(x, a)),
     TyRecord(fs, _) => fs.fold(acc, fn(a, f) => collectTyExprVars(f.ty, a)),
-    TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { SomeVal(p) => collectTyExprVars(p, a), NoneVal => a }),
+    TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { Some(p) => collectTyExprVars(p, a), None => a }),
     TyArrow(ps, ret, _) => collectTyExprVars(ret, ps.fold(acc, fn(a, p) => collectTyExprVars(p, a)))
   }
 }
@@ -1776,11 +1814,11 @@ fn solveTraitConstraint(
       },
       _ => {
         match tyHeadKeyOpt(zt) {
-          NoneVal => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
-          SomeVal(headKey) => {
+          None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
+          Some(headKey) => {
             match implMap.get(traitName ++ "$" ++ headKey) {
-              NoneVal => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
-              SomeVal(impInfo) => {
+              None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
+              Some(impInfo) => {
                 let tm = impInfo.tyVars.fold([], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
                 let instTgt = substVarsTy(tm, [], impInfo.targetTy)
                 unifyTy(st, zt, instTgt)
@@ -1799,8 +1837,8 @@ fn solveTraitConstraint(
 
 fn addUnqualCtor(ucMap: Map<String, String>, ctorNm: String, enumNm: String) -> Map<String, String> {
   match ucMap.get(ctorNm) {
-    NoneVal => ucMap.set(ctorNm, enumNm),
-    SomeVal(prev) => {
+    None => ucMap.set(ctorNm, enumNm),
+    Some(prev) => {
       if prev == enumNm || prev.startsWith("$AMBIG$") {
         ucMap
       } else {
@@ -1867,24 +1905,24 @@ fn inferModuleBody(
       iface.pubImpls.each(fn(imp) => {
           let key = imp.traitName ++ "$" ++ imp.headKey
           match implMap.get(key) {
-            SomeVal(ex) => {
+            Some(ex) => {
               if ex.originMod != imp.originMod {
                 fail("conflicting imported impls of trait '" ++ imp.traitName ++ "' for type '" ++ imp.headKey ++ "'")
               }
             },
-            NoneVal => { implMap = implMap.set(key, imp) }
+            None => { implMap = implMap.set(key, imp) }
           }
       })
       iface.pubInherents.each(fn(inh) => {
           let key = inh.headKey ++ "$" ++ inh.methodName
           refSet(canonSchemeRef, refGet(canonSchemeRef).set(inh.implFnName, inh.scheme))
           match inhMap.get(key) {
-            SomeVal(ex) => {
+            Some(ex) => {
               if ex.originMod != inh.originMod {
                 fail("conflicting imported inherent method '" ++ inh.headKey ++ "." ++ inh.methodName ++ "'")
               }
             },
-            NoneVal => { inhMap = inhMap.set(key, inh) }
+            None => { inhMap = inhMap.set(key, inh) }
           }
       })
       iface.pubFns.each(fn(fnKv) => {
@@ -1948,26 +1986,26 @@ fn inferModuleBody(
             if effDecl.isPub {
               op.params.each(fn(p) => {
                   match p.ty {
-                    SomeVal(_) => (),
-                    NoneVal => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
+                    Some(_) => (),
+                    None => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit type for parameter '" ++ p.name ++ "'")
                   }
               })
               match op.retTy {
-                SomeVal(_) => (),
-                NoneVal => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
+                Some(_) => (),
+                None => fail("pub effect '" ++ effDecl.name ++ "." ++ op.name ++ "' must specify an explicit return type")
               }
             }
 
             let nameEnv = mkTyNameEnv(effParamInit.names)
             let paramTys = op.params.map(fn(p) => {
                 match p.ty {
-                  SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
-                  NoneVal => freshTyVar(st)
+                  Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+                  None => freshTyVar(st)
                 }
             })
             let retTy = match op.retTy {
-              SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
-              NoneVal => freshTyVar(st)
+              Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+              None => freshTyVar(st)
             }
             let explicitTvs = refGet(nameEnv.tyNames).fold([], fn(acc, kv) => {
                 match kv.v {
@@ -2031,8 +2069,8 @@ fn inferModuleBody(
               let nameEnv = mkTyNameEnv(exInit.names)
               let pTys = md.params.map(fn(p) => {
                   match p.ty {
-                    SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
-                    NoneVal => fail("trait method '" ++ td.name ++ "." ++ md.name ++ "' must specify explicit parameter types")
+                    Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+                    None => fail("trait method '" ++ td.name ++ "." ++ md.name ++ "' must specify explicit parameter types")
                   }
               })
               let firstIsSelf = match pTys[0] {
@@ -2044,11 +2082,11 @@ fn inferModuleBody(
               }
               let rTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, md.retTy)
               let effRow = match md.effRow {
-                NoneVal => REmpty,
-                SomeVal(er) => {
+                None => REmpty,
+                Some(er) => {
                   let tail = match er.rest {
-                    NoneVal => REmpty,
-                    SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+                    None => REmpty,
+                    Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
                   }
                   er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
                 }
@@ -2103,23 +2141,23 @@ fn inferModuleBody(
       refSet(st.currSpan, imp.span)
       // Check if `pub impl <WitInterface> { ... }` is implementing an exported WIT interface!
       let witIfaceOpt = match imp.traitOpt {
-        SomeVal(_) => NoneVal,
-        NoneVal => {
+        Some(_) => None,
+        None => {
           match imp.targetTy {
             TyCon(iNm) => {
               if !enumArityMap.has(iNm) && !aliasMap.has(iNm) {
                 effMap.get(iNm)
               } else {
-                NoneVal
+                None
               }
             },
-            _ => NoneVal
+            _ => None
           }
         }
       }
 
       match witIfaceOpt {
-        SomeVal(wEff) => {
+        Some(wEff) => {
           if !imp.isPub {
             fail("WIT interface implementation must be declared 'pub impl " ++ wEff.localName ++ "'")
           }
@@ -2131,8 +2169,8 @@ fn inferModuleBody(
           imp.methods.each(fn(md) => {
               refSet(st.currSpan, md.span)
               match wEff.ops.find(fn(op) => op.name == md.name) {
-                NoneVal => fail("WIT interface '" ++ wEff.localName ++ "' has no function '" ++ md.name ++ "'"),
-                SomeVal(op) => {
+                None => fail("WIT interface '" ++ wEff.localName ++ "' has no function '" ++ md.name ++ "'"),
+                Some(op) => {
                   if md.params.len() != op.paramTys.len() {
                     fail("WIT export '" ++ wEff.localName ++ "." ++ md.name ++ "' expects " ++ intToStr(op.paramTys.len()) ++ " parameter(s), got " ++ intToStr(md.params.len()))
                   }
@@ -2143,10 +2181,10 @@ fn inferModuleBody(
               }
           })
         },
-        NoneVal => {
+        None => {
           let kind = match imp.traitOpt {
-            SomeVal(trName) => { isTrait: true, trName: trName, tgtTe: imp.targetTy },
-            NoneVal => {
+            Some(trName) => { isTrait: true, trName: trName, tgtTe: imp.targetTy },
+            None => {
               match imp.targetTy {
                 TyApp(uName, tArgs) => {
                   if traitMap.has(uName) && tArgs.len() == 1 {
@@ -2177,14 +2215,14 @@ fn inferModuleBody(
           let probeEnv = mkTyNameEnv(probeInit.names)
           let probeTgt = elaborateTyExpr(st, aliasMap, enumArityMap, probeEnv, kind.tgtTe)
           let headKey = match tyHeadKeyOpt(probeTgt) {
-            SomeVal(hk) => hk,
-            NoneVal => fail("impl target must be a concrete primitive, Array, Ref, or enum type, got '" ++ ppTy(probeTgt) ++ "'")
+            Some(hk) => hk,
+            None => fail("impl target must be a concrete primitive, Array, Ref, or enum type, got '" ++ ppTy(probeTgt) ++ "'")
           }
 
           if kind.isTrait {
             let trInfo = match traitMap.get(kind.trName) {
-              SomeVal(ti) => ti,
-              NoneVal => fail("unknown trait '" ++ kind.trName ++ "' in impl")
+              Some(ti) => ti,
+              None => fail("unknown trait '" ++ kind.trName ++ "' in impl")
             }
             let implKey = trInfo.name ++ "$" ++ headKey
             if implMap.has(implKey) {
@@ -2205,8 +2243,8 @@ fn inferModuleBody(
             let mMaps = imp.methods.map(fn(md) => {
                 refSet(st.currSpan, md.span)
                 let tm = match trInfo.methods.find(fn(x) => x.name == md.name) {
-                  SomeVal(x) => x,
-                  NoneVal => fail("unknown trait method '" ++ md.name ++ "'")
+                  Some(x) => x,
+                  None => fail("unknown trait method '" ++ md.name ++ "'")
                 }
                 if md.params.len() != tm.paramTys.len() {
                   fail("impl method '" ++ trInfo.name ++ "." ++ md.name ++ "' expects " ++ intToStr(tm.paramTys.len()) ++ " parameter(s), got " ++ intToStr(md.params.len()))
@@ -2215,8 +2253,8 @@ fn inferModuleBody(
                 let patchedParams = md.params.mapIdx(fn(idx, p) => {
                     if idx == 0 {
                       match p.ty {
-                        SomeVal(_) => p,
-                        NoneVal => { name: p.name, ty: SomeVal(kind.tgtTe) }
+                        Some(_) => p,
+                        None => { name: p.name, ty: Some(kind.tgtTe) }
                       }
                     } else {
                       p
@@ -2268,8 +2306,8 @@ fn inferModuleBody(
                   md.params.mapIdx(fn(idx, p) => {
                       if idx == 0 {
                         match p.ty {
-                          SomeVal(_) => p,
-                          NoneVal => { name: p.name, ty: SomeVal(kind.tgtTe) }
+                          Some(_) => p,
+                          None => { name: p.name, ty: Some(kind.tgtTe) }
                         }
                       } else {
                         p
@@ -2342,21 +2380,21 @@ fn inferModuleBody(
           let nameEnv = mkTyNameEnv(tpInit.names)
           let paramPairs = fnDecl.params.map(fn(p) => {
               let pt = match p.ty {
-                SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
-                NoneVal => freshTyVar(st)
+                Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+                None => freshTyVar(st)
               }
               { name: p.name, ty: pt }
           })
           let fnRetTy = match fnDecl.retTy {
-            SomeVal(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
-            NoneVal => freshTyVar(st)
+            Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
+            None => freshTyVar(st)
           }
           let fnEff = match fnDecl.effRow {
-            NoneVal => freshRowVar(st),
-            SomeVal(er) => {
+            None => freshRowVar(st),
+            Some(er) => {
               let tail = match er.rest {
-                NoneVal => REmpty,
-                SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+                None => REmpty,
+                Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
               }
               er.effs.reverse().fold(tail, fn(eAcc, it) => {
                   let canonEff = refGet(st.effAliases).getOr(it.name, it.name)
@@ -2370,7 +2408,7 @@ fn inferModuleBody(
 
           // Enforce trait method signature contract if this is a synthesized `__impl$...` function
           let implPinIds = match implMethodSpecs.get(fnDecl.name) {
-            SomeVal(ims) => {
+            Some(ims) => {
               let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ims.targetTyExpr)
               let implCount = ims.implTyParams.len()
               let implVarIds = tpInit.orderedIds.take(implCount)
@@ -2392,23 +2430,23 @@ fn inferModuleBody(
               unifyRow(st, "effect", fnEff, expEff)
               implVarIds.concat(exBuild.ids)
             },
-            NoneVal => {
+            None => {
               match inhMethodSpecs.get(fnDecl.name) {
-                SomeVal(inhS) => {
+                Some(inhS) => {
                   if inhS.hasSelf {
                     let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, inhS.targetTyExpr)
                     unifyTy(st, paramPairs[0].ty, elabTgt)
                   } else { () }
                   tpInit.orderedIds
                 },
-                NoneVal => {
+                None => {
                   match witExpSpecs.get(fnDecl.name) {
-                    SomeVal(ws) => {
+                    Some(ws) => {
                       unifyTyListLoop(st, paramPairs.map(fn(p) => p.ty), ws.paramTys, 0)
                       unifyTy(st, fnRetTy, ws.retTy)
                       tpInit.orderedIds
                     },
-                    NoneVal => tpInit.orderedIds
+                    None => tpInit.orderedIds
                   }
                 }
               }
@@ -2439,8 +2477,8 @@ fn inferModuleBody(
             currEff: sp.fnEff,
             activeLocals: [],
             frameId: freshId(st),
-            resumeCtx: NoneVal,
-            lamRowTails: NoneVal
+            resumeCtx: None,
+            lamRowTails: None
           }
           let tBody = inferExpr(st, ctx, sp.fnDecl.body)
           refSet(st.currSpan, sp.fnDecl.span)
@@ -2516,7 +2554,7 @@ fn inferModuleBody(
           refSet(st.currSpan, rb.fnDecl.span)
           // Verify `impl` methods do not demand undeclared trait bounds on `impl` type variables!
           match implMethodSpecs.get(rb.fnDecl.name) {
-            SomeVal(ims) => {
+            Some(ims) => {
               let declaredZonked = rb.declBounds.fold([], fn(acc, db) => {
                   match zonkTy(st, TVar(db.tyVar)) {
                     TVar(zv) => pushUniqueConstraint(acc, { traitName: db.traitName, tyVar: zv }),
@@ -2529,7 +2567,7 @@ fn inferModuleBody(
                   }
               })
             },
-            NoneVal => ()
+            None => ()
           }
 
           let finalParams = rb.paramPairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
@@ -2591,8 +2629,8 @@ fn inferModuleBody(
           let pRowVars = fb.finalParams.map(fn(p) => collectVarsTy(p.ty, { tvs: [], rvs: [] }).rvs)
           let chk = analyzeSpawnSoundnessExpr(curSchemes, pNames, pRowVars, Map.empty(), [], fb.finalBody)
           match chk.errOpt {
-            SomeVal(errMsg) => fail(errMsg),
-            NoneVal => ()
+            Some(errMsg) => fail(errMsg),
+            None => ()
           }
           let scheme = curSchemes.getOr(fb.fnDecl.name, {
               tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
@@ -2601,7 +2639,7 @@ fn inferModuleBody(
           env = env.set(fb.fnDecl.name, EnvPoly(fb.fnDecl.name, scheme))
 
           match inhMethodSpecs.get(fb.fnDecl.name) {
-            SomeVal(inhS) => {
+            Some(inhS) => {
               let inhInfo = {
                 isPub: inhS.isPub,
                 hasSelf: inhS.hasSelf,
@@ -2614,7 +2652,7 @@ fn inferModuleBody(
               inhMap = inhMap.set(inhS.headKey ++ "$" ++ inhS.methodName, inhInfo)
               localInhs = localInhs.push(inhInfo)
             },
-            NoneVal => ()
+            None => ()
           }
 
           let tf = {
@@ -2638,8 +2676,8 @@ fn inferModuleBody(
 
   let orderedTFns = allFnDecls.fold([], fn(acc, fd) => {
       match tFnMap.get(fd.name) {
-        SomeVal(tf) => acc.push(tf),
-        NoneVal => acc
+        Some(tf) => acc.push(tf),
+        None => acc
       }
   })
 
@@ -2669,8 +2707,8 @@ fn inferModuleBody(
 
   let localImpls = localImplKeys.fold([], fn(acc, k) => {
       match implMap.get(k) {
-        SomeVal(imp) => acc.push(imp),
-        NoneVal => acc
+        Some(imp) => acc.push(imp),
+        None => acc
       }
   })
 

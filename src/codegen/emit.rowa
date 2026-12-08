@@ -88,8 +88,8 @@ fn unpackClosureCapturesLoop(
     let capLocal = allocTempLocal(fnSt, capVt)
     refSet(fnSt.localMap, mapSetStr(refGet(fnSt.localMap), cap.name, capLocal))
     let _ = match mapGetStr(parentCells, cap.name) {
-      SomeVal(refIdx) => refSet(fnSt.cellMap, mapSetStr(refGet(fnSt.cellMap), cap.name, refIdx)),
-      NoneVal => ()
+      Some(refIdx) => refSet(fnSt.cellMap, mapSetStr(refGet(fnSt.cellMap), cap.name, refIdx)),
+      None => ()
     }
     let step = ByteSeq.concatAll([insLocalGet(typedEnvLocal), insStructGet(closSubIdx, i + 1), insLocalSet(capLocal)])
     unpackClosureCapturesLoop(cg, fnSt, parentCells, typedEnvLocal, closSubIdx, captures, i + 1, accCode.concat(step))
@@ -146,7 +146,7 @@ fn emitLambdaClosure(
     localMap: refNew(initLocals),
     cellMap: refNew([]),
     evMap: refNew(initEv),
-    handlerTgt: NoneVal,
+    handlerTgt: None,
     blockDepth: refNew(0),
     tailLoops: refNew([])
   }
@@ -200,8 +200,8 @@ fn emitTopFnAsClosure(cg: CGState, fnSt: FnCG, fnName: String, tyArgs: Array<Ty>
 
 fn getHandlerTgt(fnSt: FnCG) -> HandlerTarget {
   match fnSt.handlerTgt {
-    SomeVal(t) => t,
-    NoneVal => fail("codegen internal error: missing handler target")
+    Some(t) => t,
+    None => fail("codegen internal error: missing handler target")
   }
 }
 
@@ -256,8 +256,8 @@ fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
     TEMatch(_, _, _) => emitHandlerClauseReturning(cg, fnSt, e),
     abortExpr => {
       match tgt.abortTagIdx {
-        SomeVal(tagIdx) => emitExpr(cg, fnSt, abortExpr).concat(insThrowTag(tagIdx)),
-        NoneVal => fail("codegen internal error: aborting branch without abort tag")
+        Some(tagIdx) => emitExpr(cg, fnSt, abortExpr).concat(insThrowTag(tagIdx)),
+        None => fail("codegen internal error: aborting branch without abort tag")
       }
     }
   }
@@ -302,13 +302,13 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: TExpr) -> ByteSeq {
       let tbCode = emitHandlerClauseReturning(cg, fnSt, tb)
       let ebCode = emitHandlerClauseReturning(cg, fnSt, eb)
       refSet(fnSt.blockDepth, d0)
-      ByteSeq.concatAll([condCode, insIfElse(BTEmpty, tbCode, SomeVal(ebCode)), insUnreachable()])
+      ByteSeq.concatAll([condCode, insIfElse(BTEmpty, tbCode, Some(ebCode)), insUnreachable()])
     },
-    TEMatch(scr, arms, _) => emitMatchGen(cg, fnSt, scr, arms, NoneVal, 2),
+    TEMatch(scr, arms, _) => emitMatchGen(cg, fnSt, scr, arms, None, 2),
     abortExpr => {
       match tgt.abortTagIdx {
-        SomeVal(tagIdx) => emitExpr(cg, fnSt, abortExpr).concat(insThrowTag(tagIdx)),
-        NoneVal => fail("codegen internal error: aborting branch without abort tag")
+        Some(tagIdx) => emitExpr(cg, fnSt, abortExpr).concat(insThrowTag(tagIdx)),
+        None => fail("codegen internal error: aborting branch without abort tag")
       }
     }
   }
@@ -327,8 +327,8 @@ fn emitLitStrBytes(cg: CGState, s: String) -> ByteSeq {
   let bArrIdx = byteArrTypeIdx()
   let interned = internStringData(cg, s)
   match interned.segOpt {
-    NoneVal => insI32Const(0).concat(insArrayNewDefault(bArrIdx)),
-    SomeVal(segIdx) => ByteSeq.concatAll([insI32Const(0), insI32Const(interned.byteLen), insArrayNewData(bArrIdx, segIdx)])
+    None => insI32Const(0).concat(insArrayNewDefault(bArrIdx)),
+    Some(segIdx) => ByteSeq.concatAll([insI32Const(0), insI32Const(interned.byteLen), insArrayNewData(bArrIdx, segIdx)])
   }
 }
 
@@ -540,8 +540,8 @@ fn emitMatchArmsBlocksLoop(
     let d0 = refGet(fnSt.blockDepth)
     refSet(fnSt.blockDepth, d0 + 2)
     let guardCode = match arm.guard {
-      SomeVal(ge) => ByteSeq.concatAll([emitExpr(cg, fnSt, ge), insI32Eqz(), insBrIf(0)]),
-      NoneVal => BEmpty
+      Some(ge) => ByteSeq.concatAll([emitExpr(cg, fnSt, ge), insI32Eqz(), insBrIf(0)]),
+      None => BEmpty
     }
     let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
     refSet(fnSt.blockDepth, d0)
@@ -565,12 +565,12 @@ fn emitMatchGen(
   let scrLocal = allocTempLocal(fnSt, scrVt)
   let setupCode = emitExpr(cg, fnSt, scr).concat(insLocalSet(scrLocal))
   let bt = match resVtOpt {
-    SomeVal(vt) => BTVal(vt),
-    NoneVal => BTEmpty
+    Some(vt) => BTVal(vt),
+    None => BTEmpty
   }
   let hasResVal = match resVtOpt {
-    SomeVal(_) => true,
-    NoneVal => false
+    Some(_) => true,
+    None => false
   }
   let bodyBlocks = emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, 0, BEmpty)
   let tailUnreach = if hasResVal { BEmpty } else { insUnreachable() }
@@ -655,37 +655,37 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
     TELitStr(s) => {
       let interned = internStringData(cg, s)
       match interned.segOpt {
-        NoneVal => insI32Const(0).concat(insArrayNewDefault(bArrIdx)),
-        SomeVal(segIdx) => ByteSeq.concatAll([insI32Const(0), insI32Const(interned.byteLen), insArrayNewData(bArrIdx, segIdx)])
+        None => insI32Const(0).concat(insArrayNewDefault(bArrIdx)),
+        Some(segIdx) => ByteSeq.concatAll([insI32Const(0), insI32Const(interned.byteLen), insArrayNewData(bArrIdx, segIdx)])
       }
     },
 
     TELocalVar(name, _) => {
       match mapGetStr(refGet(fnSt.localMap), name) {
-        SomeVal(idx) => insLocalGet(idx),
-        NoneVal => fail("codegen error: unbound local '" ++ name ++ "'")
+        Some(idx) => insLocalGet(idx),
+        None => fail("codegen error: unbound local '" ++ name ++ "'")
       }
     },
 
     TEMutVarGet(name, _) => {
       let idx = match mapGetStr(refGet(fnSt.localMap), name) {
-        SomeVal(i) => i,
-        NoneVal => fail("codegen error: unbound mutable local '" ++ name ++ "'")
+        Some(i) => i,
+        None => fail("codegen error: unbound mutable local '" ++ name ++ "'")
       }
       match mapGetStr(refGet(fnSt.cellMap), name) {
-        SomeVal(refIdx) => insLocalGet(idx).concat(insStructGet(refIdx, 0)),
-        NoneVal => insLocalGet(idx)
+        Some(refIdx) => insLocalGet(idx).concat(insStructGet(refIdx, 0)),
+        None => insLocalGet(idx)
       }
     },
 
     TEMutAssign(name, rhs, _) => {
       let idx = match mapGetStr(refGet(fnSt.localMap), name) {
-        SomeVal(i) => i,
-        NoneVal => fail("codegen error: unbound mutable local '" ++ name ++ "'")
+        Some(i) => i,
+        None => fail("codegen error: unbound mutable local '" ++ name ++ "'")
       }
       match mapGetStr(refGet(fnSt.cellMap), name) {
-        SomeVal(refIdx) => ByteSeq.concatAll([insLocalGet(idx), emitExpr(cg, fnSt, rhs), insStructSet(refIdx, 0), insI32Const(0)]),
-        NoneVal => ByteSeq.concatAll([emitExpr(cg, fnSt, rhs), insLocalSet(idx), insI32Const(0)])
+        Some(refIdx) => ByteSeq.concatAll([insLocalGet(idx), emitExpr(cg, fnSt, rhs), insStructSet(refIdx, 0), insI32Const(0)]),
+        None => ByteSeq.concatAll([emitExpr(cg, fnSt, rhs), insLocalSet(idx), insI32Const(0)])
       }
     },
 
@@ -910,7 +910,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
           refSet(fnSt.blockDepth, d0 + 1)
           let rCode = emitExpr(cg, fnSt, rhs)
           refSet(fnSt.blockDepth, d0)
-          lCode.concat(insIfElse(BTVal(VTI32), rCode, SomeVal(insI32Const(0))))
+          lCode.concat(insIfElse(BTVal(VTI32), rCode, Some(insI32Const(0))))
         },
         OpOr => {
           let lCode = emitExpr(cg, fnSt, lhs)
@@ -918,7 +918,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
           refSet(fnSt.blockDepth, d0 + 1)
           let rCode = emitExpr(cg, fnSt, rhs)
           refSet(fnSt.blockDepth, d0)
-          lCode.concat(insIfElse(BTVal(VTI32), insI32Const(1), SomeVal(rCode)))
+          lCode.concat(insIfElse(BTVal(VTI32), insI32Const(1), Some(rCode)))
         },
         OpStrConcat => {
           ByteSeq.concatAll([emitExpr(cg, fnSt, lhs), emitExpr(cg, fnSt, rhs), insCall(refGet(cg.rtConcatIdx))])
@@ -1038,7 +1038,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       let tCode = emitExprAt(cg, fnSt, inTail, tb)
       let eCode = emitExprAt(cg, fnSt, inTail, eb)
       refSet(fnSt.blockDepth, d0)
-      cCode.concat(insIfElse(BTVal(vt), tCode, SomeVal(eCode)))
+      cCode.concat(insIfElse(BTVal(vt), tCode, Some(eCode)))
     },
 
     TELam(params, body, eff, _) => {
@@ -1047,18 +1047,18 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
 
     TEApp(fnExpr, args, _, _) => {
       let directOpt = match fnExpr {
-        TETopFnRef(fnName, tyArgs, rowArgs, _) => SomeVal({ fnName: fnName, tyArgs: tyArgs, rowArgs: rowArgs }),
-        _ => NoneVal
+        TETopFnRef(fnName, tyArgs, rowArgs, _) => Some({ fnName: fnName, tyArgs: tyArgs, rowArgs: rowArgs }),
+        _ => None
       }
       match directOpt {
-        SomeVal(dir) => {
+        Some(dir) => {
           let mono = ensureMonoFn(cg, dir.fnName, dir.tyArgs, dir.rowArgs)
           let evCode = emitPushEvArgs(fnSt, mono.effNames)
           let argsCode = args.fold(BEmpty, fn(acc, a) => acc.concat(emitExpr(cg, fnSt, a)))
           let callIns = if inTail { insReturnCall(mono.funcIdx) } else { insCall(mono.funcIdx) }
           ByteSeq.concatAll([evCode, argsCode, callIns])
         },
-        NoneVal => {
+        None => {
           let fnTy = texprTy(fnExpr)
           let closLay = match fnTy {
             TArrow(ps, ret, eff) => getClosureLayout(cg, ps, ret, eff),
@@ -1113,7 +1113,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
           emitExpr(cg, fnSt, idx), insLocalTee(idxLoc),
           insLocalGet(vLoc), insStructGet(lay.viewIdx, 0),
           insI32GeU(),
-          insIfElse(BTEmpty, insUnreachable(), NoneVal),
+          insIfElse(BTEmpty, insUnreachable(), None),
           insLocalGet(vLoc), insStructGet(lay.viewIdx, 1), insStructGet(lay.bufIdx, 1),
           insLocalGet(idxLoc),
           insArrayGet(lay.rawIdx)
@@ -1160,8 +1160,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       })
       let pushCode = tgtLay.fields.fold(BEmpty, fn(acc, tf) => {
           match mapGetStr(evaled.uLocals, tf.label) {
-            SomeVal(fl) => acc.concat(insLocalGet(fl)),
-            NoneVal => {
+            Some(fl) => acc.concat(insLocalGet(fl)),
+            None => {
               let oldIdx = baseLay.fields.findIdx(fn(bf) => bf.label == tf.label)
               ByteSeq.concatAll([acc, insLocalGet(baseLocal), insStructGet(baseLay.structIdx, oldIdx)])
             }
@@ -1201,7 +1201,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
 
     TEMatch(scr, arms, resTy) => {
       let resVt = toValType(cg, resTy)
-      emitMatchGen(cg, fnSt, scr, arms, SomeVal(resVt), if inTail { 1 } else { 0 })
+      emitMatchGen(cg, fnSt, scr, arms, Some(resVt), if inTail { 1 } else { 0 })
     },
 
     TEEnumCtor(enumName, ctor, args, resTy) => {
@@ -1223,16 +1223,16 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
     TETraitCall(trName, mName, selfTy, extraTys, rowArgs, args, _, _) => {
       let closedSelf = closeTy(selfTy)
       let headKey = match tyHeadKeyOpt(closedSelf) {
-        SomeVal(hk) => hk,
-        NoneVal => fail(`codegen error: trait '${trName}' called on unresolved type ${ppTy(closedSelf)}`)
+        Some(hk) => hk,
+        None => fail(`codegen error: trait '${trName}' called on unresolved type ${ppTy(closedSelf)}`)
       }
       let impInfo = match cg.implMap.get(`${trName}\$${headKey}`) {
-        SomeVal(info) => info,
-        NoneVal => fail(`codegen error: missing impl of trait '${trName}' for type '${headKey}'`)
+        Some(info) => info,
+        None => fail(`codegen error: missing impl of trait '${trName}' for type '${headKey}'`)
       }
       let implFnName = match impInfo.methods.find(fn(m) => m.methodName == mName) {
-        SomeVal(mm) => mm.implFnName,
-        NoneVal => fail(`codegen error: missing method '${mName}' in impl '${trName}\$${headKey}'`)
+        Some(mm) => mm.implFnName,
+        None => fail(`codegen error: missing method '${mName}' in impl '${trName}\$${headKey}'`)
       }
       let tm = matchTargetTyVars(impInfo.targetTy, closedSelf, [])
       let implTyArgs = impInfo.tyVars.map(fn(tv) => mapGetIntOr(tm, tv, TUnit))
@@ -1251,8 +1251,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       } else {
         let opLay = evLay.ops[opIdx]
         let evLocal = match mapGetStr(refGet(fnSt.evMap), effName) {
-          SomeVal(l) => l,
-          NoneVal => fail("codegen internal error: unhandled effect '" ++ effName ++ "' at perform")
+          Some(l) => l,
+          None => fail("codegen internal error: unhandled effect '" ++ effName ++ "' at perform")
         }
         let closLocal = allocTempLocal(fnSt, VTRefNull(opLay.closLayout.closBaseIdx))
         let head = ByteSeq.concatAll([
@@ -1284,7 +1284,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       } else {
         clauses.any(fn(cl) => match cl { THClause(_, _, _, _, cb) => clauseCanAbort(cb) })
       }
-      let abortTagOpt = if hasAbort { SomeVal(allocTag(cg, resVt)) } else { NoneVal }
+      let abortTagOpt = if hasAbort { Some(allocTag(cg, resVt)) } else { None }
 
       let parentLocals = refGet(fnSt.localMap)
       let parentCells = refGet(fnSt.cellMap)
@@ -1299,8 +1299,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
           let evLay = getEvStructLayout(cg, effName)
           let pushOpsCode = evLay.ops.fold(BEmpty, fn(opsAcc, opLay) => {
               let clMatch = match clauses.find(fn(cl) => match cl { THClause(en, on, _, _, _) => en == effName && on == opLay.opName }) {
-                SomeVal(cl) => cl,
-                NoneVal => fail("codegen internal error: missing clause")
+                Some(cl) => cl,
+                None => fail("codegen internal error: missing clause")
               }
               match clMatch {
                 THClause(_, _, cParams, _, cBody) => {
@@ -1328,7 +1328,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
                     localMap: refNew([]),
                     cellMap: refNew([]),
                     evMap: refNew([]),
-                    handlerTgt: if isDeepHandle { NoneVal } else { SomeVal({ isPolyRet: opLay.isPolyRet, abortTagIdx: abortTagOpt }) },
+                    handlerTgt: if isDeepHandle { None } else { Some({ isPolyRet: opLay.isPolyRet, abortTagIdx: abortTagOpt }) },
                     blockDepth: refNew(0),
                     tailLoops: refNew([])
                   }
@@ -1378,8 +1378,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       refSet(fnSt.evMap, parentEvs)
 
       let wrappedBody = match abortTagOpt {
-        SomeVal(tagIdx) => insCatchTagBlock(resVt, tagIdx, bodyCode),
-        NoneVal => bodyCode
+        Some(tagIdx) => insCatchTagBlock(resVt, tagIdx, bodyCode),
+        None => bodyCode
       }
       builtEv.setupCode.concat(wrappedBody)
     },
@@ -1426,8 +1426,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
 
     TEJump(loopId, jumpArgs, _) => {
       let tgt = match refGet(fnSt.tailLoops).find(fn(tl) => tl.loopId == loopId) {
-        SomeVal(t) => t,
-        NoneVal => fail(`codegen internal error: unbound tail-loop target ${loopId}`)
+        Some(t) => t,
+        None => fail(`codegen internal error: unbound tail-loop target ${loopId}`)
       }
       let m = arrLen(jumpArgs)
       let assignCode = if m == 0 {
@@ -1530,7 +1530,7 @@ fn drainWorklist(cg: CGState) -> Unit {
           localMap: refNew(initLocals),
           cellMap: refNew([]),
           evMap: refNew(initEv),
-          handlerTgt: NoneVal,
+          handlerTgt: None,
           blockDepth: refNew(0),
           tailLoops: refNew([])
         }
@@ -1549,8 +1549,8 @@ fn collectOrderedFuncs(compiled: Map<Int, FuncBody>, startIdx: Int, endIdx: Int)
   let mut acc = []
   range(startIdx, endIdx, fn(fIdx) => {
       match compiled.get(fIdx) {
-        SomeVal(fb) => { acc = arrPush(acc, fb) },
-        NoneVal => fail(`codegen internal error: missing compiled body for funcIdx ${fIdx}`)
+        Some(fb) => { acc = arrPush(acc, fb) },
+        None => fail(`codegen internal error: missing compiled body for funcIdx ${fIdx}`)
       }
   })
   acc
@@ -1676,13 +1676,13 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
   let mut rootUnhandledEffs: Array<String> = []
   rootExpFnNames.each(fn(rfn) => {
       match fnMap0.get(rfn) {
-        SomeVal(fDecl) => {
+        Some(fDecl) => {
           let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
           let rm0 = zipSubstRowLoop(fDecl.rowVars, defaultRAs, 0, [])
           let closedEff = closeRow(substVarsRow([], rm0, fDecl.effRow))
           canonEffNames(closedEff).each(fn(en) => { rootUnhandledEffs = rootUnhandledEffs.pushUnique(en) })
         },
-        NoneVal => ()
+        None => ()
       }
   })
 
@@ -1691,7 +1691,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       if rootUnhandledEffs.contains(uo.effName) {
         let impName = `imp_${arrLen(usedWitItems)}`
         match findWitImportForEffOp(reg, uo.effName, uo.opName, impName) {
-          SomeVal(wItem) => {
+          Some(wItem) => {
             usedWitItems = arrPush(usedWitItems, { effName: uo.effName, opName: uo.opName, item: wItem })
             match wItem {
               UWIFunc(_, wf, _) => {
@@ -1703,7 +1703,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
               UWIResDrop(_, _, _) => ()
             }
           },
-          NoneVal => ()
+          None => ()
         }
       } else { () }
   })
@@ -1811,43 +1811,43 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
             let fs = reach.futSpecs[st.fsi]
             let pfx = `fut_${st.fsi}`
             let elCanonOpt = match fs.elemTy {
-              TUnit => NoneVal,
-              other => SomeVal(rowaTyToCanonTy(reg, witLookup, other))
+              TUnit => None,
+              other => Some(rowaTyToCanonTy(reg, witLookup, other))
             }
             let rNew = if fs.hasNew {
               let nm = `${pfx}_new`
               let r = addCoreImport(cg, st.imps, "cm", nm, [], [VTI64])
-              { imps: r.imps, nmOpt: SomeVal(nm), idxOpt: SomeVal(r.idx) }
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
             } else {
-              { imps: st.imps, nmOpt: NoneVal, idxOpt: NoneVal }
+              { imps: st.imps, nmOpt: None, idxOpt: None }
             }
             let rRead = if fs.hasRead {
               let nm = `${pfx}_read`
               let r = addCoreImport(cg, rNew.imps, "cm", nm, [VTI32, VTI32], [VTI32])
-              { imps: r.imps, nmOpt: SomeVal(nm), idxOpt: SomeVal(r.idx) }
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
             } else {
-              { imps: rNew.imps, nmOpt: NoneVal, idxOpt: NoneVal }
+              { imps: rNew.imps, nmOpt: None, idxOpt: None }
             }
             let rWrite = if fs.hasWrite {
               let nm = `${pfx}_write`
               let r = addCoreImport(cg, rRead.imps, "cm", nm, [VTI32, VTI32], [VTI32])
-              { imps: r.imps, nmOpt: SomeVal(nm), idxOpt: SomeVal(r.idx) }
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
             } else {
-              { imps: rRead.imps, nmOpt: NoneVal, idxOpt: NoneVal }
+              { imps: rRead.imps, nmOpt: None, idxOpt: None }
             }
             let rDropR = if fs.hasDropR {
               let nm = `${pfx}_drop_r`
               let r = addCoreImport(cg, rWrite.imps, "cm", nm, [VTI32], [])
-              { imps: r.imps, nmOpt: SomeVal(nm), idxOpt: SomeVal(r.idx) }
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
             } else {
-              { imps: rWrite.imps, nmOpt: NoneVal, idxOpt: NoneVal }
+              { imps: rWrite.imps, nmOpt: None, idxOpt: None }
             }
             let rDropW = if fs.hasDropW {
               let nm = `${pfx}_drop_w`
               let r = addCoreImport(cg, rDropR.imps, "cm", nm, [VTI32], [])
-              { imps: r.imps, nmOpt: SomeVal(nm), idxOpt: SomeVal(r.idx) }
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
             } else {
-              { imps: rDropR.imps, nmOpt: NoneVal, idxOpt: NoneVal }
+              { imps: rDropR.imps, nmOpt: None, idxOpt: None }
             }
 
             let nextSpecs = arrPush(st.specs, {
@@ -1919,8 +1919,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                   let entryHostSig = internHostFuncSig(cg, liftSig.coreParams, liftSig.coreResults)
                   let entryExpNm = `exp_${st.exi}_${ist.efi}`
                   let retCanonOpt = match wf.retTy {
-                    SomeVal(rt) => SomeVal(resolveWitTyToCanon(reg, eIfc, rt)),
-                    NoneVal => NoneVal
+                    Some(rt) => Some(resolveWitTyToCanon(reg, eIfc, rt)),
+                    None => None
                   }
                   let trSig = computeTaskReturnSig(retCanonOpt)
                   if wf.isAsync {
@@ -1935,8 +1935,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                             liftSig: liftSig,
                             entryHostSigIdx: entryHostSig,
                             entryExportName: entryExpNm,
-                            cbExportNameOpt: SomeVal(`${entryExpNm}_cb`),
-                            trNameOpt: SomeVal(trNm),
+                            cbExportNameOpt: Some(`${entryExpNm}_cb`),
+                            trNameOpt: Some(trNm),
                             trFuncIdx: rTr.idx,
                             retCanonOpt: retCanonOpt,
                             trSig: trSig
@@ -1952,8 +1952,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                             liftSig: liftSig,
                             entryHostSigIdx: entryHostSig,
                             entryExportName: entryExpNm,
-                            cbExportNameOpt: NoneVal,
-                            trNameOpt: NoneVal,
+                            cbExportNameOpt: None,
+                            trNameOpt: None,
                             trFuncIdx: 0,
                             retCanonOpt: retCanonOpt,
                             trSig: trSig
@@ -2061,7 +2061,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       })
 
       let fullCompRt: CompRtInfo = { ...baseCompRt, futHelpers: futHelpersMap }
-      refSet(cg.compRtOpt, SomeVal(fullCompRt))
+      refSet(cg.compRtOpt, Some(fullCompRt))
 
       // 4. Synthesize `$mkHostEv_<Eff>` builders for all effects needed by exported WIT `pub impl` functions!
       let initNeededEffs: Array<String> = []
@@ -2076,8 +2076,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                 } else {
                   let pf = pe.funcs[ist.pfi]
                   let fDecl = match cg.fnMap.get(pf.rowaFnName) {
-                    SomeVal(d) => d,
-                    NoneVal => fail(`component codegen error: missing implementation function '${pf.rowaFnName}'`)
+                    Some(d) => d,
+                    None => fail(`component codegen error: missing implementation function '${pf.rowaFnName}'`)
                   }
                   let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
                   let rm0 = zipSubstRowLoop(fDecl.rowVars, defaultRAs, 0, [])
@@ -2096,8 +2096,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
           } else {
             let en = neededEffs[st.nei]
             let effInfo = match tprog.effects.find(fn(e) => e.name == en) {
-              SomeVal(info) => info,
-              NoneVal => fail(`component codegen error: unknown effect '${en}'`)
+              Some(info) => info,
+              None => fail(`component codegen error: unknown effect '${en}'`)
             }
             let evLay = getEvStructLayout(cg, en)
             let pushOps = loop({ oi: 0, code: BEmpty }, fn(ost) => {
@@ -2107,8 +2107,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                   let opInfo = effInfo.ops[ost.oi]
                   let opLay = evLay.ops[ost.oi]
                   let witImpOpt = match witImpIndexed.find(fn(wi) => wi.effName == en && wi.opName == opInfo.name) {
-                    SomeVal(hit) => SomeVal({ item: hit.item, coreFuncIdx: hit.coreFuncIdx }),
-                    NoneVal => NoneVal
+                    Some(hit) => Some({ item: hit.item, coreFuncIdx: hit.coreFuncIdx }),
+                    None => None
                   }
                   let opCode = emitWitHostOpClosure(cg, fullCompRt, en, opInfo, opLay, witImpOpt, reg)
                   Next({ oi: ost.oi + 1, code: ost.code.concat(opCode) })
@@ -2148,8 +2148,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                 } else {
                   let fp = pe.funcs[fst.fpi]
                   let fDecl = match cg.fnMap.get(fp.rowaFnName) {
-                    SomeVal(d) => d,
-                    NoneVal => fail(`component codegen error: missing '${fp.rowaFnName}'`)
+                    Some(d) => d,
+                    None => fail(`component codegen error: missing '${fp.rowaFnName}'`)
                   }
                   let defaultTAs = fDecl.tyVars.map(fn(_) => TUnit)
                   let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
@@ -2222,8 +2222,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                     let fnStK = newDummyFnSt(2)
                     let unboxedValCode = insLocalGet(1).concat(unboxFromAnyRef(cg, closedRet))
                     let callTaskReturn = match fp.retCanonOpt {
-                      NoneVal => insCall(fp.trFuncIdx),
-                      SomeVal(rCt) => {
+                      None => insCall(fp.trFuncIdx),
+                      Some(rCt) => {
                         if fp.trSig.indirectParams {
                           let trPtrLoc = allocTempLocal(fnStK, VTI32)
                           ByteSeq.concatAll([
@@ -2251,10 +2251,10 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                             BTVal(VTAnyRef),
                             ByteSeq.concatAll([
                                 insGlobalGet(0), insI32Const(0), insI32Ne(),
-                                insIfElse(BTEmpty, ByteSeq.concatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+                                insIfElse(BTEmpty, ByteSeq.concatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), None),
                                 insI32Const(0), insRefI31()
                             ]),
-                            SomeVal(ByteSeq.concatAll([
+                            Some(ByteSeq.concatAll([
                                   insI32Const(1), insGlobalSet(4),
                                   insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()
                             ]))
@@ -2306,15 +2306,15 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
                     })
                     refSet(cg.exports, arrPush(refGet(cg.exports), { name: fp.entryExportName, funcIdx: entryFuncIdx }))
                     match fp.cbExportNameOpt {
-                      SomeVal(cbNm) => refSet(cg.exports, arrPush(refGet(cg.exports), { name: cbNm, funcIdx: sharedCbFuncIdx })),
-                      NoneVal => ()
+                      Some(cbNm) => refSet(cg.exports, arrPush(refGet(cg.exports), { name: cbNm, funcIdx: sharedCbFuncIdx })),
+                      None => ()
                     }
                   } else {
                     // Synchronous `canon lift` export!
                     let callMono = ByteSeq.concatAll([pushEvCode, pushRowaArgs, insCall(mono.funcIdx)])
                     let lowerRet = match fp.retCanonOpt {
-                      NoneVal => callMono.concat(insDrop()),
-                      SomeVal(rCt) => {
+                      None => callMono.concat(insDrop()),
+                      Some(rCt) => {
                         if fp.liftSig.usesRetPtr {
                           let rPtrLoc = allocTempLocal(fnSt, VTI32)
                           ByteSeq.concatAll([
@@ -2399,7 +2399,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
           funcs: orderedFuncs,
           dataSegments: refGet(cg.dataSegments)
         },
-        SomeVal({ modName: "env", itemName: "memory", minPages: 8 }),
+        Some({ modName: "env", itemName: "memory", minPages: 8 }),
         coreGlobals
       )
 

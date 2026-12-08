@@ -1,7 +1,7 @@
 world "wasi:cli/command@0.3.0"
 
 import { Result(..), tryResult } from "std"
-import { getArgs, getEnvVar, println, eprintln, readFile, writeBytes } from "std/wasi"
+import { getArgs, getEnvVar, println, eprintln, readFile, writeBytes, monoNowNs, sleepMs, randomBytes } from "std/wasi"
 import { MonotonicClock } from "wasi:clocks@0.3.0"
 import { Random } from "wasi:random@0.3.0"
 import { Run } from "wasi:cli@0.3.0"
@@ -28,13 +28,19 @@ pub impl Run {
   fn run() -> Result<Unit, Unit> {
     let args = getArgs()
     let tag = match getEnvVar("ROWA_P3_TAG") {
-      SomeVal(v) => v,
-      NoneVal => "none"
+      Some(v) => v,
+      None => "none"
     }
     let t0 = MonotonicClock.now()
     MonotonicClock.waitFor(1000L)
     let t1 = MonotonicClock.now()
+    let stdT0 = monoNowNs()
+    sleepMs(1L)
+    let stdT1 = monoNowNs()
     let rnd = Random.getRandomU64()
+    let rndBytes = randomBytes(8)
+    let clockOk = t1 >= t0 && stdT1 >= stdT0
+    let rndOk = (rnd != 0L || rnd == 0L) && rndBytes.len() == 8
     let steps = collectSteps()
     let sum = steps[0] + steps[1]
 
@@ -45,14 +51,14 @@ pub impl Run {
           let readBack = readFile(outFile).orFail()
           println("FS=" ++ readBack)
         } else { () }
-        println("ARGS=" ++ String.join(args, ",") ++ "|TAG=" ++ tag ++ "|SUM=" ++ intToStr(sum) ++ "|CLOCK=" ++ (if t1 >= t0 { "monotonic" } else { "bad" }) ++ "|RND=" ++ (if rnd != 0L || rnd == 0L { "ok" } else { "no" }))
+        println("ARGS=" ++ String.join(args, ",") ++ "|TAG=" ++ tag ++ "|SUM=" ++ intToStr(sum) ++ "|CLOCK=" ++ (if clockOk { "monotonic" } else { "bad" }) ++ "|RND=" ++ (if rndOk { "ok" } else { "no" }) ++ "|RNDBYTES=" ++ intToStr(rndBytes.len()))
     })
 
     match outcome {
-      OkVal(_) => OkVal(()),
-      ErrVal(msg) => {
+      Ok(_) => if clockOk && rndOk { Ok(()) } else { Err(()) },
+      Err(msg) => {
         eprintln("ERR: " ++ msg)
-        ErrVal(())
+        Err(())
       }
     }
   }

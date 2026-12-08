@@ -70,13 +70,13 @@ fn mergeForbidArgs(a: Array<ForbidSpawnArg>, b: Array<ForbidSpawnArg>) -> Array<
 }
 
 fn emptySpawnRes() -> SpawnSoundnessRes {
-  { effs: [], paramIdxs: [], forbidArgs: [], errOpt: NoneVal }
+  { effs: [], paramIdxs: [], forbidArgs: [], errOpt: None }
 }
 
 fn pickFirstOptStr(a: Opt<String>, b: Opt<String>) -> Opt<String> {
   match a {
-    SomeVal(_) => a,
-    NoneVal => b
+    Some(_) => a,
+    None => b
   }
 }
 
@@ -95,8 +95,8 @@ pub fn spawnSchemeMetaEq(a: Scheme, b: Scheme) -> Bool {
   a.forbidSpawnArgs.len() == b.forbidSpawnArgs.len() &&
   a.forbidSpawnArgs.all(fn(fa) => {
       match b.forbidSpawnArgs.find(fn(fb) => fb.paramIdx == fa.paramIdx) {
-        SomeVal(fb) => fa.effs.len() == fb.effs.len(),
-        NoneVal => false
+        Some(fb) => fa.effs.len() == fb.effs.len(),
+        None => false
       }
   })
 }
@@ -225,8 +225,8 @@ fn collectMutAssignedCallables(
           } else {
             let lm1 = dropShadowedLocals(localMap, pNames)
             let a2 = match arm.guard {
-              SomeVal(g) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, lm1, varName, g, a),
-              NoneVal => a
+              Some(g) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, lm1, varName, g, a),
+              None => a
             }
             collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, lm1, varName, arm.body, a2)
           }
@@ -278,20 +278,20 @@ fn callableEffectsOfExpr(
     },
     TETopFnRef(fnName, _, _, fnTy) => {
       match canonSchemes.get(fnName) {
-        SomeVal(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
-        NoneVal => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
+        Some(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
+        None => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
       }
     },
     TESccFnRef(fnName, fnTy) => {
       match canonSchemes.get(fnName) {
-        SomeVal(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
-        NoneVal => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
+        Some(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
+        None => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
       }
     },
     TELocalVar(x, ty) | TEMutVarGet(x, ty) => {
       match localMap.get(x) {
-        SomeVal(sum) => sum,
-        NoneVal => {
+        Some(sum) => sum,
+        None => {
           let idx = fnParams.findIdx(fn(p) => p == x)
           if idx >= 0 {
             { effs: concreteArrowEffs(ty), paramIdxs: [idx] }
@@ -423,14 +423,14 @@ fn directEffectsOfBody(
       let targetSchOpt = match fnExpr {
         TETopFnRef(fnNm, _, _, _) => canonSchemes.get(fnNm),
         TESccFnRef(fnNm, _) => canonSchemes.get(fnNm),
-        _ => NoneVal
+        _ => None
       }
       args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(mergeCallableSummary(fDir, fCall), fn(acc, it) => {
           let aDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, it.a)
           let aCall0 = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, it.a)
           let discharged = match targetSchOpt {
-            SomeVal(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
-            NoneVal => []
+            Some(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
+            None => []
           }
           let aCall = {
             effs: aCall0.effs.filter(fn(en) => !discharged.contains(en)),
@@ -466,8 +466,8 @@ fn directEffectsOfBody(
       arms.fold(sDir, fn(acc, arm) => {
           let lm1 = dropShadowedLocals(localMap, collectTPatNames(arm.pat, []))
           let gDir = match arm.guard {
-            SomeVal(g) => directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, g),
-            NoneVal => emptyCallableSummary()
+            Some(g) => directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, g),
+            None => emptyCallableSummary()
           }
           mergeCallableSummary(acc, mergeCallableSummary(gDir, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, arm.body)))
       })
@@ -503,11 +503,11 @@ fn displayEffNameForDiag(en: String) -> String {
 
 fn checkCrossedAgainstActive(crossedEffs: Array<String>, activeNonTail: Array<String>) -> Opt<String> {
   match crossedEffs.find(fn(en) => activeNonTail.contains(en)) {
-    SomeVal(en) => {
+    Some(en) => {
       let disp = displayEffNameForDiag(en)
-      SomeVal(`effect error: non-tail-resumptive or multi-shot handler for '${disp}' cannot intercept operations across 'spawn' fiber boundary (handle '${disp}' inside the spawned task instead)`)
+      Some(`effect error: non-tail-resumptive or multi-shot handler for '${disp}' cannot intercept operations across 'spawn' fiber boundary (handle '${disp}' inside the spawned task instead)`)
     },
-    NoneVal => NoneVal
+    None => None
   }
 }
 
@@ -524,13 +524,13 @@ pub fn analyzeSpawnSoundnessExpr(
     TELocalVar(_, _) | TEMutVarGet(_, _) => emptySpawnRes(),
     TETopFnRef(fnName, _, _, _) | TESccFnRef(fnName, _) => {
       match canonSchemes.get(fnName) {
-        SomeVal(sch) => {
+        Some(sch) => {
           effs: sch.spawnEffs,
           paramIdxs: [],
           forbidArgs: [],
           errOpt: checkCrossedAgainstActive(sch.spawnEffs, activeNonTail)
         },
-        NoneVal => emptySpawnRes()
+        None => emptySpawnRes()
       }
     },
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
@@ -596,7 +596,7 @@ pub fn analyzeSpawnSoundnessExpr(
       let targetSchOpt = match fnExpr {
         TETopFnRef(fnNm, _, _, _) => canonSchemes.get(fnNm),
         TESccFnRef(fnNm, _) => canonSchemes.get(fnNm),
-        _ => NoneVal
+        _ => None
       }
       let paramForbidHere = match fnExpr {
         TELocalVar(pNm, _) => {
@@ -615,16 +615,16 @@ pub fn analyzeSpawnSoundnessExpr(
       }
       let argsFold = args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(fRes, fn(acc, it) => {
           let extraNonTail = match targetSchOpt {
-            SomeVal(sch) => {
+            Some(sch) => {
               sch.forbidSpawnArgs.fold([], fn(ea, fa) => {
                   if fa.paramIdx == it.idx { mergeUniqueStrs(ea, fa.effs) } else { ea }
               })
             },
-            NoneVal => []
+            None => []
           }
           let discharged = match targetSchOpt {
-            SomeVal(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
-            NoneVal => []
+            Some(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
+            None => []
           }
           let aRes0 = analyzeSpawnSoundnessExpr(
             canonSchemes,
@@ -641,7 +641,7 @@ pub fn analyzeSpawnSoundnessExpr(
           mergeSpawnRes(acc, aRes)
       })
       let spawnedViaParams = match targetSchOpt {
-        SomeVal(sch) => {
+        Some(sch) => {
           sch.spawnParamIdxs.fold(emptyCallableSummary(), fn(acc, pIdx) => {
               if pIdx < args.len() {
                 mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[pIdx]))
@@ -650,7 +650,7 @@ pub fn analyzeSpawnSoundnessExpr(
               }
           })
         },
-        NoneVal => emptyCallableSummary()
+        None => emptyCallableSummary()
       }
       mergeSpawnRes(argsFold, {
           effs: spawnedViaParams.effs,
@@ -681,8 +681,8 @@ pub fn analyzeSpawnSoundnessExpr(
       arms.fold(sRes, fn(acc, arm) => {
           let lm1 = dropShadowedLocals(localMap, collectTPatNames(arm.pat, []))
           let gRes = match arm.guard {
-            SomeVal(g) => analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, lm1, activeNonTail, g),
-            NoneVal => emptySpawnRes()
+            Some(g) => analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, lm1, activeNonTail, g),
+            None => emptySpawnRes()
           }
           mergeSpawnRes(acc, mergeSpawnRes(gRes, analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, lm1, activeNonTail, arm.body)))
       })

@@ -169,8 +169,8 @@ pub fn buildFields(headers: Array<(String, String)>) -> Result<Fields, HeaderErr
 
 pub fn requestPathWithQuery(req: Request) -> String {
   match req.getPathWithQuery() {
-    SomeVal(pq) => pq,
-    NoneVal => "/"
+    Some(pq) => pq,
+    None => "/"
   }
 }
 
@@ -179,9 +179,9 @@ pub fn requestHeader(req: Request, name: String) -> Opt<String> {
   let vals = hdrs.get(name)
   hdrs.drop()
   if arrLen(vals) > 0 {
-    SomeVal(bytesToStr(vals[0]))
+    Some(bytesToStr(vals[0]))
   } else {
-    NoneVal
+    None
   }
 }
 
@@ -200,63 +200,63 @@ pub fn readRequestBodyBytes(req: Request) -> Result<Bytes, ErrorCode> {
   let trRes = futureAwait(trailersFut)
   futureDropReadable(trailersFut)
   asyncSpawnBg(fn() => {
-      let _ = futureWrite(resTx, OkVal(()))
+      let _ = futureWrite(resTx, Ok(()))
       futureDropWritable(resTx)
   })
   match trRes {
-    OkVal(SomeVal(tr)) => {
+    Ok(Some(tr)) => {
       tr.drop()
-      OkVal(buf.toBytes())
+      Ok(buf.toBytes())
     },
-    OkVal(NoneVal) => OkVal(buf.toBytes()),
-    ErrVal(err) => ErrVal(err)
+    Ok(None) => Ok(buf.toBytes()),
+    Err(err) => Err(err)
   }
 }
 
 pub fn readRequestBodyStr(req: Request) -> Result<String, ErrorCode> {
   match readRequestBodyBytes(req) {
-    OkVal(bs) => OkVal(bytesToStr(bs)),
-    ErrVal(err) => ErrVal(err)
+    Ok(bs) => Ok(bytesToStr(bs)),
+    Err(err) => Err(err)
   }
 }
 
 pub fn intoWasiResponse(spec: HttpResponseSpec) -> Result<Response, ErrorCode> {
   match buildFields(spec.headers) {
-    ErrVal(_) => ErrVal(ErrorCode.InternalError(SomeVal("invalid HTTP response headers"))),
-    OkVal(hdrs) => {
+    Err(_) => Err(ErrorCode.InternalError(Some("invalid HTTP response headers"))),
+    Ok(hdrs) => {
       let (trailersRx, trailersTx) = futureNew()
       let bodyBytes = spec.body
       if bytesLen(bodyBytes) == 0 {
-        let (resp, txFut) = Response.new(hdrs, NoneVal, trailersRx)
+        let (resp, txFut) = Response.new(hdrs, None, trailersRx)
         if spec.status != 200 {
           match resp.setStatusCode(spec.status) {
-            OkVal(_) => (),
-            ErrVal(_) => ()
+            Ok(_) => (),
+            Err(_) => ()
           }
         } else { () }
         asyncSpawnBg(fn() => {
-            let _ = futureWrite(trailersTx, OkVal(NoneVal))
+            let _ = futureWrite(trailersTx, Ok(None))
             futureDropWritable(trailersTx)
             futureDropReadable(txFut)
         })
-        OkVal(resp)
+        Ok(resp)
       } else {
         let (bodyRx, bodyTx) = streamNew()
-        let (resp, txFut) = Response.new(hdrs, SomeVal(bodyRx), trailersRx)
+        let (resp, txFut) = Response.new(hdrs, Some(bodyRx), trailersRx)
         if spec.status != 200 {
           match resp.setStatusCode(spec.status) {
-            OkVal(_) => (),
-            ErrVal(_) => ()
+            Ok(_) => (),
+            Err(_) => ()
           }
         } else { () }
         asyncSpawnBg(fn() => {
             let _ = streamWriteBytes(bodyTx, bodyBytes)
             streamDropWritable(bodyTx)
-            let _ = futureWrite(trailersTx, OkVal(NoneVal))
+            let _ = futureWrite(trailersTx, Ok(None))
             futureDropWritable(trailersTx)
             futureDropReadable(txFut)
         })
-        OkVal(resp)
+        Ok(resp)
       }
     }
   }
@@ -284,8 +284,8 @@ pub fn getRequestSpec(
 ) -> HttpRequestSpec / {} {
   {
     method: Method.Get,
-    schemeOpt: SomeVal(scheme),
-    authorityOpt: SomeVal(authority),
+    schemeOpt: Some(scheme),
+    authorityOpt: Some(authority),
     pathWithQuery: pathWithQuery,
     headers: headers,
     body: strToBytes("")
@@ -294,25 +294,25 @@ pub fn getRequestSpec(
 
 pub fn intoWasiRequest(spec: HttpRequestSpec) -> Result<Request, ErrorCode> / { Fields, Request, Async } {
   match buildFields(spec.headers) {
-    ErrVal(_) => ErrVal(ErrorCode.InternalError(SomeVal("invalid HTTP request headers"))),
-    OkVal(hdrs) => {
+    Err(_) => Err(ErrorCode.InternalError(Some("invalid HTTP request headers"))),
+    Ok(hdrs) => {
       let (trailersRx, trailersTx) = futureNew()
       let bodyBytes = spec.body
       let req = if bytesLen(bodyBytes) == 0 {
-        let (r, txFut) = Request.new(hdrs, NoneVal, trailersRx, NoneVal)
+        let (r, txFut) = Request.new(hdrs, None, trailersRx, None)
         asyncSpawnBg(fn() => {
-            let _ = futureWrite(trailersTx, OkVal(NoneVal))
+            let _ = futureWrite(trailersTx, Ok(None))
             futureDropWritable(trailersTx)
             futureDropReadable(txFut)
         })
         r
       } else {
         let (bodyRx, bodyTx) = streamNew()
-        let (r, txFut) = Request.new(hdrs, SomeVal(bodyRx), trailersRx, NoneVal)
+        let (r, txFut) = Request.new(hdrs, Some(bodyRx), trailersRx, None)
         asyncSpawnBg(fn() => {
             let _ = streamWriteBytes(bodyTx, bodyBytes)
             streamDropWritable(bodyTx)
-            let _ = futureWrite(trailersTx, OkVal(NoneVal))
+            let _ = futureWrite(trailersTx, Ok(None))
             futureDropWritable(trailersTx)
             futureDropReadable(txFut)
         })
@@ -320,15 +320,15 @@ pub fn intoWasiRequest(spec: HttpRequestSpec) -> Result<Request, ErrorCode> / { 
       }
       let _ = req.setMethod(spec.method)
       match spec.schemeOpt {
-        SomeVal(_) => { let _ = req.setScheme(spec.schemeOpt) },
-        NoneVal => ()
+        Some(_) => { let _ = req.setScheme(spec.schemeOpt) },
+        None => ()
       }
       match spec.authorityOpt {
-        SomeVal(_) => { let _ = req.setAuthority(spec.authorityOpt) },
-        NoneVal => ()
+        Some(_) => { let _ = req.setAuthority(spec.authorityOpt) },
+        None => ()
       }
-      let _ = req.setPathWithQuery(SomeVal(spec.pathWithQuery))
-      OkVal(req)
+      let _ = req.setPathWithQuery(Some(spec.pathWithQuery))
+      Ok(req)
     }
   }
 }
@@ -353,26 +353,26 @@ pub fn readWasiResponse(resp: Response) -> Result<HttpResponseSpec, ErrorCode> /
   let trRes = futureAwait(trailersFut)
   futureDropReadable(trailersFut)
   asyncSpawnBg(fn() => {
-      let _ = futureWrite(resTx, OkVal(()))
+      let _ = futureWrite(resTx, Ok(()))
       futureDropWritable(resTx)
   })
   match trRes {
-    OkVal(SomeVal(tr)) => {
+    Ok(Some(tr)) => {
       tr.drop()
-      OkVal({ status: status, headers: headers, body: buf.toBytes() })
+      Ok({ status: status, headers: headers, body: buf.toBytes() })
     },
-    OkVal(NoneVal) => OkVal({ status: status, headers: headers, body: buf.toBytes() }),
-    ErrVal(err) => ErrVal(err)
+    Ok(None) => Ok({ status: status, headers: headers, body: buf.toBytes() }),
+    Err(err) => Err(err)
   }
 }
 
 pub fn sendHttpRequest(spec: HttpRequestSpec) -> Result<HttpResponseSpec, ErrorCode> / { Fields, Request, Response, Client, Async } {
   match intoWasiRequest(spec) {
-    ErrVal(err) => ErrVal(err),
-    OkVal(req) => {
+    Err(err) => Err(err),
+    Ok(req) => {
       match Client.send(req) {
-        ErrVal(err) => ErrVal(err),
-        OkVal(resp) => readWasiResponse(resp)
+        Err(err) => Err(err),
+        Ok(resp) => readWasiResponse(resp)
       }
     }
   }
@@ -394,7 +394,7 @@ pub fn withResponseHeaders(
   })
   let (resRx, resTx) = futureNew()
   let (bodyStream, trailersFut) = Response.consumeBody(resp, resRx)
-  let (newResp, newTxFut) = Response.new(mutHdrs, SomeVal(bodyStream), trailersFut)
+  let (newResp, newTxFut) = Response.new(mutHdrs, Some(bodyStream), trailersFut)
   if status != 200 {
     let _ = newResp.setStatusCode(status)
   } else { () }
@@ -404,5 +404,5 @@ pub fn withResponseHeaders(
       let _ = futureWrite(resTx, txRes)
       futureDropWritable(resTx)
   })
-  OkVal(newResp)
+  Ok(newResp)
 }

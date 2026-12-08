@@ -32,7 +32,7 @@ pub fn fsErrorToStr(e: FsError) -> String / {} {
     Pipe => "broken pipe",
     ReadOnly => "read-only filesystem",
     Unsupported => "unsupported operation",
-    Other(SomeVal(m)) => m,
+    Other(Some(m)) => m,
     _ => "filesystem error"
   }
 }
@@ -73,7 +73,7 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
   let dirs = Preopens.getDirectories()
   let n = arrLen(dirs)
   if n == 0 {
-    NoneVal
+    None
   } else {
     let isAbs = strLen(path) > 0 && strByteAt(path, 0) == 47
     let mut bestIdx = -1
@@ -105,7 +105,7 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
       })
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
-          SomeVal(cwd) => {
+          Some(cwd) => {
             if strStartsWithHelper(path, cwd ++ "/") {
               let dotIdx = findDirIdxByGuestPath(dirs, ".")
               if dotIdx >= 0 {
@@ -114,7 +114,7 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
               } else { () }
             } else { () }
           },
-          NoneVal => ()
+          None => ()
         }
       } else { () }
     } else {
@@ -126,7 +126,7 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
       } else { () }
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
-          SomeVal(cwd) => {
+          Some(cwd) => {
             let full = if strEq(cwd, "/") { "/" ++ cleanRel } else { cwd ++ "/" ++ cleanRel }
             let rootIdx = findDirIdxByGuestPath(dirs, "/")
             if rootIdx >= 0 {
@@ -134,7 +134,7 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
               bestRel = strSlice(full, 1, strLen(full))
             } else { () }
           },
-          NoneVal => ()
+          None => ()
         }
       } else { () }
       if bestIdx < 0 {
@@ -151,17 +151,17 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
     })
 
     if bestIdx < 0 {
-      NoneVal
+      None
     } else {
-      SomeVal((dirs[bestIdx].0, bestRel))
+      Some((dirs[bestIdx].0, bestRel))
     }
   }
 }
 
 pub fn readBytes(path: String) -> Result<Bytes, String> {
   match selectPreopenForPath(path) {
-    NoneVal => ErrVal("cannot access '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
-    SomeVal((dirDesc, relPath)) => {
+    None => Err("cannot access '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
+    Some((dirDesc, relPath)) => {
       let pf: PathFlags = { symlinkFollow: true }
       let of: OpenFlags = { create: false, directory: false, exclusive: false, truncate: false }
       let df: DescriptorFlags = {
@@ -175,8 +175,8 @@ pub fn readBytes(path: String) -> Result<Bytes, String> {
       let openRes = dirDesc.openAt(pf, relPath, of, df)
       dirDesc.drop()
       match openRes {
-        ErrVal(fe) => ErrVal("cannot read '" ++ path ++ "': " ++ fsErrorToStr(fe)),
-        OkVal(fileDesc) => {
+        Err(fe) => Err("cannot read '" ++ path ++ "': " ++ fsErrorToStr(fe)),
+        Ok(fileDesc) => {
           let (rx, fut) = fileDesc.readViaStream(0L)
           let seq = readAllBytesFromStream(rx)
           streamDropReadable(rx)
@@ -184,8 +184,8 @@ pub fn readBytes(path: String) -> Result<Bytes, String> {
           futureDropReadable(fut)
           fileDesc.drop()
           match ioRes {
-            OkVal(_) => OkVal(seq.toBytes()),
-            ErrVal(fe) => ErrVal("read error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+            Ok(_) => Ok(seq.toBytes()),
+            Err(fe) => Err("read error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
           }
         }
       }
@@ -195,15 +195,15 @@ pub fn readBytes(path: String) -> Result<Bytes, String> {
 
 pub fn readFile(path: String) -> Result<String, String> {
   match readBytes(path) {
-    OkVal(bs) => OkVal(bytesToStr(bs)),
-    ErrVal(e) => ErrVal(e)
+    Ok(bs) => Ok(bytesToStr(bs)),
+    Err(e) => Err(e)
   }
 }
 
 pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
   match selectPreopenForPath(path) {
-    NoneVal => ErrVal("cannot write '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
-    SomeVal((dirDesc, relPath)) => {
+    None => Err("cannot write '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
+    Some((dirDesc, relPath)) => {
       let pf: PathFlags = { symlinkFollow: true }
       let of: OpenFlags = { create: true, directory: false, exclusive: false, truncate: true }
       let df: DescriptorFlags = {
@@ -217,8 +217,8 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
       let openRes = dirDesc.openAt(pf, relPath, of, df)
       dirDesc.drop()
       match openRes {
-        ErrVal(fe) => ErrVal("cannot open '" ++ path ++ "' for writing: " ++ fsErrorToStr(fe)),
-        OkVal(fileDesc) => {
+        Err(fe) => Err("cannot open '" ++ path ++ "' for writing: " ++ fsErrorToStr(fe)),
+        Ok(fileDesc) => {
           let (rx, tx) = streamNew()
           let fut = fileDesc.writeViaStream(rx, 0L)
           let _ = streamWriteBytes(tx, data)
@@ -227,8 +227,8 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
           futureDropReadable(fut)
           fileDesc.drop()
           match ioRes {
-            OkVal(_) => OkVal(()),
-            ErrVal(fe) => ErrVal("write error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+            Ok(_) => Ok(()),
+            Err(fe) => Err("write error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
           }
         }
       }

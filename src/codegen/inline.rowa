@@ -101,7 +101,7 @@ fn containsResumeOrDeep(cpsSt: CpsState, e: TExpr) -> Bool {
     TERecUpdate(b, fs, _) => containsResumeOrDeep(cpsSt, b) || fs.any(fn(f) => containsResumeOrDeep(cpsSt, f.expr)),
     TEMatch(s, arms, _) => {
       containsResumeOrDeep(cpsSt, s) || arms.any(fn(a) => {
-          let gDeep = match a.guard { SomeVal(g) => containsResumeOrDeep(cpsSt, g), NoneVal => false }
+          let gDeep = match a.guard { Some(g) => containsResumeOrDeep(cpsSt, g), None => false }
           gDeep || containsResumeOrDeep(cpsSt, a.body)
       })
     },
@@ -135,7 +135,7 @@ fn astSize(e: TExpr) -> Int {
     TERecUpdate(b, fs, _) => fs.fold(1 + astSize(b), fn(n, f) => n + astSize(f.expr)),
     TEMatch(s, arms, _) => {
       arms.fold(1 + astSize(s), fn(n, a) => {
-          let gn = match a.guard { SomeVal(g) => astSize(g), NoneVal => 0 }
+          let gn = match a.guard { Some(g) => astSize(g), None => 0 }
           n + 1 + gn + astSize(a.body)
       })
     },
@@ -159,8 +159,8 @@ fn alphaRenamePat(
     TPLitUnit => { pat: TPLitUnit, patRen: patRen },
     TPVar(v, t) => {
       match mapGetStr(patRen, v) {
-        SomeVal(existing) => { pat: TPVar(existing, t), patRen: patRen },
-        NoneVal => {
+        Some(existing) => { pat: TPVar(existing, t), patRen: patRen },
+        None => {
           let fv = freshInlVar(cpsSt, v)
           { pat: TPVar(fv, t), patRen: mapSetStr(patRen, v, fv) }
         }
@@ -244,8 +244,8 @@ fn alphaRenameExpr(cpsSt: CpsState, ren: Array<{ k: String, v: String }>, e: TEx
           let pr = alphaRenamePat(cpsSt, [], arm.pat)
           let armRen = pr.patRen.fold(ren, fn(m, kv) => mapSetStr(m, kv.k, kv.v))
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(alphaRenameExpr(cpsSt, armRen, ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(alphaRenameExpr(cpsSt, armRen, ge)),
+            None => None
           }
           { pat: pr.pat, guard: g1, body: alphaRenameExpr(cpsSt, armRen, arm.body) }
       })
@@ -297,7 +297,7 @@ fn containsFnRef(targetFn: String, e: TExpr) -> Bool {
     TERecUpdate(b, fs, _) => containsFnRef(targetFn, b) || fs.any(fn(f) => containsFnRef(targetFn, f.expr)),
     TEMatch(s, arms, _) => {
       containsFnRef(targetFn, s) || arms.any(fn(a) => {
-          let gHas = match a.guard { SomeVal(g) => containsFnRef(targetFn, g), NoneVal => false }
+          let gHas = match a.guard { Some(g) => containsFnRef(targetFn, g), None => false }
           gHas || containsFnRef(targetFn, a.body)
       })
     },
@@ -380,7 +380,7 @@ fn checkSelfTailOnly(
         bad
       } else {
         arms.fold(okZero, fn(acc, arm) => {
-            let gHas = match arm.guard { SomeVal(g) => containsFnRef(calleeName, g), NoneVal => false }
+            let gHas = match arm.guard { Some(g) => containsFnRef(calleeName, g), None => false }
             if !acc.ok || gHas {
               bad
             } else {
@@ -393,15 +393,15 @@ fn checkSelfTailOnly(
       let selfHitOpt = match f {
         TETopFnRef(nm, subTAs, subRAs, _) => {
           if nm == calleeName {
-            SomeVal({ tas: subTAs, ras: subRAs })
+            Some({ tas: subTAs, ras: subRAs })
           } else {
-            NoneVal
+            None
           }
         },
-        _ => NoneVal
+        _ => None
       }
       match selfHitOpt {
-        SomeVal(hit) => {
+        Some(hit) => {
           if !inTail || recArgs.len() != paramNames.len() ||
           !tyListEq(hit.tas, expTAs) || !rowListEq(hit.ras, expRAs) ||
           recArgs.any(fn(a) => containsFnRef(calleeName, a)) {
@@ -416,7 +416,7 @@ fn checkSelfTailOnly(
             { ok: true, tailCount: 1, invMask: mask }
           }
         },
-        NoneVal => {
+        None => {
           if containsFnRef(calleeName, f) || recArgs.any(fn(a) => containsFnRef(calleeName, a)) {
             bad
           } else {
@@ -451,7 +451,7 @@ fn containsLocalVar(varName: String, e: TExpr) -> Bool {
     TERecUpdate(b, fs, _) => containsLocalVar(varName, b) || fs.any(fn(f) => containsLocalVar(varName, f.expr)),
     TEMatch(s, arms, _) => {
       containsLocalVar(varName, s) || arms.any(fn(a) => {
-          let gHas = match a.guard { SomeVal(g) => containsLocalVar(varName, g), NoneVal => false }
+          let gHas = match a.guard { Some(g) => containsLocalVar(varName, g), None => false }
           gHas || containsLocalVar(varName, a.body)
       })
     },
@@ -522,17 +522,17 @@ fn checkCallbackUsage(
         args.fold({ ok: true, uses: 1 }, fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
       } else {
         let topFnOpt = match f {
-          TETopFnRef(fnNm, _, _, _) => SomeVal(fnNm),
-          _ => NoneVal
+          TETopFnRef(fnNm, _, _, _) => Some(fnNm),
+          _ => None
         }
         match topFnOpt {
-          SomeVal(fnNm) => {
+          Some(fnNm) => {
             args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(ok0, fn(acc, it) => {
                 let isCbVar = match it.a { TELocalVar(v, _) => v == cbName, _ => false }
                 if isCbVar {
                   let isSelfInv = match selfTailOpt {
-                    SomeVal(st) => st.fnName == fnNm && st.paramIdx == it.idx,
-                    NoneVal => false
+                    Some(st) => st.fnName == fnNm && st.paramIdx == it.idx,
+                    None => false
                   }
                   if isSelfInv { acc } else { mergeCbUse(acc, { ok: true, uses: 1 }) }
                 } else {
@@ -540,7 +540,7 @@ fn checkCallbackUsage(
                 }
             })
           },
-          NoneVal => {
+          None => {
             args.fold(checkCallbackUsage(cbName, selfTailOpt, f), fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
           }
         }
@@ -563,7 +563,7 @@ fn checkCallbackUsage(
     },
     TEMatch(s, arms, _) => {
       arms.fold(checkCallbackUsage(cbName, selfTailOpt, s), fn(acc, arm) => {
-          let gU = match arm.guard { SomeVal(g) => checkCallbackUsage(cbName, selfTailOpt, g), NoneVal => ok0 }
+          let gU = match arm.guard { Some(g) => checkCallbackUsage(cbName, selfTailOpt, g), None => ok0 }
           mergeCbUse(acc, mergeCbUse(gU, checkCallbackUsage(cbName, selfTailOpt, arm.body)))
       })
     },
@@ -620,8 +620,8 @@ fn rewriteInlinedBody(
   match e {
     TELocalVar(x, _) => {
       match mapGetStr(cbMap, x) {
-        SomeVal(lamE) => alphaRenameExpr(cpsSt, [], lamE),
-        NoneVal => e
+        Some(lamE) => alphaRenameExpr(cpsSt, [], lamE),
+        None => e
       }
     },
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
@@ -664,30 +664,30 @@ fn rewriteInlinedBody(
         t
       )
     },
-    TELam(ps, body, eff, t) => TELam(ps, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), eff, t),
+    TELam(ps, body, eff, t) => TELam(ps, rewriteInlinedBody(cpsSt, cbMap, None, false, body), eff, t),
     TEApp(f, args, eff, t) => {
       let selfJumpOpt = if inTail {
         match (tailOpt, f) {
-          (SomeVal(ts), TETopFnRef(fnNm, _, _, _)) => if ts.fnName == fnNm { SomeVal(ts) } else { NoneVal },
-          _ => NoneVal
+          (Some(ts), TETopFnRef(fnNm, _, _, _)) => if ts.fnName == fnNm { Some(ts) } else { None },
+          _ => None
         }
       } else {
-        NoneVal
+        None
       }
       match selfJumpOpt {
-        SomeVal(ts) => {
+        Some(ts) => {
           let jumpArgs = ts.keptIdxs.map(fn(idx) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, args[idx]))
           TEJump(ts.loopId, jumpArgs, ts.retTy)
         },
-        NoneVal => {
+        None => {
           let cbHitOpt = match f {
             TELocalVar(v, _) => mapGetStr(cbMap, v),
-            _ => NoneVal
+            _ => None
           }
           let args1 = args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a))
           match cbHitOpt {
-            SomeVal(lamE) => applyBetaLam(cpsSt, lamE, args1, t),
-            NoneVal => TEApp(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, f), args1, eff, t)
+            Some(lamE) => applyBetaLam(cpsSt, lamE, args1, t),
+            None => TEApp(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, f), args1, eff, t)
           }
         }
       }
@@ -711,8 +711,8 @@ fn rewriteInlinedBody(
       let scr1 = rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, scr)
       let arms1 = arms.map(fn(arm) => {
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, ge)),
+            None => None
           }
           { pat: arm.pat, guard: g1, body: rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, arm.body) }
       })
@@ -721,14 +721,14 @@ fn rewriteInlinedBody(
     TEHandle(efs, body, cs, outEff, t) => {
       let cs1 = cs.map(fn(cl) => {
           match cl {
-            THClause(en, on, ps, ort, cb) => THClause(en, on, ps, ort, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, cb))
+            THClause(en, on, ps, ort, cb) => THClause(en, on, ps, ort, rewriteInlinedBody(cpsSt, cbMap, None, false, cb))
           }
       })
-      TEHandle(efs, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), cs1, outEff, t)
+      TEHandle(efs, rewriteInlinedBody(cpsSt, cbMap, None, false, body), cs1, outEff, t)
     },
     TETailLoop(lid, ps, body, t) => {
       let ps1 = ps.map(fn(p) => { ...p, init: rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, p.init) })
-      TETailLoop(lid, ps1, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), t)
+      TETailLoop(lid, ps1, rewriteInlinedBody(cpsSt, cbMap, None, false, body), t)
     },
     TEJump(lid, args, t) => TEJump(lid, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), t)
   }
@@ -741,8 +741,8 @@ fn freshCopyArms(
   arms.map(fn(arm) => {
       let pr = alphaRenamePat(cpsSt, [], arm.pat)
       let g1 = match arm.guard {
-        SomeVal(ge) => SomeVal(alphaRenameExpr(cpsSt, pr.patRen, ge)),
-        NoneVal => NoneVal
+        Some(ge) => Some(alphaRenameExpr(cpsSt, pr.patRen, ge)),
+        None => None
       }
       { pat: pr.pat, guard: g1, body: alphaRenameExpr(cpsSt, pr.patRen, arm.body) }
   })
@@ -759,11 +759,11 @@ fn tryMatchKnownCtorArm(
 ) -> Opt<TExpr> {
   loop(0, fn(idx) => {
       if idx >= arms.len() {
-        Done(NoneVal)
+        Done(None)
       } else {
         let arm = arms[idx]
         if arm.guard.isSome() {
-          Done(NoneVal)
+          Done(None)
         } else {
           match arm.pat {
             TPWild(_) => {
@@ -774,11 +774,11 @@ fn tryMatchKnownCtorArm(
                   let ca = ctorArgs[j]
                   res = TELetIn(freshInlVar(cpsSt, "_w"), ca, texprTy(ca), res, resTy)
               })
-              Done(SomeVal(res))
+              Done(Some(res))
             },
             TPVar(v, vt) => {
               let fv = freshInlVar(cpsSt, v)
-              Done(SomeVal(TELetIn(fv, scrExpr, vt, alphaRenameExpr(cpsSt, mapSetStr([], v, fv), arm.body), resTy)))
+              Done(Some(TELetIn(fv, scrExpr, vt, alphaRenameExpr(cpsSt, mapSetStr([], v, fv), arm.body), resTy)))
             },
             TPEnumCtor(_, pEn, pCtor, subPats) => {
               if pEn == enName && pCtor == ctorName && subPats.len() == ctorArgs.len() {
@@ -789,7 +789,7 @@ fn tryMatchKnownCtorArm(
                     }
                 })
                 if !allSimple {
-                  Done(NoneVal)
+                  Done(None)
                 } else {
                   let mut ren: Array<{ k: String, v: String }> = []
                   let mut binds: Array<{ name: String, val: TExpr, ty: Ty }> = []
@@ -812,15 +812,15 @@ fn tryMatchKnownCtorArm(
                       let b = binds[nb - 1 - k]
                       res = TELetIn(b.name, b.val, b.ty, res, resTy)
                   })
-                  Done(SomeVal(res))
+                  Done(Some(res))
                 }
               } else if pEn == enName && pCtor != ctorName {
                 Next(idx + 1)
               } else {
-                Done(NoneVal)
+                Done(None)
               }
             },
-            _ => Done(NoneVal)
+            _ => Done(None)
           }
         }
       }
@@ -864,8 +864,8 @@ fn simplifyMatch(
     },
     TEEnumCtor(enName, ctorName, cArgs, _) => {
       match tryMatchKnownCtorArm(cpsSt, enName, ctorName, cArgs, scr, arms, resTy) {
-        SomeVal(reduced) => reduced,
-        NoneVal => TEMatch(scr, arms, resTy)
+        Some(reduced) => reduced,
+        None => TEMatch(scr, arms, resTy)
       }
     },
     _ => TEMatch(scr, arms, resTy)
@@ -895,32 +895,32 @@ fn tryInlineHigherOrderCall(
   retTy: Ty
 ) -> Opt<TExpr> {
   if depth >= 6 || rowHasDeepEff(cpsSt, callEff) {
-    NoneVal
+    None
   } else {
     let closedTAs = cTyArgs.map(closeTy)
     let closedRAs = cRowArgs.map(closeRow)
     let hasAnyLam = inlinedArgs.any(fn(a) => isInlinableImmLam(cpsSt, a))
     if !hasAnyLam {
-      NoneVal
+      None
     } else {
       match fnMap.get(calleeName) {
-        NoneVal => NoneVal,
-        SomeVal(decl) => {
+        None => None,
+        Some(decl) => {
           if decl.params.len() != inlinedArgs.len() ||
           decl.tyVars.len() != closedTAs.len() ||
           decl.rowVars.len() != closedRAs.len() {
-            NoneVal
+            None
           } else {
             let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
             let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
             let calleeEff = closeRow(substVarsRow(tm, rm, decl.effRow))
             if rowHasDeepEff(cpsSt, calleeEff) {
-              NoneVal
+              None
             } else {
               let rawCalleeBody = substAndCloseTExpr(tm, rm, decl.body)
               let sz = astSize(rawCalleeBody)
               if sz > 52 || containsResumeOrDeep(cpsSt, rawCalleeBody) {
-                NoneVal
+                None
               } else {
                 // Alpha-rename callee parameters & local bindings first so names are 100% hygienic!
                 let pSetup = decl.params.mapIdx(fn(idx, p) => {
@@ -935,13 +935,13 @@ fn tryInlineHigherOrderCall(
                 if !containsFnRef(calleeName, calleeBody) {
                   // Case A: Non-recursive thin higher-order wrapper (e.g. `Array.map`, `range`, `withBreak`, `Opt.map`)!
                   if sz > 28 {
-                    NoneVal
+                    None
                   } else {
                     let mut cbsOk = true
                     let mut cbMap: Array<{ k: String, v: TExpr }> = []
                     pSetup.eachIdx(fn(idx, ps) => {
                         if ps.isLam {
-                          let u = checkCallbackUsage(ps.fresh, NoneVal, calleeBody)
+                          let u = checkCallbackUsage(ps.fresh, None, calleeBody)
                           let lamSz = astSize(inlinedArgs[idx])
                           if u.ok && (u.uses <= 1 || lamSz <= 24) {
                             cbMap = mapSetStr(cbMap, ps.fresh, inlinedArgs[idx])
@@ -951,9 +951,9 @@ fn tryInlineHigherOrderCall(
                         } else { () }
                     })
                     if !cbsOk || cbMap.isEmpty() {
-                      NoneVal
+                      None
                     } else {
-                      let unfolded = rewriteInlinedBody(cpsSt, cbMap, NoneVal, true, calleeBody)
+                      let unfolded = rewriteInlinedBody(cpsSt, cbMap, None, true, calleeBody)
                       let mut wrapped = unfolded
                       let n = pSetup.len()
                       range(0, n, fn(k) => {
@@ -963,19 +963,19 @@ fn tryInlineHigherOrderCall(
                             wrapped = TELetIn(ps.fresh, inlinedArgs[idx], ps.ty, wrapped, retTy)
                           } else { () }
                       })
-                      SomeVal(inlineExpr(cpsSt, fnMap, depth + 1, wrapped))
+                      Some(inlineExpr(cpsSt, fnMap, depth + 1, wrapped))
                     }
                   }
                 } else {
                   // Case B: Self-tail-recursive higher-order combinator (e.g. `loop`, `repeat`, `whileDo`, `rangeStep`, `mapLoop`)!
                   let tailInfo = checkSelfTailOnly(calleeName, closedTAs, closedRAs, freshParamNames, true, calleeBody)
                   if !tailInfo.ok || tailInfo.tailCount == 0 {
-                    NoneVal
+                    None
                   } else {
                     let mut cbMap: Array<{ k: String, v: TExpr }> = []
                     pSetup.eachIdx(fn(idx, ps) => {
                         if ps.isLam && tailInfo.invMask[idx] {
-                          let u = checkCallbackUsage(ps.fresh, SomeVal({ fnName: calleeName, paramIdx: idx }), calleeBody)
+                          let u = checkCallbackUsage(ps.fresh, Some({ fnName: calleeName, paramIdx: idx }), calleeBody)
                           let lamSz = astSize(inlinedArgs[idx])
                           if u.ok && (u.uses <= 1 || lamSz <= 24) {
                             cbMap = mapSetStr(cbMap, ps.fresh, inlinedArgs[idx])
@@ -983,7 +983,7 @@ fn tryInlineHigherOrderCall(
                         } else { () }
                     })
                     if cbMap.isEmpty() {
-                      NoneVal
+                      None
                     } else {
                       let loopId = freshInlId(cpsSt)
                       let mut invBinds: Array<{ name: String, ty: Ty, init: TExpr }> = []
@@ -1000,7 +1000,7 @@ fn tryInlineHigherOrderCall(
                           }
                       })
                       let tailSpec = { fnName: calleeName, loopId: loopId, keptIdxs: keptIdxs, retTy: retTy }
-                      let body1 = rewriteInlinedBody(cpsSt, cbMap, SomeVal(tailSpec), true, calleeBody)
+                      let body1 = rewriteInlinedBody(cpsSt, cbMap, Some(tailSpec), true, calleeBody)
                       let body2 = inlineExpr(cpsSt, fnMap, depth + 1, body1)
                       let mut res: TExpr = TETailLoop(loopId, loopParams, body2, retTy)
                       let ni = invBinds.len()
@@ -1008,7 +1008,7 @@ fn tryInlineHigherOrderCall(
                           let ib = invBinds[ni - 1 - k]
                           res = TELetIn(ib.name, ib.init, ib.ty, res, retTy)
                       })
-                      SomeVal(res)
+                      Some(res)
                     }
                   }
                 }
@@ -1048,8 +1048,8 @@ fn inlineExpr(cpsSt: CpsState, fnMap: Map<String, TFnDecl>, depth: Int, e: TExpr
       match f {
         TETopFnRef(calleeName, cTyArgs, cRowArgs, _) => {
           match tryInlineHigherOrderCall(cpsSt, fnMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
-            SomeVal(inlined) => inlined,
-            NoneVal => TEApp(f, args1, callEff, retTy)
+            Some(inlined) => inlined,
+            None => TEApp(f, args1, callEff, retTy)
           }
         },
         TELam(_, _, lamEff, _) => {
@@ -1077,8 +1077,8 @@ fn inlineExpr(cpsSt: CpsState, fnMap: Map<String, TFnDecl>, depth: Int, e: TExpr
       let scr1 = inlineExpr(cpsSt, fnMap, depth, scr)
       let arms1 = arms.map(fn(arm) => {
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(inlineExpr(cpsSt, fnMap, depth, ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(inlineExpr(cpsSt, fnMap, depth, ge)),
+            None => None
           }
           { pat: arm.pat, guard: g1, body: inlineExpr(cpsSt, fnMap, depth, arm.body) }
       })
@@ -1217,8 +1217,8 @@ fn renameFreeLocalsOnly(ren: Array<{ k: String, v: String }>, e: TExpr) -> TExpr
           let pVars = collectPatNamesLocal(arm.pat, [])
           let ren1 = ren.filter(fn(kv) => !pVars.contains(kv.k))
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(renameFreeLocalsOnly(ren1, ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(renameFreeLocalsOnly(ren1, ge)),
+            None => None
           }
           { pat: arm.pat, guard: g1, body: renameFreeLocalsOnly(ren1, arm.body) }
       })

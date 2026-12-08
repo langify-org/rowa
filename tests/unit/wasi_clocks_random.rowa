@@ -1,0 +1,100 @@
+import {
+  Instant,
+  monoNowNs,
+  monoResolutionNs,
+  sleepNs,
+  sleepMs,
+  sleepUntilNs,
+  systemNow,
+  systemResolutionNs,
+  randomBytes,
+  randomU64,
+  insecureSeed
+} from "std/wasi"
+import { MonotonicClock, SystemClock } from "wasi:clocks@0.3.0"
+import { Random, InsecureSeed } from "wasi:random@0.3.0"
+
+// tests/unit/wasi_clocks_random.rowa — Pure Zero-Host Virtual Time & Deterministic RNG Tests for `std/wasi`
+
+pub fn testVirtualSystemClock() -> String / {} {
+  handle {
+    let ts: Instant = systemNow()
+    let res = systemResolutionNs()
+    `${ts.seconds}:${ts.nanoseconds}|${res}`
+  } with {
+    SystemClock.now() => resume({ seconds: 1700000000L, nanoseconds: 123456789 }),
+    SystemClock.getResolution() => resume(1000L)
+  }
+}
+
+pub fn testVirtualMonotonicClock() -> String / {} {
+  let mut nowNs = 1000000L
+  handle {
+    let t0 = monoNowNs()
+    let gran = monoResolutionNs()
+    sleepMs(25L)
+    let t1 = monoNowNs()
+    sleepNs(500000L)
+    let t2 = monoNowNs()
+    sleepMs(0L)
+    let t3 = monoNowNs()
+    sleepUntilNs(50000000L)
+    let t4 = monoNowNs()
+    `${t0}|${gran}|${t1 - t0}|${t2 - t1}|${t3 == t2}|${t4}`
+  } with {
+    MonotonicClock.now() => resume(nowNs),
+    MonotonicClock.getResolution() => resume(1000L),
+    MonotonicClock.waitFor(d) => {
+      nowNs = nowNs + d
+      resume(())
+    },
+    MonotonicClock.waitUntil(w) => {
+      if w > nowNs {
+        nowNs = w
+      } else { () }
+      resume(())
+    }
+  }
+}
+
+pub fn testDeterministicRngAndShortReads() -> String / {} {
+  let mut state = 100L
+  let mut calls = 0
+  handle {
+    handle {
+      let empty = randomBytes(0)
+      let buf = randomBytes(8)
+      let u1 = randomU64()
+      let u2 = randomU64()
+      let (s0, s1) = insecureSeed()
+      `${empty.len()}|${buf.len()}:${buf.at(0)},${buf.at(3)},${buf.at(7)}|${calls}|${u1},${u2}|${s0},${s1}`
+    } with {
+      Random.getRandomBytes(maxLen) => {
+        calls = calls + 1
+        let n = if maxLen > 3L { 3 } else { maxLen.toInt() }
+        let chunk = if n == 3 {
+          Bytes.fromArray([10 + calls, 20 + calls, 30 + calls])
+        } else if n == 2 {
+          Bytes.fromArray([40 + calls, 50 + calls])
+        } else if n == 1 {
+          Bytes.fromArray([60 + calls])
+        } else {
+          Bytes.empty()
+        }
+        resume(chunk)
+      },
+      Random.getRandomU64() => {
+        state = state + 17L
+        resume(state)
+      }
+    }
+  } with {
+    InsecureSeed.getInsecureSeed() => resume((12345L, 67890L))
+  }
+}
+
+pub fn testWasiClocksAndRandomBool() -> Bool / {} {
+  testVirtualSystemClock() == "1700000000:123456789|1000" &&
+  testVirtualMonotonicClock() == "1000000|1000|25000000|500000|true|50000000" &&
+  testDeterministicRngAndShortReads() == "0|8:11,12,53|3|117,134|12345,67890"
+}

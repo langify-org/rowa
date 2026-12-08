@@ -444,23 +444,23 @@ fn parseOptEffRow() -> Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }> {
   if eat("/") {
     let _ = expect("{", "'{' for effect row")
     if eat("}") {
-      SomeVal({ effs: [], rest: NoneVal })
+      Some({ effs: [], rest: None })
     } else {
       let first = Parse.peek(0)
       if first.tag == "lower" {
         let _ = Parse.bump()
         let _ = expect("}", "'}'")
-        SomeVal({ effs: [], rest: SomeVal(first.text) })
+        Some({ effs: [], rest: Some(first.text) })
       } else {
         let e0 = parseOneEffItem()
         let effs = parseEffItemsRest([e0])
-        let rest = if eat("|") { SomeVal(expectLower("effect row variable")) } else { NoneVal }
+        let rest = if eat("|") { Some(expectLower("effect row variable")) } else { None }
         let _ = expect("}", "'}'")
-        SomeVal({ effs: effs, rest: rest })
+        Some({ effs: effs, rest: rest })
       }
     }
   } else {
-    NoneVal
+    None
   }
 }
 
@@ -492,9 +492,9 @@ fn parseVariantTyCase() -> { tag: String, payload: Opt<TyExpr> } {
   if eat("(") {
     let p = parseTyExpr()
     let _ = expect(")", "')'")
-    { tag: tag, payload: SomeVal(p) }
+    { tag: tag, payload: Some(p) }
   } else {
-    { tag: tag, payload: NoneVal }
+    { tag: tag, payload: None }
   }
 }
 
@@ -503,13 +503,13 @@ fn parseVariantTyRest(acc: Array<{ tag: String, payload: Opt<TyExpr> }>) -> { ca
     let nxt = Parse.peek(0)
     if nxt.tag == "lower" {
       let _ = Parse.bump()
-      { cases: acc, rest: SomeVal(nxt.text) }
+      { cases: acc, rest: Some(nxt.text) }
     } else {
       let c = parseVariantTyCase()
       parseVariantTyRest(acc.push(c))
     }
   } else {
-    { cases: acc, rest: NoneVal }
+    { cases: acc, rest: None }
   }
 }
 
@@ -547,7 +547,7 @@ fn parseTyAtom() -> TyExpr {
             let eff = parseOptEffRow()
             TyArrow([first], ret, eff)
           } else {
-            TyRecord([{ label: "_0", ty: first }], NoneVal)
+            TyRecord([{ label: "_0", ty: first }], None)
           }
         } else {
           let elems = parseTyArgsRest([first, parseTyExpr()])
@@ -557,7 +557,7 @@ fn parseTyAtom() -> TyExpr {
             let eff = parseOptEffRow()
             TyArrow(elems, ret, eff)
           } else {
-            TyRecord(elems.mapIdx(fn(idx, t) => { label: "_" ++ intToStr(idx), ty: t }), NoneVal)
+            TyRecord(elems.mapIdx(fn(idx, t) => { label: "_" ++ intToStr(idx), ty: t }), None)
           }
         }
       } else {
@@ -574,20 +574,20 @@ fn parseTyAtom() -> TyExpr {
   } else if tok.tag == "{" {
     let _ = Parse.bump()
     if eat("}") {
-      TyRecord([], NoneVal)
+      TyRecord([], None)
     } else {
       let l0 = expectLower("field name")
       let _ = expect(":", "':'")
       let t0 = parseTyExpr()
       let fields = parseRecTyFieldsRest([{ label: l0, ty: t0 }])
-      let rest = if eat("|") { SomeVal(expectLower("row variable")) } else { NoneVal }
+      let rest = if eat("|") { Some(expectLower("row variable")) } else { None }
       let _ = expect("}", "'}'")
       TyRecord(fields, rest)
     }
   } else if tok.tag == "[" {
     let _ = Parse.bump()
     if eat("]") {
-      TyVariant([], NoneVal)
+      TyVariant([], None)
     } else {
       let c0 = parseVariantTyCase()
       let res = parseVariantTyRest([c0])
@@ -847,18 +847,18 @@ fn parseAtomRaw() -> Expr {
         let cTok = Parse.bump()
         if Parse.peek(0).tag == "(" && Parse.peek(0).line == cTok.line {
           let args = parseArgList()
-          ECtor(SomeVal(tok.text), cTok.text, args)
+          ECtor(Some(tok.text), cTok.text, args)
         } else {
-          ECtor(SomeVal(tok.text), cTok.text, [])
+          ECtor(Some(tok.text), cTok.text, [])
         }
       } else {
         failAt(nxt, "expected effect operation or enum constructor after '.'")
       }
     } else if Parse.peek(0).tag == "(" && Parse.peek(0).line == tok.line {
       let args = parseArgList()
-      ECtor(NoneVal, tok.text, args)
+      ECtor(None, tok.text, args)
     } else {
-      ECtor(NoneVal, tok.text, [])
+      ECtor(None, tok.text, [])
     }
   } else if tok.tag == "(" {
     let _ = Parse.bump()
@@ -965,7 +965,7 @@ fn parseBlockItems() -> Expr {
   if eat("let") {
     if eat("mut") {
       let name = expectLower("mutable variable name")
-      let tyOpt = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+      let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
       let _ = expect("=", "'='")
       let val = parseExpr()
       let _ = eat(";")
@@ -984,7 +984,7 @@ fn parseBlockItems() -> Expr {
       let built = match pat {
         PatVar(name) => ELetIn(name, val, cont),
         PatWild => ELetIn("_", val, cont),
-        _ => EMatch(val, [{ pat: pat, guard: NoneVal, body: cont }])
+        _ => EMatch(val, [{ pat: pat, guard: None, body: cont }])
       }
       wrapSpanFrom(startTok, built)
     }
@@ -1036,7 +1036,7 @@ fn wrapDestructParamsLoop(pats: Array<Pattern>, names: Array<String>, i: Int, bo
     let nextBody = match p {
       PatVar(_) => body,
       PatWild => body,
-      _ => EMatch(EVar(names[i]), [{ pat: p, guard: NoneVal, body: body }])
+      _ => EMatch(EVar(names[i]), [{ pat: p, guard: None, body: body }])
     }
     wrapDestructParamsLoop(pats, names, i - 1, nextBody)
   }
@@ -1114,9 +1114,9 @@ fn parsePatAtom() -> Pattern {
   if tok.tag == "upper" {
     let _ = Parse.bump()
     let qc = if eat(".") {
-      { enumOpt: SomeVal(tok.text), cName: expectUpper("constructor name") }
+      { enumOpt: Some(tok.text), cName: expectUpper("constructor name") }
     } else {
-      { enumOpt: NoneVal, cName: tok.text }
+      { enumOpt: None, cName: tok.text }
     }
     if eat("(") {
       if eat(")") {
@@ -1202,7 +1202,7 @@ fn parseMatchArmsLoop(acc: Array<{ pat: Pattern, guard: Opt<Expr>, body: Expr }>
     acc
   } else {
     let pat = parsePattern()
-    let guard = if eat("if") { SomeVal(parseExpr()) } else { NoneVal }
+    let guard = if eat("if") { Some(parseExpr()) } else { None }
     let _ = expect("=>", "'=>'")
     let body = parseExpr()
     let _ = eat(",")
@@ -1270,7 +1270,7 @@ fn parseHandle() -> Expr {
 
 fn parseOneTypedParam() -> ParamAnn {
   let p = expectLower("parameter name")
-  let ty = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+  let ty = if eat(":") { Some(parseTyExpr()) } else { None }
   { name: p, ty: ty }
 }
 
@@ -1395,7 +1395,7 @@ fn parseEffectOpsLoop(acc: Array<EffectOpDecl>) -> Array<EffectOpDecl> {
     let _ = expect("fn", "'fn' in effect declaration")
     let opName = expectLower("operation name")
     let params = parseTypedParams()
-    let retTy = if eat("->") { SomeVal(parseTyExpr()) } else { NoneVal }
+    let retTy = if eat("->") { Some(parseTyExpr()) } else { None }
     let _ = eat(",")
     let _ = eat(";")
     parseEffectOpsLoop(acc.push({ name: opName, params: params, retTy: retTy }))
@@ -1424,7 +1424,7 @@ fn parseTypeAliasDecl(isPub: Bool, startTok: Token) -> TypeAliasDecl {
 
 fn parseOneFnPatParam() -> { pat: Pattern, ty: Opt<TyExpr> } {
   let pat = parsePatAtom()
-  let ty = if eat(":") { SomeVal(parseTyExpr()) } else { NoneVal }
+  let ty = if eat(":") { Some(parseTyExpr()) } else { None }
   { pat: pat, ty: ty }
 }
 
@@ -1456,9 +1456,9 @@ fn parseFnDecl(isPub: Bool, startTok: Token) -> FnDecl {
   let pNames = buildPatParamNamesLoop(pats, "__f", 0, [])
   let params = zipParamAnnsLoop(pNames, patParams, 0, [])
   let retTy = if eat("->") {
-    SomeVal(parseTyExpr())
+    Some(parseTyExpr())
   } else {
-    NoneVal
+    None
   }
   let effRow = parseOptEffRow()
   let rawBody = parseBlock()
@@ -1478,8 +1478,8 @@ fn parseTraitMethodsLoop(selfParam: String, acc: Array<TraitMethodDecl>) -> Arra
     let params = rawParams.mapIdx(fn(i, p) => {
         if i == 0 && p.name == "self" {
           match p.ty {
-            SomeVal(_) => p,
-            NoneVal => { name: "self", ty: SomeVal(TyVar(selfParam)) }
+            Some(_) => p,
+            None => { name: "self", ty: Some(TyVar(selfParam)) }
           }
         } else {
           p
@@ -1536,9 +1536,9 @@ fn parseImplDecl(isPub: Bool, startTok: Token) -> ImplDecl {
       _ => failAt(forTok, "expected trait name before 'for' in 'impl Trait for Type'")
     }
     let tgt = parseTyExpr()
-    { traitOpt: SomeVal(trName), targetTy: tgt }
+    { traitOpt: Some(trName), targetTy: tgt }
   } else {
-    { traitOpt: NoneVal, targetTy: firstTy }
+    { traitOpt: None, targetTy: firstTy }
   }
   let _ = expect("{", "'{'")
   let methods = parseImplMethodsLoop(isPub, [])
@@ -1569,12 +1569,12 @@ fn parseOptWorldHeader() -> Opt<WorldDecl> {
     if sTok.tag == "str" {
       let _ = Parse.bump()
       let _ = eat(";")
-      SomeVal({ spec: sTok.text, span: tokSpan(tok) })
+      Some({ spec: sTok.text, span: tokSpan(tok) })
     } else {
       failAt(sTok, "expected WIT world specification string after 'world'")
     }
   } else {
-    NoneVal
+    None
   }
 }
 

@@ -73,12 +73,12 @@ lake build Rowa.Soundness
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` エントリポイント
 ├── std/                          # 標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http")
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
-│   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
+│   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `==`/`!=`・`<`/`<=`/`>`/`>=` を解決する `Eq`・`Ord` [プリミティブ比較は単一 Wasm 命令], `Hash`, `Display`, `Debug`)
 │   ├── prim/                     #   Layer 2: 1 型 1 ファイル実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
 │   ├── control/                  #   Layer 3: 制御と余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
 │   ├── collections/              #   Layer 4: メソッド中心コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, 統一 `map.rowa`, `set.rowa`)
 │   ├── encoding/                 #   Layer 5: データ形式 (`json.rowa` — "std/encoding/json")
-│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `fs.rowa`, `http.rowa` — "std/wasi/http")
+│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `clocks.rowa` [単調・システム時計, 非同期 `sleepMs`/`sleepNs`], `fs.rowa`, `http.rowa` — "std/wasi/http", `random.rowa` [CSPRNG `randomBytes`/`randomU64`]; すべて `handle ... with` で純粋モック可能)
 ├── wit/deps/                     # 同梱 WASI 0.3 (`@0.3.0`) WIT パッケージ定義
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`) と 3 ステージ不動点検証スクリプト
 ├── scripts/sync_wasi_wit.sh      # 上流 WASI 0.3 WIT 定義の同期スクリプト

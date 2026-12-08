@@ -73,12 +73,12 @@ lake build Rowa.Soundness
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` entrypoint
 ├── std/                          # Standard library (6-layer unidirectional DAG; public entrypoints: "std", "std/encoding/json", "std/wasi", "std/wasi/http")
 │   ├── mod.rowa                  #   "std" re-export entrypoint
-│   ├── trait/                    #   Layer 1: Pure contracts (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
+│   ├── trait/                    #   Layer 1: Pure contracts (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `Eq`/`Ord` resolving `==`/`!=` and `<`/`<=`/`>`/`>=` [single Wasm instructions for primitives], `Hash`, `Display`, `Debug`)
 │   ├── prim/                     #   Layer 2: 1-type-1-file scalar impls (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
 │   ├── control/                  #   Layer 3: Control and coinductive loops (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
 │   ├── collections/              #   Layer 4: Method-only collections (`array.rowa`, `bytes.rowa`, `string.rowa`, unified `map.rowa`, `set.rowa`)
 │   ├── encoding/                 #   Layer 5: Data encodings (`json.rowa` — "std/encoding/json")
-│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `fs.rowa`, `http.rowa` — "std/wasi/http")
+│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `clocks.rowa` [monotonic/system clocks, async `sleepMs`/`sleepNs`], `fs.rowa`, `http.rowa` — "std/wasi/http", `random.rowa` [CSPRNG `randomBytes`/`randomU64`]; all pure-mockable via `handle ... with`)
 ├── wit/deps/                     # Vendored WASI 0.3 (`@0.3.0`) WIT package definitions
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`) and 3-stage fixed-point scripts
 ├── scripts/sync_wasi_wit.sh      # Upstream WASI 0.3 WIT synchronization script

@@ -117,7 +117,7 @@ fn collectSccIoRowVars(e: TExpr, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> {
     TEMatch(s, arms, _) => {
       let a1 = collectSccIoRowVars(s, acc)
       arms.fold(a1, fn(a, arm) => {
-          let a2 = match arm.guard { SomeVal(g) => collectSccIoRowVars(g, a), NoneVal => a }
+          let a2 = match arm.guard { Some(g) => collectSccIoRowVars(g, a), None => a }
           collectSccIoRowVars(arm.body, a2)
       })
     },
@@ -137,14 +137,14 @@ fn substSlackInTPat(rm: Array<{ k: Int, v: Row }>, pat: TPat) -> TPat {
 fn rewriteDirectSccRef(infoMap: Map<String, FnSlackInfo>, rm: Array<{ k: Int, v: Row }>, f: String, t: Ty) -> TExpr {
   let t1 = substVarsTy([], rm, t)
   match infoMap.get(f) {
-    SomeVal(inf) => {
+    Some(inf) => {
       let t2 = match t1 {
         TArrow(ps, ret, eff) => TArrow(ps, ret, substVarsRow([], inf.slackRm, eff)),
         other => other
       }
       TESccFnRef(f, t2)
     },
-    NoneVal => TESccFnRef(f, t1)
+    None => TESccFnRef(f, t1)
   }
 }
 
@@ -160,7 +160,7 @@ fn rewriteDirectTopFnRef(
   let rs1 = rs.map(fn(r) => substVarsRow([], rm, r))
   let t1 = substVarsTy([], rm, t)
   match infoMap.get(f) {
-    SomeVal(inf) => {
+    Some(inf) => {
       if arrLen(rs1) == arrLen(inf.keepMask) {
         let mut keptRs: Array<Row> = []
         rs1.eachIdx(fn(ki, r) => {
@@ -179,7 +179,7 @@ fn rewriteDirectTopFnRef(
         TETopFnRef(f, ts1, rs1, t1)
       }
     },
-    NoneVal => TETopFnRef(f, ts1, rs1, t1)
+    None => TETopFnRef(f, ts1, rs1, t1)
   }
 }
 
@@ -264,8 +264,8 @@ pub fn stripSlackRowVarsProgram(tprog: TProgram) -> TProgram {
 
   let newFns = tprog.fns.map(fn(decl) => {
       match infoMap.get(decl.name) {
-        NoneVal => decl,
-        SomeVal(inf) => {
+        None => decl,
+        Some(inf) => {
           {
             ...decl,
             rowVars: inf.keptRowVars,
@@ -362,7 +362,7 @@ fn collectDeepSeedExpr(e: TExpr, acc: Array<String>) -> Array<String> {
     TEMatch(s, arms, _) => {
       let a1 = collectDeepSeedExpr(s, acc)
       arms.fold(a1, fn(a, arm) => {
-          let a2 = match arm.guard { SomeVal(g) => collectDeepSeedExpr(g, a), NoneVal => a }
+          let a2 = match arm.guard { Some(g) => collectDeepSeedExpr(g, a), None => a }
           collectDeepSeedExpr(arm.body, a2)
       })
     },
@@ -397,7 +397,7 @@ fn exprHasOpenClosureCall(e: TExpr) -> Bool {
         TETopFnRef(_, _, _, _) | TESccFnRef(_, _) => true,
         _ => false
       }
-      let callHasOpen = match flattenRow(callEff).tail { SomeVal(_) => true, NoneVal => false }
+      let callHasOpen = match flattenRow(callEff).tail { Some(_) => true, None => false }
       (!isStaticFn && callHasOpen) || exprHasOpenClosureCall(f) || args.any(fn(a) => {
           match a {
             TELam(_, b, _, _) => exprHasOpenClosureCall(b),
@@ -421,7 +421,7 @@ fn exprHasOpenClosureCall(e: TExpr) -> Bool {
     TERecUpdate(b, fs, _) => exprHasOpenClosureCall(b) || fs.any(fn(f) => exprHasOpenClosureCall(f.expr)),
     TEMatch(s, arms, _) => {
       exprHasOpenClosureCall(s) || arms.any(fn(a) => {
-          let gOpen = match a.guard { SomeVal(g) => exprHasOpenClosureCall(g), NoneVal => false }
+          let gOpen = match a.guard { Some(g) => exprHasOpenClosureCall(g), None => false }
           gOpen || exprHasOpenClosureCall(a.body)
       })
     },
@@ -438,7 +438,7 @@ fn handleNeedsDeepPromotion(deep: Array<String>, body: TExpr, cs: Array<THandler
   if flat.items.any(fn(it) => deep.contains(it.label)) {
     true
   } else {
-    let hasOpen = match flat.tail { SomeVal(_) => true, NoneVal => false }
+    let hasOpen = match flat.tail { Some(_) => true, None => false }
     hasOpen && (exprHasOpenClosureCall(body) || cs.any(fn(cl) => match cl { THClause(_, _, _, _, cb) => exprHasOpenClosureCall(cb) }))
   }
 }
@@ -460,7 +460,7 @@ fn expandDeepHandlesExpr(e: TExpr, deep: Array<String>) -> Array<String> {
     TEMatch(s, arms, _) => {
       let d1 = expandDeepHandlesExpr(s, deep)
       arms.fold(d1, fn(a, arm) => {
-          let a2 = match arm.guard { SomeVal(g) => expandDeepHandlesExpr(g, a), NoneVal => a }
+          let a2 = match arm.guard { Some(g) => expandDeepHandlesExpr(g, a), None => a }
           expandDeepHandlesExpr(arm.body, a2)
       })
     },
@@ -599,7 +599,7 @@ pub enum CpsCont {
 }
 
 pub fn emptyCpsCtx() -> CpsCtx {
-  { resumeOpt: NoneVal }
+  { resumeOpt: None }
 }
 
 pub fn freshCpsName(cg: CpsState, pfx: String) -> String {
@@ -728,7 +728,7 @@ fn exprCanPerformDeep(cg: CpsState, ctx: CpsCtx, e: TExpr) -> Bool {
     TERecUpdate(b, fs, _) => exprCanPerformDeep(cg, ctx, b) || fs.any(fn(f) => exprCanPerformDeep(cg, ctx, f.expr)),
     TEMatch(s, arms, _) => {
       exprCanPerformDeep(cg, ctx, s) || arms.any(fn(a) => {
-          let gDeep = match a.guard { SomeVal(g) => exprCanPerformDeep(cg, ctx, g), NoneVal => false }
+          let gDeep = match a.guard { Some(g) => exprCanPerformDeep(cg, ctx, g), None => false }
           gDeep || exprCanPerformDeep(cg, ctx, a.body)
       })
     },
@@ -792,7 +792,7 @@ fn cpsLowerHandle(
           let cpsPs = arrPush(cParams.map(fn(p) => { name: p.name, ty: cpsTy(cg, p.ty) }), { name: kParam, ty: kTy })
           let savedExit = freshCpsName(cg, "__exitk")
           let clCtx = {
-            resumeOpt: SomeVal({ kVar: kParam, promptVar: promptVar })
+            resumeOpt: Some({ kVar: kParam, promptVar: promptVar })
           }
           let cpsClBody = TELetIn(
             savedExit,
@@ -980,8 +980,8 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
     TEMatch(scr, arms, t) => {
       let arms1 = arms.map(fn(arm) => {
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(directLowerExpr(cg, ctx, ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(directLowerExpr(cg, ctx, ge)),
+            None => None
           }
           { pat: cpsTPat(cg, arm.pat), guard: g1, body: directLowerExpr(cg, ctx, arm.body) }
       })
@@ -1015,7 +1015,7 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
             match cl {
               THClause(en, on, ps, ort, cb) => {
                 let ps1 = ps.map(fn(p) => { name: p.name, ty: cpsTy(cg, p.ty) })
-                let clCtx = { resumeOpt: NoneVal }
+                let clCtx = { resumeOpt: None }
                 THClause(en, on, ps1, cpsTy(cg, ort), directLowerExpr(cg, clCtx, cb))
               }
             }
@@ -1025,8 +1025,8 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
     },
     TEResume(arg, resTy) => {
       match ctx.resumeOpt {
-        NoneVal => TEResume(directLowerExpr(cg, ctx, arg), cpsTy(cg, resTy)),
-        SomeVal(ri) => {
+        None => TEResume(directLowerExpr(cg, ctx, arg), cpsTy(cg, resTy)),
+        Some(ri) => {
           let dArg = directLowerExpr(cg, ctx, arg)
           let kTy = kClosureTy()
           let refKTy = TRef(TUnit, kTy)
@@ -1119,8 +1119,8 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
             withSharedCont(cg, k, cpsTy(cg, resTy), fn(kShared) => {
                 let arms1 = arms.map(fn(arm) => {
                     let g1 = match arm.guard {
-                      SomeVal(ge) => SomeVal(directLowerExpr(cg, ctx, ge)),
-                      NoneVal => NoneVal
+                      Some(ge) => Some(directLowerExpr(cg, ctx, ge)),
+                      None => None
                     }
                     { pat: cpsTPat(cg, arm.pat), guard: g1, body: cpsLowerExpr(cg, ctx, arm.body, kShared) }
                 })
@@ -1334,8 +1334,8 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
       },
       TEResume(arg, resTy) => {
         match ctx.resumeOpt {
-          NoneVal => fail("codegen error: resume(...) outside deep handler clause"),
-          SomeVal(ri) => {
+          None => fail("codegen error: resume(...) outside deep handler clause"),
+          Some(ri) => {
             cpsEvalOne(cg, ctx, arg, fn(dArg) => {
                 let kTy = kClosureTy()
                 let refKTy = TRef(TUnit, kTy)

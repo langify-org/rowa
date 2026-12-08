@@ -32,9 +32,9 @@ pub type CompBinarySummary = {
 
 fn readByteOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / {} {
   if pos < 0 || pos >= lim || pos >= bytesLen(bs) {
-    NoneVal
+    None
   } else {
-    SomeVal({ val: bytesGet(bs, pos), next: pos + 1 })
+    Some({ val: bytesGet(bs, pos), next: pos + 1 })
   }
 }
 
@@ -44,13 +44,13 @@ fn readUlebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / 
   let mut shift = 0
   repeat(fn() => {
       if p >= lim || p >= bytesLen(bs) || shift > 28 {
-        Done(NoneVal)
+        Done(None)
       } else {
         let b = bytesGet(bs, p)
         p = p + 1
         acc = acc | ((b & 127) << shift)
         if (b & 128) == 0 {
-          Done(SomeVal({ val: acc, next: p }))
+          Done(Some({ val: acc, next: p }))
         } else {
           shift = shift + 7
           Next(())
@@ -64,13 +64,13 @@ fn skipLebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
   let mut steps = 0
   repeat(fn() => {
       if p >= lim || p >= bytesLen(bs) || steps > 5 {
-        Done(NoneVal)
+        Done(None)
       } else {
         let b = bytesGet(bs, p)
         p = p + 1
         steps = steps + 1
         if (b & 128) == 0 {
-          Done(SomeVal(p))
+          Done(Some(p))
         } else {
           Next(())
         }
@@ -83,15 +83,15 @@ fn skipCountOpt(count: Int, startPos: Int, stepFn: (Int) -> Opt<Int> / {}) -> Op
   let mut i = 0
   repeat(fn() => {
       if i >= count {
-        Done(SomeVal(p))
+        Done(Some(p))
       } else {
         match stepFn(p) {
-          SomeVal(nx) => {
+          Some(nx) => {
             p = nx
             i = i + 1
             Next(())
           },
-          NoneVal => Done(NoneVal)
+          None => Done(None)
         }
       }
   })
@@ -99,13 +99,13 @@ fn skipCountOpt(count: Int, startPos: Int, stepFn: (Int) -> Opt<Int> / {}) -> Op
 
 fn readCompStrOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int }> / {} {
   match readUlebOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(lr) => {
+    None => None,
+    Some(lr) => {
       let endPos = lr.next + lr.val
       if lr.val < 0 || endPos > lim || endPos > bytesLen(bs) {
-        NoneVal
+        None
       } else {
-        SomeVal({ str: strSlice(bytesToStr(bs), lr.next, endPos), next: endPos })
+        Some({ str: strSlice(bytesToStr(bs), lr.next, endPos), next: endPos })
       }
     }
   }
@@ -113,22 +113,22 @@ fn readCompStrOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int
 
 fn readCompExtNameOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int }> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(tag) => {
+    None => None,
+    Some(tag) => {
       if tag.val == 0 {
         readCompStrOpt(bs, tag.next, lim)
       } else if tag.val == 1 {
         match readCompStrOpt(bs, tag.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(n1) => {
+          None => None,
+          Some(n1) => {
             match readCompStrOpt(bs, n1.next, lim) {
-              NoneVal => NoneVal,
-              SomeVal(n2) => SomeVal({ str: n1.str, next: n2.next })
+              None => None,
+              Some(n2) => Some({ str: n1.str, next: n2.next })
             }
           }
         }
       } else {
-        NoneVal
+        None
       }
     }
   }
@@ -136,14 +136,14 @@ fn readCompExtNameOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next:
 
 fn skipOptValRefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(b) => {
+    None => None,
+    Some(b) => {
       if b.val == 0 {
-        SomeVal(b.next)
+        Some(b.next)
       } else if b.val == 1 {
         skipLebOpt(bs, b.next, lim)
       } else {
-        NoneVal
+        None
       }
     }
   }
@@ -151,56 +151,56 @@ fn skipOptValRefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
 
 fn skipExternDescOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, typeIdxOpt: Opt<Int>, next: Int }> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(sb) => {
+    None => None,
+    Some(sb) => {
       let s = sb.val
       if s == 0 {
         match readByteOpt(bs, sb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(sub) => {
+          None => None,
+          Some(sub) => {
             if sub.val == 17 {
               match readUlebOpt(bs, sub.next, lim) {
-                SomeVal(u) => SomeVal({ sort: 0, typeIdxOpt: NoneVal, next: u.next }),
-                NoneVal => NoneVal
+                Some(u) => Some({ sort: 0, typeIdxOpt: None, next: u.next }),
+                None => None
               }
             } else {
-              NoneVal
+              None
             }
           }
         }
       } else if s == 1 || s == 4 || s == 5 {
         match readUlebOpt(bs, sb.next, lim) {
-          SomeVal(u) => SomeVal({ sort: s, typeIdxOpt: SomeVal(u.val), next: u.next }),
-          NoneVal => NoneVal
+          Some(u) => Some({ sort: s, typeIdxOpt: Some(u.val), next: u.next }),
+          None => None
         }
       } else if s == 2 {
         match readByteOpt(bs, sb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(vb) => {
+          None => None,
+          Some(vb) => {
             match skipLebOpt(bs, vb.next, lim) {
-              SomeVal(nx) => SomeVal({ sort: 2, typeIdxOpt: NoneVal, next: nx }),
-              NoneVal => NoneVal
+              Some(nx) => Some({ sort: 2, typeIdxOpt: None, next: nx }),
+              None => None
             }
           }
         }
       } else if s == 3 {
         match readByteOpt(bs, sb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(tb) => {
+          None => None,
+          Some(tb) => {
             if tb.val == 0 {
               match readUlebOpt(bs, tb.next, lim) {
-                SomeVal(u) => SomeVal({ sort: 3, typeIdxOpt: NoneVal, next: u.next }),
-                NoneVal => NoneVal
+                Some(u) => Some({ sort: 3, typeIdxOpt: None, next: u.next }),
+                None => None
               }
             } else if tb.val == 1 {
-              SomeVal({ sort: 3, typeIdxOpt: NoneVal, next: tb.next })
+              Some({ sort: 3, typeIdxOpt: None, next: tb.next })
             } else {
-              NoneVal
+              None
             }
           }
         }
       } else {
-        NoneVal
+        None
       }
     }
   }
@@ -208,45 +208,45 @@ fn skipExternDescOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, typeIdxO
 
 fn skipAliasEntryOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, next: Int }> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(sb) => {
+    None => None,
+    Some(sb) => {
       let s = sb.val
       let pAfterSort = if s == 0 {
         match readByteOpt(bs, sb.next, lim) {
-          SomeVal(cs) => SomeVal(cs.next),
-          NoneVal => NoneVal
+          Some(cs) => Some(cs.next),
+          None => None
         }
       } else {
-        SomeVal(sb.next)
+        Some(sb.next)
       }
       match pAfterSort {
-        NoneVal => NoneVal,
-        SomeVal(p1) => {
+        None => None,
+        Some(p1) => {
           match readByteOpt(bs, p1, lim) {
-            NoneVal => NoneVal,
-            SomeVal(tgt) => {
+            None => None,
+            Some(tgt) => {
               if tgt.val == 0 || tgt.val == 1 {
                 match readUlebOpt(bs, tgt.next, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(instU) => {
+                  None => None,
+                  Some(instU) => {
                     match readCompStrOpt(bs, instU.next, lim) {
-                      SomeVal(nm) => SomeVal({ sort: s, next: nm.next }),
-                      NoneVal => NoneVal
+                      Some(nm) => Some({ sort: s, next: nm.next }),
+                      None => None
                     }
                   }
                 }
               } else if tgt.val == 2 {
                 match readUlebOpt(bs, tgt.next, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(ctU) => {
+                  None => None,
+                  Some(ctU) => {
                     match readUlebOpt(bs, ctU.next, lim) {
-                      SomeVal(idxU) => SomeVal({ sort: s, next: idxU.next }),
-                      NoneVal => NoneVal
+                      Some(idxU) => Some({ sort: s, next: idxU.next }),
+                      None => None
                     }
                   }
                 }
               } else {
-                NoneVal
+                None
               }
             }
           }
@@ -258,77 +258,77 @@ fn skipAliasEntryOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ sort: Int, next: In
 
 fn skipSimpleDefTypeOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(tb) => {
+    None => None,
+    Some(tb) => {
       let t = tb.val
       if t >= 115 && t <= 127 {
-        SomeVal(tb.next)
+        Some(tb.next)
       } else if t == 112 || t == 107 {
         skipLebOpt(bs, tb.next, lim)
       } else if t == 105 || t == 104 {
         match readUlebOpt(bs, tb.next, lim) {
-          SomeVal(u) => SomeVal(u.next),
-          NoneVal => NoneVal
+          Some(u) => Some(u.next),
+          None => None
         }
       } else if t == 106 {
         match skipOptValRefOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(p1) => skipOptValRefOpt(bs, p1, lim)
+          None => None,
+          Some(p1) => skipOptValRefOpt(bs, p1, lim)
         }
       } else if t == 102 || t == 101 {
         skipOptValRefOpt(bs, tb.next, lim)
       } else if t == 111 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(cnt) => skipCountOpt(cnt.val, cnt.next, fn(p) => skipLebOpt(bs, p, lim))
+          None => None,
+          Some(cnt) => skipCountOpt(cnt.val, cnt.next, fn(p) => skipLebOpt(bs, p, lim))
         }
       } else if t == 110 || t == 109 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(cnt) => {
+          None => None,
+          Some(cnt) => {
             skipCountOpt(cnt.val, cnt.next, fn(p) => {
                 match readCompStrOpt(bs, p, lim) {
-                  SomeVal(nm) => SomeVal(nm.next),
-                  NoneVal => NoneVal
+                  Some(nm) => Some(nm.next),
+                  None => None
                 }
             })
           }
         }
       } else if t == 114 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(cnt) => {
+          None => None,
+          Some(cnt) => {
             skipCountOpt(cnt.val, cnt.next, fn(p) => {
                 match readCompStrOpt(bs, p, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(nm) => skipLebOpt(bs, nm.next, lim)
+                  None => None,
+                  Some(nm) => skipLebOpt(bs, nm.next, lim)
                 }
             })
           }
         }
       } else if t == 113 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(cnt) => {
+          None => None,
+          Some(cnt) => {
             skipCountOpt(cnt.val, cnt.next, fn(p) => {
                 match readCompStrOpt(bs, p, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(nm) => {
+                  None => None,
+                  Some(nm) => {
                     match skipOptValRefOpt(bs, nm.next, lim) {
-                      NoneVal => NoneVal,
-                      SomeVal(p1) => {
+                      None => None,
+                      Some(p1) => {
                         match readByteOpt(bs, p1, lim) {
-                          NoneVal => NoneVal,
-                          SomeVal(rf) => {
+                          None => None,
+                          Some(rf) => {
                             if rf.val == 0 {
-                              SomeVal(rf.next)
+                              Some(rf.next)
                             } else if rf.val == 1 {
                               match readUlebOpt(bs, rf.next, lim) {
-                                SomeVal(u) => SomeVal(u.next),
-                                NoneVal => NoneVal
+                                Some(u) => Some(u.next),
+                                None => None
                               }
                             } else {
-                              NoneVal
+                              None
                             }
                           }
                         }
@@ -341,36 +341,36 @@ fn skipSimpleDefTypeOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
         }
       } else if t == 64 || t == 67 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(pc) => {
+          None => None,
+          Some(pc) => {
             let afterParamsOpt = skipCountOpt(pc.val, pc.next, fn(p) => {
                 match readCompStrOpt(bs, p, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(nm) => skipLebOpt(bs, nm.next, lim)
+                  None => None,
+                  Some(nm) => skipLebOpt(bs, nm.next, lim)
                 }
             })
             match afterParamsOpt {
-              NoneVal => NoneVal,
-              SomeVal(p) => {
+              None => None,
+              Some(p) => {
                 match readByteOpt(bs, p, lim) {
-                  NoneVal => NoneVal,
-                  SomeVal(rt) => {
+                  None => None,
+                  Some(rt) => {
                     if rt.val == 0 {
                       skipLebOpt(bs, rt.next, lim)
                     } else if rt.val == 1 {
                       match readUlebOpt(bs, rt.next, lim) {
-                        NoneVal => NoneVal,
-                        SomeVal(rc) => {
+                        None => None,
+                        Some(rc) => {
                           skipCountOpt(rc.val, rc.next, fn(p2) => {
                               match readCompStrOpt(bs, p2, lim) {
-                                NoneVal => NoneVal,
-                                SomeVal(nm2) => skipLebOpt(bs, nm2.next, lim)
+                                None => None,
+                                Some(nm2) => skipLebOpt(bs, nm2.next, lim)
                               }
                           })
                         }
                       }
                     } else {
-                      NoneVal
+                      None
                     }
                   }
                 }
@@ -379,7 +379,7 @@ fn skipSimpleDefTypeOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
           }
         }
       } else {
-        NoneVal
+        None
       }
     }
   }
@@ -387,56 +387,56 @@ fn skipSimpleDefTypeOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
 
 fn parseCompTypeDefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ fnsOpt: Opt<Array<String>>, next: Int }> / {} {
   match readByteOpt(bs, pos, lim) {
-    NoneVal => NoneVal,
-    SomeVal(tb) => {
+    None => None,
+    Some(tb) => {
       if tb.val == 66 {
         match readUlebOpt(bs, tb.next, lim) {
-          NoneVal => NoneVal,
-          SomeVal(dc) => {
+          None => None,
+          Some(dc) => {
             let mut p = dc.next
             let mut i = 0
             let mut fns: Array<String> = []
             repeat(fn() => {
                 if i >= dc.val {
-                  Done(SomeVal({ fnsOpt: SomeVal(fns), next: p }))
+                  Done(Some({ fnsOpt: Some(fns), next: p }))
                 } else {
                   let nextPOpt = match readByteOpt(bs, p, lim) {
-                    NoneVal => NoneVal,
-                    SomeVal(dk) => {
+                    None => None,
+                    Some(dk) => {
                       if dk.val == 1 {
                         skipSimpleDefTypeOpt(bs, dk.next, lim)
                       } else if dk.val == 2 {
                         match skipAliasEntryOpt(bs, dk.next, lim) {
-                          SomeVal(al) => SomeVal(al.next),
-                          NoneVal => NoneVal
+                          Some(al) => Some(al.next),
+                          None => None
                         }
                       } else if dk.val == 4 {
                         match readCompExtNameOpt(bs, dk.next, lim) {
-                          NoneVal => NoneVal,
-                          SomeVal(enm) => {
+                          None => None,
+                          Some(enm) => {
                             match skipExternDescOpt(bs, enm.next, lim) {
-                              NoneVal => NoneVal,
-                              SomeVal(ed) => {
+                              None => None,
+                              Some(ed) => {
                                 if ed.sort == 1 {
                                   fns = fns.pushUnique(enm.str)
                                 } else { () }
-                                SomeVal(ed.next)
+                                Some(ed.next)
                               }
                             }
                           }
                         }
                       } else {
-                        NoneVal
+                        None
                       }
                     }
                   }
                   match nextPOpt {
-                    SomeVal(nx) => {
+                    Some(nx) => {
                       p = nx
                       i = i + 1
                       Next(())
                     },
-                    NoneVal => Done(NoneVal)
+                    None => Done(None)
                   }
                 }
             })
@@ -444,8 +444,8 @@ fn parseCompTypeDefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ fnsOpt: Opt<Array
         }
       } else {
         match skipSimpleDefTypeOpt(bs, pos, lim) {
-          SomeVal(nx) => SomeVal({ fnsOpt: NoneVal, next: nx }),
-          NoneVal => NoneVal
+          Some(nx) => Some({ fnsOpt: None, next: nx }),
+          None => None
         }
       }
     }
@@ -471,8 +471,8 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
       } else {
         let secId = bytesGet(bs, pos)
         let lenRes = match readUlebOpt(bs, pos + 1, total) {
-          SomeVal(r) => r,
-          NoneVal => fail(`compose error: malformed section header in '${label}'`)
+          Some(r) => r,
+          None => fail(`compose error: malformed section header in '${label}'`)
         }
         let secStart = lenRes.next
         let secEnd = secStart + lenRes.val
@@ -482,8 +482,8 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
 
         if secId == 7 && compTypesAccurate {
           match readUlebOpt(bs, secStart, secEnd) {
-            NoneVal => { compTypesAccurate = false },
-            SomeVal(cnt) => {
+            None => { compTypesAccurate = false },
+            Some(cnt) => {
               let mut p = cnt.next
               let mut i = 0
               repeat(fn() => {
@@ -491,13 +491,13 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                     Done(())
                   } else {
                     match parseCompTypeDefOpt(bs, p, secEnd) {
-                      SomeVal(td) => {
+                      Some(td) => {
                         compTypes = arrPush(compTypes, td.fnsOpt)
                         p = td.next
                         i = i + 1
                         Next(())
                       },
-                      NoneVal => {
+                      None => {
                         compTypesAccurate = false
                         Done(())
                       }
@@ -508,8 +508,8 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
           }
         } else if secId == 6 && compTypesAccurate {
           match readUlebOpt(bs, secStart, secEnd) {
-            NoneVal => { compTypesAccurate = false },
-            SomeVal(cnt) => {
+            None => { compTypesAccurate = false },
+            Some(cnt) => {
               let mut p = cnt.next
               let mut i = 0
               repeat(fn() => {
@@ -517,15 +517,15 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                     Done(())
                   } else {
                     match skipAliasEntryOpt(bs, p, secEnd) {
-                      SomeVal(al) => {
+                      Some(al) => {
                         if al.sort == 3 {
-                          compTypes = arrPush(compTypes, NoneVal)
+                          compTypes = arrPush(compTypes, None)
                         } else { () }
                         p = al.next
                         i = i + 1
                         Next(())
                       },
-                      NoneVal => {
+                      None => {
                         compTypesAccurate = false
                         Done(())
                       }
@@ -536,29 +536,29 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
           }
         } else if secId == 10 {
           let cnt = match readUlebOpt(bs, secStart, secEnd) {
-            SomeVal(c) => c,
-            NoneVal => fail(`compose error: malformed import section in '${label}'`)
+            Some(c) => c,
+            None => fail(`compose error: malformed import section in '${label}'`)
           }
           let mut p = cnt.next
           range(0, cnt.val, fn(_) => {
               let nm = match readCompExtNameOpt(bs, p, secEnd) {
-                SomeVal(n) => n,
-                NoneVal => fail(`compose error: malformed import name in '${label}'`)
+                Some(n) => n,
+                None => fail(`compose error: malformed import name in '${label}'`)
               }
               let ed = match skipExternDescOpt(bs, nm.next, secEnd) {
-                SomeVal(d) => d,
-                NoneVal => fail(`compose error: malformed import descriptor in '${label}'`)
+                Some(d) => d,
+                None => fail(`compose error: malformed import descriptor in '${label}'`)
               }
               if ed.sort == 3 && compTypesAccurate {
-                compTypes = arrPush(compTypes, NoneVal)
+                compTypes = arrPush(compTypes, None)
               } else if ed.sort == 5 {
                 let fnsOpt = if compTypesAccurate {
                   match ed.typeIdxOpt {
-                    SomeVal(tIdx) => if tIdx >= 0 && tIdx < arrLen(compTypes) { compTypes[tIdx] } else { NoneVal },
-                    NoneVal => NoneVal
+                    Some(tIdx) => if tIdx >= 0 && tIdx < arrLen(compTypes) { compTypes[tIdx] } else { None },
+                    None => None
                   }
                 } else {
-                  NoneVal
+                  None
                 }
                 imports = arrPush(imports, { ifcId: nm.str, usedFnsOpt: fnsOpt })
               } else { () }
@@ -566,39 +566,39 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
           })
         } else if secId == 11 {
           let cnt = match readUlebOpt(bs, secStart, secEnd) {
-            SomeVal(c) => c,
-            NoneVal => fail(`compose error: malformed export section in '${label}'`)
+            Some(c) => c,
+            None => fail(`compose error: malformed export section in '${label}'`)
           }
           let mut p = cnt.next
           range(0, cnt.val, fn(_) => {
               let nm = match readCompExtNameOpt(bs, p, secEnd) {
-                SomeVal(n) => n,
-                NoneVal => fail(`compose error: malformed export name in '${label}'`)
+                Some(n) => n,
+                None => fail(`compose error: malformed export name in '${label}'`)
               }
               let sb = match readByteOpt(bs, nm.next, secEnd) {
-                SomeVal(b) => b,
-                NoneVal => fail(`compose error: malformed export sort in '${label}'`)
+                Some(b) => b,
+                None => fail(`compose error: malformed export sort in '${label}'`)
               }
               let idxU = match readUlebOpt(bs, sb.next, secEnd) {
-                SomeVal(u) => u,
-                NoneVal => fail(`compose error: malformed export index in '${label}'`)
+                Some(u) => u,
+                None => fail(`compose error: malformed export index in '${label}'`)
               }
               let optB = match readByteOpt(bs, idxU.next, secEnd) {
-                SomeVal(b) => b,
-                NoneVal => fail(`compose error: malformed export type option in '${label}'`)
+                Some(b) => b,
+                None => fail(`compose error: malformed export type option in '${label}'`)
               }
               let nextP = if optB.val == 0 {
                 optB.next
               } else if optB.val == 1 {
                 match skipExternDescOpt(bs, optB.next, secEnd) {
-                  SomeVal(ed) => ed.next,
-                  NoneVal => fail(`compose error: malformed export descriptor in '${label}'`)
+                  Some(ed) => ed.next,
+                  None => fail(`compose error: malformed export descriptor in '${label}'`)
                 }
               } else {
                 fail(`compose error: invalid export descriptor flag in '${label}'`)
               }
               if sb.val == 3 && compTypesAccurate {
-                compTypes = arrPush(compTypes, NoneVal)
+                compTypes = arrPush(compTypes, None)
               } else if sb.val == 5 {
                 exports = exports.pushUnique(nm.str)
               } else { () }
@@ -619,8 +619,8 @@ fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<
   seedIds.each(fn(id) => {
       if !seeds.any(fn(x) => x.canonId == id) {
         match lookupWitInterface(reg, id) {
-          SomeVal(ifc) => { seeds = arrPush(seeds, ifc) },
-          NoneVal => fail(`compose error: unknown WIT interface '${id}' (pass '--wit <file.wit>' to register custom WIT packages)`)
+          Some(ifc) => { seeds = arrPush(seeds, ifc) },
+          None => fail(`compose error: unknown WIT interface '${id}' (pass '--wit <file.wit>' to register custom WIT packages)`)
         }
       } else { () }
   })
@@ -630,8 +630,8 @@ fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<
 
 fn mergeUsedFnsOpt(a: Opt<Array<String>>, b: Opt<Array<String>>) -> Opt<Array<String>> / {} {
   match (a, b) {
-    (SomeVal(xs), SomeVal(ys)) => SomeVal(ys.fold(xs, fn(acc, x) => acc.pushUnique(x))),
-    _ => NoneVal
+    (Some(xs), Some(ys)) => Some(ys.fold(xs, fn(acc, x) => acc.pushUnique(x))),
+    _ => None
   }
 }
 
@@ -642,8 +642,8 @@ fn addHostImportReq(
 ) -> { seeds: Array<String>, map: Map<String, Opt<Array<String>>> } / {} {
   let seeds1 = seeds0.pushUnique(imp.ifcId)
   let merged = match map0.get(imp.ifcId) {
-    SomeVal(prev) => mergeUsedFnsOpt(prev, imp.usedFnsOpt),
-    NoneVal => imp.usedFnsOpt
+    Some(prev) => mergeUsedFnsOpt(prev, imp.usedFnsOpt),
+    None => imp.usedFnsOpt
   }
   { seeds: seeds1, map: map0.set(imp.ifcId, merged) }
 }
@@ -692,8 +692,8 @@ pub fn composeComponentBytes(
   let finalUsedFnsMap = usedFnsByIface
   let initHost = encodeHostWitImportSections(reg, hostIfaces, fn(ifc) => {
       let filterOpt = match finalUsedFnsMap.get(ifc.canonId) {
-        SomeVal(fo) => fo,
-        NoneVal => SomeVal([])
+        Some(fo) => fo,
+        None => Some([])
       }
       let allIfcFuncs = ifc.types.fold([], fn(acc, td) => {
           match td.kind {
@@ -704,8 +704,8 @@ pub fn composeComponentBytes(
       allIfcFuncs.filter(fn(wf) => {
           let expFnName = witExportFuncName(ifc, wf)
           match filterOpt {
-            SomeVal(names) => names.contains(expFnName),
-            NoneVal => true
+            Some(names) => names.contains(expFnName),
+            None => true
           }
       })
   })
@@ -726,8 +726,8 @@ pub fn composeComponentBytes(
       let hostMap = initHost.instByIface
       let innerArgs = innerInfo.imports.map(fn(imp) => {
           let idx = match hostMap.get(imp.ifcId) {
-            SomeVal(ii) => ii,
-            NoneVal => fail(`compose encoder error: missing host instance for '${imp.ifcId}'`)
+            Some(ii) => ii,
+            None => fail(`compose encoder error: missing host instance for '${imp.ifcId}'`)
           }
           ByteSeq.concatAll([encodeName(imp.ifcId), ByteSeq.one(5), uleb128(idx)])
       })
@@ -749,11 +749,11 @@ pub fn composeComponentBytes(
       // 5. Instantiate upstream component (`compIdx = 1`) in Section 5, wiring `wiredMap` + `hostMap`!
       let outerArgs = outerInfo.imports.map(fn(imp) => {
           let idx = match wiredMap.get(imp.ifcId) {
-            SomeVal(wIdx) => wIdx,
-            NoneVal => {
+            Some(wIdx) => wIdx,
+            None => {
               match hostMap.get(imp.ifcId) {
-                SomeVal(hIdx) => hIdx,
-                NoneVal => fail(`compose encoder error: missing instance for '${imp.ifcId}'`)
+                Some(hIdx) => hIdx,
+                None => fail(`compose encoder error: missing instance for '${imp.ifcId}'`)
               }
             }
           }

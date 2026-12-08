@@ -262,8 +262,8 @@ pub fn texprTy(e: TExpr) -> Ty {
 
 fn flattenRowLoop(r: Row, acc: Array<{ label: String, ty: Ty }>) -> { items: Array<{ label: String, ty: Ty }>, tail: Opt<Int> } {
   match r {
-    REmpty => { items: acc, tail: NoneVal },
-    RVar(rv) => { items: acc, tail: SomeVal(rv) },
+    REmpty => { items: acc, tail: None },
+    RVar(rv) => { items: acc, tail: Some(rv) },
     RExtend(l, t, tl) => flattenRowLoop(tl, acc.push({ label: l, ty: t }))
   }
 }
@@ -289,10 +289,10 @@ pub fn ppEffRow(r: Row) -> String {
   })
   let empty = names.len() == 0
   match flat.tail {
-    NoneVal => {
+    None => {
       if empty { "" } else { ` / { ${String.join(names, ", ")} }` }
     },
-    SomeVal(rv) => {
+    Some(rv) => {
       if empty {
         ` / {r${rv}}`
       } else {
@@ -331,8 +331,8 @@ pub fn ppTy(t: Ty) -> String {
       let flat = flattenRow(r)
       let n = flat.items.len()
       let isTuple = match flat.tail {
-        SomeVal(_) => false,
-        NoneVal => {
+        Some(_) => false,
+        None => {
           if n == 0 {
             false
           } else {
@@ -358,8 +358,8 @@ pub fn ppTy(t: Ty) -> String {
             } else {
               let want = `_${s.idx}`
               let nextAcc = match flat.items.find(fn(it) => it.label == want) {
-                SomeVal(it) => s.acc.push(ppTy(it.ty)),
-                NoneVal => s.acc
+                Some(it) => s.acc.push(ppTy(it.ty)),
+                None => s.acc
               }
               Next({ idx: s.idx + 1, acc: nextAcc })
             }
@@ -372,8 +372,8 @@ pub fn ppTy(t: Ty) -> String {
       } else {
         let fs = flat.items.map(fn(it) => `${it.label}: ${ppTy(it.ty)}`)
         let tailStr = match flat.tail {
-          NoneVal => "",
-          SomeVal(rv) => if fs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
+          None => "",
+          Some(rv) => if fs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
         }
         `{ ${String.join(fs, ", ")}${tailStr} }`
       }
@@ -387,8 +387,8 @@ pub fn ppTy(t: Ty) -> String {
           }
       })
       let tailStr = match flat.tail {
-        NoneVal => "",
-        SomeVal(rv) => if cs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
+        None => "",
+        Some(rv) => if cs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
       }
       `[ ${String.join(cs, " | ")}${tailStr} ]`
     }
@@ -427,7 +427,7 @@ pub fn containsTResume(e: TExpr) -> Bool / {} {
     TERecUpdate(b, fs, _) => containsTResume(b) || fs.any(fn(f) => containsTResume(f.expr)),
     TEMatch(s, arms, _) => {
       containsTResume(s) || arms.any(fn(a) => {
-          let gh = match a.guard { SomeVal(g) => containsTResume(g), NoneVal => false }
+          let gh = match a.guard { Some(g) => containsTResume(g), None => false }
           gh || containsTResume(a.body)
       })
     },
@@ -446,7 +446,7 @@ pub fn isStrictlyTailResumptiveClause(e: TExpr) -> Bool / {} {
     TEIf(c, tb, eb, _) => !containsTResume(c) && isStrictlyTailResumptiveClause(tb) && isStrictlyTailResumptiveClause(eb),
     TEMatch(s, arms, _) => {
       !containsTResume(s) && arms.len() > 0 && arms.all(fn(a) => {
-          let gOk = match a.guard { SomeVal(g) => !containsTResume(g), NoneVal => true }
+          let gOk = match a.guard { Some(g) => !containsTResume(g), None => true }
           gOk && isStrictlyTailResumptiveClause(a.body)
       })
     },
@@ -462,7 +462,7 @@ pub fn isTailResumptiveClause(e: TExpr) -> Bool / {} {
     match e {
       TEMatch(s, arms, _) => {
         !containsTResume(s) && arms.all(fn(a) => {
-            let gOk = match a.guard { SomeVal(g) => !containsTResume(g), NoneVal => true }
+            let gOk = match a.guard { Some(g) => !containsTResume(g), None => true }
             gOk && isTailResumptiveClause(a.body)
         })
       },
@@ -538,8 +538,8 @@ pub fn mapChildrenTExpr(
     TEMatch(scr, arms, t) => {
       let arms1 = arms.map(fn(arm) => {
           let g1 = match arm.guard {
-            SomeVal(ge) => SomeVal(fExpr(ge)),
-            NoneVal => NoneVal
+            Some(ge) => Some(fExpr(ge)),
+            None => None
           }
           { pat: fPat(arm.pat), guard: g1, body: fExpr(arm.body) }
       })
@@ -639,17 +639,17 @@ pub fn mkInferSt(startNextId: Int) -> InferSt {
 
 pub fn tyHeadKeyOpt(t: Ty) -> Opt<String> {
   match t {
-    TInt => SomeVal("Int"),
-    TInt64 => SomeVal("Int64"),
-    TFloat => SomeVal("Float"),
-    TBool => SomeVal("Bool"),
-    TStr => SomeVal("String"),
-    TBytes => SomeVal("Bytes"),
-    TUnit => SomeVal("Unit"),
-    TArray(_) => SomeVal("Array"),
-    TRef(_, _) => SomeVal("Ref"),
-    TEnum(en, _) => SomeVal(en),
-    _ => NoneVal
+    TInt => Some("Int"),
+    TInt64 => Some("Int64"),
+    TFloat => Some("Float"),
+    TBool => Some("Bool"),
+    TStr => Some("String"),
+    TBytes => Some("Bytes"),
+    TUnit => Some("Unit"),
+    TArray(_) => Some("Array"),
+    TRef(_, _) => Some("Ref"),
+    TEnum(en, _) => Some(en),
+    _ => None
   }
 }
 
@@ -668,8 +668,8 @@ pub fn pushUniqueConstraint(cs: Array<TraitConstraint>, c: TraitConstraint) -> A
 pub fn freshId(st: InferSt) -> Int {
   let id = refGet(st.nextId)
   refSet(st.nextId, id + 1)
-  refSet(st.tySlots, refGet(st.tySlots).push(refNew(NoneVal)))
-  refSet(st.rowSlots, refGet(st.rowSlots).push(refNew(NoneVal)))
+  refSet(st.tySlots, refGet(st.tySlots).push(refNew(None)))
+  refSet(st.rowSlots, refGet(st.rowSlots).push(refNew(None)))
   id
 }
 
@@ -695,7 +695,7 @@ pub fn setTySubst(st: InferSt, id: Int, t: Ty) -> Unit {
   let off = id - st.baseId
   let slots = refGet(st.tySlots)
   if off >= 0 && off < slots.len() {
-    refSet(slots[off], SomeVal(t))
+    refSet(slots[off], Some(t))
   } else {
     refSet(st.extraTy, mapSetInt(refGet(st.extraTy), id, t))
   }
@@ -715,7 +715,7 @@ pub fn setRowSubst(st: InferSt, id: Int, r: Row) -> Unit {
   let off = id - st.baseId
   let slots = refGet(st.rowSlots)
   if off >= 0 && off < slots.len() {
-    refSet(slots[off], SomeVal(r))
+    refSet(slots[off], Some(r))
   } else {
     refSet(st.extraRow, mapSetInt(refGet(st.extraRow), id, r))
   }
@@ -736,12 +736,12 @@ pub fn zonkTy(st: InferSt, t: Ty) -> Ty {
     TEnum(n, as) => TEnum(n, as.map(fn(a) => zonkTy(st, a))),
     TVar(id) => {
       match lookupTySubst(st, id) {
-        SomeVal(nextT) => {
+        Some(nextT) => {
           let res = zonkTy(st, nextT)
           setTySubst(st, id, res)
           res
         },
-        NoneVal => TVar(id)
+        None => TVar(id)
       }
     },
     TArrow(ps, ret, eff) => {
@@ -757,12 +757,12 @@ pub fn zonkRow(st: InferSt, r: Row) -> Row {
     REmpty => REmpty,
     RVar(id) => {
       match lookupRowSubst(st, id) {
-        SomeVal(nextR) => {
+        Some(nextR) => {
           let res = zonkRow(st, nextR)
           setRowSubst(st, id, res)
           res
         },
-        NoneVal => RVar(id)
+        None => RVar(id)
       }
     },
     RExtend(l, t, tl) => RExtend(l, zonkTy(st, t), zonkRow(st, tl))
@@ -935,8 +935,8 @@ pub fn rowLblInEffectInfo(st: InferSt, lbl: String, ei: TEffectInfo) -> Bool {
 
 pub fn rowTailVar(r: Row) -> Opt<Int> {
   match r {
-    REmpty => NoneVal,
-    RVar(rv) => SomeVal(rv),
+    REmpty => None,
+    RVar(rv) => Some(rv),
     RExtend(_, _, tl) => rowTailVar(tl)
   }
 }
@@ -998,8 +998,8 @@ pub fn extractRowLabel(st: InferSt, ctxDesc: String, forbidTail: Opt<Int>, lbl: 
     },
     RVar(rv) => {
       let forbidden = match forbidTail {
-        SomeVal(fv) => fv == rv,
-        NoneVal => false
+        Some(fv) => fv == rv,
+        None => false
       }
       if forbidden {
         fail("type error: cannot unify distinct row extensions on shared row variable r" ++ intToStr(rv) ++ " (missing '" ++ lbl ++ "')")
@@ -1241,8 +1241,8 @@ pub fn mkTyNameEnv(initTys: Array<{ k: String, v: Ty }>) -> TyNameEnv {
 pub fn resolveNamedRowVar(st: InferSt, nameEnv: TyNameEnv, rv: String) -> Row {
   let cur = refGet(nameEnv.rowNames)
   match mapGetStr(cur, rv) {
-    SomeVal(r) => r,
-    NoneVal => {
+    Some(r) => r,
+    None => {
       let fr = freshRowVar(st)
       refSet(nameEnv.rowNames, mapSetStr(cur, rv, fr))
       fr
@@ -1301,23 +1301,23 @@ pub fn elaborateTyExpr(
         TUnit
       } else {
         match enumArityMap.get(name) {
-          SomeVal(arity) => {
+          Some(arity) => {
             if arity != 0 {
               fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s)")
             } else {
               TEnum(name, [])
             }
           },
-          NoneVal => {
+          None => {
             match aliasMap.get(name) {
-              SomeVal(decl) => {
+              Some(decl) => {
                 if decl.params.len() > 0 {
                   fail("type alias '" ++ name ++ "' expects " ++ intToStr(decl.params.len()) ++ " type argument(s)")
                 } else {
                   elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, decl.body)
                 }
               },
-              NoneVal => fail("unknown type '" ++ name ++ "'")
+              None => fail("unknown type '" ++ name ++ "'")
             }
           }
         }
@@ -1346,16 +1346,16 @@ pub fn elaborateTyExpr(
         fail("'Extern<Tag>' has been abolished (Law 2 of PHILOSOPHY.md); declare WIT 'resource' types in '.wit' files instead")
       } else {
         match enumArityMap.get(name) {
-          SomeVal(arity) => {
+          Some(arity) => {
             if arity != args.len() {
               fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s), got " ++ intToStr(args.len()))
             } else {
               TEnum(name, args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a)))
             }
           },
-          NoneVal => {
+          None => {
             match aliasMap.get(name) {
-              SomeVal(decl) => {
+              Some(decl) => {
                 if decl.params.len() != args.len() {
                   fail("type alias '" ++ name ++ "' expects " ++ intToStr(decl.params.len()) ++ " type argument(s), got " ++ intToStr(args.len()))
                 } else {
@@ -1367,7 +1367,7 @@ pub fn elaborateTyExpr(
                   res
                 }
               },
-              NoneVal => fail("unknown parameterized type '" ++ name ++ "'")
+              None => fail("unknown parameterized type '" ++ name ++ "'")
             }
           }
         }
@@ -1376,8 +1376,8 @@ pub fn elaborateTyExpr(
     TyVar(name) => {
       let cur = refGet(nameEnv.tyNames)
       match mapGetStr(cur, name) {
-        SomeVal(t) => t,
-        NoneVal => {
+        Some(t) => t,
+        None => {
           let ft = freshTyVar(st)
           refSet(nameEnv.tyNames, mapSetStr(cur, name, ft))
           ft
@@ -1386,8 +1386,8 @@ pub fn elaborateTyExpr(
     },
     TyRecord(fields, restOpt) => {
       let tail = match restOpt {
-        NoneVal => REmpty,
-        SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+        None => REmpty,
+        Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
       }
       let elabFields = fields.map(fn(f) => { label: f.label, ty: elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, f.ty) })
       let row = elabFields.reverse().fold(tail, fn(acc, f) => RExtend(f.label, f.ty, acc))
@@ -1395,13 +1395,13 @@ pub fn elaborateTyExpr(
     },
     TyVariant(cases, restOpt) => {
       let tail = match restOpt {
-        NoneVal => REmpty,
-        SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+        None => REmpty,
+        Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
       }
       let elabCases = cases.map(fn(c) => {
           let pt = match c.payload {
-            SomeVal(pte) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, pte),
-            NoneVal => TUnit
+            Some(pte) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, pte),
+            None => TUnit
           }
           { tag: c.tag, pt: pt }
       })
@@ -1412,11 +1412,11 @@ pub fn elaborateTyExpr(
       let pts = ps.map(fn(p) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, p))
       let rt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ret)
       let effRow = match effOpt {
-        NoneVal => freshRowVar(st),
-        SomeVal(er) => {
+        None => freshRowVar(st),
+        Some(er) => {
           let tail = match er.rest {
-            NoneVal => REmpty,
-            SomeVal(rv) => resolveNamedRowVar(st, nameEnv, rv)
+            None => REmpty,
+            Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
           }
           er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
         }
@@ -1436,36 +1436,36 @@ pub fn findEnumByCtor(
   ctorName: String
 ) -> Opt<TEnumInfo> {
   match enumOpt {
-    SomeVal(eName) => {
+    Some(eName) => {
       let resolvedName = match enums.get(eName) {
-        SomeVal(_) => eName,
-        NoneVal => {
+        Some(_) => eName,
+        None => {
           match aliases.get(eName) {
-            SomeVal(ta) => {
+            Some(ta) => {
               match ta.body {
                 TyCon(cn) => cn,
                 TyApp(cn, _) => cn,
                 _ => eName
               }
             },
-            NoneVal => eName
+            None => eName
           }
         }
       }
       match enums.get(resolvedName) {
-        SomeVal(info) => {
+        Some(info) => {
           if info.ctors.any(fn(c) => c.name == ctorName) {
-            SomeVal(info)
+            Some(info)
           } else {
             fail("enum '" ++ eName ++ "' has no constructor '" ++ ctorName ++ "'")
           }
         },
-        NoneVal => fail("unknown enum '" ++ eName ++ "'")
+        None => fail("unknown enum '" ++ eName ++ "'")
       }
     },
-    NoneVal => {
+    None => {
       match unqualCtors.get(ctorName) {
-        SomeVal(marker) => {
+        Some(marker) => {
           if marker.startsWith("$AMBIG$") {
             let parts = marker.slice(7, marker.len()).split("$")
             let n1 = if parts.len() > 0 { parts[0] } else { "?" }
@@ -1475,7 +1475,7 @@ pub fn findEnumByCtor(
             enums.get(marker)
           }
         },
-        NoneVal => NoneVal
+        None => None
       }
     }
   }

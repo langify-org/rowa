@@ -190,8 +190,8 @@ pub fn witToCamel(kebab: String) -> String {
 
 pub fn formatPkgId(pkgName: String, verOpt: Opt<String>) -> String {
   match verOpt {
-    SomeVal(v) => `${pkgName}@${v}`,
-    NoneVal => pkgName
+    Some(v) => `${pkgName}@${v}`,
+    None => pkgName
   }
 }
 
@@ -200,8 +200,8 @@ pub fn formatIfaceId(pkgName: String, ifaceName: String, verOpt: Opt<String>) ->
     ifaceName
   } else {
     match verOpt {
-      SomeVal(v) => `${pkgName}/${ifaceName}@${v}`,
-      NoneVal => `${pkgName}/${ifaceName}`
+      Some(v) => `${pkgName}/${ifaceName}@${v}`,
+      None => `${pkgName}/${ifaceName}`
     }
   }
 }
@@ -483,10 +483,10 @@ fn parseWitPathRef(curPkgName: String, curVerOpt: Opt<String>) -> { fullId: Stri
     let fullPkg = `${first.text}:${pkgPart}`
     if wEat("/") {
       let item = wExpectIdent("interface or world name").text
-      let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
+      let verOpt = if WitParse.peek(0).tag == "ver" { Some(WitParse.bump().text) } else { None }
       { fullId: formatIfaceId(fullPkg, item, verOpt), shortName: item }
     } else {
-      let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
+      let verOpt = if WitParse.peek(0).tag == "ver" { Some(WitParse.bump().text) } else { None }
       { fullId: formatPkgId(fullPkg, verOpt), shortName: pkgPart }
     }
   } else {
@@ -542,16 +542,16 @@ fn parseWitTy() -> WitTy {
       },
       "result" => {
         if wEat("<") {
-          let okOpt = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); NoneVal } else { SomeVal(parseWitTy()) }
+          let okOpt = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); None } else { Some(parseWitTy()) }
           let errOpt = if wEat(",") {
-            if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); NoneVal } else { SomeVal(parseWitTy()) }
+            if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); None } else { Some(parseWitTy()) }
           } else {
-            NoneVal
+            None
           }
           let _ = wExpect(">", "'>' after result")
           WTResult(okOpt, errOpt)
         } else {
-          WTResult(NoneVal, NoneVal)
+          WTResult(None, None)
         }
       },
       "tuple" => {
@@ -562,20 +562,20 @@ fn parseWitTy() -> WitTy {
       },
       "future" => {
         if wEat("<") {
-          let inner = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); NoneVal } else { SomeVal(parseWitTy()) }
+          let inner = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); None } else { Some(parseWitTy()) }
           let _ = wExpect(">", "'>'")
           WTFuture(inner)
         } else {
-          WTFuture(NoneVal)
+          WTFuture(None)
         }
       },
       "stream" => {
         if wEat("<") {
-          let inner = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); NoneVal } else { SomeVal(parseWitTy()) }
+          let inner = if WitParse.peek(0).text == "_" { let _ = WitParse.bump(); None } else { Some(parseWitTy()) }
           let _ = wExpect(">", "'>'")
           WTStream(inner)
         } else {
-          WTStream(NoneVal)
+          WTStream(None)
         }
       },
       "own" => {
@@ -622,17 +622,17 @@ fn parseWitFuncAfterColon(fnTok: WitTok, resOwnerOpt: Opt<String>) -> WitFunc {
     if WitParse.peek(0).tag == "(" {
       // Named multi-return `(a: t1, b: t2)` -> tuple
       let rps = parseWitParams()
-      SomeVal(WTTuple(rps.map(fn(p) => p.ty)))
+      Some(WTTuple(rps.map(fn(p) => p.ty)))
     } else {
-      SomeVal(parseWitTy())
+      Some(parseWitTy())
     }
   } else {
-    NoneVal
+    None
   }
   let _ = wEat(";")
   let kind = match resOwnerOpt {
-    NoneVal => WFPlain,
-    SomeVal(rNm) => if isStatic { WFStatic(rNm) } else { WFMethod(rNm) }
+    None => WFPlain,
+    Some(rNm) => if isStatic { WFStatic(rNm) } else { WFMethod(rNm) }
   }
   {
     witName: fnTok.text,
@@ -666,13 +666,13 @@ fn parseWitResource(startTok: WitTok) -> WitTypeDef {
                   isAsync: false,
                   kind: WFConstructor(rPascal),
                   params: ps,
-                  retTy: SomeVal(WTOwn(rPascal)),
+                  retTy: Some(WTOwn(rPascal)),
                   span: wSpan(cTok)
             }))
           } else {
             let mTok = wExpectIdent("resource method name")
             let _ = wExpect(":", "':'")
-            Next(acc.push(parseWitFuncAfterColon(mTok, SomeVal(rPascal))))
+            Next(acc.push(parseWitFuncAfterColon(mTok, Some(rPascal))))
           }
         }
     })
@@ -796,9 +796,9 @@ fn parseWitTypeItem(curPkgName: String, curVerOpt: Opt<String>, tag: String, sta
             let payOpt = if wEat("(") {
               let pt = parseWitTy()
               let _ = wExpect(")", "')'")
-              SomeVal(pt)
+              Some(pt)
             } else {
-              NoneVal
+              None
             }
             let _ = wEat(",")
             Next(acc.push({ witName: cTok.text, rowaName: witToPascal(cTok.text), payload: payOpt }))
@@ -843,7 +843,7 @@ fn parseWitInterfaceBody(
         } else {
           let fnTok = wExpectIdent("function name")
           let _ = wExpect(":", "':'")
-          funcs = funcs.push(parseWitFuncAfterColon(fnTok, NoneVal))
+          funcs = funcs.push(parseWitFuncAfterColon(fnTok, None))
           Next(())
         }
       }
@@ -902,7 +902,7 @@ fn parseWitWorld(filePath: String, pkgName: String, verOpt: Opt<String>, startTo
               let _ = wEat(";")
               items = items.push(if isImp { WWImportInlineIface(itemTok.text, inl) } else { WWExportInlineIface(itemTok.text, inl) })
             } else {
-              let fnDef = parseWitFuncAfterColon(itemTok, NoneVal)
+              let fnDef = parseWitFuncAfterColon(itemTok, None)
               items = items.push(if isImp { WWImportFunc(fnDef) } else { WWExportFunc(fnDef) })
             }
           } else {
@@ -1014,7 +1014,7 @@ pub fn parseWitFile(filePath: String, src: String) -> Array<WitPackage> {
                   }
               })
               let fullPkgName = `${nsTok.text}:${pName}`
-              let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
+              let verOpt = if WitParse.peek(0).tag == "ver" { Some(WitParse.bump().text) } else { None }
               if wEat("{") {
                 pkgs = pkgs.push(parseWitPkgItemsInto(filePath, fullPkgName, verOpt, true))
                 let _ = wExpect("}", "'}'")
@@ -1028,7 +1028,7 @@ pub fn parseWitFile(filePath: String, src: String) -> Array<WitPackage> {
           }
       })
     } else {
-      pkgs = pkgs.push(parseWitPkgItemsInto(filePath, "", NoneVal, false))
+      pkgs = pkgs.push(parseWitPkgItemsInto(filePath, "", None, false))
     }
     pkgs
   } with {
@@ -1094,22 +1094,22 @@ pub fn registerWitPackages(reg: WitRegistry, pkgs: Array<WitPackage>) -> WitRegi
 
 pub fn lookupWitPackage(reg: WitRegistry, pkgSpec: String) -> Opt<WitPackage> {
   match reg.packages.find(fn(p) => p.pkgId == pkgSpec) {
-    SomeVal(p) => SomeVal(p),
-    NoneVal => reg.packages.find(fn(p) => p.pkgName == stripVersionFromId(pkgSpec))
+    Some(p) => Some(p),
+    None => reg.packages.find(fn(p) => p.pkgName == stripVersionFromId(pkgSpec))
   }
 }
 
 pub fn lookupWitInterface(reg: WitRegistry, ifaceSpec: String) -> Opt<WitInterface> {
   match reg.ifaceById.get(ifaceSpec) {
-    SomeVal(i) => SomeVal(i),
-    NoneVal => reg.ifaceById.get(stripVersionFromId(ifaceSpec))
+    Some(i) => Some(i),
+    None => reg.ifaceById.get(stripVersionFromId(ifaceSpec))
   }
 }
 
 pub fn lookupWitWorld(reg: WitRegistry, worldSpec: String) -> Opt<WitWorld> {
   match reg.worldById.get(worldSpec) {
-    SomeVal(w) => SomeVal(w),
-    NoneVal => reg.worldById.get(stripVersionFromId(worldSpec))
+    Some(w) => Some(w),
+    None => reg.worldById.get(stripVersionFromId(worldSpec))
   }
 }
 
@@ -1129,14 +1129,14 @@ pub fn resolveWitWorld(reg: WitRegistry, w: WitWorld) -> WitResolvedWorld {
       match item {
         WWImportIface(id) => {
           match lookupWitInterface(reg, id) {
-            SomeVal(ifc) => { ...acc, imports: pushUniqueIface(acc.imports, ifc) },
-            NoneVal => fail(`WIT world '${w.canonId}' imports unknown interface '${id}'`)
+            Some(ifc) => { ...acc, imports: pushUniqueIface(acc.imports, ifc) },
+            None => fail(`WIT world '${w.canonId}' imports unknown interface '${id}'`)
           }
         },
         WWExportIface(id) => {
           match lookupWitInterface(reg, id) {
-            SomeVal(ifc) => { ...acc, exports: pushUniqueIface(acc.exports, ifc) },
-            NoneVal => fail(`WIT world '${w.canonId}' exports unknown interface '${id}'`)
+            Some(ifc) => { ...acc, exports: pushUniqueIface(acc.exports, ifc) },
+            None => fail(`WIT world '${w.canonId}' exports unknown interface '${id}'`)
           }
         },
         WWImportInlineIface(_, ifc) => { ...acc, imports: pushUniqueIface(acc.imports, ifc) },
@@ -1146,8 +1146,8 @@ pub fn resolveWitWorld(reg: WitRegistry, w: WitWorld) -> WitResolvedWorld {
         WWType(td) => { ...acc, types: acc.types.push(td) },
         WWInclude(incId) => {
           match lookupWitWorld(reg, incId) {
-            NoneVal => fail(`WIT world '${w.canonId}' includes unknown world '${incId}'`),
-            SomeVal(subW) => {
+            None => fail(`WIT world '${w.canonId}' includes unknown world '${incId}'`),
+            Some(subW) => {
               let subRes = resolveWitWorld(reg, subW)
               let imps1 = subRes.imports.fold(acc.imports, pushUniqueIface)
               let exps1 = subRes.exports.fold(acc.exports, pushUniqueIface)
@@ -1203,12 +1203,12 @@ pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, w
     WTOption(inner) => TyApp("Opt", [witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, inner)]),
     WTResult(okOpt, errOpt) => {
       let okTe = match okOpt {
-        SomeVal(t) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, t),
-        NoneVal => TyCon("Unit")
+        Some(t) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, t),
+        None => TyCon("Unit")
       }
       let errTe = match errOpt {
-        SomeVal(e) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, e),
-        NoneVal => TyCon("Unit")
+        Some(e) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, e),
+        None => TyCon("Unit")
       }
       TyApp("Result", [okTe, errTe])
     },
@@ -1216,19 +1216,19 @@ pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, w
       let fs = elems.mapIdx(fn(idx, el) => {
           { label: "_" ++ intToStr(idx), ty: witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, el) }
       })
-      TyRecord(fs, NoneVal)
+      TyRecord(fs, None)
     },
     WTFuture(innerOpt) => {
       let t = match innerOpt {
-        SomeVal(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
-        NoneVal => TyCon("Unit")
+        Some(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
+        None => TyCon("Unit")
       }
       TyApp("Future", [t])
     },
     WTStream(innerOpt) => {
       let t = match innerOpt {
-        SomeVal(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
-        NoneVal => TyCon("Unit")
+        Some(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
+        None => TyCon("Unit")
       }
       TyApp("Stream", [t])
     },

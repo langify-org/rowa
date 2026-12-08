@@ -112,19 +112,19 @@ pub fn inferPat(
     PatCtor(enumOpt, ctorName, subPats) => {
       let zExp = zonkTy(st, expectedTy)
       let effectiveEnumOpt = match enumOpt {
-        SomeVal(qn) => SomeVal(qn),
-        NoneVal => {
+        Some(qn) => Some(qn),
+        None => {
           match zExp {
-            TEnum(knownEn, _) => SomeVal(knownEn),
-            _ => NoneVal
+            TEnum(knownEn, _) => Some(knownEn),
+            _ => None
           }
         }
       }
       match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, effectiveEnumOpt, ctorName) {
-        SomeVal(eInfo) => {
+        Some(eInfo) => {
           let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
-            SomeVal(c) => c,
-            NoneVal => fail(`enum '${eInfo.name}' has no constructor '${ctorName}'`)
+            Some(c) => c,
+            None => fail(`enum '${eInfo.name}' has no constructor '${ctorName}'`)
           }
           if subPats.len() != ctorEntry.fields.len() {
             fail(`pattern '${ctorName}' expects ${ctorEntry.fields.len()} binding(s), got ${subPats.len()}`)
@@ -140,7 +140,7 @@ pub fn inferPat(
             { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
           }
         },
-        NoneVal => {
+        None => {
           if subPats.len() > 1 {
             fail(`structural variant pattern '${ctorName}' takes at most 1 payload pattern, got ${subPats.len()}`)
           } else if subPats.len() == 0 {
@@ -172,11 +172,11 @@ pub fn inferPat(
       } else {
         let unifiedBinds = r1.binds.map(fn(b1) => {
             match r2.binds.find(fn(b2) => b2.name == b1.name) {
-              SomeVal(b2) => {
+              Some(b2) => {
                 unifyTy(st, b1.ty, b2.ty)
                 { name: b1.name, ty: zonkTy(st, b1.ty) }
               },
-              NoneVal => fail(`OR-pattern variable '${b1.name}' is not bound in all alternatives`)
+              None => fail(`OR-pattern variable '${b1.name}' is not bound in all alternatives`)
             }
         })
         { tpat: TPOr(r1.tpat, r2.tpat, zonkTy(st, expectedTy)), binds: unifiedBinds }
@@ -247,8 +247,8 @@ fn checkBoolCases(
       }
   })
   match checkExhaustiveMatrix(st, enums, spec, restTys) {
-    SomeVal(_) => SomeVal(if val { "true" } else { "false" }),
-    NoneVal => NoneVal
+    Some(_) => Some(if val { "true" } else { "false" }),
+    None => None
   }
 }
 
@@ -261,7 +261,7 @@ fn checkIntLiteralsLoop(
   i: Int
 ) -> Opt<String> {
   if i >= lits.len() {
-    NoneVal
+    None
   } else {
     let target = lits[i]
     let spec = matrix.fold([], fn(acc, row) => {
@@ -277,8 +277,8 @@ fn checkIntLiteralsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, restTys) {
-      SomeVal(w) => SomeVal(`${target} (${w})`),
-      NoneVal => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
+      Some(w) => Some(`${target} (${w})`),
+      None => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
     }
   }
 }
@@ -292,7 +292,7 @@ fn checkStrLiteralsLoop(
   i: Int
 ) -> Opt<String> {
   if i >= lits.len() {
-    NoneVal
+    None
   } else {
     let target = lits[i]
     let spec = matrix.fold([], fn(acc, row) => {
@@ -308,8 +308,8 @@ fn checkStrLiteralsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, restTys) {
-      SomeVal(w) => SomeVal(`"${target}" (${w})`),
-      NoneVal => checkStrLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
+      Some(w) => Some(`"${target}" (${w})`),
+      None => checkStrLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
     }
   }
 }
@@ -333,7 +333,7 @@ fn checkEnumCtorsLoop(
   i: Int
 ) -> Opt<String> {
   if i >= ctors.len() {
-    NoneVal
+    None
   } else {
     let c = ctors[i]
     let instFields = c.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, [], ft)))
@@ -357,8 +357,8 @@ fn checkEnumCtorsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, instFields.concat(restTys)) {
-      SomeVal(_) => SomeVal(`missing enum case '${enumName}.${c.name}' in match`),
-      NoneVal => checkEnumCtorsLoop(st, enums, enumName, tm, ctors, matrix, restTys, i + 1)
+      Some(_) => Some(`missing enum case '${enumName}.${c.name}' in match`),
+      None => checkEnumCtorsLoop(st, enums, enumName, tm, ctors, matrix, restTys, i + 1)
     }
   }
 }
@@ -372,7 +372,7 @@ fn checkVariantCasesLoop(
   i: Int
 ) -> Opt<String> {
   if i >= cases.len() {
-    NoneVal
+    None
   } else {
     let c = cases[i]
     let pTy = zonkTy(st, c.ty)
@@ -395,8 +395,8 @@ fn checkVariantCasesLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, [pTy].concat(restTys)) {
-      SomeVal(_) => SomeVal(`missing variant case '${c.label}'`),
-      NoneVal => checkVariantCasesLoop(st, enums, cases, matrix, restTys, i + 1)
+      Some(_) => Some(`missing variant case '${c.label}'`),
+      None => checkVariantCasesLoop(st, enums, cases, matrix, restTys, i + 1)
     }
   }
 }
@@ -414,9 +414,9 @@ pub fn checkExhaustiveMatrix(
   colTys: Array<Ty>
 ) -> Opt<String> {
   if colTys.len() == 0 {
-    if rawMatrix.len() > 0 { NoneVal } else { SomeVal("_") }
+    if rawMatrix.len() > 0 { None } else { Some("_") }
   } else if rawMatrix.len() == 0 {
-    SomeVal("_")
+    Some("_")
   } else {
     let matrix = expandMatrixCol0(rawMatrix)
     if matrix.all(fn(row) => isWildLike(row[0])) {
@@ -431,11 +431,11 @@ pub fn checkExhaustiveMatrix(
         },
         TBool => {
           match checkBoolCases(st, enums, matrix, restTys, true) {
-            SomeVal(m) => SomeVal(`missing boolean case '${m}'`),
-            NoneVal => {
+            Some(m) => Some(`missing boolean case '${m}'`),
+            None => {
               match checkBoolCases(st, enums, matrix, restTys, false) {
-                SomeVal(m) => SomeVal(`missing boolean case '${m}'`),
-                NoneVal => NoneVal
+                Some(m) => Some(`missing boolean case '${m}'`),
+                None => None
               }
             }
           }
@@ -445,14 +445,14 @@ pub fn checkExhaustiveMatrix(
               match row[0] { TPLitInt(n) => acc.pushUnique(n), _ => acc }
           })
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-            SomeVal(_) => SomeVal("non-exhaustive integer match (add '_' catch-all)"),
-            NoneVal => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, 0)
+            Some(_) => Some("non-exhaustive integer match (add '_' catch-all)"),
+            None => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, 0)
           }
         },
         TInt64 | TFloat => {
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-            SomeVal(_) => SomeVal("non-exhaustive numeric match (add '_' catch-all)"),
-            NoneVal => NoneVal
+            Some(_) => Some("non-exhaustive numeric match (add '_' catch-all)"),
+            None => None
           }
         },
         TStr => {
@@ -460,8 +460,8 @@ pub fn checkExhaustiveMatrix(
               match row[0] { TPLitStr(s) => acc.pushUnique(s), _ => acc }
           })
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-            SomeVal(_) => SomeVal("non-exhaustive string match (add '_' catch-all)"),
-            NoneVal => checkStrLiteralsLoop(st, enums, matrix, restTys, lits, 0)
+            Some(_) => Some("non-exhaustive string match (add '_' catch-all)"),
+            None => checkStrLiteralsLoop(st, enums, matrix, restTys, lits, 0)
           }
         },
         TRecord(r) => {
@@ -475,8 +475,8 @@ pub fn checkExhaustiveMatrix(
                 TPRecord(_, pfs) => {
                   fields.map(fn(rf) => {
                       match pfs.find(fn(pf) => pf.label == rf.label) {
-                        SomeVal(pf) => pf.pat,
-                        NoneVal => TPWild(zonkTy(st, rf.ty))
+                        Some(pf) => pf.pat,
+                        None => TPWild(zonkTy(st, rf.ty))
                       }
                   })
                 },
@@ -488,8 +488,8 @@ pub fn checkExhaustiveMatrix(
         },
         TEnum(enumName, tyArgs) => {
           let eInfo = match enums.get(enumName) {
-            SomeVal(info) => info,
-            NoneVal => fail(`unknown enum '${enumName}'`)
+            Some(info) => info,
+            None => fail(`unknown enum '${enumName}'`)
           }
           let usedNames = matrix.fold([], fn(acc, row) => {
               match row[0] {
@@ -500,14 +500,14 @@ pub fn checkExhaustiveMatrix(
           let tm = zipSubstEnumLoop(eInfo.tyVars, tyArgs, 0, [])
           if usedNames.len() < eInfo.ctors.len() {
             match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-              SomeVal(_) => {
+              Some(_) => {
                 let missingCtor = match eInfo.ctors.find(fn(c) => !usedNames.contains(c.name)) {
-                  SomeVal(mc) => mc.name,
-                  NoneVal => "_"
+                  Some(mc) => mc.name,
+                  None => "_"
                 }
-                SomeVal(`missing enum case '${enumName}.${missingCtor}' in match`)
+                Some(`missing enum case '${enumName}.${missingCtor}' in match`)
               },
-              NoneVal => {
+              None => {
                 let usedCtors = eInfo.ctors.filter(fn(c) => usedNames.contains(c.name))
                 checkEnumCtorsLoop(st, enums, enumName, tm, usedCtors, matrix, restTys, 0)
               }
@@ -520,21 +520,21 @@ pub fn checkExhaustiveMatrix(
           let flat = flattenRow(zonkRow(st, r))
           let cases = dedupRowItems(flat.items)
           let defUncovered = match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-            SomeVal(_) => true,
-            NoneVal => false
+            Some(_) => true,
+            None => false
           }
           let _ = if defUncovered {
             match flat.tail {
-              SomeVal(rv) => bindRowVar(st, rv, REmpty),
-              NoneVal => ()
+              Some(rv) => bindRowVar(st, rv, REmpty),
+              None => ()
             }
           } else { () }
           checkVariantCasesLoop(st, enums, cases, matrix, restTys, 0)
         },
         _ => {
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
-            SomeVal(_) => SomeVal("non-exhaustive match (add '_' catch-all)"),
-            NoneVal => NoneVal
+            Some(_) => Some("non-exhaustive match (add '_' catch-all)"),
+            None => None
           }
         }
       }

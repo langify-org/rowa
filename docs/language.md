@@ -27,7 +27,7 @@ Declares every boundary with the host, OS, or sibling components in standard **`
 Treats external capabilities as ordinary algebraic effects rather than privileged host syscalls.
 
 - Maps WIT `import` symmetrically to `effect` and WIT `export` to implementation.
-- Enables deterministic in-memory unit testing of clocks, filesystems, and HTTP handlers via `handle ... with` with zero host runtime.
+- Enables deterministic in-memory unit testing of clocks, RNG, filesystems, and HTTP handlers via `handle ... with` with zero host runtime.
 
 ### Mechanized Soundness
 
@@ -38,6 +38,6 @@ Guarantees type and effect safety through machine-checked proofs and determinist
 
 ## Evolving Surface
 
-- **Surface and module ergonomics**: Enum-scoped constructor imports and explicit re-exports (`import` / `pub import { Symbol, Enum(..) } from "..."`) with module-wide wildcards (`..`) forbidden, directory entrypoint resolution `<dir>/mod.rowa` (`"std"`, `"std/wasi"`, `"./pkg"`), dot-methods alongside static associated functions `Type.fn(...)`, and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
-- **WIT mapping and stdlib APIs**: Primitive/resource representation details, the 6-layer unidirectional DAG behind the public entrypoints (`"std"`, `"std/encoding/json"`, `"std/wasi"`, `"std/wasi/http"`), method-only APIs with zero C-style prefix wrappers for unified `Map<k, v>`, `Set<k>`, and iteration combinators (`Step<s, a>`, `Break<a>`, `Array`), and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection)
+- **Surface and module ergonomics**: Enum-scoped constructor imports and explicit re-exports (`import` / `pub import { Symbol, Enum(..) } from "..."`) with module-wide wildcards (`..`) forbidden, directory entrypoint resolution `<dir>/mod.rowa` (`"std"`, `"std/wasi"`, `"./pkg"`), dot-methods alongside static associated functions `Type.fn(...)`, `==` / `!=` and `<` / `<=` / `>` / `>=` resolving through `Eq` and `Ord` traits across all implementing types (compiling primitive comparisons to single Wasm instructions), and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
+- **WIT mapping and stdlib APIs**: Primitive/resource representation details, the 6-layer unidirectional DAG behind the public entrypoints (`"std"`, `"std/encoding/json"`, `"std/wasi"`, `"std/wasi/http"`), `std/wasi/` providing `clocks` (monotonic/system clocks, async `sleepMs` / `sleepNs`) and `random` (CSPRNG `randomBytes` / `randomU64`) alongside `async`, `cli`, `fs`, `http` (all pure-mockable via `handle ... with`), method-only APIs with zero C-style prefix wrappers for unified `Map<k, v>`, `Set<k>`, and iteration combinators (`Step<s, a>`, `Break<a>`, `Array`), and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection)
 - **Compilation and runtime representation**: CPS, exception (`try_table`), WasmGC memory layouts, and general immediate-lambda beta-inlining, case-of-known-constructor `match` simplification, and self-tail-recursion-to-loop lowering without hardcoded stdlib names

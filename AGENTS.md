@@ -14,7 +14,7 @@
 
 - `docs/language.ja.md` の「進化させる表層」にある通り、表面構文・API・内部手法は固定されていない。実装中に冗長さや違和感があれば、柔軟に改善案を相談・提案してよい。
 - `src/`（20 モジュール）は `std` (0) $\to$ `frontend/` (1) $\to$ `infer/` (2) $\to$ `wit/` (3) $\to$ `codegen/` (4) & `tools/` (5) $\to$ `cli` (6) の単方向構成をとる。コードだけでは読み取りにくい背景や Lean 定理との対応は各モジュールの先頭コメントに残している。
-- `std/` は `trait/` (1) $\to$ `prim/` (2) $\to$ `control/` (3) $\to$ `collections/` (4) $\to$ `encoding/` (5) $\to$ `wasi/` (6) の 6 層単方向 DAG をとり、外部には `"std"`・`"std/encoding/json"`・`"std/wasi"`・`"std/wasi/http"` のみを公開入口とする。C 接頭辞ラッパのないメソッド中心 API（ドットメソッドと `Type.fn(...)`）および `src/codegen/inline.rowa` の汎用性（標準ライブラリ名への依存禁止）を保つ。
+- `std/` は `trait/` (1) $\to$ `prim/` (2) $\to$ `control/` (3) $\to$ `collections/` (4) $\to$ `encoding/` (5) $\to$ `wasi/` (6) の 6 層単方向 DAG をとり、外部には `"std"`・`"std/encoding/json"`・`"std/wasi"`・`"std/wasi/http"` のみを公開入口とする。`std/wasi/` は `async`・`cli`・`fs`・`http` に加え `clocks.rowa`（単調・システム時計、非同期 `sleepMs` / `sleepNs`）と `random.rowa`（CSPRNG `randomBytes` / `randomU64`）を備え、すべて `handle ... with` で純粋モック可能である。C 接頭辞ラッパのないメソッド中心 API（ドットメソッドと `Type.fn(...)`）、実装する全型で `==` / `!=` と `<` / `<=` / `>` / `>=` を `Eq` / `Ord` トレイト経由で解決しつつプリミティブ比較を単一 Wasm 命令へコンパイルする規約、および `src/codegen/inline.rowa` の汎用性（標準ライブラリ名への依存禁止）を保つ。
 - コンパイラとテストはすべて Wasmtime（WASI 0.3）上で完結しており、Node.js 等の外部ランタイムは前提としない。
 
 ## 検証
