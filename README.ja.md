@@ -18,35 +18,37 @@ Scoped Row Polymorphism によってデータ構造と代数的エフェクト�
 nix develop
 
 # 型検査・ビルド・実行
-./bin/rowac check examples/showcase.rowa
-./bin/rowac build examples/showcase.rowa -o build/showcase.wasm
-./bin/rowac run examples/showcase.rowa
-./bin/rowac run tests/e2e/wasi_p3_cli.rowa alpha /tmp/p3_demo.txt
+rowac check examples/showcase.rowa
+rowac build examples/showcase.rowa -o build/showcase.wasm
+rowac run examples/showcase.rowa
+rowac run tests/e2e/wasi_p3_cli.rowa alpha /tmp/p3_demo.txt
 
 # WASI 0.3 コンポーネントのビルドと Pure Rowa 合成
-./bin/rowac build examples/http_service/middleware.rowa -o build/http_middleware.wasm
-./bin/rowac build examples/http_service/server.rowa -o build/http_service.wasm
-./bin/rowac compose build/http_middleware.wasm build/http_service.wasm -o build/http_app.wasm
+rowac build examples/http_service/middleware.rowa -o build/http_middleware.wasm
+rowac build examples/http_service/server.rowa -o build/http_service.wasm
+rowac compose build/http_middleware.wasm build/http_service.wasm -o build/http_app.wasm
 
 # 整形・単体テスト・LSP
-./bin/rowac fmt --check
-./bin/rowac test tests
-./bin/rowac lsp
+rowac fmt --check
+rowac test tests/unit
+rowac lsp
 
-# 自己ホスト不動点・Lean 4 証明・全 E2E 検証
-./bootstrap/bump_seed.sh
-lake build Rowa.Soundness
-./tests/run_tests.sh
+# 自己ホストシード昇格・並列全検証 (シード・Lean 4 証明・WIT・単体・コンパイラ・WASI 0.3・HTTP・LSP)
+nix run .#promote
+nix flake check
 ```
 
 ## 構造
 
 ```text
 .
+├── flake.nix                     # `lib` (Nix ビルド系), `packages` (`rowac`), `apps` (`promote`, `sync-wit`), 並列 `checks.*`, `devShells` の入口
+├── nix/                          # 宣言的ビルド系と検証 DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `stages.nix`, `checks.nix`)
 ├── docs/                         # 領域別の設計思想 (language, documentation)
-├── bin/rowac                     # Wasmtime WASI 0.3 CLI ランチャ (.cwasm AOT キャッシュ付き)
+├── proof/                        # Lean 4 機械検証証明 (`Soundness.lean`, `lakefile.toml`, `lean-toolchain`; `0 sorry` — コアスコープ付き行多相計算 [レコード・バリアント・開放/剛直エフェクト行・パラメトリック代入], 外側区切り 0/1/複数回再開深層ハンドラ, 並行ファイバインタリーブ付き Rank-2 `St<h>`・`AsyncScope<h>` リージョン隔離)
+├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`, `sha256.rowa`)
 ├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (20 モジュール, Layer 0 -> Layer 6 DAG)
-│   ├── std.rowa                  # Layer 0: Span, Diag エフェクト, 基底マップ操作
+│   ├── diag.rowa                 # Layer 0: Span, Diag エフェクト, デマングラ, 基底連想リスト操作
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
 │   │   ├── syntax.rowa
 │   │   └── parser.rowa
@@ -71,21 +73,17 @@ lake build Rowa.Soundness
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` エントリポイント
-├── std/                          # 標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http"; 生組み込み関数は `std/` 内に限定しコアスコープは 5 つの Rank-2 プリミティブ `runSt`/`refNew`/`refGet`/`refSet`/`asyncScope` のみ)
+├── std/                          # 自己完結した標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http"; 生組み込み関数は `std/` 内に限定しコアスコープは 5 つの Rank-2 プリミティブ `runSt`/`refNew`/`refGet`/`refSet`/`asyncScope` のみ)
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
 │   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `==`/`!=`・`<`/`<=`/`>`/`>=` を解決する `Eq`・`Ord` [プリミティブ比較は単一 Wasm 命令], `Hash`, `Display`, `Debug`；閉じたレコード・タプル・構造的バリアントへの `Eq`/`Ord`/`Hash`/`Debug` 自動構造導出)
 │   ├── prim/                     #   Layer 2: 1 型 1 ファイル実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
 │   ├── control/                  #   Layer 3: 制御と余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
 │   ├── collections/              #   Layer 4: メソッド中心コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, 統一 `map.rowa`, `set.rowa`)
 │   ├── encoding/                 #   Layer 5: データ形式 (`json.rowa` — "std/encoding/json")
-│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `clocks.rowa` [単調・システム時計, 非同期 `sleepMs`/`sleepNs`], `fs.rowa`, `http.rowa` — "std/wasi/http", `random.rowa` [CSPRNG `randomBytes`/`randomU64`]; すべて `handle ... with` で純粋モック可能)
-├── wit/deps/                     # 同梱 WASI 0.3 (`@0.3.0`) WIT パッケージ定義
-├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`) と 3 ステージ不動点検証スクリプト
-├── scripts/sync_wasi_wit.sh      # 上流 WASI 0.3 WIT 定義の同期スクリプト
-├── examples/                     # ショーケース, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
-├── tests/                        # 検証スイート
-│   ├── unit/                     #   ゼロホスト純粋単体テスト群 (`rowac test`)
-│   ├── e2e/                      #   WASI 0.3 実機コンポーネント検体および LSP stdio E2E
-│   └── run_tests.sh              #   全テスト・静的棄却・不動点一括実行ランナー
-└── Rowa/Soundness.lean           # Lean 4 機械検証証明 (`0 sorry`: コアスコープ付き行多相計算 [レコード・バリアント・開放/剛直エフェクト行・パラメトリック代入], 外側区切り 0/1/複数回再開深層ハンドラ, 並行ファイバインタリーブ付き Rank-2 `St<h>`・`AsyncScope<h>` リージョン隔離; WasmGC 出力と WIT Canonical ABI は 3 ステージ不動点 + Wasmtime E2E で検証)
+│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `clocks.rowa` [単調・システム時計, 非同期 `sleepMs`/`sleepNs`], `fs.rowa`, `http.rowa` — "std/wasi/http", `random.rowa` [CSPRNG `randomBytes`/`randomU64`], `wit/*.wit` [同梱 WASI 0.3 WIT 定義]; すべて `handle ... with` で純粋モック可能)
+├── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
+└── tests/                        # 100% Pure Rowa 検証スイート (`nix/checks.nix` が並列実行)
+    ├── unit/                     #   言語・標準ライブラリ・ショーケース単体テスト (`rowac test`)
+    ├── compiler/                 #   否定健全性テスト 46 本・モジュール境界・フォーマッタのインメモリエフェクトモック検証
+    └── e2e/                      #   WASI 0.3 実機 CLI・並行ファイバ・ライブ HTTP クライアント・LSP stdio 検証
 ```

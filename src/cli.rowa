@@ -1,14 +1,15 @@
 world "wasi:cli/command@0.3.0"
 
-import { Opt(..), Result(..), tryResult, Step(..), loop, repeat, range, findRange, Map } from "std"
+import { Display, Opt(..), Result(..), tryResult, Step(..), loop, repeat, range, findRange, Map } from "std"
 import { Json(..) } from "std/encoding/json"
 import {
   getArgs, getEnvVar, println, eprintln,
   openStdin, closeStdin, writeStdoutBytes,
-  readBytes, readFile, writeBytes
+  readBytes, readFile, writeBytes,
+  isDirectory, collectFilesWithExt
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
-import { Span, Diag } from "./std.rowa"
+import { Span, Diag } from "./diag.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
@@ -61,7 +62,7 @@ fn preloadFilesForEntry(
   let mut queue: Array<String> = []
   let mut queued: Map<String, Bool> = Map.empty()
 
-  // Seed 6-layer prelude `std/*` & vendored `wit/deps/*.wit`
+  // Seed 6-layer prelude `std/*` & vendored `std/wasi/wit/*.wit`
   let stdMods = [
     "mod",
     "trait/cmp", "trait/hash", "trait/fmt",
@@ -289,59 +290,123 @@ fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String {
     ], "\n")
 }
 
-fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl>) -> String {
-  let impSpec = escapeRowaStr(formatHarnessImportPath(inPath))
-  let escRel = escapeRowaStr(displayRel)
-  let names = String.join(fns.map(fn(f) => f.name), ", ")
-  let steps = fns.map(fn(f) => {
-      let escFn = escapeRowaStr(f.name)
-      match closeTy(f.retTy) {
-        TBool => String.join([
-            "    if " ++ f.name ++ "() {",
-            "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
-            "      passed = passed + 1",
-            "    } else {",
-            "      eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — returned false\")",
-            "      failed = failed + 1",
-            "    }"
-          ], "\n"),
-        TStr => String.join([
-            "    {",
-            "      let s = " ++ f.name ++ "()",
-            "      if s.startsWith(\"FAIL:\") || s.startsWith(\"ERR:\") {",
-            "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
-            "        failed = failed + 1",
-            "      } else {",
-            "        println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ s)",
-            "        passed = passed + 1",
-            "      }",
-            "    }"
-          ], "\n"),
-        other => {
-          let fmtE = formatValExprForTy(f.name ++ "()", other)
-          String.join([
-              "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
-              "    passed = passed + 1"
-            ], "\n")
-        }
-      }
+type TestFileSpec = {
+  inPath: String,
+  displayRel: String,
+  fns: Array<TFnDecl>
+}
+
+fn stripDotSlashRel(p: String) -> String {
+  if p.startsWith("./") { p.slice(2, p.len()) } else { p }
+}
+
+fn buildCombinedTestHarnessSource(specs: Array<TestFileSpec>) -> String {
+  let fileCount = specs.len()
+  let mut importLines: Array<String> = []
+  let mut stepBlocks: Array<String> = []
+  specs.eachIdx(fn(mi, sp) => {
+      let impSpec = escapeRowaStr(formatHarnessImportPath(sp.inPath))
+      let escRel = escapeRowaStr(sp.displayRel)
+      let items = sp.fns.mapIdx(fn(fi, f) => `${f.name} as __t${mi}_${fi}`)
+      importLines = importLines.push("import { " ++ String.join(items, ", ") ++ " } from \"" ++ impSpec ++ "\"")
+      sp.fns.eachIdx(fn(fi, f) => {
+          let escFn = escapeRowaStr(f.name)
+          let callStr = `__t${mi}_${fi}()`
+          let block = match closeTy(f.retTy) {
+            TBool => String.join([
+                "    if " ++ callStr ++ " {",
+                "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
+                "      passed = passed + 1",
+                "    } else {",
+                "      eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — returned false\")",
+                "      failed = failed + 1",
+                "    }"
+              ], "\n"),
+            TStr => String.join([
+                "    {",
+                "      let s = " ++ callStr,
+                "      if s.startsWith(\"FAIL:\") || s.startsWith(\"ERR:\") {",
+                "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
+                "        failed = failed + 1",
+                "      } else {",
+                "        println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ s)",
+                "        passed = passed + 1",
+                "      }",
+                "    }"
+              ], "\n"),
+            other => {
+              let fmtE = formatValExprForTy(callStr, other)
+              String.join([
+                  "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
+                  "    passed = passed + 1"
+                ], "\n")
+            }
+          }
+          stepBlocks = stepBlocks.push(block)
+      })
   })
   String.join([
       "world \"wasi:cli/command@0.3.0\"",
       "import { Result(..), Display } from \"std\"",
-      "import { println, eprintln } from \"std/wasi\"",
+      "import { println, eprintln, monoNowNs } from \"std/wasi\"",
       "import { Run } from \"wasi:cli@0.3.0\"",
-      "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
+      String.join(importLines, "\n"),
       "pub impl Run {",
       "  fn run() -> Result<Unit, Unit> {",
+      "    let t0 = monoNowNs()",
       "    let mut passed = 0",
       "    let mut failed = 0",
-      String.join(steps, "\n"),
-      "    println(\"__ROWA_TEST_COUNTS__:\" ++ passed.display() ++ \":\" ++ failed.display())",
-      "    if failed == 0 { Ok(()) } else { Err(()) }",
+      String.join(stepBlocks, "\n"),
+      "    let elapsedMs = (monoNowNs() - t0) / 1000000L",
+      "    if failed == 0 {",
+      "      println(\"\\n✓ \" ++ passed.display() ++ \" passed, 0 failed across " ++ fileCount.display() ++ " file(s) (\" ++ elapsedMs.display() ++ \" ms)\")",
+      "      Ok(())",
+      "    } else {",
+      "      eprintln(\"\\n✗ \" ++ passed.display() ++ \" passed, \" ++ failed.display() ++ \" failed across " ++ fileCount.display() ++ " file(s) (\" ++ elapsedMs.display() ++ \" ms)\")",
+      "      Err(())",
+      "    }",
       "  }",
       "}"
     ], "\n")
+}
+
+fn pureCompileCombinedTestSuite(
+  stdRoot: String,
+  files: Array<String>,
+  filterStr: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<Bytes, String> / {} {
+  handle {
+    let mut specs: Array<TestFileSpec> = []
+    files.each(fn(inPath) => {
+        let displayRel = stripDotSlashRel(inPath)
+        let res = handle {
+          loadAndInferEntryWithStd(stdRoot, inPath)
+        } with {
+          Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+          Fs.tryWriteBytes(_, _) => resume(Ok(()))
+        }
+        match res.worldOpt {
+          Some(world) => {
+            let _ = compileComponentToWasm(res.witReg, world, res.linked)
+            ()
+          },
+          None => {
+            let testFns = res.root.fns.filter(fn(f) => {
+                isExportablePubFn(f) && f.params.len() == 0 && f.name.startsWith("test") &&
+                (filterStr.len() == 0 || f.name.contains(filterStr) || displayRel.contains(filterStr))
+            })
+            if testFns.len() > 0 {
+              specs = specs.push({ inPath: inPath, displayRel: displayRel, fns: testFns })
+            } else { () }
+          }
+        }
+    })
+    let hSrc = buildCombinedTestHarnessSource(specs)
+    Ok(pureCompileVirtualHarness(stdRoot, cache, "__rowa_test_suite__.rowa", hSrc))
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
 }
 
 fn pureCompileVirtualHarness(stdRoot: String, cache: Map<String, Result<String, String>>, virtualPath: String, virtualSrc: String) -> Bytes {
@@ -400,44 +465,6 @@ fn pureCompileRunWithCache(
           let hSrc = buildRunHarnessSource(inPath, selected)
           let compBytes = pureCompileVirtualHarness(stdRoot, cache, "__rowa_run_harness__.rowa", hSrc)
           Ok({ kind: "HARNESS", bytes: compBytes })
-        }
-      }
-    }
-  } with {
-    Diag.raise(msg) => Err(msg)
-  }
-}
-
-fn pureCompileTestWithCache(
-  stdRoot: String,
-  inPath: String,
-  displayRel: String,
-  filterStr: String,
-  cache: Map<String, Result<String, String>>
-) -> Result<{ kind: String, bytes: Bytes }, String> / {} {
-  handle {
-    let res = handle {
-      loadAndInferEntryWithStd(stdRoot, inPath)
-    } with {
-      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
-      Fs.tryWriteBytes(_, _) => resume(Ok(()))
-    }
-    match res.worldOpt {
-      Some(world) => {
-        let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
-        Ok({ kind: "SKIP", bytes: compBytes })
-      },
-      None => {
-        let testFns = res.root.fns.filter(fn(f) => {
-            isExportablePubFn(f) && f.params.len() == 0 && f.name.startsWith("test") &&
-            (filterStr.len() == 0 || f.name.contains(filterStr) || displayRel.contains(filterStr))
-        })
-        if testFns.len() == 0 {
-          Ok({ kind: "SKIP", bytes: "".toBytes() })
-        } else {
-          let hSrc = buildTestHarnessSource(inPath, displayRel, testFns)
-          let compBytes = pureCompileVirtualHarness(stdRoot, cache, "__rowa_test_harness__.rowa", hSrc)
-          Ok({ kind: "TEST", bytes: compBytes })
         }
       }
     }
@@ -732,64 +759,81 @@ pub impl Run {
         runNativeLspLoop(stdRoot)
       } else if cmd == "fmt" {
         let mut checkOnly = false
-        let mut targets: Array<String> = []
+        let mut rawTargets: Array<String> = []
         range(1, args.len(), fn(fi) => {
             if args[fi] == "--check" {
               checkOnly = true
             } else {
-              targets = targets.push(args[fi])
+              rawTargets = rawTargets.push(args[fi])
             }
         })
-        if targets.len() == 0 {
-          eprintln("✗ 'rowac fmt' requires at least one .rowa file")
-          Err(())
-        } else {
-          let mut badCount = 0
-          let mut changedCount = 0
-          targets.each(fn(fp) => {
-              match readFile(fp) {
-                Err(re) => {
-                  eprintln(`✗ ${re}`)
-                  badCount = badCount + 1
-                },
-                Ok(src) => {
-                  match formatRowaSource(fp, src) {
-                    Err(fe) => {
-                      eprintln(`✗ ${fe}`)
-                      badCount = badCount + 1
-                    },
-                    Ok(formatted) => {
-                      if formatted != src {
-                        if checkOnly {
-                          eprintln(`✗ ${fp} is not formatted (run 'rowac fmt' to fix)`)
-                          badCount = badCount + 1
-                        } else {
-                          match writeBytes(fp, formatted.toBytes()) {
-                            Ok(_) => {
-                              changedCount = changedCount + 1
-                              println(`✓ Formatted ${fp}`)
-                            },
-                            Err(we) => {
-                              eprintln(`✗ ${we}`)
-                              badCount = badCount + 1
-                            }
-                          }
-                        }
-                      } else { () }
-                    }
-                  }
-                }
+        if rawTargets.len() == 0 {
+          ["src", "std", "bootstrap", "examples", "tests"].each(fn(d) => {
+              match isDirectory(d) {
+                Ok(true) => { rawTargets = rawTargets.push(d) },
+                _ => ()
               }
           })
-          if badCount > 0 {
+          if rawTargets.len() == 0 { rawTargets = ["."] } else { () }
+        } else { () }
+        match collectFilesWithExt(rawTargets, ".rowa") {
+          Err(e) => {
+            eprintln(`✗ ${e}`)
             Err(())
-          } else {
-            if checkOnly {
-              println(`✓ All ${targets.len()} file(s) are properly formatted`)
-            } else if changedCount == 0 {
-              println(`✓ All ${targets.len()} file(s) already formatted`)
-            } else { () }
-            Ok(())
+          },
+          Ok(targets) => {
+            if targets.len() == 0 {
+              eprintln("✗ No .rowa files found")
+              Err(())
+            } else {
+              let mut badCount = 0
+              let mut changedCount = 0
+              targets.each(fn(fp) => {
+                  match readFile(fp) {
+                    Err(re) => {
+                      eprintln(`✗ ${re}`)
+                      badCount = badCount + 1
+                    },
+                    Ok(src) => {
+                      match formatRowaSource(fp, src) {
+                        Err(fe) => {
+                          eprintln(`✗ ${fe}`)
+                          badCount = badCount + 1
+                        },
+                        Ok(formatted) => {
+                          if formatted != src {
+                            if checkOnly {
+                              eprintln(`✗ ${fp} is not formatted (run 'rowac fmt' to fix)`)
+                              badCount = badCount + 1
+                            } else {
+                              match writeBytes(fp, formatted.toBytes()) {
+                                Ok(_) => {
+                                  changedCount = changedCount + 1
+                                  println(`✓ Formatted ${fp}`)
+                                },
+                                Err(we) => {
+                                  eprintln(`✗ ${we}`)
+                                  badCount = badCount + 1
+                                }
+                              }
+                            }
+                          } else { () }
+                        }
+                      }
+                    }
+                  }
+              })
+              if badCount > 0 {
+                Err(())
+              } else {
+                if checkOnly {
+                  println(`✓ All ${targets.len()} file(s) are properly formatted`)
+                } else if changedCount == 0 {
+                  println(`✓ All ${targets.len()} file(s) already formatted`)
+                } else { () }
+                Ok(())
+              }
+            }
           }
         }
       } else if cmd == "check" {
@@ -961,10 +1005,7 @@ pub impl Run {
             },
             Ok(built) => {
               match writeBytes(outPath, built.bytes) {
-                Ok(_) => {
-                  println(built.kind)
-                  Ok(())
-                },
+                Ok(_) => Ok(()),
                 Err(ioErr) => {
                   eprintln(`✗ ${ioErr}`)
                   Err(())
@@ -974,54 +1015,61 @@ pub impl Run {
           }
         }
       } else if cmd == "compile-test" {
-        if args.len() < 4 {
+        let mut outPath = ""
+        let mut filterStr = ""
+        let mut rawTargets: Array<String> = []
+        let mut j = 1
+        repeat(fn() => {
+            if j >= args.len() {
+              Done(())
+            } else if args[j] == "-o" && j + 1 < args.len() {
+              outPath = args[j + 1]
+              j = j + 2
+              Next(())
+            } else if (args[j] == "--filter" || args[j] == "-k") && j + 1 < args.len() {
+              filterStr = args[j + 1]
+              j = j + 2
+              Next(())
+            } else {
+              rawTargets = rawTargets.push(args[j])
+              j = j + 1
+              Next(())
+            }
+        })
+        if outPath.len() == 0 {
           printUsage()
           Err(())
         } else {
-          let inPath = args[1]
-          let mut outPath = defaultWasmOutPath(inPath)
-          let mut displayRel = inPath
-          let mut filterStr = ""
-          let mut j = 2
-          repeat(fn() => {
-              if j >= args.len() {
-                Done(())
-              } else if args[j] == "-o" && j + 1 < args.len() {
-                outPath = args[j + 1]
-                j = j + 2
-                Next(())
-              } else if args[j] == "--label" && j + 1 < args.len() {
-                displayRel = args[j + 1]
-                j = j + 2
-                Next(())
-              } else if args[j] == "--filter" && j + 1 < args.len() {
-                filterStr = args[j + 1]
-                j = j + 2
-                Next(())
-              } else {
-                j = j + 1
-                Next(())
-              }
-          })
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
-          match pureCompileTestWithCache(stdRoot, inPath, displayRel, filterStr, cache) {
-            Err(err) => {
-              eprintln(`✗ ${err}`)
+          if rawTargets.len() == 0 {
+            rawTargets = match isDirectory("tests") {
+              Ok(true) => ["tests"],
+              _ => ["."]
+            }
+          } else { () }
+          match collectFilesWithExt(rawTargets, ".rowa") {
+            Err(e) => {
+              eprintln(`✗ ${e}`)
               Err(())
             },
-            Ok(built) => {
-              if built.kind == "SKIP" {
-                println("SKIP")
-                Ok(())
+            Ok(files) => {
+              if files.len() == 0 {
+                eprintln("✗ No .rowa test files found")
+                Err(())
               } else {
-                match writeBytes(outPath, built.bytes) {
-                  Ok(_) => {
-                    println("TEST")
-                    Ok(())
-                  },
-                  Err(ioErr) => {
-                    eprintln(`✗ ${ioErr}`)
+                let cache = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
+                match pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache) {
+                  Err(err) => {
+                    eprintln(`✗ ${err}`)
                     Err(())
+                  },
+                  Ok(suiteBytes) => {
+                    match writeBytes(outPath, suiteBytes) {
+                      Ok(_) => Ok(()),
+                      Err(ioErr) => {
+                        eprintln(`✗ ${ioErr}`)
+                        Err(())
+                      }
+                    }
                   }
                 }
               }

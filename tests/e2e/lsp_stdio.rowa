@@ -1,0 +1,213 @@
+world "wasi:cli/command@0.3.0"
+
+import { Opt(..), Result(..), Fail, Step(..), loop, isDigit, range, tryResult } from "std"
+import { Json(..) } from "std/encoding/json"
+import { getArgs, println, eprintln, readFile, writeStdoutBytes } from "std/wasi"
+import { Run } from "wasi:cli@0.3.0"
+
+// tests/e2e/lsp_stdio.rowa — Pure Rowa LSP 3.17 JSON-RPC 2.0 Stdio Transcript Generator & Verifier
+// Replaces `tests/e2e/lsp.sh` with structured `Json` serialization and `Json.parse` verification.
+
+fn jobj(pairs: Array<(String, Json)>) -> Json / {} {
+  JObj(pairs.map(fn((k, v)) => { key: k, val: v }))
+}
+
+fn frameMsg(j: Json) -> String / {} {
+  let body = j.stringify()
+  let byteLen = body.toBytes().len()
+  `Content-Length: ${byteLen}\r\n\r\n${body}`
+}
+
+fn buildTranscript(repoRoot: String) -> String / {} {
+  let rootUri = `file://${repoRoot}`
+  let vUri = `file://${repoRoot}/tests/__virtual_unsaved_lsp_doc.rowa`
+
+  let brokenSrc = "import { Result } from \"std\"\nfn greet(u) -> String { u.name }\npub fn demo() -> String {\n  greet({ age: 20 })\n}"
+  let validSrc = "import { Opt } from \"std\"\nimport { Result, tryResult } from \"std\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\nfn helperPair(n: Int) -> (Int, String) {\n  Emit.emit(n)\n  (n * 2, \"ok\")\n}\npub fn compute(x: Int) -> Result<Int, String> {\n  let total = x + 10\n  tryResult(fn() => {\n    let p = handle { helperPair(total) } with { Emit.emit(_) => resume(()) }\n    p.0\n  })\n}"
+  let compSrc1 = "import { Opt } from \"std\"\nimport { Result, tryResult } from \"std\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.\n  \"ok\"\n}"
+  let compSrc2 = "import { Debug } from \"std\"\nimport { Opt } from \"std\"\nimport { Result, tryResult } from \"std\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.emit(1)\n  let _ = xs.\n  \"ok\"\n}"
+  let compSrc3 = "import { tryResult } from \"std\"\npub fn recDemo(u: { name: String, score: Int }) -> String {\n  u.\n}"
+  let compSrc4 = "import { tryResult } from \"std\"\npub fn bareDemo() -> Int {\n  tryR\n}"
+
+  let mkReq = fn(id: Int, method: String, params: Json) =>
+  jobj([("jsonrpc", JStr("2.0")), ("id", JInt(id)), ("method", JStr(method)), ("params", params)])
+  let mkNotif = fn(method: String, params: Json) =>
+  jobj([("jsonrpc", JStr("2.0")), ("method", JStr(method)), ("params", params)])
+  let mkPosParams = fn(line: Int, ch: Int) =>
+  jobj([("textDocument", jobj([("uri", JStr(vUri))])), ("position", jobj([("line", JInt(line)), ("character", JInt(ch))]))])
+  let mkDidChange = fn(ver: Int, txt: String) =>
+  mkNotif("textDocument/didChange", jobj([
+        ("textDocument", jobj([("uri", JStr(vUri)), ("version", JInt(ver))])),
+        ("contentChanges", JArr([jobj([("text", JStr(txt))])]))
+  ]))
+
+  let msgs = [
+    mkReq(1, "initialize", jobj([("processId", JNull), ("rootUri", JStr(rootUri)), ("capabilities", jobj([]))])),
+    mkNotif("initialized", jobj([])),
+    mkNotif("textDocument/didOpen", jobj([
+          ("textDocument", jobj([
+                ("uri", JStr(vUri)),
+                ("languageId", JStr("rowa")),
+                ("version", JInt(1)),
+                ("text", JStr(brokenSrc))
+          ]))
+    ])),
+    mkDidChange(2, validSrc),
+    mkReq(2, "textDocument/hover", mkPosParams(5, 5)),
+    mkReq(3, "textDocument/hover", mkPosParams(12, 34)),
+    mkReq(4, "textDocument/hover", mkPosParams(11, 4)),
+    mkReq(5, "textDocument/definition", mkPosParams(12, 23)),
+    mkReq(6, "textDocument/definition", mkPosParams(11, 4)),
+    mkReq(7, "textDocument/definition", mkPosParams(0, 22)),
+    mkReq(8, "textDocument/documentSymbol", jobj([("textDocument", jobj([("uri", JStr(vUri))]))])),
+    mkDidChange(3, compSrc1),
+    mkReq(9, "textDocument/completion", mkPosParams(6, 7)),
+    mkDidChange(4, compSrc2),
+    mkReq(10, "textDocument/completion", mkPosParams(8, 13)),
+    mkDidChange(5, compSrc3),
+    mkReq(11, "textDocument/completion", mkPosParams(2, 4)),
+    mkDidChange(6, compSrc4),
+    mkReq(12, "textDocument/completion", mkPosParams(2, 6)),
+    mkReq(13, "shutdown", JNull),
+    mkNotif("exit", JNull)
+  ]
+  String.join(msgs.map(frameMsg), "")
+}
+
+fn parseUintAscii(s: String) -> Int / {} {
+  let mut v = 0
+  range(0, s.len(), fn(i) => {
+      let b = s.byteAt(i)
+      if isDigit(b) {
+        v = v * 10 + (b - 48)
+      } else { () }
+  })
+  v
+}
+
+fn parseLspFrames(raw: String) -> Array<Json> {
+  let n = raw.len()
+  loop({ pos: 0, acc: [] }, fn(st) => {
+      if st.pos >= n {
+        Done(st.acc)
+      } else {
+        let rem = raw.slice(st.pos, n)
+        let sep = rem.indexOf("\r\n\r\n")
+        if sep < 0 {
+          Done(st.acc)
+        } else {
+          let hdr = rem.slice(0, sep)
+          let pfx = "Content-Length:"
+          let pIdx = hdr.indexOf(pfx)
+          if pIdx < 0 {
+            Fail.fail(`missing Content-Length header in: ${hdr}`)
+          } else {
+            let lenStr = hdr.slice(pIdx + pfx.len(), hdr.len()).trim()
+            let cLen = parseUintAscii(lenStr)
+            let bodyStart = st.pos + sep + 4
+            let bodyEnd = bodyStart + cLen
+            if bodyEnd > n {
+              Fail.fail("truncated LSP JSON-RPC body")
+            } else {
+              let bodyStr = raw.slice(bodyStart, bodyEnd)
+              let j = Json.parse(bodyStr).orFail()
+              Next({ pos: bodyEnd, acc: st.acc.push(j) })
+            }
+          }
+        }
+      }
+  })
+}
+
+fn findResponseById(frames: Array<Json>, targetId: Int) -> String {
+  match frames.find(fn(f) => match f.get("id") { Some(JInt(i)) => i == targetId, _ => false }) {
+    Some(f) => f.stringify(),
+    None => Fail.fail(`missing LSP response for id=${targetId}`)
+  }
+}
+
+fn assertHas(haystack: String, needle: String, label: String) -> Unit {
+  if haystack.contains(needle) {
+    ()
+  } else {
+    Fail.fail(`LSP assertion failed (${label}): expected '${needle}' in:\n${haystack}`)
+  }
+}
+
+fn verifyTranscript(repoRoot: String, respPath: String) -> Unit {
+  let raw = readFile(respPath).orFail()
+  let frames = parseLspFrames(raw)
+  let vUri = `file://${repoRoot}/tests/__virtual_unsaved_lsp_doc.rowa`
+
+  let r1 = findResponseById(frames, 1)
+  assertHas(r1, "\"name\":\"rowa-lsp\"", "serverInfo.name")
+  assertHas(r1, "\"hoverProvider\":true", "hoverProvider")
+  assertHas(r1, "\"definitionProvider\":true", "definitionProvider")
+  assertHas(r1, "\"documentSymbolProvider\":true", "documentSymbolProvider")
+  assertHas(r1, "\"completionProvider\":{\"triggerCharacters\":[\".\"]}", "completionProvider")
+
+  let diagStrings = frames
+  .filter(fn(f) => match f.get("method") { Some(JStr(m)) => m == "textDocument/publishDiagnostics", _ => false })
+  .map(fn(f) => f.stringify())
+  if !diagStrings.any(fn(s) => s.contains(vUri) && s.contains("\"line\":3,\"character\":2") && s.contains("missing record field 'name'")) {
+    Fail.fail("missing didOpen broken-buffer diagnostic")
+  } else { () }
+  if !diagStrings.any(fn(s) => s.contains("\"diagnostics\":[]")) {
+    Fail.fail("missing didChange clean-buffer empty diagnostics")
+  } else { () }
+
+  assertHas(findResponseById(frames, 2), "fn helperPair(n: Int) -> (Int, String) / { Emit", "hover helperPair")
+  assertHas(findResponseById(frames, 3), "total: Int", "hover local total")
+  let r4 = findResponseById(frames, 4)
+  assertHas(r4, "pub fn tryResult", "hover tryResult decl")
+  assertHas(r4, "Result<Int, String>", "hover tryResult inst")
+
+  let r5 = findResponseById(frames, 5)
+  assertHas(r5, vUri, "definition helperPair uri")
+  assertHas(r5, "\"line\":5,\"character\":3", "definition helperPair pos")
+  assertHas(findResponseById(frames, 6), `file://${repoRoot}/std/control/result.rowa`, "definition tryResult uri")
+  assertHas(findResponseById(frames, 7), `file://${repoRoot}/std/mod.rowa`, "definition import std uri")
+
+  let r8 = findResponseById(frames, 8)
+  assertHas(r8, "\"name\":\"Emit\"", "symbol Emit")
+  assertHas(r8, "\"name\":\"emit\"", "symbol emit")
+  assertHas(r8, "\"name\":\"helperPair\"", "symbol helperPair")
+  assertHas(r8, "\"name\":\"compute\"", "symbol compute")
+
+  assertHas(findResponseById(frames, 9), "\"label\":\"emit\"", "completion Emit.emit")
+  let r10 = findResponseById(frames, 10)
+  assertHas(r10, "\"label\":\"map\"", "completion xs.map")
+  assertHas(r10, "\"label\":\"filter\"", "completion xs.filter")
+  assertHas(r10, "\"label\":\"debug\"", "completion xs.debug")
+  let r11 = findResponseById(frames, 11)
+  assertHas(r11, "\"label\":\"name\"", "completion u.name")
+  assertHas(r11, "\"label\":\"score\"", "completion u.score")
+  assertHas(findResponseById(frames, 12), "\"label\":\"tryResult\"", "completion tryResult")
+  assertHas(findResponseById(frames, 13), "\"result\":null", "shutdown result")
+
+  println("✓ Pure Rowa LSP E2E verified initialize, diagnostics, overlay sync, hover, cross-module definition, symbols & type-driven completion!")
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let args = getArgs()
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+        if args.len() == 3 && args[1] == "emit-requests" {
+          let bytes = buildTranscript(args[2]).toBytes()
+          let _ = writeStdoutBytes(bytes)
+          ()
+        } else if args.len() == 4 && args[1] == "verify-responses" {
+          verifyTranscript(args[2], args[3])
+        } else {
+          Fail.fail("usage: lsp_stdio.rowa <emit-requests repo-root | verify-responses repo-root resp-file>")
+        }
+    })
+    match outcome {
+      Ok(_) => Ok(()),
+      Err(msg) => {
+        eprintln("✗ " ++ msg)
+        Err(())
+      }
+    }
+  }
+}

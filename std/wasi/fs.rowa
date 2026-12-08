@@ -2,6 +2,7 @@ import { Environment } from "wasi:cli@0.3.0"
 import { Preopens } from "wasi:filesystem@0.3.0"
 import {
   Descriptor,
+  DescriptorType,
   ErrorCode as FsError,
   PathFlags,
   OpenFlags,
@@ -12,6 +13,7 @@ import { Opt(..) } from "../control/option.rowa"
 import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop, range } from "../control/loop.rowa"
 import { ByteSeq(..) } from "../collections/bytes.rowa"
+import { Ord } from "../trait/cmp.rowa"
 
 // std/wasi/fs.rowa — Pure Rowa WASI 0.3 (`wasi:filesystem@0.3.0`) Preopen & Async Streaming File I/O!
 
@@ -238,4 +240,212 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
 
 pub fn writeFile(path: String, content: String) -> Result<Unit, String> {
   writeBytes(path, strToBytes(content))
+}
+
+pub type DirEntry = {
+  name: String,
+  isDir: Bool
+}
+
+pub fn isDirectory(path: String) -> Result<Bool, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot access '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let pf: PathFlags = { symlinkFollow: true }
+      let of: OpenFlags = { create: false, directory: false, exclusive: false, truncate: false }
+      let df: DescriptorFlags = {
+        read: true,
+        write: false,
+        fileIntegritySync: false,
+        dataIntegritySync: false,
+        requestedWriteSync: false,
+        mutateDirectory: false
+      }
+      let openRes = dirDesc.openAt(pf, relPath, of, df)
+      dirDesc.drop()
+      match openRes {
+        Err(fe) => Err("cannot access '" ++ path ++ "': " ++ fsErrorToStr(fe)),
+        Ok(fileDesc) => {
+          let tyRes = fileDesc.getType()
+          fileDesc.drop()
+          match tyRes {
+            Err(fe) => Err("cannot stat '" ++ path ++ "': " ++ fsErrorToStr(fe)),
+            Ok(dt) => {
+              let dirFlag = match dt {
+                Directory => true,
+                _ => false
+              }
+              Ok(dirFlag)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn readDir(path: String) -> Result<Array<DirEntry>, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot access '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let pf: PathFlags = { symlinkFollow: true }
+      let of: OpenFlags = { create: false, directory: true, exclusive: false, truncate: false }
+      let df: DescriptorFlags = {
+        read: true,
+        write: false,
+        fileIntegritySync: false,
+        dataIntegritySync: false,
+        requestedWriteSync: false,
+        mutateDirectory: false
+      }
+      let openRes = dirDesc.openAt(pf, relPath, of, df)
+      dirDesc.drop()
+      match openRes {
+        Err(fe) => Err("cannot open directory '" ++ path ++ "': " ++ fsErrorToStr(fe)),
+        Ok(dHandle) => {
+          let (rx, fut) = dHandle.readDirectory()
+          let initEntries: Array<DirEntry> = []
+          let entries = loop(initEntries, fn(acc) => {
+              match streamReadOne(rx) {
+                None => Done(acc),
+                Some(ent) => {
+                  if strEq(ent.name, ".") || strEq(ent.name, "..") {
+                    Next(acc)
+                  } else {
+                    let isD = match ent.type_ {
+                      Directory => true,
+                      _ => false
+                    }
+                    Next(arrPush(acc, { name: ent.name, isDir: isD }))
+                  }
+                }
+              }
+          })
+          streamDropReadable(rx)
+          let ioRes = futureAwait(fut)
+          futureDropReadable(fut)
+          dHandle.drop()
+          match ioRes {
+            Ok(_) => Ok(entries),
+            Err(fe) => Err("readDirectory error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn strEndsWithHelper(s: String, sfx: String) -> Bool {
+  let ls = strLen(s)
+  let lx = strLen(sfx)
+  if ls < lx {
+    false
+  } else {
+    strEq(strSlice(s, ls - lx, ls), sfx)
+  }
+}
+
+fn strLessHelper(a: String, b: String) -> Bool {
+  let la = strLen(a)
+  let lb = strLen(b)
+  let lim = if la < lb { la } else { lb }
+  loop(0, fn(i) => {
+      if i >= lim {
+        Done(la < lb)
+      } else {
+        let ba = strByteAt(a, i)
+        let bb = strByteAt(b, i)
+        if ba != bb {
+          Done(ba < bb)
+        } else {
+          Next(i + 1)
+        }
+      }
+  })
+}
+
+fn insertSortedEntry(sorted: Array<DirEntry>, item: DirEntry) -> Array<DirEntry> {
+  let n = arrLen(sorted)
+  let initOut: Array<DirEntry> = []
+  let res = loop({ i: 0, placed: false, out: initOut }, fn(st) => {
+      if st.i >= n {
+        let finalOut = if st.placed { st.out } else { arrPush(st.out, item) }
+        Done(finalOut)
+      } else {
+        let cur = sorted[st.i]
+        if !st.placed && strLessHelper(item.name, cur.name) {
+          Next({ i: st.i + 1, placed: true, out: arrPush(arrPush(st.out, item), cur) })
+        } else {
+          Next({ i: st.i + 1, placed: st.placed, out: arrPush(st.out, cur) })
+        }
+      }
+  })
+  res
+}
+
+fn sortDirEntries(entries: Array<DirEntry>) -> Array<DirEntry> {
+  let n = arrLen(entries)
+  let initSorted: Array<DirEntry> = []
+  loop({ i: 0, acc: initSorted }, fn(st) => {
+      if st.i >= n {
+        Done(st.acc)
+      } else {
+        Next({ i: st.i + 1, acc: insertSortedEntry(st.acc, entries[st.i]) })
+      }
+  })
+}
+
+fn collectFilesRec(dirPath: String, ext: String, acc0: Array<String>) -> Result<Array<String>, String> {
+  match readDir(dirPath) {
+    Err(e) => Err(e),
+    Ok(entries) => {
+      let sorted = sortDirEntries(entries)
+      loop({ i: 0, acc: acc0 }, fn(st) => {
+          if st.i >= arrLen(sorted) {
+            Done(Ok(st.acc))
+          } else {
+            let ent = sorted[st.i]
+            let nm = ent.name
+            if strLen(nm) > 0 && strByteAt(nm, 0) == 46 {
+              Next({ i: st.i + 1, acc: st.acc })
+            } else {
+              let child = if strEq(dirPath, ".") { nm } else { dirPath ++ "/" ++ nm }
+              if ent.isDir {
+                match collectFilesRec(child, ext, st.acc) {
+                  Err(e) => Done(Err(e)),
+                  Ok(acc1) => Next({ i: st.i + 1, acc: acc1 })
+                }
+              } else if strEndsWithHelper(child, ext) {
+                Next({ i: st.i + 1, acc: arrPush(st.acc, child) })
+              } else {
+                Next({ i: st.i + 1, acc: st.acc })
+              }
+            }
+          }
+      })
+    }
+  }
+}
+
+pub fn collectFilesWithExt(targets: Array<String>, ext: String) -> Result<Array<String>, String> {
+  let initFiles: Array<String> = []
+  loop({ i: 0, acc: initFiles }, fn(st) => {
+      if st.i >= arrLen(targets) {
+        Done(Ok(st.acc))
+      } else {
+        let t = targets[st.i]
+        match isDirectory(t) {
+          Err(e) => Done(Err(e)),
+          Ok(true) => {
+            match collectFilesRec(t, ext, st.acc) {
+              Err(e) => Done(Err(e)),
+              Ok(acc1) => Next({ i: st.i + 1, acc: acc1 })
+            }
+          },
+          Ok(false) => {
+            Next({ i: st.i + 1, acc: arrPush(st.acc, t) })
+          }
+        }
+      }
+  })
 }

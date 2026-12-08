@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, repeat, range, ByteSeq(..), Map } from "std"
-import { demangleIdent, formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
+import { demangleIdent, formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../diag.rowa"
 import { TyExpr, BinOp(..) } from "../frontend/syntax.rowa"
 import { containsTResume, isTailResumptiveClause, collectTPatBoundVars, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..) } from "../infer/types.rowa"
 import {
@@ -15,7 +15,7 @@ import {
   CanonRecordField, CanonVariantCase, CanonTy(..),
   canonTySize, canonTyAlign, canonTyKey, canonTyFlat, discByteSize,
   buildWitTypeLookup, rowaTyToCanonTy, resolveWitTyToCanon, resolveWitFuncCanon, computeTaskReturnSig,
-  WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedFutureSpec,
+  WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedStreamSpec, UsedFutureSpec,
   ExportedWitFuncSpec, ExportedWitIfaceSpec, ComponentBuildSpec, assembleComponentBytes
 } from "./component.rowa"
 
@@ -28,9 +28,9 @@ import {
   isTVar, kClosureTy, isKClosureTy,
   emptyCpsCtx, freshCpsName, directLowerExpr, cpsLowerExpr
 } from "./cps.rowa"
-import { TailLoopTarget, byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, ensureMutTrailGlobal, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, ensureVariantBaseType, internVariantTag, getVariantPayloadSubType, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
+import { TailLoopTarget, byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, StreamRtHelpers, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, ensureMutTrailGlobal, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, ensureVariantBaseType, internVariantTag, getVariantPayloadSubType, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
 import { inlineAndLowerFnBody } from "./inline.rowa"
-import { ensureAsyncRtFuncs, emitAsyncTaskBuiltin, emitCompConcurrencyBuiltin, emitZeroForFlatScalar, coerceFlatScalar, CanonVarCaseLayout, resolveCanonVarCases, emitUnboxNominalHandle, emitBoxNominalHandle, emitStoreDisc, emitLoadDisc, emitCanonStoreAt, emitCanonLoadAt, emitCanonLowerIntoFlatSlots, emitCanonLiftFromFlatSlots, emitCabiByteHelpers, allocWaitNodeTypes, emitAsyncCancelHelpers, emitSuspendOnWaitable, emitStreamU8RtHelpers, emitFutureRtHelpersForType, emitWitHostOpClosure, emitAsyncCallbackDispatcher, CompReachResult, collectCompReachability, findWitImportForEffOp } from "./wasi.rowa"
+import { ensureAsyncRtFuncs, emitAsyncTaskBuiltin, emitCompConcurrencyBuiltin, emitZeroForFlatScalar, coerceFlatScalar, CanonVarCaseLayout, resolveCanonVarCases, emitUnboxNominalHandle, emitBoxNominalHandle, emitStoreDisc, emitLoadDisc, emitCanonStoreAt, emitCanonLoadAt, emitCanonLowerIntoFlatSlots, emitCanonLiftFromFlatSlots, emitCabiByteHelpers, allocWaitNodeTypes, emitAsyncCancelHelpers, emitSuspendOnWaitable, emitStreamU8RtHelpers, emitStreamRtHelpersForType, emitFutureRtHelpersForType, emitWitHostOpClosure, emitAsyncCallbackDispatcher, CompReachResult, collectCompReachability, findWitImportForEffOp } from "./wasi.rowa"
 
 // src/codegen/emit.rowa — Pure Core WebAssembly 3.0 Expression Compiler & Component Top-Level Driver!
 
@@ -1034,7 +1034,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
       } else if bName == "strToBytes" || bName == "bytesToStr" {
         emitExprAt(cg, fnSt, inTail, args[0])
       } else if bName == "streamNew" || bName == "streamDropReadable" || bName == "streamDropWritable" ||
-      bName == "streamReadBytes$cps" || bName == "streamWriteBytes$cps" ||
+      bName == "streamReadBytes$cps" || bName == "streamReadOne$cps" || bName == "streamWriteBytes$cps" ||
       bName == "futureNew" || bName == "futureDropReadable" || bName == "futureDropWritable" ||
       bName == "futureAwait$cps" || bName == "futureWrite$cps" {
         emitCompConcurrencyBuiltin(cg, inTail, bName, args.map(fn(a) => emitExpr(cg, fnSt, a)), if args.len() > 0 { texprTy(args[0]) } else { TUnit }, resTy)
@@ -1925,7 +1925,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       } else { () }
   })
 
-  let usesAsyncRuntime = anyAsyncExport || anyAsyncImport || reach.usesStreamU8 || reach.futSpecs.len() > 0
+  let usesAsyncRuntime = anyAsyncExport || anyAsyncImport || reach.usesStreamU8 || reach.streamSpecs.len() > 0 || reach.futSpecs.len() > 0
   let usesTaskCancel = usesAsyncRuntime && reach.usesAsyncTasks
   if usesAsyncRuntime {
     extraDeepSeeds = extraDeepSeeds.pushUnique("Async")
@@ -2012,6 +2012,55 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
       let sDropRImp = streamImpRes.sDropRImp
       let sDropWImp = streamImpRes.sDropWImp
 
+      let initStreamSpecs: Array<UsedStreamSpec> = []
+      let initStreamBundles: Array < {
+        elemTy: Ty,
+        elemCanonOpt: Opt<CanonTy>,
+        readImp: Opt<Int>,
+        dropRImp: Opt<Int>
+      } > = []
+      let polyStreamRes = loop({ ssi: 0, imps: streamImpRes.imps, specs: initStreamSpecs, bundles: initStreamBundles }, fn(st) => {
+          if st.ssi >= reach.streamSpecs.len() {
+            Done(st)
+          } else {
+            let ss = reach.streamSpecs[st.ssi]
+            let pfx = `strm_${st.ssi}`
+            let elCanonOpt = match ss.elemTy {
+              TUnit => None,
+              other => Some(rowaTyToCanonTy(reg, witLookup, other))
+            }
+            let rRead = if ss.hasRead {
+              let nm = `${pfx}_read`
+              let r = addCoreImport(cg, st.imps, "cm", nm, [VTI32, VTI32, VTI32], [VTI32])
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
+            } else {
+              { imps: st.imps, nmOpt: None, idxOpt: None }
+            }
+            let rDropR = if ss.hasDropR {
+              let nm = `${pfx}_drop_r`
+              let r = addCoreImport(cg, rRead.imps, "cm", nm, [VTI32], [])
+              { imps: r.imps, nmOpt: Some(nm), idxOpt: Some(r.idx) }
+            } else {
+              { imps: rRead.imps, nmOpt: None, idxOpt: None }
+            }
+            let nextSpecs = st.specs.push({
+                key: tyKey(ss.elemTy),
+                elemOpt: elCanonOpt,
+                readImportOpt: rRead.nmOpt,
+                dropRImportOpt: rDropR.nmOpt
+            })
+            let nextBundles = st.bundles.push({
+                elemTy: ss.elemTy,
+                elemCanonOpt: elCanonOpt,
+                readImp: rRead.idxOpt,
+                dropRImp: rDropR.idxOpt
+            })
+            Next({ ssi: st.ssi + 1, imps: rDropR.imps, specs: nextSpecs, bundles: nextBundles })
+          }
+      })
+      let usedStreamSpecs = polyStreamRes.specs
+      let streamImpBundles = polyStreamRes.bundles
+
       let initFutSpecs: Array<UsedFutureSpec> = []
       let initFutBundles: Array < {
         elemTy: Ty,
@@ -2022,7 +2071,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
         dropRImp: Opt<Int>,
         dropWImp: Opt<Int>
       } > = []
-      let futRes = loop({ fsi: 0, imps: streamImpRes.imps, specs: initFutSpecs, bundles: initFutBundles }, fn(st) => {
+      let futRes = loop({ fsi: 0, imps: polyStreamRes.imps, specs: initFutSpecs, bundles: initFutBundles }, fn(st) => {
           if st.fsi >= reach.futSpecs.len() {
             Done(st)
           } else {
@@ -2261,8 +2310,20 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
         streamU8WriteCpsFuncIdx: streamH.writeCpsFuncIdx,
         streamU8DropRFuncIdx: streamH.dropRFuncIdx,
         streamU8DropWFuncIdx: streamH.dropWFuncIdx,
+        streamHelpers: Map.empty(),
         futHelpers: Map.empty()
       }
+
+      let initStreamMap: Map<String, StreamRtHelpers> = Map.empty()
+      let streamHelpersMap = loop({ i: 0, m: initStreamMap }, fn(st) => {
+          if st.i >= streamImpBundles.len() {
+            Done(st.m)
+          } else {
+            let b = streamImpBundles[st.i]
+            let sh = emitStreamRtHelpersForType(cg, baseCompRt, b.elemTy, b.elemCanonOpt, b.readImp, b.dropRImp)
+            Next({ i: st.i + 1, m: st.m.set(tyKey(b.elemTy), sh) })
+          }
+      })
 
       let initFutMap: Map<String, FutureRtHelpers> = Map.empty()
       let futHelpersMap = loop({ i: 0, m: initFutMap }, fn(st) => {
@@ -2278,7 +2339,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
           }
       })
 
-      let fullCompRt: CompRtInfo = { ...baseCompRt, futHelpers: futHelpersMap }
+      let fullCompRt: CompRtInfo = { ...baseCompRt, streamHelpers: streamHelpersMap, futHelpers: futHelpersMap }
       refSet(cg.compRtOpt, Some(fullCompRt))
 
       // 4. Synthesize `$mkHostEv_<Eff>` builders for all effects needed by exported WIT `pub impl` functions!
@@ -2626,6 +2687,7 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, tprogRa
           reg: reg,
           world: world,
           usedWitImports: witImpIndexed.map(fn(wi) => wi.item),
+          usedStreams: usedStreamSpecs,
           usedFutures: usedFutSpecs,
           usesStreamU8: reach.usesStreamU8,
           usesAsyncRuntime: usesAsyncRuntime,

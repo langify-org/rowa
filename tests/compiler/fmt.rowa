@@ -1,0 +1,58 @@
+import { Opt(..), Result(..) } from "std"
+import { Diag } from "../../src/diag.rowa"
+import { parseProgramAt } from "../../src/frontend/parser.rowa"
+import { formatRowaSource } from "../../src/tools/fmt.rowa"
+
+// tests/compiler/fmt.rowa — Comment-preserving formatter idempotency, unformatted detection & AST roundtrip
+
+fn messySample() -> String / {} {
+  String.join([
+      "// Header comment preserved",
+      "import {Eq,Opt,None,  Some} from \"std\"",
+      "",
+      "",
+      "/* Multi-line block comment",
+      " * second line preserved",
+      " */",
+      "pub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} {",
+      "if (n<0) {",
+      "-1 // trailing comment preserved",
+      "} else {",
+      "let inc = fn(x)=>x+1",
+      "let rec={...{count:0},count:inc(n)}",
+      "rec.count + xs.len()",
+      "}",
+      "}",
+      ""
+    ], "\n")
+}
+
+fn parsesCleanly(path: String, src: String) -> Bool / {} {
+  handle {
+    let _ = parseProgramAt(path, src)
+    true
+  } with {
+    Diag.raise(_) => false
+  }
+}
+
+pub fn testFormatterIdempotencyAndCommentsBool() -> Bool / {} {
+  let raw = messySample()
+  match formatRowaSource("messy_fmt.rowa", raw) {
+    Err(_) => false,
+    Ok(formatted) => {
+      let changed = formatted != raw
+      let idempotent = match formatRowaSource("messy_fmt.rowa", formatted) {
+        Ok(again) => again == formatted,
+        Err(_) => false
+      }
+      changed &&
+      idempotent &&
+      formatted.contains("// Header comment preserved") &&
+      formatted.contains("// trailing comment preserved") &&
+      formatted.contains(" * second line preserved") &&
+      formatted.contains("pub fn fmtSample<a: Eq>(xs: Array<Opt<a>>, n: Int) -> Int / {} {") &&
+      parsesCleanly("messy_fmt.rowa", formatted)
+    }
+  }
+}

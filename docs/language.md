@@ -33,7 +33,7 @@ Treats external capabilities as ordinary algebraic effects rather than privilege
 
 Guarantees type and effect safety through machine-checked proofs and deterministic self-hosting.
 
-- Proves preservation, progress, pure effect safety, and `SpawnSafe` in Lean 4 (`Rowa/Soundness.lean`) for the core scoped row-polymorphic calculus (records, variants, open/rigid effect rows, parametric substitution), outer-delimited deep effect handlers (0/1/multi-shot), and Rank-2 `St<h>` & `AsyncScope<h>` region isolation with concurrent fiber interleaving.
+- Proves preservation, progress, pure effect safety, and `SpawnSafe` in Lean 4 (`proof/Soundness.lean`) for the core scoped row-polymorphic calculus (records, variants, open/rigid effect rows, parametric substitution), outer-delimited deep effect handlers (0/1/multi-shot), and Rank-2 `St<h>` & `AsyncScope<h>` region isolation with concurrent fiber interleaving.
 - Maintains the compiler in Rowa itself, verifying WasmGC binary emission and WIT Canonical ABI lowering/lifting via a bit-for-bit 3-stage self-hosting fixed point (`stage2.wasm == stage3.wasm`) and the Wasmtime E2E test suite.
 
 ## Evolving Surface

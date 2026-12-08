@@ -1,0 +1,82 @@
+world "wasi:cli/command@0.3.0"
+
+import { Result(..), Fail, tryResult } from "std"
+import { getArgs, println, eprintln, readBytes, readFile, writeBytes, writeFile } from "std/wasi"
+import { Run } from "wasi:cli@0.3.0"
+import { sha256Hex } from "./sha256.rowa"
+
+// bootstrap/seed.rowa — Judge of the self-hosting seed (`check` / `promote`)
+//
+// Why a seed exists: the compiler is written in Rowa, so building it needs an already-built compiler.
+// `rowac.wasm` is that previous generation, and no other path rebuilds the compiler from source alone.
+// A damaged seed is therefore recoverable only from git history, and promotion is the one moment it can be damaged.
+//
+// Stages, each the previous compiler building the same `src/cli.rowa` (derivations in `flake.nix`):
+//   seed   -> stage1   new compiler logic, emitted by the old code generator
+//   stage1 -> stage2   new logic, emitted by the new code generator
+//   stage2 -> stage3   must equal stage2
+//
+// Invariants:
+// 1. Fingerprint: `SEED_SHA256` records the digest of `rowac.wasm`; a mismatch means the seed was replaced
+//    outside `promote`.
+// 2. Currency: `seed == stage1` iff the seed already is the compiler that `src/` and `std/` describe.
+//    A stale seed makes `./bin/rowac` run the compiler from before the edit.
+// 3. Fixed point: `stage2 == stage3` shows the compiler reproduces itself, not that it compiles correctly;
+//    a consistently wrong compiler is also a fixed point, so `nix run .#promote` requires the test suite
+//    to pass on stage2 before this judge may overwrite the seed.
+// 4. Trust direction: this judge is compiled and run by the old seed, never by the stage under judgement.
+
+fn seedFingerprint(seed: Bytes) -> String / {} {
+  `${sha256Hex(seed)}  rowac.wasm (${seed.len()} bytes)\n`
+}
+
+fn load(path: String) -> Bytes {
+  readBytes(path).orFail()
+}
+
+fn judge(mode: String, seedDir: String, stageDir: String) -> Unit {
+  let seedPath = seedDir ++ "/rowac.wasm"
+  let recordPath = seedDir ++ "/SEED_SHA256"
+  let seed = load(seedPath)
+  let fingerprint = seedFingerprint(seed)
+  if readFile(recordPath).orFail() != fingerprint {
+    Fail.fail("rowac.wasm does not match SEED_SHA256: the seed was replaced outside 'promote' (restore both from git)")
+  } else { () }
+  println("✓ seed matches its recorded fingerprint")
+
+  let stage2 = load(stageDir ++ "/stage2.wasm")
+  if stage2 != load(stageDir ++ "/stage3.wasm") {
+    Fail.fail("fixed point broken: stage2 != stage3 (the compiler does not reproduce itself)")
+  } else { () }
+  println("✓ fixed point holds: stage2 == stage3")
+
+  if load(stageDir ++ "/stage1.wasm") == seed {
+    println("✓ seed is current: seed == stage1")
+  } else if mode == "promote" {
+    writeBytes(seedPath, stage2).orFail()
+    writeFile(recordPath, seedFingerprint(stage2)).orFail()
+    println(`✓ promoted stage2 to seed: ${seedFingerprint(stage2).trim()}`)
+  } else {
+    Fail.fail("seed is stale: src/ or std/ changed since the last promotion (run 'nix run .#promote')")
+  }
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let args = getArgs()
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+        if args.len() != 4 || (args[1] != "check" && args[1] != "promote") {
+          Fail.fail("usage: seed.rowa <check|promote> <seed-dir> <stage-dir> (invoked by flake.nix)")
+        } else {
+          judge(args[1], args[2], args[3])
+        }
+    })
+    match outcome {
+      Ok(_) => Ok(()),
+      Err(msg) => {
+        eprintln("✗ " ++ msg)
+        Err(())
+      }
+    }
+  }
+}

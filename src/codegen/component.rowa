@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, repeat, range, max, ByteSeq(..), Map } from "std"
-import { fail, Span, Diag } from "../std.rowa"
+import { fail, Span, Diag } from "../diag.rowa"
 import { TyExpr } from "../frontend/syntax.rowa"
 import { flattenRow, Ty(..), Row } from "../infer/types.rowa"
 import {
@@ -452,11 +452,50 @@ pub fn rowaTyToCanonTy(reg: WitRegistry, lookup: Map<String, WitTypeLookupEntry>
     TRecord(row) => {
       let items = flattenRow(row).items
       let isTup = items.len() > 0 && items[0].label.startsWith("_")
-      let rfs = items.mapIdx(fn(idx, it) => {
+      let mappedFields = items.mapIdx(fn(idx, it) => {
           let wn = if isTup { `${idx}` } else { it.label }
           { witName: wn, rowaName: it.label, ty: rowaTyToCanonTy(reg, lookup, it.ty) }
       })
-      mkCanonRecord(rfs, isTup)
+      if isTup {
+        mkCanonRecord(mappedFields, true)
+      } else {
+        let mut matchedOpt: Opt<CanonTy> = None
+        reg.packages.each(fn(pkg) => {
+            pkg.interfaces.each(fn(ifc) => {
+                ifc.types.each(fn(td) => {
+                    match matchedOpt {
+                      Some(_) => (),
+                      None => {
+                        match td.kind {
+                          WTDRecord(wfs) => {
+                            if wfs.len() == mappedFields.len() && wfs.all(fn(wf) => mappedFields.any(fn(mf) => mf.rowaName == wf.rowaName)) {
+                              let cand = resolveNamedWitTyToCanon(reg, ifc, td.rowaName)
+                              match cand {
+                                CRecord(cfs, _, _) => {
+                                  let allTypesMatch = cfs.all(fn(cf) => {
+                                      match mappedFields.find(fn(mf) => mf.rowaName == cf.rowaName) {
+                                        Some(mf) => canonTyKey(mf.ty) == canonTyKey(cf.ty),
+                                        None => false
+                                      }
+                                  })
+                                  if allTypesMatch { matchedOpt = Some(cand) } else { () }
+                                },
+                                _ => ()
+                              }
+                            } else { () }
+                          },
+                          _ => ()
+                        }
+                      }
+                    }
+                })
+            })
+        })
+        match matchedOpt {
+          Some(hit) => hit,
+          None => mkCanonRecord(mappedFields, false)
+        }
+      }
     },
     _ => fail("component error: unsupported type across Canonical ABI")
   }
@@ -645,6 +684,13 @@ pub enum UsedWitImportItem {
   UWIResDrop(WitInterface, String, String)
 }
 
+pub type UsedStreamSpec = {
+  key: String,
+  elemOpt: Opt<CanonTy>,
+  readImportOpt: Opt<String>,
+  dropRImportOpt: Opt<String>
+}
+
 pub type UsedFutureSpec = {
   key: String,
   elemOpt: Opt<CanonTy>,
@@ -672,6 +718,7 @@ pub type ComponentBuildSpec = {
   reg: WitRegistry,
   world: WitResolvedWorld,
   usedWitImports: Array<UsedWitImportItem>,
+  usedStreams: Array<UsedStreamSpec>,
   usedFutures: Array<UsedFutureSpec>,
   usesStreamU8: Bool,
   usesAsyncRuntime: Bool,
@@ -1444,6 +1491,34 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
         pushCanonIntrinsic("stream_u8_drop_r", ByteSeq.one(19).concat(uleb128(streamU8TyIdx)))
         pushCanonIntrinsic("stream_u8_drop_w", ByteSeq.one(20).concat(uleb128(streamU8TyIdx)))
       } else { () }
+
+      spec.usedStreams.each(fn(ss) => {
+          let streamTyIdx = match emitTopCanonRefRec(mkCanonStream(ss.elemOpt)) {
+            CVTypeIdx(idx) => idx,
+            CVPrim(_) => 0
+          }
+          let elemNeeds = match ss.elemOpt {
+            Some(et) => canonTyNeedsMemOrRealloc(et),
+            None => { mem: false, realloc: false }
+          }
+          match ss.readImportOpt {
+            Some(nm) => {
+              let rOpts = encodeCanonOpts(
+                elemNeeds.mem,
+                Some(coreMemIdx),
+                if elemNeeds.realloc { Some(reallocFuncIdx) } else { None },
+                true,
+                None
+              )
+              pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(15), uleb128(streamTyIdx), rOpts]))
+            },
+            None => ()
+          }
+          match ss.dropRImportOpt {
+            Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(19).concat(uleb128(streamTyIdx))),
+            None => ()
+          }
+      })
 
       spec.usedFutures.each(fn(fs) => {
           let futTyIdx = match emitTopCanonRefRec(mkCanonFuture(fs.elemOpt)) {

@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, repeat, range, max, ByteSeq(..), Map } from "std"
-import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
+import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../diag.rowa"
 import { TyExpr, BinOp(..) } from "../frontend/syntax.rowa"
 import { collectTPatBoundVars, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..) } from "../infer/types.rowa"
 import {
@@ -15,7 +15,7 @@ import {
   CanonRecordField, CanonVariantCase, CanonTy(..),
   canonTySize, canonTyAlign, canonTyKey, canonTyFlat, discByteSize,
   buildWitTypeLookup, rowaTyToCanonTy, resolveWitTyToCanon, resolveWitFuncCanon, computeTaskReturnSig,
-  WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedFutureSpec,
+  WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedStreamSpec, UsedFutureSpec,
   ExportedWitFuncSpec, ExportedWitIfaceSpec, ComponentBuildSpec, assembleComponentBytes
 } from "./component.rowa"
 
@@ -25,7 +25,7 @@ import {
   zipSubstTyLoop, zipSubstRowLoop, computeDeepEffsOverExprs, computeDeepEffsWithExtra,
   isTVar, kClosureTy, isKClosureTy
 } from "./cps.rowa"
-import { byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, ensureVariantBaseType, internVariantTag, getVariantPayloadSubType, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
+import { byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, StreamRtHelpers, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, ensureVariantBaseType, internVariantTag, getVariantPayloadSubType, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
 
 // src/codegen/wasi.rowa — WASI 0.3 Stackless Async Waitable-Set Scheduler & Canonical ABI Linear-Memory Engine!
 
@@ -491,7 +491,24 @@ pub fn emitCompConcurrencyBuiltin(
   if bName == "streamNew" {
     callOp(rt.streamU8NewFuncIdx)
   } else if bName == "streamDropReadable" {
-    argCodes[0].concat(callOp(rt.streamU8DropRFuncIdx))
+    let elTy = closeTy(extractFutureElemTy(arg0Ty))
+    if tyKey(elTy) == tyKey(TInt) {
+      argCodes[0].concat(callOp(rt.streamU8DropRFuncIdx))
+    } else {
+      let key = tyKey(elTy)
+      let sh = match rt.streamHelpers.get(key) {
+        Some(h) => h,
+        None => fail(`codegen internal error: missing Stream runtime helpers for '${key}'`)
+      }
+      argCodes[0].concat(callOp(sh.dropRFuncIdx))
+    }
+  } else if bName == "streamReadOne$cps" {
+    let key = tyKey(closeTy(extractFutureElemTy(arg0Ty)))
+    let sh = match rt.streamHelpers.get(key) {
+      Some(h) => h,
+      None => fail(`codegen internal error: missing Stream runtime helpers for '${key}'`)
+    }
+    ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(sh.readOneCpsFuncIdx)])
   } else if bName == "streamDropWritable" {
     argCodes[0].concat(callOp(rt.streamU8DropWFuncIdx))
   } else if bName == "streamReadBytes$cps" {
@@ -1677,6 +1694,7 @@ pub fn emitStreamU8RtHelpers(
     streamU8WriteCpsFuncIdx: 0,
     streamU8DropRFuncIdx: 0,
     streamU8DropWFuncIdx: 0,
+    streamHelpers: Map.empty(),
     futHelpers: Map.empty()
   }
 
@@ -1860,6 +1878,109 @@ pub fn emitStreamU8RtHelpers(
     writeCpsFuncIdx: writeCpsF,
     dropRFuncIdx: dropRF,
     dropWFuncIdx: dropWF
+  }
+}
+
+// Emit WASI 0.3 `Stream<T>` runtime functions (`streamReadOne$cps`, `dropR`) for a specific `elemRowaTy`!
+pub fn emitStreamRtHelpersForType(
+  cg: CGState,
+  rt: CompRtInfo,
+  elemRowaTy: Ty,
+  elemCanonOpt: Opt<CanonTy>,
+  impReadOpt: Opt<Int>,
+  impDropROpt: Opt<Int>
+) -> StreamRtHelpers {
+  let streamRowaTy = TEnum("Stream", [elemRowaTy])
+  let optRowaTy = TEnum("Opt", [elemRowaTy])
+  let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+  let nIdx = rt.waitNodeTypeIdx
+
+  let dropRF = match impDropROpt {
+    None => 0,
+    Some(impDropR) => {
+      let f = allocFuncIdx(cg)
+      let sig = internFuncSig(cg, [toValType(cg, streamRowaTy)], [VTI32])
+      putCompiledFunc(cg, f, {
+          typeIdx: sig,
+          locals: [],
+          code: ByteSeq.concatAll([emitUnboxNominalHandle(cg, streamRowaTy, insLocalGet(0)), insCall(impDropR), insI32Const(0)])
+      })
+      f
+    }
+  }
+
+  let readOneCpsF = match impReadOpt {
+    None => 0,
+    Some(impRead) => {
+      let optLay = getEnumLayout(cg, "Opt", [elemRowaTy])
+      let noneIdx = optLay.ctors.findIdx(fn(c) => c.ctor == "None")
+      let someIdx = optLay.ctors.findIdx(fn(c) => c.ctor == "Some")
+      let noneSubIdx = optLay.ctors[noneIdx].subIdx
+      let someSubIdx = optLay.ctors[someIdx].subIdx
+
+      let decF = allocFuncIdx(cg)
+      let decSig = internFuncSig(cg, [VTI32, VTI32], [toValType(cg, optRowaTy)])
+      let fnStDec = newDummyFnSt(2)
+      let liftVal = match elemCanonOpt {
+        Some(eCt) => emitCanonLoadAt(cg, fnStDec, rt, eCt, elemRowaTy, 0, 0),
+        None => insI32Const(0)
+      }
+      let decCode = ByteSeq.concatAll([
+          insLocalGet(1), insI32Const(4), insI32ShrU(),
+          insI32Eqz(),
+          insIfElse(
+            BTVal(toValType(cg, optRowaTy)),
+            ByteSeq.concatAll([insI32Const(noneIdx), insStructNew(noneSubIdx)]),
+            Some(ByteSeq.concatAll([insI32Const(someIdx), liftVal, insStructNew(someSubIdx)]))
+          )
+      ])
+      putCompiledFunc(cg, decF, { typeIdx: decSig, locals: refGet(fnStDec.extraLocals), code: decCode })
+
+      let onReadF = allocFuncIdx(cg)
+      declareRefFunc(cg, onReadF)
+      let fnStOn = newDummyFnSt(3)
+      let onCode = ByteSeq.concatAll([
+          insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rt.wJoinIdx),
+          emitInvokeKCont(
+            cg,
+            fnStOn,
+            insLocalGet(0).concat(insStructGet(nIdx, 5)),
+            ByteSeq.concatAll([
+                insLocalGet(0), insStructGet(nIdx, 2),
+                insLocalGet(2),
+                insCall(decF)
+            ])
+          )
+      ])
+      putCompiledFunc(cg, onReadF, { typeIdx: rt.waitHandlerSigIdx, locals: refGet(fnStOn.extraLocals), code: onCode })
+
+      let f = allocFuncIdx(cg)
+      let sig = internFuncSig(cg, [toValType(cg, streamRowaTy), VTRefNull(kLay.closBaseIdx)], [VTAnyRef])
+      let fnSt = newDummyFnSt(2)
+      let rxLoc = allocTempLocal(fnSt, VTI32)
+      let retPtrLoc = allocTempLocal(fnSt, VTI32)
+      let rcLoc = allocTempLocal(fnSt, VTI32)
+      let sz = match elemCanonOpt { Some(eCt) => max(4, canonTySize(eCt)), None => 4 }
+      let al = match elemCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
+      let code = ByteSeq.concatAll([
+          emitUnboxNominalHandle(cg, streamRowaTy, insLocalGet(0)), insLocalSet(rxLoc),
+          insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(rt.reallocIdx), insLocalSet(retPtrLoc),
+          insLocalGet(rxLoc), insLocalGet(retPtrLoc), insI32Const(1), insCall(impRead), insLocalSet(rcLoc),
+          insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
+          insIfElse(
+            BTVal(VTAnyRef),
+            emitSuspendOnWaitable(rt, insLocalGet(rxLoc), onReadF, insLocalGet(retPtrLoc), insI32Const(0), insI32Const(1), insLocalGet(1), 1, fnSt),
+            Some(emitInvokeKCont(cg, fnSt, insLocalGet(1), ByteSeq.concatAll([insLocalGet(retPtrLoc), insLocalGet(rcLoc), insCall(decF)])))
+          )
+      ])
+      putCompiledFunc(cg, f, { typeIdx: sig, locals: refGet(fnSt.extraLocals), code: code })
+      f
+    }
+  }
+
+  {
+    readOneCpsFuncIdx: readOneCpsF,
+    dropRFuncIdx: dropRF
   }
 }
 
@@ -2304,8 +2425,33 @@ pub type CompReachResult = {
   usedEffOps: Array<{ effName: String, opName: String }>,
   usesStreamU8: Bool,
   usesAsyncTasks: Bool,
+  streamSpecs: Array<{ elemTy: Ty, hasRead: Bool, hasDropR: Bool }>,
   futSpecs: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
   specBodies: Array<TExpr>
+}
+
+fn touchStream(
+  curList: Array<{ elemTy: Ty, hasRead: Bool, hasDropR: Bool }>,
+  elTy0: Ty,
+  opKind: Int
+) -> Array<{ elemTy: Ty, hasRead: Bool, hasDropR: Bool }> {
+  let elTy = closeTy(elTy0)
+  let k = tyKey(elTy)
+  let idx = curList.findIdx(fn(it) => tyKey(it.elemTy) == k)
+  if idx < 0 {
+    curList.push({
+        elemTy: elTy,
+        hasRead: opKind == 1,
+        hasDropR: opKind == 3
+    })
+  } else {
+    let old = curList[idx]
+    curList.set(idx, {
+        elemTy: old.elemTy,
+        hasRead: old.hasRead || opKind == 1,
+        hasDropR: old.hasDropR || opKind == 3
+    })
+  }
 }
 
 fn touchFut(
@@ -2358,6 +2504,7 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
   let mut usedOps: Array<{ effName: String, opName: String }> = []
   let mut usesStream = false
   let mut usesTasks = false
+  let mut streamList: Array<{ elemTy: Ty, hasRead: Bool, hasDropR: Bool }> = []
   let mut futList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }> = []
   let mut specBodies: Array<TExpr> = []
 
@@ -2429,8 +2576,17 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                         st.work.concat(args)
                       },
                       TEBuiltin(bNm, args, resTy) => {
-                        if bNm == "streamNew" || bNm == "streamReadBytes" || bNm == "streamWriteBytes" || bNm == "streamDropReadable" || bNm == "streamDropWritable" {
+                        if bNm == "streamNew" || bNm == "streamReadBytes" || bNm == "streamWriteBytes" || bNm == "streamDropWritable" {
                           usesStream = true
+                        } else if bNm == "streamReadOne" {
+                          streamList = touchStream(streamList, extractFutureElemTy(texprTy(args[0])), 1)
+                        } else if bNm == "streamDropReadable" {
+                          let elTy = closeTy(extractFutureElemTy(texprTy(args[0])))
+                          if tyKey(elTy) == tyKey(TInt) {
+                            usesStream = true
+                          } else {
+                            streamList = touchStream(streamList, elTy, 3)
+                          }
                         } else if bNm == "futureNew" {
                           futList = touchFut(futList, extractFutureElemTy(resTy), 0)
                         } else if bNm == "futureAwait" {
@@ -2495,7 +2651,7 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
       }
   })
 
-  { usedEffOps: usedOps, usesStreamU8: usesStream, usesAsyncTasks: usesTasks, futSpecs: futList, specBodies: specBodies }
+  { usedEffOps: usedOps, usesStreamU8: usesStream, usesAsyncTasks: usesTasks, streamSpecs: streamList, futSpecs: futList, specBodies: specBodies }
 }
 
 pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impName: String) -> Opt<UsedWitImportItem> {

@@ -1,0 +1,135 @@
+world "./http_client.wit"
+
+import { Opt(..), Result(..), Step(..), Fail, loop, range, tryResult } from "std"
+import { getArgs, println, eprintln, sleepMs } from "std/wasi"
+import { HttpRequestSpec, HttpResponseSpec, getRequestSpec, sendHttpRequest } from "std/wasi/http"
+import { Method, Scheme } from "wasi:http/types@0.3.0"
+import { Run } from "wasi:cli@0.3.0"
+
+// tests/e2e/wasi_p3_http.rowa — Pure Rowa WASI 0.3 HTTP client E2E verification
+// Exercises live HTTP/1.1 GET, POST body streaming, headers, parallel fibers, 404,
+// and `rowac compose` middleware policy/header injection against `wasmtime serve -S p3=y`.
+
+fn assertCond(ok: Bool, msg: String) -> Unit {
+  if ok { () } else { Fail.fail(msg) }
+}
+
+fn asciiLower(s: String) -> String / {} {
+  let mut out = ""
+  range(0, s.len(), fn(i) => {
+      let b = s.byteAt(i)
+      let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+      out = out ++ String.fromByte(lb)
+  })
+  out
+}
+
+fn hasHeaderCi(headers: Array<(String, String)>, nameLower: String, expectedVal: String) -> Bool / {} {
+  headers.any(fn(kv) => asciiLower(kv.0) == nameLower && kv.1 == expectedVal)
+}
+
+fn doFetch(spec: HttpRequestSpec) -> HttpResponseSpec {
+  loop(0, fn(attempt) => {
+      match sendHttpRequest(spec) {
+        Ok(resp) => Done(resp),
+        Err(_) => {
+          if attempt >= 80 {
+            Fail.fail(`HTTP request failed on ${spec.pathWithQuery}`)
+          } else {
+            sleepMs(15L)
+            Next(attempt + 1)
+          }
+        }
+      }
+  })
+}
+
+fn runDirectChecks(authority: String) -> Unit {
+  let rHealth = doFetch(getRequestSpec(Scheme.Http, authority, "/health", []))
+  let bHealth = rHealth.body.toStr()
+  assertCond(rHealth.status == 200 && bHealth == "ok:rowa-wasi03", `direct /health => ${rHealth.status}:${bHealth}`)
+
+  let rJson = doFetch(getRequestSpec(Scheme.Http, authority, "/json?mode=live", [("x-rowa-tag", "wasmtime-p3")]))
+  let bJson = rJson.body.toStr()
+  assertCond(
+    rJson.status == 200 && bJson.contains("\"service\":\"rowa-http\",\"wasi\":\"0.3.0\",\"query\":\"mode=live\",\"tag\":\"wasmtime-p3\",\"ok\":true"),
+    `direct /json => ${rJson.status}:${bJson}`
+  )
+
+  let postSpec: HttpRequestSpec = {
+    method: Method.Post,
+    schemeOpt: Some(Scheme.Http),
+    authorityOpt: Some(authority),
+    pathWithQuery: "/echo",
+    headers: [("content-type", "text/plain")],
+    body: Bytes.fromStr("rowa+wasi03")
+  }
+  let rEcho = doFetch(postSpec)
+  let bEcho = rEcho.body.toStr()
+  assertCond(
+    rEcho.status == 200 && bEcho.contains("\"method\":\"POST\",\"len\":11,\"echo\":\"rowa+wasi03\""),
+    `direct /echo => ${rEcho.status}:${bEcho}`
+  )
+
+  let rPar = doFetch(getRequestSpec(Scheme.Http, authority, "/parallel", []))
+  let bPar = rPar.body.toStr()
+  assertCond(rPar.status == 200 && bPar.contains("\"cubes\":[8,27,64]"), `direct /parallel => ${rPar.status}:${bPar}`)
+
+  let r404 = doFetch(getRequestSpec(Scheme.Http, authority, "/nope", []))
+  let b404 = r404.body.toStr()
+  assertCond(r404.status == 404 && b404.contains("not found: GET /nope"), `direct /nope => ${r404.status}:${b404}`)
+
+  println("✓ WASI 0.3 Rowa HTTP client verified live direct server (GET, POST stream, headers, parallel fibers, 404)")
+}
+
+fn runComposedChecks(authority: String) -> Unit {
+  let rOk = doFetch(getRequestSpec(Scheme.Http, authority, "/health", []))
+  let bOk = rOk.body.toStr()
+  assertCond(
+    rOk.status == 200 && bOk == "ok:rowa-wasi03" && hasHeaderCi(rOk.headers, "x-rowa-middleware", "active"),
+    `composed /health => ${rOk.status}:${bOk}`
+  )
+
+  let rForbid = doFetch(getRequestSpec(Scheme.Http, authority, "/forbidden", []))
+  let bForbid = rForbid.body.toStr()
+  assertCond(
+    rForbid.status == 403 && bForbid.contains("\"error\":\"forbidden\""),
+    `composed /forbidden => ${rForbid.status}:${bForbid}`
+  )
+
+  let rAdmin = doFetch(getRequestSpec(Scheme.Http, authority, "/admin/panel", []))
+  assertCond(rAdmin.status == 403, `composed /admin/panel => ${rAdmin.status}`)
+
+  let rPar = doFetch(getRequestSpec(Scheme.Http, authority, "/parallel", []))
+  let bPar = rPar.body.toStr()
+  assertCond(
+    rPar.status == 200 && bPar.contains("\"cubes\":[8,27,64]") && hasHeaderCi(rPar.headers, "x-rowa-middleware", "active"),
+    `composed /parallel => ${rPar.status}:${bPar}`
+  )
+
+  println("✓ WASI 0.3 Rowa HTTP client verified composed middleware + server (403 policy + header injection + fibers)")
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let args = getArgs()
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+        if args.len() != 3 {
+          Fail.fail("usage: wasi_p3_http.rowa <direct|composed> <host:port>")
+        } else if args[1] == "direct" {
+          runDirectChecks(args[2])
+        } else if args[1] == "composed" {
+          runComposedChecks(args[2])
+        } else {
+          Fail.fail(`unknown mode '${args[1]}'`)
+        }
+    })
+    match outcome {
+      Ok(_) => Ok(()),
+      Err(msg) => {
+        eprintln("✗ " ++ msg)
+        Err(())
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 world "wasi:cli/command@0.3.0"
 
-import { Result(..), tryResult } from "std"
-import { getArgs, getEnvVar, println, eprintln, readFile, writeBytes, monoNowNs, sleepMs, randomBytes } from "std/wasi"
+import { Result(..), Fail, tryResult } from "std"
+import { getArgs, getEnvVar, println, eprintln, readFile, writeBytes, readDir, monoNowNs, sleepMs, randomBytes } from "std/wasi"
 import { MonotonicClock } from "wasi:clocks@0.3.0"
 import { Random } from "wasi:random@0.3.0"
 import { Run } from "wasi:cli@0.3.0"
@@ -47,17 +47,26 @@ pub impl Run {
     let outcome: Result<Unit, String> = tryResult(fn() => {
         if args.len() >= 3 {
           let outFile = args[2]
-          writeBytes(outFile, (`wasi03-fs:${args[1]}:${sum}`).toBytes()).orFail()
+          let expectedFs = `wasi03-fs:${args[1]}:${sum}`
+          writeBytes(outFile, expectedFs.toBytes()).orFail()
           let readBack = readFile(outFile).orFail()
+          if readBack != expectedFs {
+            Fail.fail(`filesystem roundtrip mismatch: ${readBack}`)
+          } else { () }
           println("FS=" ++ readBack)
         } else { () }
-        let clockStr = if clockOk { "monotonic" } else { "bad" }
-        let rndStr = if rndOk { "ok" } else { "no" }
-        println(`ARGS=${String.join(args, ",")}|TAG=${tag}|SUM=${sum}|CLOCK=${clockStr}|RND=${rndStr}|RNDBYTES=${rndBytes.len()}`)
+        let rootEntries = readDir(".").orFail()
+        if rootEntries.len() == 0 {
+          Fail.fail("expected non-empty directory entries from readDir('.')")
+        } else { () }
+        if tag != "pure-wit" || sum != 42 || !clockOk || !rndOk {
+          Fail.fail(`postcondition mismatch: tag=${tag} sum=${sum} clockOk=${clockOk} rndOk=${rndOk}`)
+        } else { () }
+        println(`ARGS=${String.join(args, ",")}|TAG=${tag}|SUM=${sum}|CLOCK=monotonic|RND=ok|RNDBYTES=${rndBytes.len()}|DIR=${rootEntries.len()}`)
     })
 
     match outcome {
-      Ok(_) => if clockOk && rndOk { Ok(()) } else { Err(()) },
+      Ok(_) => Ok(()),
       Err(msg) => {
         eprintln("ERR: " ++ msg)
         Err(())
