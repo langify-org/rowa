@@ -11,6 +11,7 @@ import {
   loadAndInferEntryWithStd,
   Fs
 } from "../../src/wit/loader.rowa"
+import { lowerToCore } from "../../src/core/lower.rowa"
 import { compileProgramToWasm, compileComponentToWasm } from "../../src/codegen/emit.rowa"
 import { formatRowaSource } from "../../src/tools/fmt.rowa"
 
@@ -92,9 +93,10 @@ fn buildVirtualFiles(
   handle {
     handle {
       let res = loadAndInferEntryWithStd("std", entry)
+      let cprog = lowerToCore(res.linked)
       let bytes = match res.worldOpt {
-        Some(w) => compileComponentToWasm(res.witReg, w, res.linked),
-        None => compileProgramToWasm(res.linked)
+        Some(w) => compileComponentToWasm(res.witReg, w, cprog),
+        None => compileProgramToWasm(cprog)
       }
       Ok(bytes)
     } with {
@@ -419,6 +421,23 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     "import { Debug } from \"std\"\npub fn bad(r: { x: Int | row }) -> String {\n  Debug.debug(r)\n}\n",
     ["open row type"])
 
+  // 4zn. Operation-polymorphic effect handler parametricity & row-layout constraints
+  expectCheckErr(base, "4zn-1", "bad_op_poly_unify.rowa",
+    "effect Poly { fn id(x: a) -> a }\npub fn bad() -> Int {\n  handle {\n    let _ = Poly.id(\"hello\")\n    0\n  } with {\n    Poly.id(x) => resume(x + 1)\n  }\n}\n",
+    ["rigid type variable"])
+  expectCheckErr(base, "4zn-2", "bad_op_poly_abort_resume.rowa",
+    "effect Abort { fn die() -> a }\npub fn bad() -> String {\n  handle {\n    Abort.die()\n  } with {\n    Abort.die() => resume(123)\n  }\n}\n",
+    ["rigid type variable"])
+  expectCheckErr(base, "4zn-3", "bad_op_poly_escape.rowa",
+    "effect Leak { fn take(x: a) -> Int }\npub fn bad() -> Int {\n  let _ = handle {\n    Leak.take(\"secret\")\n    0\n  } with {\n    Leak.take(x) => x\n  }\n  0\n}\n",
+    ["rigid type variable"])
+  expectCheckErr(base, "4zn-4", "bad_op_poly_trait.rowa",
+    "import { Eq } from \"std\"\neffect PolyEq { fn same(x: a) -> Bool }\npub fn bad() -> Bool {\n  handle {\n    PolyEq.same(1)\n  } with {\n    PolyEq.same(x) => resume(x == x)\n  }\n}\n",
+    ["cannot require trait 'Eq'"])
+  expectCheckErr(base, "4zn-5", "bad_op_poly_rec_row.rowa",
+    "effect BadRecOp { fn read(r: { x: Int | row }) -> Int }\npub fn main() -> Int { 0 }\n",
+    ["cannot appear inside record or function type"])
+
   // Post-formatter full typecheck with `std`
   let messy = "import {Eq,Opt} from \"std\"\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { if (n<0) { -1 } else { n + xs.len() } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
@@ -427,7 +446,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 46 negative soundness, module encapsulation, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 51 negative soundness, module encapsulation, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {

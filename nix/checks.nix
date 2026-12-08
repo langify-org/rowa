@@ -30,10 +30,36 @@ let
       == builtins.readFile "${sources.stdWitSrc}/http.wit"
     );
 
-  # Pure Nix evaluation-time check: zero `sorry` / `axiom` / `admit` tokens in `proof/Soundness.lean`.
-  proofText = " " + builtins.readFile "${sources.proofSrc}/Soundness.lean" + " ";
+  # Pure Nix evaluation-time check: zero `sorry` / `axiom` / `admit` tokens across all `proof/*.lean` modules.
+  leanModules = [
+    "Row.lean"
+    "Syntax.lean"
+    "Step.lean"
+    "Typing.lean"
+    "Soundness.lean"
+    "Bridge.lean"
+    "Check.lean"
+    "Eval.lean"
+    "Certify.lean"
+  ];
+  proofText =
+    " "
+    + lib.concatMapStringsSep " " (f: builtins.readFile "${sources.proofSrc}/${f}") leanModules
+    + " ";
   proofHasNoSorry =
     builtins.length (builtins.split "[^A-Za-z0-9_](sorry|axiom|admit)[^A-Za-z0-9_]" proofText) == 1;
+
+  proofPkg =
+    if !proofHasNoSorry then
+      throw "proof/*.lean contains a forbidden sorry, axiom, or admit"
+    else
+      pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+        export HOME="$TMPDIR"
+        cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
+        lake build Soundness rowa-certify
+        mkdir -p "$out/bin"
+        cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
+      '';
 
   # Declarative build derivations for unit, compiler, WASI 0.3, HTTP, compose & LSP targets
   seedJudgeWasm = seedTc.build {
@@ -83,74 +109,257 @@ let
     src = sources.wasiSrc;
     entry = "examples/webapp/app.rowa";
   };
+  wtShowcaseWasm = stage2Tc.build {
+    name = "wt-showcase";
+    src = sources.wasiSrc;
+    entry = "examples/showcase.rowa";
+  };
+  wtEdgeWasm = stage2Tc.build {
+    name = "wt-edge";
+    src = sources.wasiSrc;
+    entry = "tests/unit/edge_cases.rowa";
+  };
+  wtNumWasm = stage2Tc.build {
+    name = "wt-num";
+    src = sources.wasiSrc;
+    entry = "tests/unit/primitives_num.rowa";
+  };
+  wtJsonWasm = stage2Tc.build {
+    name = "wt-json";
+    src = sources.wasiSrc;
+    entry = "tests/unit/json.rowa";
+  };
+  wtDeepWasm = stage2Tc.build {
+    name = "wt-deep";
+    src = sources.wasiSrc;
+    entry = "tests/unit/deep_effects.rowa";
+  };
+  wtConcurWasm = stage2Tc.build {
+    name = "wt-concur";
+    src = sources.wasiSrc;
+    entry = "tests/unit/async_concur.rowa";
+  };
+  wtMutWasm = stage2Tc.build {
+    name = "wt-mut";
+    src = sources.wasiSrc;
+    entry = "tests/unit/local_mut_loops.rowa";
+  };
+  wtPatsWasm = stage2Tc.build {
+    name = "wt-pats";
+    src = sources.wasiSrc;
+    entry = "tests/unit/rich_patterns.rowa";
+  };
+  wtMockPureWasm = stage2Tc.build {
+    name = "wt-mock-pure";
+    src = sources.wasiSrc;
+    entry = "tests/unit/wasi_clocks_random.rowa";
+  };
+  wtWasiMockFullWasm = stage2Tc.build {
+    name = "wt-wasi-mock-full";
+    src = sources.unitSrc;
+    entry = "tests/unit/wasi_mock.rowa";
+  };
+
+  # Canonical Core IR JSON dumps (`rowac dump-core`) for Lean translation validation & differential conformance
+  compilerCoreJson = stage2Tc.dumpCore {
+    name = "rowac-self";
+    src = sources.compilerSrc;
+    entry = "src/cli.rowa";
+  };
+  showcaseCoreJson = stage2Tc.dumpCore {
+    name = "showcase";
+    src = sources.wasiSrc;
+    entry = "examples/showcase.rowa";
+  };
+  edgeCoreJson = stage2Tc.dumpCore {
+    name = "edge-cases";
+    src = sources.wasiSrc;
+    entry = "tests/unit/edge_cases.rowa";
+  };
+  numCoreJson = stage2Tc.dumpCore {
+    name = "primitives-num";
+    src = sources.wasiSrc;
+    entry = "tests/unit/primitives_num.rowa";
+  };
+  deepCoreJson = stage2Tc.dumpCore {
+    name = "deep-effects";
+    src = sources.wasiSrc;
+    entry = "tests/unit/deep_effects.rowa";
+  };
+  mutCoreJson = stage2Tc.dumpCore {
+    name = "local-mut-loops";
+    src = sources.wasiSrc;
+    entry = "tests/unit/local_mut_loops.rowa";
+  };
+  patsCoreJson = stage2Tc.dumpCore {
+    name = "rich-patterns";
+    src = sources.wasiSrc;
+    entry = "tests/unit/rich_patterns.rowa";
+  };
+  mockPureCoreJson = stage2Tc.dumpCore {
+    name = "wasi-mock-pure";
+    src = sources.wasiSrc;
+    entry = "tests/unit/wasi_clocks_random.rowa";
+  };
+  mockFullCoreJson = stage2Tc.dumpCore {
+    name = "wasi-mock-full";
+    src = sources.unitSrc;
+    entry = "tests/unit/wasi_mock.rowa";
+  };
+
   coreExportsCheck = stage2Tc.verifyCoreExports {
     name = "rowa-check-core-wasm";
     cases = [
       {
-        wasm = stage2Tc.build {
-          name = "wt-showcase";
-          src = sources.wasiSrc;
-          entry = "examples/showcase.rowa";
-        };
+        wasm = wtShowcaseWasm;
         export = "demoClosuresAndRec";
         expected = "140";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-edge";
-          src = sources.wasiSrc;
-          entry = "tests/unit/edge_cases.rowa";
-        };
+        wasm = wtEdgeWasm;
         export = "testHigherOrderEffect";
         expected = "45";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-num";
-          src = sources.wasiSrc;
-          entry = "tests/unit/primitives_num.rowa";
-        };
+        wasm = wtNumWasm;
         export = "testDirectInt64";
         expected = "7000000000042";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-float";
-          src = sources.wasiSrc;
-          entry = "tests/unit/primitives_num.rowa";
-        };
+        wasm = wtNumWasm;
         export = "testDirectFloat";
         expected = "6.25";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-json";
-          src = sources.wasiSrc;
-          entry = "tests/unit/json.rowa";
-        };
+        wasm = wtJsonWasm;
         export = "testWasmtimeNativeChecksum";
         expected = "164";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-deep";
-          src = sources.wasiSrc;
-          entry = "tests/unit/deep_effects.rowa";
-        };
+        wasm = wtDeepWasm;
         export = "testWasmtimeDeepEffects";
         expected = "42";
       }
       {
-        wasm = stage2Tc.build {
-          name = "wt-concur";
-          src = sources.wasiSrc;
-          entry = "tests/unit/async_concur.rowa";
-        };
+        wasm = wtConcurWasm;
         export = "testAsyncConcurBool";
+        expected = "1";
+      }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testVirtualClockAndSeededRngKit";
+        expected = "1";
+      }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testVirtualCliAndStdioStreams";
+        expected = "1";
+      }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testMemFsAndChaosFaultInjection";
+        expected = "1";
+      }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testMockHttpChaosRetryAndVirtualBackoff";
+        expected = "1";
+      }
+      {
+        wasm = wtWasiMockFullWasm;
+        export = "testUnifiedChannelsAndMethods";
         expected = "1";
       }
     ];
   };
+
+  conformanceCases = [
+    {
+      coreJson = showcaseCoreJson;
+      wasm = wtShowcaseWasm;
+      export = "demoClosuresAndRec";
+      expected = "140";
+    }
+    {
+      coreJson = edgeCoreJson;
+      wasm = wtEdgeWasm;
+      export = "testHigherOrderEffect";
+      expected = "45";
+    }
+    {
+      coreJson = edgeCoreJson;
+      wasm = wtEdgeWasm;
+      export = "testMiddlewareForwarding";
+      expected = "73";
+    }
+    {
+      coreJson = numCoreJson;
+      wasm = wtNumWasm;
+      export = "testDirectInt64";
+      expected = "7000000000042";
+    }
+    {
+      coreJson = numCoreJson;
+      wasm = wtNumWasm;
+      export = "testDirectFloat";
+      expected = "6.25";
+    }
+    {
+      coreJson = numCoreJson;
+      wasm = wtNumWasm;
+      export = "testLosslessInt32AndOpPolyBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = deepCoreJson;
+      wasm = wtDeepWasm;
+      export = "testWasmtimeDeepEffects";
+      expected = "42";
+    }
+    {
+      coreJson = deepCoreJson;
+      wasm = wtDeepWasm;
+      export = "testScopedMutMultiShotBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = deepCoreJson;
+      wasm = wtDeepWasm;
+      export = "testOpenVariantErrorUnionBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = deepCoreJson;
+      wasm = wtDeepWasm;
+      export = "testModelCheckerInterleavingsBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = mutCoreJson;
+      wasm = wtMutWasm;
+      export = "testUserDefinedCombinatorBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = patsCoreJson;
+      wasm = wtPatsWasm;
+      export = "testRichPatternsBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
+      coreJson = mockPureCoreJson;
+      wasm = wtMockPureWasm;
+      export = "testPureVirtualKitConformanceBool";
+      isBool = true;
+      expected = "true";
+    }
+  ];
   wasiCliWasm = stage2Tc.build {
     name = "wasi-p3-cli";
     src = sources.wasiSrc;
@@ -171,6 +380,27 @@ let
     name = "wasi-p3-concur";
     src = sources.wasiSrc;
     entry = "tests/e2e/wasi_p3_concur.rowa";
+  };
+  wasiMockProviderWasm = stage2Tc.build {
+    name = "wasi-mock-provider";
+    src = sources.wasiSrc;
+    entry = "tests/e2e/wasi_mock_provider.rowa";
+  };
+  wasiMockConsumerWasm = stage2Tc.build {
+    name = "wasi-mock-consumer";
+    src = sources.wasiSrc;
+    entry = "tests/e2e/wasi_mock_consumer.rowa";
+  };
+  wasiMockComposedWasm = stage2Tc.compose {
+    name = "wasi-mock-composed";
+    components = [
+      wasiMockConsumerWasm
+      wasiMockProviderWasm
+    ];
+  };
+  wasiMockComposedCheck = stage2Tc.runComponent {
+    name = "rowa-check-wasi-mock-compose";
+    wasm = wasiMockComposedWasm;
   };
 
   httpServerWasm = stage2Tc.build {
@@ -227,16 +457,49 @@ in
     ];
   };
 
-  proof =
-    if !proofHasNoSorry then
-      throw "proof/Soundness.lean contains a forbidden sorry, axiom, or admit"
-    else
-      pkgs.runCommand "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
-        export HOME="$TMPDIR"
-        cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
-        lake build Soundness
-        touch "$out"
-      '';
+  proof = proofPkg;
+
+  certify = pkgs.runCommand "rowa-check-certify" { } ''
+    ${proofPkg}/bin/rowa-certify check \
+      ${compilerCoreJson} \
+      ${showcaseCoreJson} \
+      ${edgeCoreJson} \
+      ${numCoreJson} \
+      ${deepCoreJson} \
+      ${mutCoreJson} \
+      ${patsCoreJson} \
+      ${mockPureCoreJson} \
+      ${mockFullCoreJson}
+    touch "$out"
+  '';
+
+  conformance =
+    let
+      lines = map (
+        c:
+        let
+          isBool = c.isBool or false;
+          fnArg = lib.escapeShellArg c.export;
+          expArg = lib.escapeShellArg c.expected;
+          normWasm =
+            if isBool then
+              "if [ \"$wasmRaw\" = \"1\" ]; then wasmOut=true; elif [ \"$wasmRaw\" = \"0\" ]; then wasmOut=false; else wasmOut=\"$wasmRaw\"; fi"
+            else
+              "wasmOut=\"$wasmRaw\"";
+        in
+        ''
+          leanOut="$(${proofPkg}/bin/rowa-certify eval ${c.coreJson} ${fnArg})"
+          wasmRaw="$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.wasm} 2>/dev/null)"
+          ${normWasm}
+          test "$leanOut" = "$wasmOut"
+          test "$leanOut" = ${expArg}
+        ''
+      ) conformanceCases;
+    in
+    pkgs.runCommand "rowa-check-conformance" { } ''
+      ${lib.concatStringsSep "\n" lines}
+      touch "$out"
+    '';
 
   wit =
     if !witParityHolds then
@@ -276,6 +539,7 @@ in
       webappWasm
       coreExportsCheck
       wasiCliCheck
+      wasiMockComposedCheck
     ];
   };
 

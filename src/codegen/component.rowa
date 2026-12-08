@@ -687,8 +687,11 @@ pub enum UsedWitImportItem {
 pub type UsedStreamSpec = {
   key: String,
   elemOpt: Opt<CanonTy>,
+  newImportOpt: Opt<String>,
   readImportOpt: Opt<String>,
-  dropRImportOpt: Opt<String>
+  writeImportOpt: Opt<String>,
+  dropRImportOpt: Opt<String>,
+  dropWImportOpt: Opt<String>
 }
 
 pub type UsedFutureSpec = {
@@ -874,11 +877,22 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
     })
   }
 
+  spec.usedStreams.each(fn(us) => {
+      if us.newImportOpt.isSome() || us.readImportOpt.isSome() || us.writeImportOpt.isSome() || us.dropRImportOpt.isSome() || us.dropWImportOpt.isSome() {
+        match us.elemOpt {
+          Some(ct) => { seeds = collectCanonIfaces(ct, seeds) },
+          None => ()
+        }
+      } else { () }
+  })
+
   spec.usedFutures.each(fn(uf) => {
-      match uf.elemOpt {
-        Some(ct) => { seeds = collectCanonIfaces(ct, seeds) },
-        None => ()
-      }
+      if uf.newImportOpt.isSome() || uf.readImportOpt.isSome() || uf.writeImportOpt.isSome() || uf.dropRImportOpt.isSome() || uf.dropWImportOpt.isSome() {
+        match uf.elemOpt {
+          Some(ct) => { seeds = collectCanonIfaces(ct, seeds) },
+          None => ()
+        }
+      } else { () }
   })
 
   spec.witExports.each(fn(expSpec) => {
@@ -1493,80 +1507,105 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       } else { () }
 
       spec.usedStreams.each(fn(ss) => {
-          let streamTyIdx = match emitTopCanonRefRec(mkCanonStream(ss.elemOpt)) {
-            CVTypeIdx(idx) => idx,
-            CVPrim(_) => 0
-          }
-          let elemNeeds = match ss.elemOpt {
-            Some(et) => canonTyNeedsMemOrRealloc(et),
-            None => { mem: false, realloc: false }
-          }
-          match ss.readImportOpt {
-            Some(nm) => {
-              let rOpts = encodeCanonOpts(
-                elemNeeds.mem,
-                Some(coreMemIdx),
-                if elemNeeds.realloc { Some(reallocFuncIdx) } else { None },
-                true,
-                None
-              )
-              pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(15), uleb128(streamTyIdx), rOpts]))
-            },
-            None => ()
-          }
-          match ss.dropRImportOpt {
-            Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(19).concat(uleb128(streamTyIdx))),
-            None => ()
-          }
+          if ss.newImportOpt.isSome() || ss.readImportOpt.isSome() || ss.writeImportOpt.isSome() || ss.dropRImportOpt.isSome() || ss.dropWImportOpt.isSome() {
+            let streamTyIdx = match emitTopCanonRefRec(mkCanonStream(ss.elemOpt)) {
+              CVTypeIdx(idx) => idx,
+              CVPrim(_) => 0
+            }
+            let elemNeeds = match ss.elemOpt {
+              Some(et) => canonTyNeedsMemOrRealloc(et),
+              None => { mem: false, realloc: false }
+            }
+            match ss.newImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(14).concat(uleb128(streamTyIdx))),
+              None => ()
+            }
+            match ss.readImportOpt {
+              Some(nm) => {
+                let rOpts = encodeCanonOpts(
+                  elemNeeds.mem,
+                  Some(coreMemIdx),
+                  if elemNeeds.realloc { Some(reallocFuncIdx) } else { None },
+                  true,
+                  None
+                )
+                pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(15), uleb128(streamTyIdx), rOpts]))
+              },
+              None => ()
+            }
+            match ss.writeImportOpt {
+              Some(nm) => {
+                let wOpts = encodeCanonOpts(
+                  elemNeeds.mem,
+                  Some(coreMemIdx),
+                  None,
+                  true,
+                  None
+                )
+                pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(16), uleb128(streamTyIdx), wOpts]))
+              },
+              None => ()
+            }
+            match ss.dropRImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(19).concat(uleb128(streamTyIdx))),
+              None => ()
+            }
+            match ss.dropWImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(20).concat(uleb128(streamTyIdx))),
+              None => ()
+            }
+          } else { () }
       })
 
       spec.usedFutures.each(fn(fs) => {
-          let futTyIdx = match emitTopCanonRefRec(mkCanonFuture(fs.elemOpt)) {
-            CVTypeIdx(idx) => idx,
-            CVPrim(_) => 0
-          }
-          let elemNeeds = match fs.elemOpt {
-            Some(et) => canonTyNeedsMemOrRealloc(et),
-            None => { mem: false, realloc: false }
-          }
-          match fs.newImportOpt {
-            Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(21).concat(uleb128(futTyIdx))),
-            None => ()
-          }
-          match fs.readImportOpt {
-            Some(nm) => {
-              let rOpts = encodeCanonOpts(
-                elemNeeds.mem,
-                Some(coreMemIdx),
-                if elemNeeds.realloc { Some(reallocFuncIdx) } else { None },
-                true,
-                None
-              )
-              pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(22), uleb128(futTyIdx), rOpts]))
-            },
-            None => ()
-          }
-          match fs.writeImportOpt {
-            Some(nm) => {
-              let wOpts = encodeCanonOpts(
-                elemNeeds.mem,
-                Some(coreMemIdx),
-                None,
-                true,
-                None
-              )
-              pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(23), uleb128(futTyIdx), wOpts]))
-            },
-            None => ()
-          }
-          match fs.dropRImportOpt {
-            Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(26).concat(uleb128(futTyIdx))),
-            None => ()
-          }
-          match fs.dropWImportOpt {
-            Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(27).concat(uleb128(futTyIdx))),
-            None => ()
-          }
+          if fs.newImportOpt.isSome() || fs.readImportOpt.isSome() || fs.writeImportOpt.isSome() || fs.dropRImportOpt.isSome() || fs.dropWImportOpt.isSome() {
+            let futTyIdx = match emitTopCanonRefRec(mkCanonFuture(fs.elemOpt)) {
+              CVTypeIdx(idx) => idx,
+              CVPrim(_) => 0
+            }
+            let elemNeeds = match fs.elemOpt {
+              Some(et) => canonTyNeedsMemOrRealloc(et),
+              None => { mem: false, realloc: false }
+            }
+            match fs.newImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(21).concat(uleb128(futTyIdx))),
+              None => ()
+            }
+            match fs.readImportOpt {
+              Some(nm) => {
+                let rOpts = encodeCanonOpts(
+                  elemNeeds.mem,
+                  Some(coreMemIdx),
+                  if elemNeeds.realloc { Some(reallocFuncIdx) } else { None },
+                  true,
+                  None
+                )
+                pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(22), uleb128(futTyIdx), rOpts]))
+              },
+              None => ()
+            }
+            match fs.writeImportOpt {
+              Some(nm) => {
+                let wOpts = encodeCanonOpts(
+                  elemNeeds.mem,
+                  Some(coreMemIdx),
+                  None,
+                  true,
+                  None
+                )
+                pushCanonIntrinsic(nm, ByteSeq.concatAll([ByteSeq.one(23), uleb128(futTyIdx), wOpts]))
+              },
+              None => ()
+            }
+            match fs.dropRImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(26).concat(uleb128(futTyIdx))),
+              None => ()
+            }
+            match fs.dropWImportOpt {
+              Some(nm) => pushCanonIntrinsic(nm, ByteSeq.one(27).concat(uleb128(futTyIdx))),
+              None => ()
+            }
+          } else { () }
       })
 
       spec.witExports.each(fn(expSpec) => {

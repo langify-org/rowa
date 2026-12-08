@@ -1,0 +1,567 @@
+import { Opt(..), Step(..), loop, Map, Ord } from "std"
+import { fail, Span } from "../diag.rowa"
+import { BinOp(..) } from "../frontend/syntax.rowa"
+import {
+  Ty(..), Row(..),
+  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TImplMethodMap, TImplInfo,
+  flattenRow, substVarsTy, substVarsRow
+} from "../infer/types.rowa"
+
+// src/core/ir.rowa — Pure Core IR (`CoreProgram`, `CoreExpr`, `PrimOp`) & Canonical Scoped-Row Type Algebra
+//
+// Architectural Role (Layer 3: `infer/` -> `core/` -> `codegen/` & `proof/`):
+// 1. Eliminates surface-only artifacts (`TESccFnRef`), stringly-typed `TEBuiltin(String)` ladders,
+//    and backend lowering leaks (`TETailLoop`, `TEJump`, `__*` / `*$cps` runtime intrinsics).
+// 2. Serves as the single mechanized bridge (`rowac dump-core`) to the Lean 4 soundness formalization
+//    (`proof/`): `CoreExpr`, `PrimOp`, `Ty`, and `Row` correspond directly to `proof/Syntax.lean`.
+
+pub enum PrimOp {
+  PNeg,
+  PNot,
+  PBin(BinOp),
+  PArrLit(Ty),
+  PArrGet,
+  PArrLen,
+  PArrPush,
+  PArrSet,
+  PStrLen,
+  PStrEq,
+  PStrByteAt,
+  PStrSlice,
+  PStrFromByte,
+  PIntToStr,
+  PInt64ToStr,
+  PIntToInt64,
+  PInt64ToInt,
+  PIntToFloat,
+  PInt64ToFloat,
+  PFloatToInt,
+  PFloatToInt64,
+  PFloatToBits,
+  PFloatFromBits,
+  PFloatAbs,
+  PFloatSqrt,
+  PFloatFloor,
+  PFloatCeil,
+  PFloatTrunc,
+  PBytesFromArray,
+  PBytesToArray,
+  PBytesLen,
+  PBytesGet,
+  PStrToBytes,
+  PBytesToStr,
+  PRunSt,
+  PRefNew,
+  PRefGet,
+  PRefSet,
+  PAsyncScope,
+  PAsyncSpawn,
+  PAsyncAwait,
+  PAsyncCancel,
+  PAsyncRaceIndex,
+  PAsyncSpawnBg,
+  PStreamNew,
+  PStreamReadBytes,
+  PStreamWriteBytes,
+  PStreamReadOne,
+  PStreamWriteOne,
+  PStreamDropR,
+  PStreamDropW,
+  PFutureNew,
+  PFutureAwait,
+  PFutureWrite,
+  PFutureDropR,
+  PFutureDropW
+}
+
+pub enum CoreLit {
+  CLInt(Int),
+  CLInt64(String),
+  CLFloat(String),
+  CLBool(Bool),
+  CLStr(String),
+  CLUnit
+}
+
+pub enum CorePat {
+  CPWild(Ty),
+  CPVar(String, Ty),
+  CPLit(CoreLit),
+  CPRecord(Ty, Array<{ label: String, pat: CorePat, fieldTy: Ty }>),
+  CPVariant(Ty, String, CorePat, Ty),
+  CPEnum(Ty, String, String, Array<{ pat: CorePat, fieldTy: Ty }>),
+  CPOr(CorePat, CorePat, Ty)
+}
+
+pub enum CoreExpr {
+  CLit(CoreLit),
+  CVar(String, Ty),
+  CTopFn(String, Array<Ty>, Array<Row>, Ty),
+  CPrim(PrimOp, Array<CoreExpr>, Ty),
+  CLet(String, CoreExpr, Ty, CoreExpr, Ty),
+  CLetMut(String, CoreExpr, Ty, CoreExpr, Ty),
+  CMutGet(String, Ty),
+  CMutSet(String, CoreExpr, Ty),
+  CIf(CoreExpr, CoreExpr, CoreExpr, Ty),
+  CLam(Array<{ name: String, ty: Ty }>, CoreExpr, Row, Ty),
+  CApp(CoreExpr, Array<CoreExpr>, Row, Ty),
+  CRecLit(Array<{ label: String, expr: CoreExpr }>, Ty),
+  CRecUpdate(CoreExpr, Array<{ label: String, expr: CoreExpr }>, Ty),
+  CField(CoreExpr, String, Ty),
+  CVariant(String, CoreExpr, Ty),
+  CEnum(String, String, Array<CoreExpr>, Ty),
+  CMatch(CoreExpr, Array<{ pat: CorePat, guard: Opt<CoreExpr>, body: CoreExpr }>, Ty),
+  CTraitCall(String, String, Ty, Array<Ty>, Array<Row>, Array<CoreExpr>, Row, Ty),
+  CPerform(String, String, Array<CoreExpr>, Ty),
+  CHandle(Array<String>, CoreExpr, Array<CoreClause>, Row, Ty),
+  CResume(CoreExpr, Ty)
+}
+
+pub enum CoreClause {
+  CClause(String, String, Array<{ name: String, ty: Ty }>, Ty, CoreExpr)
+}
+
+pub type CoreFnDecl = {
+  isPub: Bool,
+  name: String,
+  tyVars: Array<Int>,
+  rowVars: Array<Int>,
+  constraints: Array<TraitConstraint>,
+  params: Array<{ name: String, ty: Ty }>,
+  retTy: Ty,
+  effRow: Row,
+  body: CoreExpr,
+  filePath: String,
+  src: String,
+  span: Span
+}
+
+pub type CoreProgram = {
+  enums: Array<TEnumInfo>,
+  effects: Array<TEffectInfo>,
+  impls: Array<TImplInfo>,
+  fns: Array<CoreFnDecl>
+}
+
+pub fn binOpName(op: BinOp) -> String {
+  match op {
+    OpAdd => "add",
+    OpSub => "sub",
+    OpMul => "mul",
+    OpDiv => "div",
+    OpMod => "mod",
+    OpBitAnd => "bitAnd",
+    OpBitOr => "bitOr",
+    OpBitXor => "bitXor",
+    OpShl => "shl",
+    OpShrU => "shrU",
+    OpEq => "eq",
+    OpNeq => "neq",
+    OpLt => "lt",
+    OpGt => "gt",
+    OpLe => "le",
+    OpGe => "ge",
+    OpAnd => "and",
+    OpOr => "or",
+    OpStrConcat => "strConcat"
+  }
+}
+
+pub fn primOpName(op: PrimOp) -> String {
+  match op {
+    PNeg => "neg",
+    PNot => "not",
+    PBin(bop) => binOpName(bop),
+    PArrLit(_) => "arrLit",
+    PArrGet => "arrGet",
+    PArrLen => "arrLen",
+    PArrPush => "arrPush",
+    PArrSet => "arrSet",
+    PStrLen => "strLen",
+    PStrEq => "strEq",
+    PStrByteAt => "strByteAt",
+    PStrSlice => "strSlice",
+    PStrFromByte => "strFromByte",
+    PIntToStr => "intToStr",
+    PInt64ToStr => "int64ToStr",
+    PIntToInt64 => "intToInt64",
+    PInt64ToInt => "int64ToInt",
+    PIntToFloat => "intToFloat",
+    PInt64ToFloat => "int64ToFloat",
+    PFloatToInt => "floatToInt",
+    PFloatToInt64 => "floatToInt64",
+    PFloatToBits => "floatToBits",
+    PFloatFromBits => "floatFromBits",
+    PFloatAbs => "floatAbs",
+    PFloatSqrt => "floatSqrt",
+    PFloatFloor => "floatFloor",
+    PFloatCeil => "floatCeil",
+    PFloatTrunc => "floatTrunc",
+    PBytesFromArray => "bytesFromArray",
+    PBytesToArray => "bytesToArray",
+    PBytesLen => "bytesLen",
+    PBytesGet => "bytesGet",
+    PStrToBytes => "strToBytes",
+    PBytesToStr => "bytesToStr",
+    PRunSt => "runSt",
+    PRefNew => "refNew",
+    PRefGet => "refGet",
+    PRefSet => "refSet",
+    PAsyncScope => "asyncScope",
+    PAsyncSpawn => "asyncSpawn",
+    PAsyncAwait => "asyncAwait",
+    PAsyncCancel => "asyncCancel",
+    PAsyncRaceIndex => "asyncRaceIndex",
+    PAsyncSpawnBg => "asyncSpawnBg",
+    PStreamNew => "streamNew",
+    PStreamReadBytes => "streamReadBytes",
+    PStreamWriteBytes => "streamWriteBytes",
+    PStreamReadOne => "streamReadOne",
+    PStreamWriteOne => "streamWriteOne",
+    PStreamDropR => "streamDropReadable",
+    PStreamDropW => "streamDropWritable",
+    PFutureNew => "futureNew",
+    PFutureAwait => "futureAwait",
+    PFutureWrite => "futureWrite",
+    PFutureDropR => "futureDropReadable",
+    PFutureDropW => "futureDropWritable"
+  }
+}
+
+pub fn primOpFromBuiltinName(bName: String) -> PrimOp {
+  if bName == "arrLen" { PArrLen }
+  else if bName == "arrPush" { PArrPush }
+  else if bName == "arrSet" { PArrSet }
+  else if bName == "strLen" { PStrLen }
+  else if bName == "strEq" { PStrEq }
+  else if bName == "strByteAt" { PStrByteAt }
+  else if bName == "strSlice" { PStrSlice }
+  else if bName == "strFromByte" { PStrFromByte }
+  else if bName == "intToStr" { PIntToStr }
+  else if bName == "int64ToStr" { PInt64ToStr }
+  else if bName == "intToInt64" { PIntToInt64 }
+  else if bName == "int64ToInt" { PInt64ToInt }
+  else if bName == "intToFloat" { PIntToFloat }
+  else if bName == "int64ToFloat" { PInt64ToFloat }
+  else if bName == "floatToInt" { PFloatToInt }
+  else if bName == "floatToInt64" { PFloatToInt64 }
+  else if bName == "floatToBits" { PFloatToBits }
+  else if bName == "floatFromBits" { PFloatFromBits }
+  else if bName == "floatAbs" { PFloatAbs }
+  else if bName == "floatSqrt" { PFloatSqrt }
+  else if bName == "floatFloor" { PFloatFloor }
+  else if bName == "floatCeil" { PFloatCeil }
+  else if bName == "floatTrunc" { PFloatTrunc }
+  else if bName == "bytesFromArray" { PBytesFromArray }
+  else if bName == "bytesToArray" { PBytesToArray }
+  else if bName == "bytesLen" { PBytesLen }
+  else if bName == "bytesGet" { PBytesGet }
+  else if bName == "strToBytes" { PStrToBytes }
+  else if bName == "bytesToStr" { PBytesToStr }
+  else if bName == "runSt" { PRunSt }
+  else if bName == "refNew" { PRefNew }
+  else if bName == "refGet" { PRefGet }
+  else if bName == "refSet" { PRefSet }
+  else if bName == "asyncScope" { PAsyncScope }
+  else if bName == "asyncSpawn" { PAsyncSpawn }
+  else if bName == "asyncAwait" { PAsyncAwait }
+  else if bName == "asyncCancel" { PAsyncCancel }
+  else if bName == "asyncRaceIndex" { PAsyncRaceIndex }
+  else if bName == "asyncSpawnBg" { PAsyncSpawnBg }
+  else if bName == "streamNew" { PStreamNew }
+  else if bName == "streamReadBytes" { PStreamReadBytes }
+  else if bName == "streamWriteBytes" { PStreamWriteBytes }
+  else if bName == "streamReadOne" { PStreamReadOne }
+  else if bName == "streamWriteOne" { PStreamWriteOne }
+  else if bName == "streamDropReadable" { PStreamDropR }
+  else if bName == "streamDropWritable" { PStreamDropW }
+  else if bName == "futureNew" { PFutureNew }
+  else if bName == "futureAwait" { PFutureAwait }
+  else if bName == "futureWrite" { PFutureWrite }
+  else if bName == "futureDropReadable" { PFutureDropR }
+  else if bName == "futureDropWritable" { PFutureDropW }
+  else { fail(`core elaboration error: unknown builtin '${bName}'`) }
+}
+
+pub fn mapTypesPrimOp(fTy: (Ty) -> Ty, op: PrimOp) -> PrimOp {
+  match op {
+    PArrLit(et) => PArrLit(fTy(et)),
+    other => other
+  }
+}
+
+pub fn coreLitTy(lit: CoreLit) -> Ty {
+  match lit {
+    CLInt(_) => TInt,
+    CLInt64(_) => TInt64,
+    CLFloat(_) => TFloat,
+    CLBool(_) => TBool,
+    CLStr(_) => TStr,
+    CLUnit => TUnit
+  }
+}
+
+pub fn coreExprTy(e: CoreExpr) -> Ty {
+  match e {
+    CLit(lit) => coreLitTy(lit),
+    CVar(_, t) => t,
+    CTopFn(_, _, _, t) => t,
+    CPrim(_, _, t) => t,
+    CLet(_, _, _, _, t) => t,
+    CLetMut(_, _, _, _, t) => t,
+    CMutGet(_, t) => t,
+    CMutSet(_, _, _) => TUnit,
+    CIf(_, _, _, t) => t,
+    CLam(_, _, _, t) => t,
+    CApp(_, _, _, t) => t,
+    CRecLit(_, t) => t,
+    CRecUpdate(_, _, t) => t,
+    CField(_, _, t) => t,
+    CVariant(_, _, t) => t,
+    CEnum(_, _, _, t) => t,
+    CMatch(_, _, t) => t,
+    CTraitCall(_, _, _, _, _, _, _, t) => t,
+    CPerform(_, _, _, t) => t,
+    CHandle(_, _, _, _, t) => t,
+    CResume(_, t) => t
+  }
+}
+
+pub fn collectCorePatBoundVars(pat: CorePat, acc: Array<{ name: String, ty: Ty }>) -> Array<{ name: String, ty: Ty }> {
+  match pat {
+    CPWild(_) | CPLit(_) => acc,
+    CPVar(x, t) => if acc.any(fn(b) => b.name == x) { acc } else { acc.push({ name: x, ty: t }) },
+    CPRecord(_, fs) => fs.fold(acc, fn(a, f) => collectCorePatBoundVars(f.pat, a)),
+    CPVariant(_, _, sub, _) => collectCorePatBoundVars(sub, acc),
+    CPEnum(_, _, _, subs) => subs.fold(acc, fn(a, s) => collectCorePatBoundVars(s.pat, a)),
+    CPOr(p1, _, _) => collectCorePatBoundVars(p1, acc)
+  }
+}
+
+pub fn mapTypesCorePat(fTy: (Ty) -> Ty, pat: CorePat) -> CorePat {
+  match pat {
+    CPWild(t) => CPWild(fTy(t)),
+    CPVar(x, t) => CPVar(x, fTy(t)),
+    CPLit(lit) => CPLit(lit),
+    CPRecord(rt, fs) => {
+      let fs1 = fs.map(fn(f) => { label: f.label, pat: mapTypesCorePat(fTy, f.pat), fieldTy: fTy(f.fieldTy) })
+      CPRecord(fTy(rt), fs1)
+    },
+    CPVariant(vt, tag, sub, pt) => CPVariant(fTy(vt), tag, mapTypesCorePat(fTy, sub), fTy(pt)),
+    CPEnum(et, en, cn, subs) => {
+      let subs1 = subs.map(fn(s) => { pat: mapTypesCorePat(fTy, s.pat), fieldTy: fTy(s.fieldTy) })
+      CPEnum(fTy(et), en, cn, subs1)
+    },
+    CPOr(p1, p2, t) => CPOr(mapTypesCorePat(fTy, p1), mapTypesCorePat(fTy, p2), fTy(t))
+  }
+}
+
+pub fn mapChildrenCoreExpr(
+  fExpr: (CoreExpr) -> CoreExpr,
+  fPat: (CorePat) -> CorePat,
+  fTy: (Ty) -> Ty,
+  fRow: (Row) -> Row,
+  expr: CoreExpr
+) -> CoreExpr {
+  match expr {
+    CLit(lit) => CLit(lit),
+    CVar(x, t) => CVar(x, fTy(t)),
+    CTopFn(f, ts, rs, t) => CTopFn(f, ts.map(fTy), rs.map(fRow), fTy(t)),
+    CPrim(op, args, t) => CPrim(mapTypesPrimOp(fTy, op), args.map(fExpr), fTy(t)),
+    CLet(x, v, vt, b, t) => CLet(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    CLetMut(x, v, vt, b, t) => CLetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    CMutGet(x, t) => CMutGet(x, fTy(t)),
+    CMutSet(x, r, vt) => CMutSet(x, fExpr(r), fTy(vt)),
+    CIf(c, tb, eb, t) => CIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),
+    CLam(ps, b, eff, t) => {
+      let ps1 = ps.map(fn(p) => { name: p.name, ty: fTy(p.ty) })
+      CLam(ps1, fExpr(b), fRow(eff), fTy(t))
+    },
+    CApp(f, args, eff, t) => CApp(fExpr(f), args.map(fExpr), fRow(eff), fTy(t)),
+    CRecLit(fs, t) => CRecLit(fs.map(fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t)),
+    CRecUpdate(base, fs, t) => {
+      CRecUpdate(fExpr(base), fs.map(fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t))
+    },
+    CField(tg, lbl, t) => CField(fExpr(tg), lbl, fTy(t)),
+    CVariant(c, p, t) => CVariant(c, fExpr(p), fTy(t)),
+    CEnum(en, c, args, t) => CEnum(en, c, args.map(fExpr), fTy(t)),
+    CMatch(scr, arms, t) => {
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard { Some(ge) => Some(fExpr(ge)), None => None }
+          { pat: fPat(arm.pat), guard: g1, body: fExpr(arm.body) }
+      })
+      CMatch(fExpr(scr), arms1, fTy(t))
+    },
+    CTraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => {
+      CTraitCall(tr, mn, fTy(stTy), exTys.map(fTy), rArgs.map(fRow), args.map(fExpr), fRow(ef), fTy(t))
+    },
+    CPerform(ef, op, args, t) => CPerform(ef, op, args.map(fExpr), fTy(t)),
+    CHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            CClause(en, on, ps, ort, b) => {
+              let ps1 = ps.map(fn(p) => { name: p.name, ty: fTy(p.ty) })
+              CClause(en, on, ps1, fTy(ort), fExpr(b))
+            }
+          }
+      })
+      CHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
+    },
+    CResume(arg, t) => CResume(fExpr(arg), fTy(t))
+  }
+}
+
+pub fn substVarsCoreExpr(tm: Map<Int, Ty>, rm: Map<Int, Row>, e: CoreExpr) -> CoreExpr {
+  mapChildrenCoreExpr(
+    fn(sub) => substVarsCoreExpr(tm, rm, sub),
+    fn(p) => mapTypesCorePat(fn(t) => substVarsTy(tm, rm, t), p),
+    fn(t) => substVarsTy(tm, rm, t),
+    fn(r) => substVarsRow(tm, rm, r),
+    e
+  )
+}
+
+pub fn containsCoreResume(e: CoreExpr) -> Bool {
+  match e {
+    CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CMutGet(_, _) => false,
+    CResume(_, _) => true,
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CLam(_, x, _, _) => containsCoreResume(x),
+    CLet(_, v, _, b, _) | CLetMut(_, v, _, b, _) => containsCoreResume(v) || containsCoreResume(b),
+    CIf(c, tb, eb, _) => containsCoreResume(c) || containsCoreResume(tb) || containsCoreResume(eb),
+    CApp(f, args, _, _) => containsCoreResume(f) || args.any(containsCoreResume),
+    CPrim(_, args, _) | CEnum(_, _, args, _) |
+    CTraitCall(_, _, _, _, _, args, _, _) | CPerform(_, _, args, _) => args.any(containsCoreResume),
+    CRecLit(fs, _) => fs.any(fn(f) => containsCoreResume(f.expr)),
+    CRecUpdate(b, fs, _) => containsCoreResume(b) || fs.any(fn(f) => containsCoreResume(f.expr)),
+    CMatch(s, arms, _) => {
+      containsCoreResume(s) || arms.any(fn(a) => {
+          let gh = match a.guard { Some(g) => containsCoreResume(g), None => false }
+          gh || containsCoreResume(a.body)
+      })
+    },
+    CHandle(_, b, _, _, _) => containsCoreResume(b)
+  }
+}
+
+pub fn isTailResumptiveCoreClause(e: CoreExpr) -> Bool {
+  if !containsCoreResume(e) {
+    true
+  } else {
+    match e {
+      CResume(arg, _) => !containsCoreResume(arg),
+      CLet(_, v, _, b, _) => !containsCoreResume(v) && isTailResumptiveCoreClause(b),
+      CLetMut(_, v, _, b, _) => !containsCoreResume(v) && isTailResumptiveCoreClause(b),
+      CIf(c, tb, eb, _) => !containsCoreResume(c) && isTailResumptiveCoreClause(tb) && isTailResumptiveCoreClause(eb),
+      CMatch(s, arms, _) => {
+        !containsCoreResume(s) && arms.all(fn(a) => {
+            let gOk = match a.guard { Some(g) => !containsCoreResume(g), None => true }
+            gOk && isTailResumptiveCoreClause(a.body)
+        })
+      },
+      _ => false
+    }
+  }
+}
+
+// --- Canonical Scoped-Row Type Algebra ---
+
+pub fn closeTy(t: Ty) -> Ty {
+  match t {
+    TInt => TInt,
+    TInt64 => TInt64,
+    TFloat => TFloat,
+    TBool => TBool,
+    TStr => TStr,
+    TBytes => TBytes,
+    TUnit => TUnit,
+    TRegion(_) => TUnit,
+    TArray(el) => TArray(closeTy(el)),
+    TRef(h, inn) => TRef(closeTy(h), closeTy(inn)),
+    TEnum(n, as) => TEnum(n, as.map(closeTy)),
+    TVar(id) => if id < 0 { TVar(id) } else { TUnit },
+    TArrow(ps, ret, eff) => TArrow(ps.map(closeTy), closeTy(ret), closeRow(eff)),
+    TRecord(r) => TRecord(closeRow(r)),
+    TVariant(r) => TVariant(closeRow(r))
+  }
+}
+
+pub fn closeRow(r: Row) -> Row {
+  match r {
+    REmpty => REmpty,
+    RVar(_) => REmpty,
+    RExtend(l, t, tl) => RExtend(l, closeTy(t), closeRow(tl))
+  }
+}
+
+pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
+  let flat = flattenRow(r)
+  let dedup = flat.items.fold([], fn(acc, it) => {
+      if acc.any(fn(ex) => ex.label == it.label) { acc } else { acc.push(it) }
+  })
+  dedup.sortBy(fn(a, b) => a.label.cmp(b.label) < 0)
+}
+
+pub fn isPhantomLocalEff(name: String) -> Bool {
+  name == "St" || name == "AsyncScope" || name.startsWith("Local(")
+}
+
+pub fn canonEffNames(r: Row) -> Array<String> {
+  canonRowFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
+}
+
+pub fn tyKey(t: Ty) -> String {
+  match t {
+    TInt => "i",
+    TInt64 => "i64",
+    TFloat => "f64",
+    TBool => "b",
+    TStr => "s",
+    TBytes => "bs",
+    TUnit => "u",
+    TRegion(id) => `rgn${id}`,
+    TArray(el) => `arr<${tyKey(el)}>`,
+    TRef(_, inn) => `ref<${tyKey(inn)}>`,
+    TEnum(n, as) => `enum:${n}<${String.join(as.map(tyKey), ",")}>`,
+    TVar(id) => `?${id}`,
+    TArrow(ps, ret, eff) => {
+      `fn(${String.join(ps.map(tyKey), ",")})->${tyKey(ret)}/[${String.join(canonEffNames(eff), ",")}]`
+    },
+    TRecord(r) => {
+      let fs = canonRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
+      `rec{${String.join(fs, ",")}}`
+    },
+    TVariant(r) => {
+      let cs = canonRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
+      `var[${String.join(cs, "|")}]`
+    }
+  }
+}
+
+pub fn rowKey(r: Row) -> String {
+  let fs = canonRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
+  `{${String.join(fs, ",")}}`
+}
+
+pub fn zipSubstTyMap(vars: Array<Int>, args: Array<Ty>) -> Map<Int, Ty> {
+  let n = vars.len()
+  let m = args.len()
+  loop({ i: 0, acc: Map.empty() }, fn(st) => {
+      if st.i >= n || st.i >= m {
+        Done(st.acc)
+      } else {
+        Next({ i: st.i + 1, acc: st.acc.set(vars[st.i], args[st.i]) })
+      }
+  })
+}
+
+pub fn zipSubstRowMap(vars: Array<Int>, args: Array<Row>) -> Map<Int, Row> {
+  let n = vars.len()
+  let m = args.len()
+  loop({ i: 0, acc: Map.empty() }, fn(st) => {
+      if st.i >= n || st.i >= m {
+        Done(st.acc)
+      } else {
+        Next({ i: st.i + 1, acc: st.acc.set(vars[st.i], args[st.i]) })
+      }
+  })
+}

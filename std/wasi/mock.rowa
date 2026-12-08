@@ -1,0 +1,1319 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Opt(..) } from "../control/option.rowa"
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop, range } from "../control/loop.rowa"
+import { ByteSeq(..) } from "../collections/bytes.rowa"
+import { Map } from "../collections/map.rowa"
+import { spawnBackground } from "./async.rowa"
+import { readAllBytesFromStream } from "./cli.rowa"
+import { HttpRequestSpec, HttpResponseSpec } from "./http.rowa"
+import { MonotonicClock, SystemClock } from "wasi:clocks@0.3.0"
+import { Instant } from "wasi:clocks/system-clock@0.3.0"
+import { Random, Insecure, InsecureSeed } from "wasi:random@0.3.0"
+import { Environment, Stdin, Stdout, Stderr, Exit } from "wasi:cli@0.3.0"
+import { ErrorCode as CliError } from "wasi:cli/types@0.3.0"
+import { Preopens } from "wasi:filesystem@0.3.0"
+import {
+  Descriptor,
+  MockDescriptor,
+  DescriptorType,
+  DescriptorStat,
+  DirectoryEntry,
+  MetadataHashValue,
+  ErrorCode as FsError,
+  PathFlags,
+  OpenFlags,
+  DescriptorFlags
+} from "wasi:filesystem/types@0.3.0"
+import {
+  Method,
+  Scheme,
+  ErrorCode as HttpError,
+  HeaderError,
+  Fields,
+  MockFields,
+  Request,
+  MockRequest,
+  Response,
+  MockResponse
+} from "wasi:http/types@0.3.0"
+import { Client } from "wasi:http/client@0.3.0"
+
+// std/wasi/mock.rowa — Standard WASI 0.3 Algebraic-Effect Virtualization & Chaos-Injection Kit
+//
+// Virtualizes WASI 0.3 (`@0.3.0`) capabilities in-process with zero host permissions or network/disk side effects:
+// 1. `withVirtualClock`: instantaneous virtual monotonic & wall clock advancement across `sleepMs`/`sleepNs`/`sleepUntilNs`
+// 2. `withSeededRng`: deterministic 64-bit SplitMix64 PRNG for `Random`, `Insecure`, and `InsecureSeed`
+// 3. `withVirtualCli`: pure `Environment` arguments/env/cwd + 0-shot `Exit` trap capture
+// 4. `withVirtualStdio`: in-memory `Stdin` / `Stdout` / `Stderr` over WASI 0.3 `Stream<u8>` & `Future`
+// 5. `withMemFs`: in-memory `Preopens` & `Descriptor` filesystem + per-path `FsError` chaos fault injection
+// 6. `withMockHttp`: full `Fields` / `Request` / `Response` / `Client` HTTP virtualization, request recording & `HttpError` chaos injection
+
+// --- Internal String & Path Helpers (self-contained inside `std/`) ---
+
+fn mockArrPush(xs, v) {
+  arrPush(xs, v)
+}
+
+fn mockStrStartsWith(s: String, pfx: String) -> Bool {
+  let lp = strLen(pfx)
+  if strLen(s) < lp {
+    false
+  } else {
+    strEq(strSlice(s, 0, lp), pfx)
+  }
+}
+
+fn mockAsciiLower(s: String) -> String {
+  let n = strLen(s)
+  loop({ i: 0, acc: "" }, fn(st) => {
+      if st.i >= n {
+        Done(st.acc)
+      } else {
+        let b = strByteAt(s, st.i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        Next({ i: st.i + 1, acc: st.acc ++ strFromByte(lb) })
+      }
+  })
+}
+
+fn normMemPath(raw: String) -> String {
+  let n = strLen(raw)
+  let segs0: Array<String> = []
+  let segs = loop({ i: 0, start: 0, acc: segs0 }, fn(st) => {
+      if st.i > n {
+        Done(st.acc)
+      } else {
+        let atEnd = st.i == n
+        let isSlash = if atEnd { true } else { strByteAt(raw, st.i) == 47 }
+        if !isSlash {
+          Next({ i: st.i + 1, start: st.start, acc: st.acc })
+        } else {
+          let seg = strSlice(raw, st.start, st.i)
+          let acc1 = if strLen(seg) == 0 || strEq(seg, ".") {
+            st.acc
+          } else if strEq(seg, "..") {
+            let k = arrLen(st.acc)
+            if k == 0 {
+              st.acc
+            } else {
+              loop({ j: 0, trimmed: [] }, fn(ts) => {
+                  if ts.j >= k - 1 {
+                    Done(ts.trimmed)
+                  } else {
+                    Next({ j: ts.j + 1, trimmed: arrPush(ts.trimmed, st.acc[ts.j]) })
+                  }
+              })
+            }
+          } else {
+            arrPush(st.acc, seg)
+          }
+          Next({ i: st.i + 1, start: st.i + 1, acc: acc1 })
+        }
+      }
+  })
+  let m = arrLen(segs)
+  if m == 0 {
+    "."
+  } else {
+    loop({ i: 1, out: segs[0] }, fn(st) => {
+        if st.i >= m {
+          Done(st.out)
+        } else {
+          Next({ i: st.i + 1, out: st.out ++ "/" ++ segs[st.i] })
+        }
+    })
+  }
+}
+
+fn joinMemPath(baseDir: String, rel: String) -> String {
+  if strLen(rel) > 0 && strByteAt(rel, 0) == 47 {
+    normMemPath(rel)
+  } else if strEq(baseDir, ".") || strLen(baseDir) == 0 {
+    normMemPath(rel)
+  } else {
+    normMemPath(baseDir ++ "/" ++ rel)
+  }
+}
+
+fn parentDirectoriesOf(normPath: String) -> Array<String> {
+  let n = strLen(normPath)
+  let initDirs: Array<String> = ["."]
+  if strEq(normPath, ".") {
+    initDirs
+  } else {
+    loop({ i: 0, acc: initDirs }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else if strByteAt(normPath, st.i) == 47 && st.i > 0 {
+          Next({ i: st.i + 1, acc: arrPush(st.acc, strSlice(normPath, 0, st.i)) })
+        } else {
+          Next({ i: st.i + 1, acc: st.acc })
+        }
+    })
+  }
+}
+
+// --- 1. Virtual Monotonic & System Clocks (`wasi:clocks@0.3.0`) ---
+
+pub type VirtualClockRun<a> = {
+  result: a,
+  elapsedNs: Int64,
+  nowNs: Int64
+}
+
+pub fn withVirtualClock(startMonoNs: Int64, startWallSec: Int64, prog) {
+  let mut curMono = startMonoNs
+  let nsPerSec = 1000000000L
+  let out = handle {
+    prog()
+  } with {
+    MonotonicClock.now() => resume(curMono),
+    MonotonicClock.getResolution() => resume(1L),
+    MonotonicClock.waitFor(howLong) => {
+      if howLong > 0L {
+        curMono = curMono + howLong
+      } else { () }
+      resume(())
+    },
+    MonotonicClock.waitUntil(when) => {
+      if when > curMono {
+        curMono = when
+      } else { () }
+      resume(())
+    },
+    SystemClock.now() => {
+      let delta = if curMono >= startMonoNs { curMono - startMonoNs } else { 0L }
+      let sec = startWallSec + (delta / nsPerSec)
+      let nanos = int64ToInt(delta % nsPerSec)
+      let inst: Instant = { seconds: sec, nanoseconds: nanos }
+      resume(inst)
+    },
+    SystemClock.getResolution() => resume(1000L)
+  }
+  {
+    result: out,
+    elapsedNs: curMono - startMonoNs,
+    nowNs: curMono
+  }
+}
+
+// --- 2. Deterministic SplitMix64 Seeded PRNG (`wasi:random@0.3.0`) ---
+
+fn splitMix64Next(st: Int64) -> { nextState: Int64, value: Int64 } {
+  let s1 = st + -7046029254386353131L
+  let z1 = (s1 ^ (s1 >> 30L)) * -4658895280553007687L
+  let z2 = (z1 ^ (z1 >> 27L)) * -7723592293110705685L
+  let out = z2 ^ (z2 >> 31L)
+  { nextState: s1, value: out }
+}
+
+pub fn withSeededRng(seed: Int64, prog) {
+  let mut rngState = seed
+  let nextU64 = fn() => {
+    let step = splitMix64Next(rngState)
+    rngState = step.nextState
+    step.value
+  }
+  let genBytes = fn(maxLen: Int64) => {
+    let count = if maxLen <= 0L {
+      0
+    } else if maxLen > 65536L {
+      65536
+    } else {
+      int64ToInt(maxLen)
+    }
+    let arr0: Array<Int> = []
+    let raw = loop({ i: 0, word: 0L, rem: 0, acc: arr0 }, fn(st) => {
+        if st.i >= count {
+          Done(st.acc)
+        } else {
+          let w = if st.rem == 0 { nextU64() } else { st.word }
+          let r = if st.rem == 0 { 8 } else { st.rem }
+          let byteVal = int64ToInt(w & 255L)
+          Next({
+              i: st.i + 1,
+              word: w >> 8L,
+              rem: r - 1,
+              acc: arrPush(st.acc, byteVal)
+          })
+        }
+    })
+    bytesFromArray(raw)
+  }
+  let seed0 = splitMix64Next(seed)
+  let seed1 = splitMix64Next(seed0.nextState)
+  handle {
+    prog()
+  } with {
+    Random.getRandomBytes(n) => resume(genBytes(n)),
+    Random.getRandomU64() => resume(nextU64()),
+    Insecure.getInsecureRandomBytes(n) => resume(genBytes(n)),
+    Insecure.getInsecureRandomU64() => resume(nextU64()),
+    InsecureSeed.getInsecureSeed() => resume((seed0.value, seed1.value))
+  }
+}
+
+// --- 3. Virtual CLI Environment & Exit Trap Capture (`wasi:cli@0.3.0`) ---
+
+pub fn withVirtualCli(
+  args: Array<String>,
+  env: Array<(String, String)>,
+  cwdOpt: Opt<String>,
+  prog
+) {
+  handle {
+    Ok(prog())
+  } with {
+    Environment.getArguments() => resume(args),
+    Environment.getEnvironment() => resume(env),
+    Environment.getInitialCwd() => resume(cwdOpt),
+    Exit.exit(status) => {
+      match status {
+        Ok(_) => Err(0),
+        Err(_) => Err(1)
+      }
+    },
+    Exit.exitWithCode(code) => Err(code)
+  }
+}
+
+// --- 4. Virtual In-Memory Stdio Streams (`Stdin`, `Stdout`, `Stderr`) ---
+
+pub type VirtualStdioRun<a> = {
+  result: a,
+  stdout: String,
+  stderr: String
+}
+
+pub fn withVirtualStdio(stdinBytes: Bytes, prog) {
+  let mut outSeq = ByteSeq.empty()
+  let mut errSeq = ByteSeq.empty()
+  let mut stdinConsumed = false
+  let res = handle {
+    prog()
+  } with {
+    Stdin.readViaStream() => {
+      let (rx, tx) = Stream.new()
+      let futRx: Future<Result<Unit, CliError>> = Future.ready(Ok(()))
+      let chunk = if stdinConsumed { strToBytes("") } else { stdinBytes }
+      stdinConsumed = true
+      spawnBackground(fn() => {
+          if bytesLen(chunk) > 0 {
+            let _ = tx.writeBytes(chunk)
+          } else { () }
+          tx.drop()
+      })
+      resume((rx, futRx))
+    },
+    Stdout.writeViaStream(dataRx) => {
+      let futRx: Future<Result<Unit, CliError>> = Future.spawn(fn() => {
+          let chunkSeq = readAllBytesFromStream(dataRx)
+          dataRx.drop()
+          outSeq = outSeq.concat(chunkSeq)
+          Ok(())
+      })
+      resume(futRx)
+    },
+    Stderr.writeViaStream(dataRx) => {
+      let futRx: Future<Result<Unit, CliError>> = Future.spawn(fn() => {
+          let chunkSeq = readAllBytesFromStream(dataRx)
+          dataRx.drop()
+          errSeq = errSeq.concat(chunkSeq)
+          Ok(())
+      })
+      resume(futRx)
+    }
+  }
+  {
+    result: res,
+    stdout: bytesToStr(outSeq.toBytes()),
+    stderr: bytesToStr(errSeq.toBytes())
+  }
+}
+
+// --- 5. In-Memory Virtual Filesystem & Chaos Fault Injection (`wasi:filesystem@0.3.0`) ---
+
+type MemHandleEntry = {
+  path: String,
+  isDir: Bool,
+  canRead: Bool,
+  canWrite: Bool
+}
+
+pub type MemFsRun<a> = {
+  result: a,
+  files: Map<String, Bytes>
+}
+
+fn lookupFsFault(faults: Array<(String, FsError)>, normTarget: String) -> Opt<FsError> {
+  let n = arrLen(faults)
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(None)
+      } else {
+        let rulePath = normMemPath(faults[i].0)
+        if strEq(rulePath, normTarget) || mockStrStartsWith(normTarget, rulePath ++ "/") {
+          Done(Some(faults[i].1))
+        } else {
+          Next(i + 1)
+        }
+      }
+  })
+}
+
+fn unboxMockDesc(d: Descriptor) -> Int {
+  match d {
+    MockDescriptor(id) => id
+  }
+}
+
+fn sliceBytesFrom(bs: Bytes, offset: Int) -> Bytes {
+  let total = bytesLen(bs)
+  if offset <= 0 {
+    bs
+  } else if offset >= total {
+    strToBytes("")
+  } else {
+    let arr0: Array<Int> = []
+    let out = loop({ i: offset, acc: arr0 }, fn(st) => {
+        if st.i >= total {
+          Done(st.acc)
+        } else {
+          Next({ i: st.i + 1, acc: arrPush(st.acc, bytesGet(bs, st.i)) })
+        }
+    })
+    bytesFromArray(out)
+  }
+}
+
+fn spliceBytesAt(orig: Bytes, offset: Int, patch: Bytes) -> Bytes {
+  let origLen = bytesLen(orig)
+  let patchLen = bytesLen(patch)
+  if offset <= 0 && patchLen >= origLen {
+    patch
+  } else {
+    let endPos = if offset + patchLen > origLen { offset + patchLen } else { origLen }
+    let arr0: Array<Int> = []
+    let out = loop({ i: 0, acc: arr0 }, fn(st) => {
+        if st.i >= endPos {
+          Done(st.acc)
+        } else if st.i >= offset && st.i < offset + patchLen {
+          Next({ i: st.i + 1, acc: arrPush(st.acc, bytesGet(patch, st.i - offset)) })
+        } else if st.i < origLen {
+          Next({ i: st.i + 1, acc: arrPush(st.acc, bytesGet(orig, st.i)) })
+        } else {
+          Next({ i: st.i + 1, acc: arrPush(st.acc, 0) })
+        }
+    })
+    bytesFromArray(out)
+  }
+}
+
+fn collectDirectChildren(
+  dirPath: String,
+  files: Map<String, Bytes>,
+  dirs: Map<String, Bool>
+) -> Array<DirectoryEntry> {
+  let pfx = if strEq(dirPath, ".") { "" } else { dirPath ++ "/" }
+  let pfxLen = strLen(pfx)
+  let mut seen: Map<String, Bool> = Map.empty()
+  let mut out: Array<DirectoryEntry> = []
+
+  let addChild = fn(candPath: String, isLeafDir: Bool) => {
+    if strEq(candPath, ".") || strEq(candPath, dirPath) {
+      ()
+    } else if pfxLen == 0 || mockStrStartsWith(candPath, pfx) {
+      let rest = strSlice(candPath, pfxLen, strLen(candPath))
+      let restLen = strLen(rest)
+      if restLen == 0 {
+        ()
+      } else {
+        let slashIdx = loop(0, fn(i) => {
+            if i >= restLen {
+              Done(-1)
+            } else if strByteAt(rest, i) == 47 {
+              Done(i)
+            } else {
+              Next(i + 1)
+            }
+        })
+        let childName = if slashIdx < 0 { rest } else { strSlice(rest, 0, slashIdx) }
+        let childIsDir = if slashIdx >= 0 { true } else { isLeafDir }
+        match seen.get(childName) {
+          Some(prevDir) => {
+            if !prevDir && childIsDir {
+              seen = seen.set(childName, true)
+            } else { () }
+          },
+          None => {
+            seen = seen.set(childName, childIsDir)
+          }
+        }
+      }
+    } else { () }
+  }
+
+  let dirEntries = dirs.entries()
+  range(0, arrLen(dirEntries), fn(i) => {
+      addChild(dirEntries[i].k, true)
+  })
+  let fileEntries = files.entries()
+  range(0, arrLen(fileEntries), fn(i) => {
+      addChild(fileEntries[i].k, false)
+  })
+
+  let childPairs = seen.entries()
+  range(0, arrLen(childPairs), fn(i) => {
+      let cp = childPairs[i]
+      let dt = if cp.v { DescriptorType.Directory } else { DescriptorType.RegularFile }
+      out = arrPush(out, { type_: dt, name: cp.k })
+  })
+  out
+}
+
+pub fn withMemFs(
+  initialFiles: Array<(String, Bytes)>,
+  faultRules: Array<(String, FsError)>,
+  prog
+) {
+  let mut files: Map<String, Bytes> = Map.empty()
+  let mut dirs: Map<String, Bool> = Map.empty()
+  dirs = dirs.set(".", true)
+
+  range(0, arrLen(initialFiles), fn(i) => {
+      let np = normMemPath(initialFiles[i].0)
+      files = files.set(np, initialFiles[i].1)
+      let pdirs = parentDirectoriesOf(np)
+      range(0, arrLen(pdirs), fn(j) => {
+          dirs = dirs.set(pdirs[j], true)
+      })
+  })
+
+  let mut handles: Map<Int, MemHandleEntry> = Map.empty()
+  let mut nextId = 1
+
+  let allocHandle = fn(path: String, isDir: Bool, canRead: Bool, canWrite: Bool) => {
+    let id = nextId
+    nextId = nextId + 1
+    handles = handles.set(id, { path: path, isDir: isDir, canRead: canRead, canWrite: canWrite })
+    MockDescriptor(id)
+  }
+
+  let mkStat = fn(isDir: Bool, sz: Int64) => {
+    let st: DescriptorStat = {
+      type_: if isDir { DescriptorType.Directory } else { DescriptorType.RegularFile },
+      linkCount: 1L,
+      size: sz,
+      dataAccessTimestamp: None,
+      dataModificationTimestamp: None,
+      statusChangeTimestamp: None
+    }
+    st
+  }
+
+  let mkFsFut = fn(resVal: Result<Unit, FsError>) => {
+    let futRx: Future<Result<Unit, FsError>> = Future.ready(resVal)
+    futRx
+  }
+
+  let res = handle {
+    prog()
+  } with {
+    Preopens.getDirectories() => {
+      let dDot = allocHandle(".", true, true, true)
+      let dRoot = allocHandle(".", true, true, true)
+      resume([(dDot, "."), (dRoot, "/")])
+    },
+    Descriptor.drop(d) => {
+      handles = handles.remove(unboxMockDesc(d))
+      resume(())
+    },
+    Descriptor.openAt(baseDesc, _pf, relPath, of, df) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          if !baseEnt.isDir {
+            resume(Err(FsError.NotDirectory))
+          } else {
+            let target = joinMemPath(baseEnt.path, relPath)
+            match lookupFsFault(faultRules, target) {
+              Some(injectedErr) => resume(Err(injectedErr)),
+              None => {
+                let existsDir = dirs.has(target)
+                let existsFile = files.has(target)
+                if existsDir {
+                  if df.write && !of.directory {
+                    resume(Err(FsError.IsDirectory))
+                  } else {
+                    resume(Ok(allocHandle(target, true, true, df.write || df.mutateDirectory)))
+                  }
+                } else if of.directory {
+                  resume(Err(if existsFile { FsError.NotDirectory } else { FsError.NoEntry }))
+                } else if existsFile {
+                  if of.create && of.exclusive {
+                    resume(Err(FsError.Exist))
+                  } else {
+                    if of.truncate && df.write {
+                      files = files.set(target, strToBytes(""))
+                    } else { () }
+                    resume(Ok(allocHandle(target, false, df.read || !df.write, df.write)))
+                  }
+                } else if of.create {
+                  let pdirs = parentDirectoriesOf(target)
+                  range(0, arrLen(pdirs), fn(j) => {
+                      dirs = dirs.set(pdirs[j], true)
+                  })
+                  files = files.set(target, strToBytes(""))
+                  resume(Ok(allocHandle(target, false, df.read, true)))
+                } else {
+                  resume(Err(FsError.NoEntry))
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.readViaStream(selfDesc, offset) => {
+      let (rx, tx) = Stream.new()
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => {
+          tx.drop()
+          resume((rx, mkFsFut(Err(FsError.BadDescriptor))))
+        },
+        Some(ent) => {
+          match lookupFsFault(faultRules, ent.path) {
+            Some(fe) => {
+              tx.drop()
+              resume((rx, mkFsFut(Err(fe))))
+            },
+            None => {
+              if ent.isDir {
+                tx.drop()
+                resume((rx, mkFsFut(Err(FsError.IsDirectory))))
+              } else {
+                let raw = files.getOr(ent.path, strToBytes(""))
+                let sliced = sliceBytesFrom(raw, int64ToInt(offset))
+                spawnBackground(fn() => {
+                    if bytesLen(sliced) > 0 {
+                      let _ = tx.writeBytes(sliced)
+                    } else { () }
+                    tx.drop()
+                })
+                resume((rx, mkFsFut(Ok(()))))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.writeViaStream(selfDesc, dataRx, offset) => {
+      let descId = unboxMockDesc(selfDesc)
+      let futRx: Future<Result<Unit, FsError>> = Future.spawn(fn() => {
+          let incoming = readAllBytesFromStream(dataRx).toBytes()
+          dataRx.drop()
+          match handles.get(descId) {
+            None => Err(FsError.BadDescriptor),
+            Some(ent) => {
+              match lookupFsFault(faultRules, ent.path) {
+                Some(fe) => Err(fe),
+                None => {
+                  if ent.isDir {
+                    Err(FsError.IsDirectory)
+                  } else if !ent.canWrite {
+                    Err(FsError.ReadOnly)
+                  } else {
+                    let prev = files.getOr(ent.path, strToBytes(""))
+                    files = files.set(ent.path, spliceBytesAt(prev, int64ToInt(offset), incoming))
+                    Ok(())
+                  }
+                }
+              }
+            }
+          }
+      })
+      resume(futRx)
+    },
+    Descriptor.appendViaStream(selfDesc, dataRx) => {
+      let descId = unboxMockDesc(selfDesc)
+      let futRx: Future<Result<Unit, FsError>> = Future.spawn(fn() => {
+          let incoming = readAllBytesFromStream(dataRx).toBytes()
+          dataRx.drop()
+          match handles.get(descId) {
+            None => Err(FsError.BadDescriptor),
+            Some(ent) => {
+              if ent.isDir {
+                Err(FsError.IsDirectory)
+              } else if !ent.canWrite {
+                Err(FsError.ReadOnly)
+              } else {
+                let prev = files.getOr(ent.path, strToBytes(""))
+                let merged = ByteSeq.fromBytes(prev).concat(ByteSeq.fromBytes(incoming)).toBytes()
+                files = files.set(ent.path, merged)
+                Ok(())
+              }
+            }
+          }
+      })
+      resume(futRx)
+    },
+    Descriptor.advise(_, _, _, _) => resume(Ok(())),
+    Descriptor.syncData(_) => resume(Ok(())),
+    Descriptor.sync(_) => resume(Ok(())),
+    Descriptor.getFlags(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let flags: DescriptorFlags = {
+            read: ent.canRead,
+            write: ent.canWrite,
+            fileIntegritySync: false,
+            dataIntegritySync: false,
+            requestedWriteSync: false,
+            mutateDirectory: ent.isDir && ent.canWrite
+          }
+          resume(Ok(flags))
+        }
+      }
+    },
+    Descriptor.getType(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          resume(Ok(if ent.isDir { DescriptorType.Directory } else { DescriptorType.RegularFile }))
+        }
+      }
+    },
+    Descriptor.setSize(selfDesc, sz) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          if ent.isDir {
+            resume(Err(FsError.IsDirectory))
+          } else {
+            let prev = files.getOr(ent.path, strToBytes(""))
+            let targetLen = int64ToInt(sz)
+            let arr0: Array<Int> = []
+            let resized = loop({ i: 0, acc: arr0 }, fn(st) => {
+                if st.i >= targetLen {
+                  Done(st.acc)
+                } else {
+                  let b = if st.i < bytesLen(prev) { bytesGet(prev, st.i) } else { 0 }
+                  Next({ i: st.i + 1, acc: arrPush(st.acc, b) })
+                }
+            })
+            files = files.set(ent.path, bytesFromArray(resized))
+            resume(Ok(()))
+          }
+        }
+      }
+    },
+    Descriptor.setTimes(_, _, _) => resume(Ok(())),
+    Descriptor.setTimesAt(_, _, _, _, _) => resume(Ok(())),
+    Descriptor.readDirectory(selfDesc) => {
+      let emptyItems: Array<DirectoryEntry> = []
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => {
+          resume((Stream.fromArray(emptyItems), mkFsFut(Err(FsError.BadDescriptor))))
+        },
+        Some(ent) => {
+          match lookupFsFault(faultRules, ent.path) {
+            Some(fe) => {
+              resume((Stream.fromArray(emptyItems), mkFsFut(Err(fe))))
+            },
+            None => {
+              if !ent.isDir {
+                resume((Stream.fromArray(emptyItems), mkFsFut(Err(FsError.NotDirectory))))
+              } else {
+                let items = collectDirectChildren(ent.path, files, dirs)
+                resume((Stream.fromArray(items), mkFsFut(Ok(()))))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.createDirectoryAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          match lookupFsFault(faultRules, target) {
+            Some(fe) => resume(Err(fe)),
+            None => {
+              if files.has(target) || dirs.has(target) {
+                resume(Err(FsError.Exist))
+              } else {
+                let pdirs = parentDirectoriesOf(target)
+                range(0, arrLen(pdirs), fn(j) => {
+                    dirs = dirs.set(pdirs[j], true)
+                })
+                dirs = dirs.set(target, true)
+                resume(Ok(()))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.stat(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let sz = if ent.isDir { 0L } else { intToInt64(bytesLen(files.getOr(ent.path, strToBytes("")))) }
+          resume(Ok(mkStat(ent.isDir, sz)))
+        }
+      }
+    },
+    Descriptor.statAt(baseDesc, _pf, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) {
+            resume(Ok(mkStat(true, 0L)))
+          } else {
+            match files.get(target) {
+              Some(bs) => resume(Ok(mkStat(false, intToInt64(bytesLen(bs))))),
+              None => resume(Err(FsError.NoEntry))
+            }
+          }
+        }
+      }
+    },
+    Descriptor.linkAt(baseDesc, _pf, oldRel, newBaseDesc, newRel) => {
+      match (handles.get(unboxMockDesc(baseDesc)), handles.get(unboxMockDesc(newBaseDesc))) {
+        (Some(b1), Some(b2)) => {
+          let oldPath = joinMemPath(b1.path, oldRel)
+          let newPath = joinMemPath(b2.path, newRel)
+          match files.get(oldPath) {
+            None => resume(Err(FsError.NoEntry)),
+            Some(bs) => {
+              if files.has(newPath) || dirs.has(newPath) {
+                resume(Err(FsError.Exist))
+              } else {
+                files = files.set(newPath, bs)
+                resume(Ok(()))
+              }
+            }
+          }
+        },
+        _ => resume(Err(FsError.BadDescriptor))
+      }
+    },
+    Descriptor.readlinkAt(_, _) => resume(Err(FsError.Unsupported)),
+    Descriptor.symlinkAt(_, _, _) => resume(Err(FsError.Unsupported)),
+    Descriptor.removeDirectoryAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if !dirs.has(target) {
+            resume(Err(FsError.NoEntry))
+          } else if arrLen(collectDirectChildren(target, files, dirs)) > 0 {
+            resume(Err(FsError.NotEmpty))
+          } else {
+            dirs = dirs.remove(target)
+            resume(Ok(()))
+          }
+        }
+      }
+    },
+    Descriptor.renameAt(baseDesc, oldRel, newBaseDesc, newRel) => {
+      match (handles.get(unboxMockDesc(baseDesc)), handles.get(unboxMockDesc(newBaseDesc))) {
+        (Some(b1), Some(b2)) => {
+          let oldPath = joinMemPath(b1.path, oldRel)
+          let newPath = joinMemPath(b2.path, newRel)
+          match files.get(oldPath) {
+            Some(bs) => {
+              files = files.remove(oldPath).set(newPath, bs)
+              let pdirs = parentDirectoriesOf(newPath)
+              range(0, arrLen(pdirs), fn(j) => {
+                  dirs = dirs.set(pdirs[j], true)
+              })
+              resume(Ok(()))
+            },
+            None => resume(Err(FsError.NoEntry))
+          }
+        },
+        _ => resume(Err(FsError.BadDescriptor))
+      }
+    },
+    Descriptor.unlinkFileAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) {
+            resume(Err(FsError.IsDirectory))
+          } else if files.has(target) {
+            files = files.remove(target)
+            resume(Ok(()))
+          } else {
+            resume(Err(FsError.NoEntry))
+          }
+        }
+      }
+    },
+    Descriptor.isSameObject(d1, d2) => {
+      match (handles.get(unboxMockDesc(d1)), handles.get(unboxMockDesc(d2))) {
+        (Some(e1), Some(e2)) => resume(strEq(e1.path, e2.path) && e1.isDir == e2.isDir),
+        _ => resume(false)
+      }
+    },
+    Descriptor.metadataHash(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let sz = intToInt64(bytesLen(files.getOr(ent.path, strToBytes(""))))
+          let hv: MetadataHashValue = { lower: sz, upper: intToInt64(strLen(ent.path)) }
+          resume(Ok(hv))
+        }
+      }
+    },
+    Descriptor.metadataHashAt(baseDesc, _pf, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) || files.has(target) {
+            let sz = intToInt64(bytesLen(files.getOr(target, strToBytes(""))))
+            let hv: MetadataHashValue = { lower: sz, upper: intToInt64(strLen(target)) }
+            resume(Ok(hv))
+          } else {
+            resume(Err(FsError.NoEntry))
+          }
+        }
+      }
+    }
+  }
+  {
+    result: res,
+    files: files
+  }
+}
+
+// --- 6. In-Memory WASI 0.3 HTTP Resource & Client Virtualization (`wasi:http@0.3.0`) ---
+
+type MockReqState = {
+  method: Method,
+  pathWithQuery: Opt<String>,
+  scheme: Opt<Scheme>,
+  authority: Opt<String>,
+  headersId: Int,
+  contentsOpt: Opt<Stream<Int>>,
+  trailersFut: Future<Result<Opt<Fields>, HttpError>>
+}
+
+type MockRespState = {
+  status: Int,
+  headersId: Int,
+  contentsOpt: Opt<Stream<Int>>,
+  trailersFut: Future<Result<Opt<Fields>, HttpError>>
+}
+
+pub type MockHttpRun<a> = {
+  result: a,
+  requests: Array<HttpRequestSpec>
+}
+
+fn unboxMockFields(f: Fields) -> Int {
+  match f {
+    MockFields(id) => id
+  }
+}
+
+fn unboxMockReq(r: Request) -> Int {
+  match r {
+    MockRequest(id) => id
+  }
+}
+
+fn unboxMockResp(r: Response) -> Int {
+  match r {
+    MockResponse(id) => id
+  }
+}
+
+pub fn withMockHttp(responder, prog) {
+  let mut fieldsTbl: Map<Int, Array<(String, Bytes)>> = Map.empty()
+  let mut reqTbl: Map<Int, MockReqState> = Map.empty()
+  let mut respTbl: Map<Int, MockRespState> = Map.empty()
+  let mut nextId = 1
+  let mut recorded: Array<HttpRequestSpec> = []
+
+  let allocFields = fn(entries: Array<(String, Bytes)>) => {
+    let id = nextId
+    nextId = nextId + 1
+    fieldsTbl = fieldsTbl.set(id, entries)
+    id
+  }
+
+  let allocRespFromSpec = fn(spec: HttpResponseSpec) => {
+    let pair0: Array<(String, Bytes)> = []
+    let hdrPairs = loop({ i: 0, acc: pair0 }, fn(st) => {
+        if st.i >= arrLen(spec.headers) {
+          Done(st.acc)
+        } else {
+          let kv = spec.headers[st.i]
+          Next({ i: st.i + 1, acc: arrPush(st.acc, (kv.0, strToBytes(kv.1))) })
+        }
+    })
+    let fid = allocFields(hdrPairs)
+    let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+    let bodyOpt = if bytesLen(spec.body) == 0 {
+      None
+    } else {
+      let (bRx, bTx) = Stream.new()
+      spawnBackground(fn() => {
+          let _ = bTx.writeBytes(spec.body)
+          bTx.drop()
+      })
+      Some(bRx)
+    }
+    let rid = nextId
+    nextId = nextId + 1
+    respTbl = respTbl.set(rid, {
+        status: spec.status,
+        headersId: fid,
+        contentsOpt: bodyOpt,
+        trailersFut: trRx
+    })
+    MockResponse(rid)
+  }
+
+  let res = handle {
+    prog()
+  } with {
+    Fields.create() => {
+      let emptyEntries: Array<(String, Bytes)> = []
+      resume(MockFields(allocFields(emptyEntries)))
+    },
+    Fields.fromList(entries) => {
+      resume(Ok(MockFields(allocFields(entries))))
+    },
+    Fields.get(f, name) => {
+      let target = mockAsciiLower(name)
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      let out0: Array<Bytes> = []
+      let hits = loop({ i: 0, acc: out0 }, fn(st) => {
+          if st.i >= arrLen(entries) {
+            Done(st.acc)
+          } else if strEq(mockAsciiLower(entries[st.i].0), target) {
+            Next({ i: st.i + 1, acc: arrPush(st.acc, entries[st.i].1) })
+          } else {
+            Next({ i: st.i + 1, acc: st.acc })
+          }
+      })
+      resume(hits)
+    },
+    Fields.has(f, name) => {
+      let target = mockAsciiLower(name)
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      let found = loop(0, fn(i) => {
+          if i >= arrLen(entries) {
+            Done(false)
+          } else if strEq(mockAsciiLower(entries[i].0), target) {
+            Done(true)
+          } else {
+            Next(i + 1)
+          }
+      })
+      resume(found)
+    },
+    Fields.set(f, name, vals) => {
+      let fid = unboxMockFields(f)
+      let target = mockAsciiLower(name)
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let kept = loop({ i: 0, acc: kept0 }, fn(st) => {
+          if st.i >= arrLen(entries) {
+            Done(st.acc)
+          } else if strEq(mockAsciiLower(entries[st.i].0), target) {
+            Next({ i: st.i + 1, acc: st.acc })
+          } else {
+            Next({ i: st.i + 1, acc: arrPush(st.acc, entries[st.i]) })
+          }
+      })
+      let updated = loop({ i: 0, acc: kept }, fn(st) => {
+          if st.i >= arrLen(vals) {
+            Done(st.acc)
+          } else {
+            Next({ i: st.i + 1, acc: arrPush(st.acc, (name, vals[st.i])) })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, updated)
+      resume(Ok(()))
+    },
+    Fields.delete(f, name) => {
+      let fid = unboxMockFields(f)
+      let target = mockAsciiLower(name)
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let kept = loop({ i: 0, acc: kept0 }, fn(st) => {
+          if st.i >= arrLen(entries) {
+            Done(st.acc)
+          } else if strEq(mockAsciiLower(entries[st.i].0), target) {
+            Next({ i: st.i + 1, acc: st.acc })
+          } else {
+            Next({ i: st.i + 1, acc: arrPush(st.acc, entries[st.i]) })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, kept)
+      resume(Ok(()))
+    },
+    Fields.getAndDelete(f, name) => {
+      let fid = unboxMockFields(f)
+      let target = mockAsciiLower(name)
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let removed0: Array<Bytes> = []
+      let split = loop({ i: 0, kept: kept0, removed: removed0 }, fn(st) => {
+          if st.i >= arrLen(entries) {
+            Done(st)
+          } else if strEq(mockAsciiLower(entries[st.i].0), target) {
+            Next({ i: st.i + 1, kept: st.kept, removed: arrPush(st.removed, entries[st.i].1) })
+          } else {
+            Next({ i: st.i + 1, kept: arrPush(st.kept, entries[st.i]), removed: st.removed })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, split.kept)
+      resume(Ok(split.removed))
+    },
+    Fields.append(f, name, val) => {
+      let fid = unboxMockFields(f)
+      let entries = fieldsTbl.getOr(fid, [])
+      fieldsTbl = fieldsTbl.set(fid, arrPush(entries, (name, val)))
+      resume(Ok(()))
+    },
+    Fields.copyAll(f) => {
+      resume(fieldsTbl.getOr(unboxMockFields(f), []))
+    },
+    Fields.clone(f) => {
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      resume(MockFields(allocFields(entries)))
+    },
+    Fields.drop(_) => resume(()),
+
+    Request.new(hdrs, contentsOpt, trailersFut, _optsOpt) => {
+      let rid = nextId
+      nextId = nextId + 1
+      reqTbl = reqTbl.set(rid, {
+          method: Method.Get,
+          pathWithQuery: None,
+          scheme: None,
+          authority: None,
+          headersId: unboxMockFields(hdrs),
+          contentsOpt: contentsOpt,
+          trailersFut: trailersFut
+      })
+      let txFutRx: Future<Result<Unit, HttpError>> = Future.ready(Ok(()))
+      resume((MockRequest(rid), txFutRx))
+    },
+    Request.getMethod(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.method),
+        None => resume(Method.Get)
+      }
+    },
+    Request.setMethod(req, m) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, method: m }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getPathWithQuery(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.pathWithQuery),
+        None => resume(None)
+      }
+    },
+    Request.setPathWithQuery(req, pq) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, pathWithQuery: pq }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getScheme(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.scheme),
+        None => resume(None)
+      }
+    },
+    Request.setScheme(req, sc) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, scheme: sc }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getAuthority(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.authority),
+        None => resume(None)
+      }
+    },
+    Request.setAuthority(req, auth) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, authority: auth }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getOptions(_) => resume(None),
+    Request.getHeaders(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => {
+          let cloned = allocFields(fieldsTbl.getOr(st.headersId, []))
+          resume(MockFields(cloned))
+        },
+        None => {
+          let emptyEntries: Array<(String, Bytes)> = []
+          resume(MockFields(allocFields(emptyEntries)))
+        }
+      }
+    },
+    Request.consumeBody(req, resFut) => {
+      resFut.drop()
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => {
+          let rx = match st.contentsOpt {
+            Some(s) => s,
+            None => {
+              let (emptyRx, emptyTx) = Stream.new()
+              emptyTx.drop()
+              emptyRx
+            }
+          }
+          resume((rx, st.trailersFut))
+        },
+        None => {
+          let (emptyRx, emptyTx) = Stream.new()
+          emptyTx.drop()
+          let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+          resume((emptyRx, trRx))
+        }
+      }
+    },
+    Request.drop(_) => resume(()),
+
+    Response.new(hdrs, contentsOpt, trailersFut) => {
+      let rid = nextId
+      nextId = nextId + 1
+      respTbl = respTbl.set(rid, {
+          status: 200,
+          headersId: unboxMockFields(hdrs),
+          contentsOpt: contentsOpt,
+          trailersFut: trailersFut
+      })
+      let txFutRx: Future<Result<Unit, HttpError>> = Future.ready(Ok(()))
+      resume((MockResponse(rid), txFutRx))
+    },
+    Response.getStatusCode(resp) => {
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => resume(st.status),
+        None => resume(200)
+      }
+    },
+    Response.setStatusCode(resp, code) => {
+      let rid = unboxMockResp(resp)
+      match respTbl.get(rid) {
+        Some(st) => { respTbl = respTbl.set(rid, { ...st, status: code }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Response.getHeaders(resp) => {
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => {
+          let cloned = allocFields(fieldsTbl.getOr(st.headersId, []))
+          resume(MockFields(cloned))
+        },
+        None => {
+          let emptyEntries: Array<(String, Bytes)> = []
+          resume(MockFields(allocFields(emptyEntries)))
+        }
+      }
+    },
+    Response.consumeBody(resp, resFut) => {
+      resFut.drop()
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => {
+          let rx = match st.contentsOpt {
+            Some(s) => s,
+            None => {
+              let (emptyRx, emptyTx) = Stream.new()
+              emptyTx.drop()
+              emptyRx
+            }
+          }
+          resume((rx, st.trailersFut))
+        },
+        None => {
+          let (emptyRx, emptyTx) = Stream.new()
+          emptyTx.drop()
+          let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+          resume((emptyRx, trRx))
+        }
+      }
+    },
+    Response.drop(_) => resume(()),
+
+    Client.send(req) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        None => resume(Err(HttpError.InternalError(Some("invalid mock Request handle")))),
+        Some(st) => {
+          let bodyBytes = match st.contentsOpt {
+            None => strToBytes(""),
+            Some(bodyRx) => {
+              let seq = readAllBytesFromStream(bodyRx)
+              bodyRx.drop()
+              seq.toBytes()
+            }
+          }
+          let _ = st.trailersFut.intoVal()
+          let rawHdrs = fieldsTbl.getOr(st.headersId, [])
+          let strHdrs0: Array<(String, String)> = []
+          let strHdrs = loop({ i: 0, acc: strHdrs0 }, fn(hs) => {
+              if hs.i >= arrLen(rawHdrs) {
+                Done(hs.acc)
+              } else {
+                let kv = rawHdrs[hs.i]
+                Next({ i: hs.i + 1, acc: arrPush(hs.acc, (kv.0, bytesToStr(kv.1))) })
+              }
+          })
+          let pq = match st.pathWithQuery {
+            Some(s) => s,
+            None => "/"
+          }
+          let reqSpec: HttpRequestSpec = {
+            method: st.method,
+            schemeOpt: st.scheme,
+            authorityOpt: st.authority,
+            pathWithQuery: pq,
+            headers: strHdrs,
+            body: bodyBytes
+          }
+          let callIdx = arrLen(recorded)
+          recorded = mockArrPush(recorded, reqSpec)
+          match responder(reqSpec, callIdx) {
+            Err(httpErr) => resume(Err(httpErr)),
+            Ok(respSpec) => resume(Ok(allocRespFromSpec(respSpec)))
+          }
+        }
+      }
+    }
+  }
+  {
+    result: res,
+    requests: recorded
+  }
+}

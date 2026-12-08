@@ -57,7 +57,7 @@ pkgs.writeShellApplication {
         else
           run_compiler compile-run "$IN_PATH" -o "$TMP_WASM"
         fi
-        wasmtime run -C parallel-compilation=y -S inherit-env=y "''${WT_FLAGS[@]}" "$TMP_WASM" "$@"
+        wasmtime run -C parallel-compilation=y -S http=y -S inherit-env=y "''${WT_FLAGS[@]}" "$TMP_WASM" "$@"
         ;;
       test)
         shift

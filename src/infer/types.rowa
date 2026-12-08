@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, Map } from "std"
-import { emptySpan, demangleIdent, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../diag.rowa"
+import { emptySpan, demangleIdent, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
@@ -109,9 +109,7 @@ pub enum TExpr {
   TETraitCall(String, String, Ty, Array<Ty>, Array<Row>, Array<TExpr>, Row, Ty),
   TEPerform(String, String, Array<TExpr>, Ty),
   TEHandle(Array<String>, TExpr, Array<THandlerClause>, Row, Ty),
-  TEResume(TExpr, Ty),
-  TETailLoop(Int, Array<{ name: String, ty: Ty, init: TExpr }>, TExpr, Ty),
-  TEJump(Int, Array<TExpr>, Ty)
+  TEResume(TExpr, Ty)
 }
 
 pub enum THandlerClause {
@@ -252,9 +250,7 @@ pub fn texprTy(e: TExpr) -> Ty {
     TETraitCall(_, _, _, _, _, _, _, t) => t,
     TEPerform(_, _, _, t) => t,
     TEHandle(_, _, _, _, t) => t,
-    TEResume(_, t) => t,
-    TETailLoop(_, _, _, t) => t,
-    TEJump(_, _, t) => t
+    TEResume(_, t) => t
   }
 }
 
@@ -433,9 +429,7 @@ pub fn containsTResume(e: TExpr) -> Bool / {} {
           gh || containsTResume(a.body)
       })
     },
-    TEHandle(_, b, _, _, _) => containsTResume(b),
-    TETailLoop(_, ps, b, _) => ps.any(fn(p) => containsTResume(p.init)) || containsTResume(b),
-    TEJump(_, args, _) => args.any(containsTResume)
+    TEHandle(_, b, _, _, _) => containsTResume(b)
   }
 }
 
@@ -563,12 +557,7 @@ pub fn mapChildrenTExpr(
       })
       TEHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
     },
-    TEResume(arg, t) => TEResume(fExpr(arg), fTy(t)),
-    TETailLoop(lid, ps, body, t) => {
-      let ps1 = ps.map(fn(p) => { name: p.name, ty: fTy(p.ty), init: fExpr(p.init) })
-      TETailLoop(lid, ps1, fExpr(body), fTy(t))
-    },
-    TEJump(lid, args, t) => TEJump(lid, args.map(fExpr), fTy(t))
+    TEResume(arg, t) => TEResume(fExpr(arg), fTy(t))
   }
 }
 
@@ -593,8 +582,8 @@ pub type InferSt = {
   nextId: Ref<Int>,
   tySlots: Ref<Array<Ref<Opt<Ty>>>>,
   rowSlots: Ref<Array<Ref<Opt<Row>>>>,
-  extraTy: Ref<Array<{ k: Int, v: Ty }>>,
-  extraRow: Ref<Array<{ k: Int, v: Row }>>,
+  extraTy: Ref<Map<Int, Ty>>,
+  extraRow: Ref<Map<Int, Row>>,
   wanted: Ref<Array<WantedConstraint>>,
   currSpan: Ref<Span>,
   effAliases: Ref<Map<String, String>>,
@@ -627,8 +616,8 @@ pub fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {
     nextId: refNew(startNextId),
     tySlots: refNew([]),
     rowSlots: refNew([]),
-    extraTy: refNew([]),
-    extraRow: refNew([]),
+    extraTy: refNew(Map.empty()),
+    extraRow: refNew(Map.empty()),
     wanted: refNew([]),
     currSpan: refNew(emptySpan()),
     effAliases: refNew(Map.empty()),
@@ -693,7 +682,7 @@ pub fn lookupTySubst(st: InferSt, id: Int) -> Opt<Ty> {
   if off >= 0 && off < slots.len() {
     refGet(slots[off])
   } else {
-    mapGetInt(refGet(st.extraTy), id)
+    refGet(st.extraTy).get(id)
   }
 }
 
@@ -703,7 +692,7 @@ pub fn setTySubst(st: InferSt, id: Int, t: Ty) -> Unit {
   if off >= 0 && off < slots.len() {
     refSet(slots[off], Some(t))
   } else {
-    refSet(st.extraTy, mapSetInt(refGet(st.extraTy), id, t))
+    refSet(st.extraTy, refGet(st.extraTy).set(id, t))
   }
 }
 
@@ -713,7 +702,7 @@ pub fn lookupRowSubst(st: InferSt, id: Int) -> Opt<Row> {
   if off >= 0 && off < slots.len() {
     refGet(slots[off])
   } else {
-    mapGetInt(refGet(st.extraRow), id)
+    refGet(st.extraRow).get(id)
   }
 }
 
@@ -723,7 +712,7 @@ pub fn setRowSubst(st: InferSt, id: Int, r: Row) -> Unit {
   if off >= 0 && off < slots.len() {
     refSet(slots[off], Some(r))
   } else {
-    refSet(st.extraRow, mapSetInt(refGet(st.extraRow), id, r))
+    refSet(st.extraRow, refGet(st.extraRow).set(id, r))
   }
 }
 
@@ -937,6 +926,26 @@ pub fn rowLblInEffectInfo(st: InferSt, lbl: String, ei: TEffectInfo) -> Bool {
       op.paramTys.any(fn(pt) => rowLblInTy(lbl, zonkTy(st, pt))) ||
       rowLblInTy(lbl, zonkTy(st, op.retTy))
   })
+}
+
+pub fn occursTyInEnvEntry(st: InferSt, tv: Int, ent: EnvEntry) -> Bool {
+  match ent {
+    EnvLocal(t) => occursTyInTy(tv, zonkTy(st, t)),
+    EnvMutLocal(t, _, _) => occursTyInTy(tv, zonkTy(st, t)),
+    EnvScc(t) => occursTyInTy(tv, zonkTy(st, t)),
+    EnvPoly(_, _) => false,
+    EnvBuiltin(_, _) => false
+  }
+}
+
+pub fn occursRowInEnvEntry(st: InferSt, rv: Int, ent: EnvEntry) -> Bool {
+  match ent {
+    EnvLocal(t) => occursRowInTy(rv, zonkTy(st, t)),
+    EnvMutLocal(t, _, _) => occursRowInTy(rv, zonkTy(st, t)),
+    EnvScc(t) => occursRowInTy(rv, zonkTy(st, t)),
+    EnvPoly(_, _) => false,
+    EnvBuiltin(_, _) => false
+  }
 }
 
 pub fn rowTailVar(r: Row) -> Opt<Int> {
@@ -1238,7 +1247,7 @@ pub fn collectVarsRow(r: Row, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tv
   }
 }
 
-pub fn substVarsTy(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, t: Ty) -> Ty {
+pub fn substVarsTy(tm: Map<Int, Ty>, rm: Map<Int, Row>, t: Ty) -> Ty {
   match t {
     TInt => TInt,
     TInt64 => TInt64,
@@ -1251,7 +1260,7 @@ pub fn substVarsTy(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, 
     TArray(el) => TArray(substVarsTy(tm, rm, el)),
     TRef(h, inn) => TRef(substVarsTy(tm, rm, h), substVarsTy(tm, rm, inn)),
     TEnum(n, as) => TEnum(n, as.map(fn(a) => substVarsTy(tm, rm, a))),
-    TVar(id) => mapGetIntOr(tm, id, TVar(id)),
+    TVar(id) => tm.getOr(id, TVar(id)),
     TArrow(ps, ret, eff) => {
       TArrow(ps.map(fn(p) => substVarsTy(tm, rm, p)), substVarsTy(tm, rm, ret), substVarsRow(tm, rm, eff))
     },
@@ -1260,25 +1269,35 @@ pub fn substVarsTy(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, 
   }
 }
 
-pub fn substVarsRow(tm: Array<{ k: Int, v: Ty }>, rm: Array<{ k: Int, v: Row }>, r: Row) -> Row {
+pub fn substVarsRow(tm: Map<Int, Ty>, rm: Map<Int, Row>, r: Row) -> Row {
   match r {
     REmpty => REmpty,
-    RVar(rv) => mapGetIntOr(rm, rv, RVar(rv)),
+    RVar(rv) => rm.getOr(rv, RVar(rv)),
     RExtend(l, t, tl) => RExtend(l, substVarsTy(tm, rm, t), substVarsRow(tm, rm, tl))
   }
 }
 
+pub fn substVarsTExpr(tm: Map<Int, Ty>, rm: Map<Int, Row>, e: TExpr) -> TExpr {
+  mapChildrenTExpr(
+    fn(sub) => substVarsTExpr(tm, rm, sub),
+    fn(p) => mapTypesTPat(fn(t) => substVarsTy(tm, rm, t), p),
+    fn(t) => substVarsTy(tm, rm, t),
+    fn(r) => substVarsRow(tm, rm, r),
+    e
+  )
+}
+
 pub fn instantiateScheme(st: InferSt, sc: Scheme) -> { ty: Ty, tyArgs: Array<Ty>, rowArgs: Array<Row> } {
-  let tBuild = sc.tyVars.fold({ tm: [], args: [] }, fn(acc, tv) => {
+  let tBuild = sc.tyVars.fold({ tm: Map.empty(), args: [] }, fn(acc, tv) => {
       let ft = freshTyVar(st)
-      { tm: mapSetInt(acc.tm, tv, ft), args: acc.args.push(ft) }
+      { tm: acc.tm.set(tv, ft), args: acc.args.push(ft) }
   })
-  let rBuild = sc.rowVars.fold({ rm: [], args: [] }, fn(acc, rv) => {
+  let rBuild = sc.rowVars.fold({ rm: Map.empty(), args: [] }, fn(acc, rv) => {
       let fr = freshRowVar(st)
-      { rm: mapSetInt(acc.rm, rv, fr), args: acc.args.push(fr) }
+      { rm: acc.rm.set(rv, fr), args: acc.args.push(fr) }
   })
   let _ = sc.constraints.fold((), fn(_, c) => {
-      addWanted(st, c.traitName, mapGetIntOr(tBuild.tm, c.tyVar, TVar(c.tyVar)))
+      addWanted(st, c.traitName, tBuild.tm.getOr(c.tyVar, TVar(c.tyVar)))
   })
   { ty: substVarsTy(tBuild.tm, rBuild.rm, sc.ty), tyArgs: tBuild.args, rowArgs: rBuild.args }
 }
@@ -1286,21 +1305,21 @@ pub fn instantiateScheme(st: InferSt, sc: Scheme) -> { ty: Ty, tyArgs: Array<Ty>
 // --- Surface Type Elaboration ---
 
 pub type TyNameEnv = {
-  tyNames: Ref<Array<{ k: String, v: Ty }>>,
-  rowNames: Ref<Array<{ k: String, v: Row }>>
+  tyNames: Ref<Map<String, Ty>>,
+  rowNames: Ref<Map<String, Row>>
 }
 
-pub fn mkTyNameEnv(initTys: Array<{ k: String, v: Ty }>) -> TyNameEnv {
-  { tyNames: refNew(initTys), rowNames: refNew([]) }
+pub fn mkTyNameEnv(initTys: Map<String, Ty>) -> TyNameEnv {
+  { tyNames: refNew(initTys), rowNames: refNew(Map.empty()) }
 }
 
 pub fn resolveNamedRowVar(st: InferSt, nameEnv: TyNameEnv, rv: String) -> Row {
   let cur = refGet(nameEnv.rowNames)
-  match mapGetStr(cur, rv) {
+  match cur.get(rv) {
     Some(r) => r,
     None => {
       let fr = freshRowVar(st)
-      refSet(nameEnv.rowNames, mapSetStr(cur, rv, fr))
+      refSet(nameEnv.rowNames, cur.set(rv, fr))
       fr
     }
   }
@@ -1324,11 +1343,11 @@ pub fn elaborateEffItem(
     RExtend(canonEff, TEnum("$args", elabArgs), acc)
   }
 }
-fn bindAliasParamsLoop(m: Array<{ k: String, v: Ty }>, ps: Array<String>, args: Array<Ty>, i: Int) -> Array<{ k: String, v: Ty }> {
+fn bindAliasParamsLoop(m: Map<String, Ty>, ps: Array<String>, args: Array<Ty>, i: Int) -> Map<String, Ty> {
   if i >= ps.len() {
     m
   } else {
-    bindAliasParamsLoop(mapSetStr(m, ps[i], args[i]), ps, args, i + 1)
+    bindAliasParamsLoop(m.set(ps[i], args[i]), ps, args, i + 1)
   }
 }
 
@@ -1431,11 +1450,11 @@ pub fn elaborateTyExpr(
     },
     TyVar(name) => {
       let cur = refGet(nameEnv.tyNames)
-      match mapGetStr(cur, name) {
+      match cur.get(name) {
         Some(t) => t,
         None => {
           let ft = freshTyVar(st)
-          refSet(nameEnv.tyNames, mapSetStr(cur, name, ft))
+          refSet(nameEnv.tyNames, cur.set(name, ft))
           ft
         }
       }

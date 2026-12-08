@@ -43,6 +43,18 @@ let
           ${wasmToolsBin} validate --features all "$out"
         '';
 
+      # Lower a `.rowa` entrypoint to canonical Core IR JSON (`rowac dump-core`).
+      dumpCore =
+        {
+          name,
+          src,
+          entry,
+        }:
+        pkgs.runCommand "${name}.core.json" { } ''
+          cd ${src}
+          ${runCompiler "dump-core ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
+        '';
+
       # Link an ordered chain of WASI 0.3 components (`upstream -> ... -> downstream`) in Pure Rowa.
       compose =
         {

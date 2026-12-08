@@ -9,6 +9,15 @@ let
       fileset = fs.unions paths;
     };
   bootstrapRowaOnly = fs.fileFilter (f: f.hasExt "rowa") ../bootstrap;
+  proofFiles = fs.fileFilter (
+    f:
+    f.hasExt "lean"
+    || builtins.elem f.name [
+      "lakefile.toml"
+      "lean-toolchain"
+      "lake-manifest.json"
+    ]
+  ) ../proof;
 in
 {
   stdOnlySrc = "${sourceOf [ ../std ]}/std";
@@ -25,7 +34,7 @@ in
     ../bootstrap
   ];
 
-  proofSrc = "${sourceOf [ ../proof ]}/proof";
+  proofSrc = "${sourceOf [ proofFiles ]}/proof";
 
   fmtSrc = sourceOf [
     ../src
@@ -57,6 +66,9 @@ in
     ../tests/unit
     ../tests/e2e/wasi_p3_cli.rowa
     ../tests/e2e/wasi_p3_concur.rowa
+    ../tests/e2e/wasi_mock_world.wit
+    ../tests/e2e/wasi_mock_provider.rowa
+    ../tests/e2e/wasi_mock_consumer.rowa
   ];
 
   httpSrc = sourceOf [

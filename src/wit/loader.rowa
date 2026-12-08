@@ -1,5 +1,5 @@
 import { Opt(..), Result(..), Step(..), loop, findRange, findRangeRev, Map } from "std"
-import { formatDiagnostic, fail, mapGetStrOr, mapSetStr, mapSetInt, Span, Diag } from "../diag.rowa"
+import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
 import { flattenRow, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row(..) } from "../infer/types.rowa"
@@ -139,14 +139,14 @@ pub fn resolveImportPath(fromFile: String, impStr: String) -> String {
 // --- Private Symbol Hygiene for Imported Modules ---
 
 fn renameTyExpr(
-  tyRen: Array<{ k: String, v: String }>,
-  effRen: Array<{ k: String, v: String }>,
+  tyRen: Map<String, String>,
+  effRen: Map<String, String>,
   te: TyExpr
 ) -> TyExpr {
   match te {
-    TyCon(name) => TyCon(mapGetStrOr(tyRen, name, name)),
+    TyCon(name) => TyCon(tyRen.getOr(name, name)),
     TyApp(name, args) => {
-      TyApp(mapGetStrOr(tyRen, name, name), args.map(fn(a) => renameTyExpr(tyRen, effRen, a)))
+      TyApp(tyRen.getOr(name, name), args.map(fn(a) => renameTyExpr(tyRen, effRen, a)))
     },
     TyVar(v) => TyVar(v),
     TyRecord(fs, rest) => {
@@ -166,7 +166,7 @@ fn renameTyExpr(
       let eff1 = match effOpt {
         Some(er) => {
           let items1 = er.effs.map(fn(it) => {
-              { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
+              { name: effRen.getOr(it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
           })
           Some({ effs: items1, rest: er.rest })
         },
@@ -178,8 +178,8 @@ fn renameTyExpr(
 }
 
 fn renamePattern(
-  tyRen: Array<{ k: String, v: String }>,
-  ctorRen: Array<{ k: String, v: String }>,
+  tyRen: Map<String, String>,
+  ctorRen: Map<String, String>,
   pat: Pattern
 ) -> Pattern {
   match pat {
@@ -194,20 +194,20 @@ fn renamePattern(
     },
     PatCtor(enumOpt, cName, ps) => {
       let eo1 = match enumOpt {
-        Some(en) => Some(mapGetStrOr(tyRen, en, en)),
+        Some(en) => Some(tyRen.getOr(en, en)),
         None => None
       }
-      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), ps.map(fn(p) => renamePattern(tyRen, ctorRen, p)))
+      PatCtor(eo1, ctorRen.getOr(cName, cName), ps.map(fn(p) => renamePattern(tyRen, ctorRen, p)))
     },
     PatOr(p1, p2) => PatOr(renamePattern(tyRen, ctorRen, p1), renamePattern(tyRen, ctorRen, p2))
   }
 }
 
 fn renameExpr(
-  fnRen: Array<{ k: String, v: String }>,
-  tyRen: Array<{ k: String, v: String }>,
-  ctorRen: Array<{ k: String, v: String }>,
-  effRen: Array<{ k: String, v: String }>,
+  fnRen: Map<String, String>,
+  tyRen: Map<String, String>,
+  ctorRen: Map<String, String>,
+  effRen: Map<String, String>,
   bound: Array<String>,
   e: Expr
 ) -> Expr {
@@ -221,7 +221,7 @@ fn renameExpr(
       ETemplate(head, parts.map(fn(p) => { expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, p.expr), suffix: p.suffix }))
     },
     ELitUnit => ELitUnit,
-    EVar(x) => if bound.contains(x) { EVar(x) } else { EVar(mapGetStrOr(fnRen, x, x)) },
+    EVar(x) => if bound.contains(x) { EVar(x) } else { EVar(fnRen.getOr(x, x)) },
     EUnaryNeg(x) => EUnaryNeg(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
     EUnaryNot(x) => EUnaryNot(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
     EBinOp(op, l, r) => {
@@ -242,7 +242,7 @@ fn renameExpr(
       ELetMut(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
     },
     EAssign(x, rhs) => {
-      let x1 = if bound.contains(x) { x } else { mapGetStrOr(fnRen, x, x) }
+      let x1 = if bound.contains(x) { x } else { fnRen.getOr(x, x) }
       EAssign(x1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, rhs))
     },
     EIf(c, tb, eb) => {
@@ -278,15 +278,15 @@ fn renameExpr(
       )
     },
     EQualVar(u, l) => {
-      let u1 = mapGetStrOr(effRen, u, mapGetStrOr(tyRen, u, mapGetStrOr(ctorRen, u, u)))
+      let u1 = effRen.getOr(u, tyRen.getOr(u, ctorRen.getOr(u, u)))
       EQualVar(u1, l)
     },
     ECtor(enumOpt, cName, args) => {
       let eo1 = match enumOpt {
-        Some(en) => Some(mapGetStrOr(tyRen, en, en)),
+        Some(en) => Some(tyRen.getOr(en, en)),
         None => None
       }
-      ECtor(eo1, mapGetStrOr(ctorRen, cName, cName), args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+      ECtor(eo1, ctorRen.getOr(cName, cName), args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
     EMatch(scr, arms) => {
       let arms1 = arms.map(fn(arm) => {
@@ -300,14 +300,14 @@ fn renameExpr(
       EMatch(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, scr), arms1)
     },
     EPerform(eff, op, args) => {
-      let eff1 = mapGetStrOr(effRen, eff, mapGetStrOr(tyRen, eff, mapGetStrOr(ctorRen, eff, eff)))
+      let eff1 = effRen.getOr(eff, tyRen.getOr(eff, ctorRen.getOr(eff, eff)))
       EPerform(eff1, op, args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
     EHandle(body, cs) => {
       let cs1 = cs.map(fn(cl) => {
           match cl {
             HClause(eff, op, ps, cb) => {
-              HClause(mapGetStrOr(effRen, eff, eff), op, ps, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.concat(bound), cb))
+              HClause(effRen.getOr(eff, eff), op, ps, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.concat(bound), cb))
             }
           }
       })
@@ -318,21 +318,21 @@ fn renameExpr(
   }
 }
 
-fn renameTyParamBounds(effRen: Array<{ k: String, v: String }>, tps: Array<TyParamBound>) -> Array<TyParamBound> {
+fn renameTyParamBounds(effRen: Map<String, String>, tps: Array<TyParamBound>) -> Array<TyParamBound> {
   tps.map(fn(tp) => {
-      { name: tp.name, bounds: tp.bounds.map(fn(b) => mapGetStrOr(effRen, b, b)) }
+      { name: tp.name, bounds: tp.bounds.map(fn(b) => effRen.getOr(b, b)) }
   })
 }
 
 fn renameEffRowOpt(
-  tyRen: Array<{ k: String, v: String }>,
-  effRen: Array<{ k: String, v: String }>,
+  tyRen: Map<String, String>,
+  effRen: Map<String, String>,
   erOpt: Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }>
 ) -> Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }> {
   match erOpt {
     Some(er) => {
       let items1 = er.effs.map(fn(it) => {
-          { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
+          { name: effRen.getOr(it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
       })
       Some({ effs: items1, rest: er.rest })
     },
@@ -349,23 +349,23 @@ fn mangleModuleSymbols(
   prog: Program
 ) -> Program {
   let idxStr = `${modIdx}`
-  let tyRen0 = prog.typeAliases.fold([], fn(m, a) => {
-      if !a.isPub && !onlyColliding { mapSetStr(m, a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
+  let tyRen0 = prog.typeAliases.fold(Map.empty(), fn(m, a) => {
+      if !a.isPub && !onlyColliding { m.set(a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
   })
-  let enumMangle = prog.enums.fold({ tyRen: tyRen0, ctorRen: [] }, fn(acc, ed) => {
+  let enumMangle = prog.enums.fold({ tyRen: tyRen0, ctorRen: Map.empty() }, fn(acc, ed) => {
       let collides = !onlyColliding || usedEnums.any(fn(ex) => ex.name == ed.name)
       if !ed.isPub && collides {
-        let tr1 = mapSetStr(acc.tyRen, ed.name, "__N" ++ idxStr ++ "_" ++ ed.name)
-        let cr1 = ed.ctors.fold(acc.ctorRen, fn(cm, c) => mapSetStr(cm, c.name, "__C" ++ idxStr ++ "_" ++ c.name))
+        let tr1 = acc.tyRen.set(ed.name, "__N" ++ idxStr ++ "_" ++ ed.name)
+        let cr1 = ed.ctors.fold(acc.ctorRen, fn(cm, c) => cm.set(c.name, "__C" ++ idxStr ++ "_" ++ c.name))
         { tyRen: tr1, ctorRen: cr1 }
       } else {
         acc
       }
   })
-  let traitMangle = prog.traits.fold({ tyRen: enumMangle.tyRen, effRen: [] }, fn(acc, td) => {
+  let traitMangle = prog.traits.fold({ tyRen: enumMangle.tyRen, effRen: Map.empty() }, fn(acc, td) => {
       if !td.isPub && !onlyColliding {
         let mangled = "__Tr" ++ idxStr ++ "_" ++ td.name
-        { tyRen: mapSetStr(acc.tyRen, td.name, mangled), effRen: mapSetStr(acc.effRen, td.name, mangled) }
+        { tyRen: acc.tyRen.set(td.name, mangled), effRen: acc.effRen.set(td.name, mangled) }
       } else {
         acc
       }
@@ -374,21 +374,21 @@ fn mangleModuleSymbols(
   let ctorRen = enumMangle.ctorRen
   let effRen = prog.effects.fold(traitMangle.effRen, fn(m, e) => {
       let collides = !onlyColliding || usedEffs.any(fn(ex) => ex.name == e.name)
-      if !e.isPub && collides { mapSetStr(m, e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
+      if !e.isPub && collides { m.set(e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
   })
-  let fnRen = prog.fns.fold([], fn(m, f) => {
+  let fnRen = prog.fns.fold(Map.empty(), fn(m, f) => {
       let collides = !onlyColliding || usedFns.any(fn(ex) => ex.name == f.name)
-      if !f.isPub && collides { mapSetStr(m, f.name, "__m" ++ idxStr ++ "_" ++ f.name) } else { m }
+      if !f.isPub && collides { m.set(f.name, "__m" ++ idxStr ++ "_" ++ f.name) } else { m }
   })
 
   let aliases1 = prog.typeAliases.map(fn(a) => {
-      { ...a, name: mapGetStrOr(tyRen, a.name, a.name), body: renameTyExpr(tyRen, effRen, a.body) }
+      { ...a, name: tyRen.getOr(a.name, a.name), body: renameTyExpr(tyRen, effRen, a.body) }
   })
   let enums1 = prog.enums.map(fn(ed) => {
       let cs1 = ed.ctors.map(fn(c) => {
-          { name: mapGetStrOr(ctorRen, c.name, c.name), fields: c.fields.map(fn(ft) => renameTyExpr(tyRen, effRen, ft)) }
+          { name: ctorRen.getOr(c.name, c.name), fields: c.fields.map(fn(ft) => renameTyExpr(tyRen, effRen, ft)) }
       })
-      { ...ed, name: mapGetStrOr(tyRen, ed.name, ed.name), ctors: cs1 }
+      { ...ed, name: tyRen.getOr(ed.name, ed.name), ctors: cs1 }
   })
   let effects1 = prog.effects.map(fn(e) => {
       let ops1 = e.ops.map(fn(op) => {
@@ -399,7 +399,7 @@ fn mangleModuleSymbols(
           let rt1 = match op.retTy { Some(te) => Some(renameTyExpr(tyRen, effRen, te)), None => None }
           { ...op, params: ps1, retTy: rt1 }
       })
-      { ...e, name: mapGetStrOr(effRen, e.name, e.name), ops: ops1 }
+      { ...e, name: effRen.getOr(e.name, e.name), ops: ops1 }
   })
   let traits1 = prog.traits.map(fn(td) => {
       let ms1 = td.methods.map(fn(md) => {
@@ -415,11 +415,11 @@ fn mangleModuleSymbols(
             effRow: renameEffRowOpt(tyRen, effRen, md.effRow)
           }
       })
-      { ...td, name: mapGetStrOr(effRen, td.name, td.name), methods: ms1 }
+      { ...td, name: effRen.getOr(td.name, td.name), methods: ms1 }
   })
   let impls1 = prog.impls.map(fn(imp) => {
       let trOpt1 = match imp.traitOpt {
-        Some(trNm) => Some(mapGetStrOr(effRen, trNm, trNm)),
+        Some(trNm) => Some(effRen.getOr(trNm, trNm)),
         None => None
       }
       let ms1 = imp.methods.map(fn(f) => {
@@ -455,7 +455,7 @@ fn mangleModuleSymbols(
       let rt1 = match f.retTy { Some(te) => Some(renameTyExpr(tyRen, effRen, te)), None => None }
       {
         ...f,
-        name: mapGetStrOr(fnRen, f.name, f.name),
+        name: fnRen.getOr(f.name, f.name),
         tyParams: renameTyParamBounds(effRen, f.tyParams),
         params: ps1,
         retTy: rt1,
@@ -1315,8 +1315,8 @@ fn checkWorldSoundnessOnRoot(
 
   // Check that every unhandled effect of every exported component function belongs to `wRes.imports` (or `Async`)!
   exportedFns.each(fn(efn) => {
-      let rm0 = efn.rowVars.fold([], fn(m, rv) => mapSetInt(m, rv, REmpty))
-      let closedEff = substVarsRow([], rm0, efn.effRow)
+      let rm0 = efn.rowVars.fold(Map.empty(), fn(m, rv) => m.set(rv, REmpty))
+      let closedEff = substVarsRow(Map.empty(), rm0, efn.effRow)
       let flat = flattenRow(closedEff)
       flat.items.each(fn(it) => {
           if it.label == "St" {
@@ -1382,7 +1382,12 @@ fn visitModule(
     let inStd = isStdModulePath(stdRoot, canon)
     let implicitSpecs = if inStd {
       if usesWit {
-        ["std/control/option", "std/control/result"]
+        [
+          "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
+          "std/prim/unit", "std/prim/bool", "std/prim/int", "std/prim/float",
+          "std/control/option", "std/control/result",
+          "std/collections/array", "std/collections/bytes", "std/collections/string"
+        ]
       } else {
         []
       }

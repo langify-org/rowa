@@ -30,7 +30,8 @@ import {
   loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
   LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./wit/loader.rowa"
-import { closeTy, closeRow, canonEffNames } from "./codegen/cps.rowa"
+import { closeTy, closeRow, canonEffNames, CoreFnDecl } from "./core/ir.rowa"
+import { lowerToCore, coreProgramToJson } from "./core/lower.rowa"
 import { isExportablePubFn, compileProgramToWasm, compileComponentToWasm } from "./codegen/emit.rowa"
 import { lspInitialState, lspStepDirect, OpenDoc, LspState } from "./tools/lsp.rowa"
 import { formatRowaSource } from "./tools/fmt.rowa"
@@ -69,7 +70,7 @@ fn preloadFilesForEntry(
     "prim/unit", "prim/bool", "prim/int", "prim/float", "prim/char",
     "control/fail", "control/option", "control/result", "control/loop",
     "collections/array", "collections/bytes", "collections/string", "collections/map", "collections/set",
-    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/random"
+    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/random", "wasi/http", "wasi/mock"
   ]
   stdMods.each(fn(m) => {
       let p = resolveImportPathWithStd(stdRoot, entryPath, `std/${m}`)
@@ -204,19 +205,36 @@ fn pureCheckWithCache(stdRoot: String, inPath: String, cache: Map<String, Result
   }
 }
 
+fn pureDumpCoreWithCache(stdRoot: String, inPath: String, cache: Map<String, Result<String, String>>) -> Result<String, String> / {} {
+  handle {
+    handle {
+      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let cprog = lowerToCore(res.linked)
+      let jsonStr = `${coreProgramToJson(cprog)}`
+      Ok(jsonStr)
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
 fn pureBuildWithCache(stdRoot: String, inPath: String, cache: Map<String, Result<String, String>>) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
   handle {
     handle {
       let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let cprog = lowerToCore(res.linked)
       let built = match res.worldOpt {
         Some(world) => {
-          let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
+          let compBytes = compileComponentToWasm(res.witReg, world, cprog)
           let expNames = world.exports.map(fn(ifc) => ifc.canonId)
           { bytes: compBytes, exports: `component(${world.canonId}: ${String.join(expNames, ", ")})` }
         },
         None => {
-          let coreBytes = compileProgramToWasm(res.linked)
-          let pubNames = res.linked.fns.filter(isExportablePubFn).map(fn(f) => f.name)
+          let coreBytes = compileProgramToWasm(cprog)
+          let pubNames = cprog.fns.filter(isExportablePubFn).map(fn(f) => f.name)
           { bytes: coreBytes, exports: String.join(pubNames, ", ") }
         }
       }
@@ -388,12 +406,12 @@ fn pureCompileCombinedTestSuite(
         }
         match res.worldOpt {
           Some(world) => {
-            let _ = compileComponentToWasm(res.witReg, world, res.linked)
+            let _ = compileComponentToWasm(res.witReg, world, lowerToCore(res.linked))
             ()
           },
           None => {
             let testFns = res.root.fns.filter(fn(f) => {
-                isExportablePubFn(f) && f.params.len() == 0 && f.name.startsWith("test") &&
+                f.isPub && f.constraints.len() == 0 && f.params.len() == 0 && f.name.startsWith("test") &&
                 (filterStr.len() == 0 || f.name.contains(filterStr) || displayRel.contains(filterStr))
             })
             if testFns.len() > 0 {
@@ -423,9 +441,10 @@ fn pureCompileVirtualHarness(stdRoot: String, cache: Map<String, Result<String, 
     },
     Fs.tryWriteBytes(_, _) => resume(Ok(()))
   }
+  let cLinked = lowerToCore(hRes.linked)
   match hRes.worldOpt {
-    Some(w) => compileComponentToWasm(hRes.witReg, w, hRes.linked),
-    None => compileProgramToWasm(hRes.linked)
+    Some(w) => compileComponentToWasm(hRes.witReg, w, cLinked),
+    None => compileProgramToWasm(cLinked)
   }
 }
 
@@ -442,14 +461,15 @@ fn pureCompileRunWithCache(
       Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(Ok(()))
     }
+    let cLinked = lowerToCore(res.linked)
     match res.worldOpt {
       Some(world) => {
-        let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
+        let compBytes = compileComponentToWasm(res.witReg, world, cLinked)
         Ok({ kind: "COMPONENT", bytes: compBytes })
       },
       None => {
-        let _ = compileProgramToWasm(res.linked)
-        let pubFns = res.root.fns.filter(fn(f) => isExportablePubFn(f) && f.params.len() == 0)
+        let _ = compileProgramToWasm(cLinked)
+        let pubFns = res.root.fns.filter(fn(f) => f.isPub && f.constraints.len() == 0 && f.params.len() == 0)
         let selected = if targetFn.len() > 0 {
           pubFns.filter(fn(f) => f.name == targetFn)
         } else {
@@ -674,13 +694,14 @@ fn printUsage() -> Unit {
         "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
         "",
         "Usage:",
-        "  rowac check   <file.rowa>",
-        "  rowac build   <file.rowa> [-o out.wasm]",
-        "  rowac compose <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
-        "  rowac fmt     [--check] [files_or_dirs...]",
-        "  rowac run     <file.rowa> [fnName | args...]",
-        "  rowac test    [files_or_dirs...] [--filter substr]",
-        "  rowac lsp     [--stdio]"
+        "  rowac check     <file.rowa>",
+        "  rowac build     <file.rowa> [-o out.wasm]",
+        "  rowac dump-core <entry.rowa> [-o <out.json>]",
+        "  rowac compose   <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
+        "  rowac fmt       [--check] [files_or_dirs...]",
+        "  rowac run       <file.rowa> [fnName | args...]",
+        "  rowac test      [files_or_dirs...] [--filter substr]",
+        "  rowac lsp       [--stdio]"
       ], "\n"))
 }
 
@@ -851,6 +872,51 @@ pub impl Run {
             Err(err) => {
               eprintln(`✗ ${err}`)
               Err(())
+            }
+          }
+        }
+      } else if cmd == "dump-core" {
+        if args.len() < 2 {
+          printUsage()
+          Err(())
+        } else {
+          let inPath = args[1]
+          let mut outPathOpt: Opt<String> = None
+          let mut j = 2
+          repeat(fn() => {
+              if j >= args.len() {
+                Done(())
+              } else if args[j] == "-o" && j + 1 < args.len() {
+                outPathOpt = Some(args[j + 1])
+                j = j + 2
+                Next(())
+              } else {
+                j = j + 1
+                Next(())
+              }
+          })
+          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
+          match pureDumpCoreWithCache(stdRoot, inPath, cache) {
+            Err(err) => {
+              eprintln(`✗ ${err}`)
+              Err(())
+            },
+            Ok(jsonStr) => {
+              match outPathOpt {
+                None => {
+                  println(jsonStr)
+                  Ok(())
+                },
+                Some(outPath) => {
+                  match writeBytes(outPath, (jsonStr ++ "\n").toBytes()) {
+                    Ok(_) => Ok(()),
+                    Err(ioErr) => {
+                      eprintln(`✗ ${ioErr}`)
+                      Err(())
+                    }
+                  }
+                }
+              }
             }
           }
         }

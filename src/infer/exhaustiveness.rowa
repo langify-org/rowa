@@ -1,5 +1,5 @@
 import { Opt(..), Map } from "std"
-import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../diag.rowa"
+import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
@@ -129,13 +129,13 @@ pub fn inferPat(
           if subPats.len() != ctorEntry.fields.len() {
             fail(`pattern '${ctorName}' expects ${ctorEntry.fields.len()} binding(s), got ${subPats.len()}`)
           } else {
-            let inst = eInfo.tyVars.fold({ tm: [], instArgs: [] }, fn(acc, tv) => {
+            let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
-                { tm: mapSetInt(acc.tm, tv, ft), instArgs: acc.instArgs.push(ft) }
+                { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
             })
             let enumTy = TEnum(eInfo.name, inst.instArgs)
             unifyTy(st, expectedTy, enumTy)
-            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, [], ft))
+            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
             let subRes = inferSubPatsLoop(st, ctx, subPats, instFields, 0, [], [])
             { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
           }
@@ -314,11 +314,11 @@ fn checkStrLiteralsLoop(
   }
 }
 
-fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Array<{ k: Int, v: Ty }>) -> Array<{ k: Int, v: Ty }> {
+fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Map<Int, Ty>) -> Map<Int, Ty> {
   if i >= vars.len() || i >= args.len() {
     acc
   } else {
-    zipSubstEnumLoop(vars, args, i + 1, mapSetInt(acc, vars[i], args[i]))
+    zipSubstEnumLoop(vars, args, i + 1, acc.set(vars[i], args[i]))
   }
 }
 
@@ -326,7 +326,7 @@ fn checkEnumCtorsLoop(
   st: InferSt,
   enums: Map<String, TEnumInfo>,
   enumName: String,
-  tm: Array<{ k: Int, v: Ty }>,
+  tm: Map<Int, Ty>,
   ctors: Array<{ name: String, fields: Array<Ty> }>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
@@ -336,7 +336,7 @@ fn checkEnumCtorsLoop(
     None
   } else {
     let c = ctors[i]
-    let instFields = c.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, [], ft)))
+    let instFields = c.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, Map.empty(), ft)))
     let wildSubs = instFields.map(fn(ft) => TPWild(ft))
     let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
@@ -497,7 +497,7 @@ pub fn checkExhaustiveMatrix(
                 _ => acc
               }
           })
-          let tm = zipSubstEnumLoop(eInfo.tyVars, tyArgs, 0, [])
+          let tm = zipSubstEnumLoop(eInfo.tyVars, tyArgs, 0, Map.empty())
           if usedNames.len() < eInfo.ctors.len() {
             match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
               Some(_) => {

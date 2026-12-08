@@ -45,6 +45,23 @@ pub impl<a> Future<a> {
     futureNew()
   }
 
+  pub fn ready(val: a) -> Future<a> {
+    let p = futureNew()
+    let _ = futureWrite(p._1, val)
+    futureDropWritable(p._1)
+    p._0
+  }
+
+  pub fn spawn(thunk) -> Future<a> {
+    let p = futureNew()
+    asyncSpawnBg(fn() => {
+        let v = thunk()
+        let _ = futureWrite(p._1, v)
+        futureDropWritable(p._1)
+    })
+    p._0
+  }
+
   pub fn await(self: Future<a>) -> a {
     futureAwait(self)
   }
@@ -70,17 +87,33 @@ pub impl<a> FutureWriter<a> {
   }
 }
 
-pub impl Stream<Int> {
-  pub fn new() -> (Stream<Int>, StreamWriter<Int>) {
-    streamNew()
+fn streamWriteArrayLoop<a>(tx: StreamWriter<a>, items: Array<a>, i: Int, n: Int) -> Unit {
+  if i >= n {
+    streamDropWritable(tx)
+  } else if streamWriteOne(tx, items[i]) {
+    streamWriteArrayLoop(tx, items, i + 1, n)
+  } else {
+    streamDropWritable(tx)
   }
+}
 
+pub impl Stream<Int> {
   pub fn readBytes(self: Stream<Int>, maxBytes: Int) -> Bytes {
     streamReadBytes(self, maxBytes)
   }
 }
 
 pub impl<a> Stream<a> {
+  pub fn new() -> (Stream<a>, StreamWriter<a>) {
+    streamNew()
+  }
+
+  pub fn fromArray(items: Array<a>) -> Stream<a> {
+    let p = streamNew()
+    streamWriteArrayLoop(p._1, items, 0, arrLen(items))
+    p._0
+  }
+
   pub fn readOne(self: Stream<a>) -> Opt<a> {
     streamReadOne(self)
   }
@@ -97,6 +130,10 @@ pub impl StreamWriter<Int> {
 }
 
 pub impl<a> StreamWriter<a> {
+  pub fn writeOne(self: StreamWriter<a>, val: a) -> Bool {
+    streamWriteOne(self, val)
+  }
+
   pub fn drop(self: StreamWriter<a>) -> Unit {
     streamDropWritable(self)
   }

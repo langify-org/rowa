@@ -1,5 +1,8 @@
 import {
   Instant,
+  getArgs,
+  getEnvVar,
+  exitWithCode,
   monoNowNs,
   monoResolutionNs,
   sleepNs,
@@ -11,6 +14,8 @@ import {
   randomU64,
   insecureSeed
 } from "std/wasi"
+import { withVirtualClock, withSeededRng, withVirtualCli } from "std/wasi/mock"
+import { Opt(..), Result(..) } from "std"
 import { MonotonicClock, SystemClock } from "wasi:clocks@0.3.0"
 import { Random, InsecureSeed } from "wasi:random@0.3.0"
 
@@ -97,4 +102,33 @@ pub fn testWasiClocksAndRandomBool() -> Bool / {} {
   testVirtualSystemClock() == "1700000000:123456789|1000" &&
   testVirtualMonotonicClock() == "1000000|1000|25000000|500000|true|50000000" &&
   testDeterministicRngAndShortReads() == "0|8:11,12,53|3|117,134|12345,67890"
+}
+
+pub fn testPureVirtualKitConformanceBool() -> Bool / {} {
+  let cRun = withVirtualClock(5000L, 1700000000L, fn() => {
+      withSeededRng(777L, fn() => {
+          sleepMs(1250L)
+          let ts = systemNow()
+          let bs = randomBytes(5)
+          let cliOk = withVirtualCli(["rowac", "check"], [("ROWA_MODE", "proof")], Some("/virtual"), fn() => {
+              let a = getArgs()
+              let m = getEnvVar("ROWA_MODE").unwrapOr("")
+              `${a[0]}:${a[1]}:${m}`
+          })
+          let cliExit: Result<Int, Int> = withVirtualCli([], [], None, fn() => {
+              exitWithCode(7)
+              0
+          })
+          let ok1 = match cliOk {
+            Ok(s) => s == "rowac:check:proof",
+            Err(_) => false
+          }
+          let ok2 = match cliExit {
+            Err(code) => code == 7,
+            Ok(_) => false
+          }
+          ts.seconds == 1700000001L && ts.nanoseconds == 250000000 && bs.len() == 5 && ok1 && ok2
+      })
+  })
+  cRun.result && cRun.elapsedNs == 1250000000L && cRun.nowNs == 1250005000L
 }

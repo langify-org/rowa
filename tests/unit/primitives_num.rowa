@@ -4,6 +4,14 @@ effect PolyPipe {
   fn bounce(val: a) -> a
 }
 
+effect PolyChoose {
+  fn pick(x: a, y: a) -> a
+}
+
+effect OpenVarPipe {
+  fn stepTag(v: [TagA(Int) | r]) -> [TagA(Int) | r]
+}
+
 pub fn testInt64OpsAndTraits() -> String / {} {
   let big = 9000000000000L
   let step = 123456789012L
@@ -57,6 +65,57 @@ pub fn testDirectFloat() -> Float / {} {
   3.125 * 2.0
 }
 
+pub fn testLosslessInt32AndOpPolyBool() -> Bool / {} {
+  let min32 = -2147483648
+  let max32 = 2147483647
+  let hiPos = 1500000000
+  let hiNeg = -1500000000
+
+  // 1. Shallow operation-polymorphic handler across Int32 extremes + String in one handle
+  let shallowOk = handle {
+    let a = PolyPipe.bounce(min32)
+    let b = PolyPipe.bounce(max32)
+    let c = PolyPipe.bounce(hiPos)
+    let d = PolyPipe.bounce(hiNeg)
+    let s = PolyPipe.bounce("ok")
+    a == min32 && b == max32 && c == hiPos && d == hiNeg && s == "ok"
+  } with {
+    PolyPipe.bounce(v) => resume(v)
+  }
+
+  // 2. Multi-shot deep operation-polymorphic handler across Int32 extremes + String in one handle
+  let deepAcc: Array<String> = handle {
+    let n = PolyChoose.pick(min32, max32)
+    let tag = PolyChoose.pick("L", "R")
+    [`${tag}:${n}`]
+  } with {
+    PolyChoose.pick(x, y) => resume(x).concat(resume(y))
+  }
+  let deepOk = deepAcc == ["L:-2147483648", "R:-2147483648", "L:2147483647", "R:2147483647"]
+
+  // 3. Open structural variant row-polymorphic effect operation across distinct row tails
+  let openVarOk = handle {
+    let v1: [TagA(Int) | ExtraStr(String)] = OpenVarPipe.stepTag(TagA(41))
+    let v2: [TagA(Int) | ExtraBool(Bool)] = OpenVarPipe.stepTag(ExtraBool(true))
+    let n1 = match v1 { TagA(n) => n, ExtraStr(_) => 0 }
+    let b2 = match v2 { TagA(_) => false, ExtraBool(b) => b }
+    n1 == 42 && b2
+  } with {
+    OpenVarPipe.stepTag(v) => {
+      match v {
+        TagA(n) => resume(TagA(n + 1)),
+        _ => resume(v)
+      }
+    }
+  }
+
+  // 4. Empty structural variant `[]` vacuous auto-derive (`Eq`, `Ord`, `Debug`)
+  let emptyVars: Array<[]> = []
+  let emptyVarOk = (emptyVars == emptyVars) && !(emptyVars < emptyVars) && emptyVars.debug() == "[]"
+
+  shallowOk && deepOk && openVarOk && emptyVarOk
+}
+
 pub fn testMinIntFormattingBool() -> Bool / {} {
   `${-2147483648}` == "-2147483648" &&
   (-2147483648).display() == "-2147483648" &&
@@ -64,5 +123,6 @@ pub fn testMinIntFormattingBool() -> Bool / {} {
   testInt64OpsAndTraits() == "9246913578000|-9223372036854775808|1099511628031|9246913579000|[-9223372036854775808, 42, 9223372036854775807]" &&
   testFloatOpsAndTraits() == "5.0|19.625|10.25|-3:3|20.0|[-1.25, 0.0, 0.0025, 3.5, 42.0]|true,Infinity" &&
   testDirectInt64() == 7000000000042L &&
-  testDirectFloat() == 6.25
+  testDirectFloat() == 6.25 &&
+  testLosslessInt32AndOpPolyBool()
 }

@@ -59,6 +59,9 @@
           };
 
           promoteApp = stagesPkg.mkPromote [
+            checks.proof
+            checks.certify
+            checks.conformance
             checks.wit
             checks.fmt
             checks.unit

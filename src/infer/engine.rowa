@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, repeat, range, min, Map } from "std"
-import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../diag.rowa"
+import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import {
   collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl,
   EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl,
@@ -21,8 +21,10 @@ import {
   zonkTy, zonkRow, zonkTPat, zonkTExpr, finalizeSccRefs,
   rowLblInRow, rowLblInTy, regionInRow, regionInTy,
   regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo,
+  occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow,
+  occursTyInEnvEntry, occursRowInEnvEntry,
   bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy,
-  collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, instantiateScheme,
+  collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme,
   mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr, findEnumByCtor
 } from "./types.rowa"
 import { inferPat, checkExhaustiveMatrix } from "./exhaustiveness.rowa"
@@ -391,6 +393,13 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
           TEBuiltin("streamReadOne", tArgs, TEnum("Opt", [zonkTy(st, elTy)]))
+        } else if bName == "streamWriteOne" {
+          let elTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
+          unifyTy(st, texprTy(tArgs[1]), elTy)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("streamWriteOne", tArgs, TBool)
         } else if bName == "streamDropReadable" {
           let elTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
@@ -625,16 +634,16 @@ fn inferTraitMethodCall(
     fail(`trait method '${trInfo.name}.${mInfo.name}' expects ${totalExp} argument(s), got ${totalGot}`)
   } else {
     let selfTy = freshTyVar(st)
-    let exBuild = mInfo.extraTyVars.fold({ tm: mapSetInt([], mInfo.selfTyVar, selfTy), exArgs: [] }, fn(acc, tv) => {
+    let exBuild = mInfo.extraTyVars.fold({ tm: Map.empty().set(mInfo.selfTyVar, selfTy), exArgs: [] }, fn(acc, tv) => {
         let ft = freshTyVar(st)
-        { tm: mapSetInt(acc.tm, tv, ft), exArgs: acc.exArgs.push(ft) }
+        { tm: acc.tm.set(tv, ft), exArgs: acc.exArgs.push(ft) }
     })
-    let rBuild = mInfo.rowVars.fold({ rm: [], rArgs: [] }, fn(acc, rv) => {
+    let rBuild = mInfo.rowVars.fold({ rm: Map.empty(), rArgs: [] }, fn(acc, rv) => {
         let fr = freshRowVar(st)
-        { rm: mapSetInt(acc.rm, rv, fr), rArgs: acc.rArgs.push(fr) }
+        { rm: acc.rm.set(rv, fr), rArgs: acc.rArgs.push(fr) }
     })
     let _ = mInfo.extraBounds.fold((), fn(_, b) => {
-        addWanted(st, b.traitName, mapGetIntOr(exBuild.tm, b.tyVar, TVar(b.tyVar)))
+        addWanted(st, b.traitName, exBuild.tm.getOr(b.tyVar, TVar(b.tyVar)))
     })
     let instParams = mInfo.paramTys.map(fn(pt) => substVarsTy(exBuild.tm, rBuild.rm, pt))
     let instRet = substVarsTy(exBuild.tm, rBuild.rm, mInfo.retTy)
@@ -845,8 +854,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tVal = match tyOpt {
         None => inferExpr(st, ctx, val),
         Some(te) => {
-          let initTys = refGet(st.rigidTyVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, TVar(id)))
-          let initRows = refGet(st.rigidRowVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, RVar(id)))
+          let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
+          let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
           let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
           let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
           let tv = inferOneArgWithHint(st, ctx, val, annTy)
@@ -864,8 +873,8 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tVal = match tyOpt {
         None => inferExpr(st, ctx, val),
         Some(te) => {
-          let initTys = refGet(st.rigidTyVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, TVar(id)))
-          let initRows = refGet(st.rigidRowVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, RVar(id)))
+          let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
+          let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
           let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
           let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
           let tv = inferOneArgWithHint(st, ctx, val, annTy)
@@ -1248,11 +1257,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           if args.len() != ctorEntry.fields.len() {
             fail(`constructor '${eInfo.name}.${ctorName}' expects ${ctorEntry.fields.len()} argument(s), got ${args.len()}`)
           } else {
-            let inst = eInfo.tyVars.fold({ tm: [], instArgs: [] }, fn(acc, tv) => {
+            let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
-                { tm: mapSetInt(acc.tm, tv, ft), instArgs: acc.instArgs.push(ft) }
+                { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
             })
-            let expFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, [], ft))
+            let expFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
             let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
             unifyTyListLoop(st, tArgs.map(texprTy), expFields, 0)
             let resTy = zonkTy(st, TEnum(eInfo.name, inst.instArgs))
@@ -1323,12 +1332,12 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           if args.len() != opInfo.paramTys.len() {
             fail(`effect operation '${effName}.${opName}' expects ${opInfo.paramTys.len()} argument(s), got ${args.len()}`)
           } else {
-            let effInst = effInfo.tyParams.fold({ tm: [], tys: [] }, fn(acc, tv) => {
+            let effInst = effInfo.tyParams.fold({ tm: Map.empty(), tys: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
-                { tm: mapSetInt(acc.tm, tv, ft), tys: acc.tys.push(ft) }
+                { tm: acc.tm.set(tv, ft), tys: acc.tys.push(ft) }
             })
-            let tm = opInfo.tyVars.fold(effInst.tm, fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
-            let rm = opInfo.rowVars.fold([], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
+            let tm = opInfo.tyVars.fold(effInst.tm, fn(m, tv) => m.set(tv, freshTyVar(st)))
+            let rm = opInfo.rowVars.fold(Map.empty(), fn(m, rv) => m.set(rv, freshRowVar(st)))
             let instParams = opInfo.paramTys.map(fn(pt) => substVarsTy(tm, rm, pt))
             let instRet = substVarsTy(tm, rm, opInfo.retTy)
             let tArgs = inferArgsWithHintsLoop(st, ctx, args, instParams, 0, [])
@@ -1404,9 +1413,9 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               Some(info) => info,
               None => fail("unknown effect '" ++ eff ++ "'")
             }
-            let inst = eInfo.tyParams.fold({ tm: [], tys: [] }, fn(ia, tv) => {
+            let inst = eInfo.tyParams.fold({ tm: Map.empty(), tys: [] }, fn(ia, tv) => {
                 let ft = freshTyVar(st)
-                { tm: mapSetInt(ia.tm, tv, ft), tys: ia.tys.push(ft) }
+                { tm: ia.tm.set(tv, ft), tys: ia.tys.push(ft) }
             })
             let payload = if inst.tys.len() == 0 { TUnit } else { TEnum("$args", inst.tys) }
             {
@@ -1433,11 +1442,36 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                 if pNames.len() != opInfo.paramTys.len() {
                   fail(`handler clause '${en}.${on}' expects ${opInfo.paramTys.len()} parameter(s), got ${pNames.len()}`)
                 } else {
-                  let baseTm = effSetup.instMaps.getOr(en, [])
-                  let tm = opInfo.tyVars.fold(baseTm, fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
-                  let rm = opInfo.rowVars.fold([], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
-                  let instParams = opInfo.paramTys.map(fn(pt) => substVarsTy(tm, rm, pt))
-                  let instRet = substVarsTy(tm, rm, opInfo.retTy)
+                  let baseTm = effSetup.instMaps.getOr(en, Map.empty())
+                  let savedRigTys = refGet(st.rigidTyVars)
+                  let savedRigRows = refGet(st.rigidRowVars)
+                  let wantedStart = refGet(st.wanted).len()
+                  let tSkolems = opInfo.tyVars.fold({ tm: baseTm, skIds: [], eraseTm: Map.empty(), rigMap: savedRigTys, idx: 0 }, fn(acc, tv) => {
+                      let skId = freshId(st)
+                      let skNm = if acc.idx == 0 { "a" } else { `a${acc.idx}` }
+                      {
+                        tm: acc.tm.set(tv, TVar(skId)),
+                        skIds: acc.skIds.push(skId),
+                        eraseTm: acc.eraseTm.set(skId, TVar(-1)),
+                        rigMap: acc.rigMap.set(skId, skNm),
+                        idx: acc.idx + 1
+                      }
+                  })
+                  let rSkolems = opInfo.rowVars.fold({ rm: Map.empty(), skRvs: [], eraseRm: Map.empty(), rigMap: savedRigRows, idx: 0 }, fn(acc, rv) => {
+                      let skRv = freshId(st)
+                      let skNm = if acc.idx == 0 { "r" } else { `r${acc.idx}` }
+                      {
+                        rm: acc.rm.set(rv, RVar(skRv)),
+                        skRvs: acc.skRvs.push(skRv),
+                        eraseRm: acc.eraseRm.set(skRv, REmpty),
+                        rigMap: acc.rigMap.set(skRv, skNm),
+                        idx: acc.idx + 1
+                      }
+                  })
+                  refSet(st.rigidTyVars, tSkolems.rigMap)
+                  refSet(st.rigidRowVars, rSkolems.rigMap)
+                  let instParams = opInfo.paramTys.map(fn(pt) => substVarsTy(tSkolems.tm, rSkolems.rm, pt))
+                  let instRet = substVarsTy(tSkolems.tm, rSkolems.rm, opInfo.retTy)
                   let pBuild = bindClauseParamsLoop(ctx.env, pNames, instParams, 0, [])
                   let clCtx = {
                     ...ctx,
@@ -1447,8 +1481,43 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   }
                   let tClauseBody = inferExpr(st, clCtx, cb)
                   unifyTy(st, texprTy(tClauseBody), resTy)
-                  let finalPs = pBuild.pairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-                  THClause(effInfo.name, on, finalPs, zonkTy(st, instRet), tClauseBody)
+                  refSet(st.rigidTyVars, savedRigTys)
+                  refSet(st.rigidRowVars, savedRigRows)
+
+                  if tSkolems.skIds.len() > 0 || rSkolems.skRvs.len() > 0 {
+                    let zRes = zonkTy(st, resTy)
+                    let zOut = zonkRow(st, outerEff)
+                    tSkolems.skIds.each(fn(skId) => {
+                        let leakedEnv = ctx.env.fold(false, fn(fl, _, ent) => fl || occursTyInEnvEntry(st, skId, ent))
+                        if occursTyInTy(skId, zRes) || occursTyInRow(skId, zOut) || leakedEnv {
+                          fail("type error: operation-polymorphic type variable cannot escape handler clause '" ++ en ++ "." ++ on ++ "'")
+                        }
+                    })
+                    rSkolems.skRvs.each(fn(skRv) => {
+                        let leakedEnv = ctx.env.fold(false, fn(fl, _, ent) => fl || occursRowInEnvEntry(st, skRv, ent))
+                        if occursRowInTy(skRv, zRes) || occursRowInRow(skRv, zOut) || leakedEnv {
+                          fail("type error: operation-polymorphic row variable cannot escape handler clause '" ++ en ++ "." ++ on ++ "'")
+                        }
+                    })
+                    let newWanted = refGet(st.wanted).drop(wantedStart)
+                    newWanted.each(fn(wc) => {
+                        let zWt = zonkTy(st, wc.ty)
+                        let usesSk = tSkolems.skIds.any(fn(skId) => occursTyInTy(skId, zWt)) ||
+                        rSkolems.skRvs.any(fn(skRv) => occursRowInTy(skRv, zWt))
+                        if usesSk {
+                          fail("type error: operation-polymorphic variable in handler clause '" ++ en ++ "." ++ on ++ "' cannot require trait '" ++ wc.traitName ++ "'")
+                        }
+                    })
+                    let finalPs = pBuild.pairs.map(fn(p) => {
+                        { name: p.name, ty: substVarsTy(tSkolems.eraseTm, rSkolems.eraseRm, zonkTy(st, p.ty)) }
+                    })
+                    let finalRet = substVarsTy(tSkolems.eraseTm, rSkolems.eraseRm, zonkTy(st, instRet))
+                    let finalBody = substVarsTExpr(tSkolems.eraseTm, rSkolems.eraseRm, zonkTExpr(st, tClauseBody))
+                    THClause(effInfo.name, on, finalPs, finalRet, finalBody)
+                  } else {
+                    let finalPs = pBuild.pairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+                    THClause(effInfo.name, on, finalPs, zonkTy(st, instRet), tClauseBody)
+                  }
                 }
               }
             }
@@ -1704,6 +1773,7 @@ fn seedBuiltins(allowStdIntrinsics: Bool) -> Map<String, EnvEntry> {
       { name: "streamWriteBytes", arity: 2 },
       { name: "streamReadBytes", arity: 2 },
       { name: "streamReadOne", arity: 1 },
+      { name: "streamWriteOne", arity: 2 },
       { name: "streamDropReadable", arity: 1 },
       { name: "streamDropWritable", arity: 1 },
       { name: "futureNew", arity: 0 },
@@ -1926,11 +1996,11 @@ fn solveTraitConstraint(
             match implMap.get(traitName ++ "$" ++ headKey) {
               None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
               Some(impInfo) => {
-                let tm = impInfo.tyVars.fold([], fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
-                let instTgt = substVarsTy(tm, [], impInfo.targetTy)
+                let tm = impInfo.tyVars.fold(Map.empty(), fn(m, tv) => m.set(tv, freshTyVar(st)))
+                let instTgt = substVarsTy(tm, Map.empty(), impInfo.targetTy)
                 unifyTy(st, zt, instTgt)
                 impInfo.constraints.fold(acc, fn(a2, subC) => {
-                    let subTy = mapGetIntOr(tm, subC.tyVar, TVar(subC.tyVar))
+                    let subTy = tm.getOr(subC.tyVar, TVar(subC.tyVar))
                     solveTraitConstraint(st, implMap, sccTvs, depth + 1, subC.traitName, subTy, a2)
                 })
               }
@@ -1955,6 +2025,35 @@ fn addUnqualCtor(ucMap: Map<String, String>, ctorNm: String, enumNm: String) -> 
   }
 }
 
+fn hasOpPolyLayoutDepRow(explicitRvs: Array<Int>, r: Row) -> Bool {
+  match r {
+    REmpty => false,
+    RVar(_) => false,
+    RExtend(_, t, tl) => hasOpPolyLayoutDepTy(explicitRvs, t) || hasOpPolyLayoutDepRow(explicitRvs, tl)
+  }
+}
+
+fn hasOpPolyLayoutDepTy(explicitRvs: Array<Int>, t: Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TRegion(_) | TVar(_) => false,
+    TArray(el) => hasOpPolyLayoutDepTy(explicitRvs, el),
+    TRef(h, inn) => hasOpPolyLayoutDepTy(explicitRvs, h) || hasOpPolyLayoutDepTy(explicitRvs, inn),
+    TEnum(_, as) => as.any(fn(a) => hasOpPolyLayoutDepTy(explicitRvs, a)),
+    TRecord(r) => {
+      let rvs = collectVarsRow(r, { tvs: [], rvs: [] }).rvs
+      rvs.any(fn(rv) => explicitRvs.contains(rv)) || hasOpPolyLayoutDepRow(explicitRvs, r)
+    },
+    TArrow(ps, ret, eff) => {
+      let effRvs = collectVarsRow(eff, { tvs: [], rvs: [] }).rvs
+      effRvs.any(fn(rv) => explicitRvs.contains(rv)) ||
+      ps.any(fn(p) => hasOpPolyLayoutDepTy(explicitRvs, p)) ||
+      hasOpPolyLayoutDepTy(explicitRvs, ret) ||
+      hasOpPolyLayoutDepRow(explicitRvs, eff)
+    },
+    TVariant(r) => hasOpPolyLayoutDepRow(explicitRvs, r)
+  }
+}
+
 fn inferModuleBody(
   st: InferSt,
   modPath: String,
@@ -1974,11 +2073,46 @@ fn inferModuleBody(
   let mut env = seedBuiltins(allowStdIntrinsics)
 
   // 0. Seed built-in WASI 0.3 `Stream<a>`, `StreamWriter<a>`, `Future<a>`, `FutureWriter<a>` & `Async` effect
+  let sTv = freshId(st)
+  let fTv = freshId(st)
   let builtinHandleEnums = [
-    { isPub: false, name: "Stream", tyVars: [freshId(st)], ctors: [{ name: "__StreamHandle", fields: [TInt] }] },
-    { isPub: false, name: "StreamWriter", tyVars: [freshId(st)], ctors: [{ name: "__StreamWriterHandle", fields: [TInt] }] },
-    { isPub: false, name: "Future", tyVars: [freshId(st)], ctors: [{ name: "__FutureHandle", fields: [TInt] }] },
-    { isPub: false, name: "FutureWriter", tyVars: [freshId(st)], ctors: [{ name: "__FutureWriterHandle", fields: [TInt] }] },
+    {
+      isPub: false,
+      name: "Stream",
+      tyVars: [sTv],
+      ctors: [
+        { name: "__StreamHandle", fields: [TInt, TRef(TUnit, TInt)] },
+        { name: "__StreamLocal", fields: [TEnum("__StreamQueue", [])] }
+      ]
+    },
+    {
+      isPub: false,
+      name: "StreamWriter",
+      tyVars: [freshId(st)],
+      ctors: [
+        { name: "__StreamWriterHandle", fields: [TInt] },
+        { name: "__StreamWriterLocal", fields: [TEnum("__StreamQueue", [])] }
+      ]
+    },
+    {
+      isPub: false,
+      name: "Future",
+      tyVars: [fTv],
+      ctors: [
+        { name: "__FutureHandle", fields: [TInt] },
+        { name: "__FutureLocal", fields: [TEnum("Task", [TUnit, TUnit])] }
+      ]
+    },
+    {
+      isPub: false,
+      name: "FutureWriter",
+      tyVars: [freshId(st)],
+      ctors: [
+        { name: "__FutureWriterHandle", fields: [TInt] },
+        { name: "__FutureWriterLocal", fields: [TEnum("Task", [TUnit, TUnit])] }
+      ]
+    },
+    { isPub: false, name: "__StreamQueue", tyVars: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
     { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], ctors: [{ name: "__AsyncScope", fields: [] }] },
     { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__TaskHandle", fields: [] }] }
   ]
@@ -2059,9 +2193,9 @@ fn inferModuleBody(
   // 3. Elaborate local `enum` constructors
   let localEnumInfos = prog.enums.map(fn(ed) => {
       refSet(st.currSpan, ed.span)
-      let pInit = ed.params.fold({ vars: [], names: [] }, fn(acc, p) => {
+      let pInit = ed.params.fold({ vars: [], names: Map.empty() }, fn(acc, p) => {
           let vid = freshId(st)
-          { vars: acc.vars.push(vid), names: mapSetStr(acc.names, p, TVar(vid)) }
+          { vars: acc.vars.push(vid), names: acc.names.set(p, TVar(vid)) }
       })
       let nameEnv = mkTyNameEnv(pInit.names)
       let elabCtors = ed.ctors.fold([], fn(cs, c) => {
@@ -2086,9 +2220,9 @@ fn inferModuleBody(
       if effMap.has(effDecl.name) || traitMap.has(effDecl.name) {
         fail("duplicate effect/trait '" ++ effDecl.name ++ "'")
       } else {
-        let effParamInit = effDecl.params.fold({ vars: [], names: [] }, fn(acc, p) => {
+        let effParamInit = effDecl.params.fold({ vars: [], names: Map.empty() }, fn(acc, p) => {
             let vid = freshId(st)
-            { vars: acc.vars.push(vid), names: mapSetStr(acc.names, p, TVar(vid)) }
+            { vars: acc.vars.push(vid), names: acc.names.set(p, TVar(vid)) }
         })
         let ops = effDecl.ops.map(fn(op) => {
             if effDecl.isPub {
@@ -2115,15 +2249,15 @@ fn inferModuleBody(
               Some(te) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, te),
               None => freshTyVar(st)
             }
-            let explicitTvs = refGet(nameEnv.tyNames).fold([], fn(acc, kv) => {
-                match kv.v {
+            let explicitTvs = refGet(nameEnv.tyNames).fold([], fn(acc, _, v) => {
+                match v {
                   TVar(id) => if effParamInit.vars.contains(id) || acc.contains(id) { acc } else { acc.push(id) },
                   _ => acc
                 }
-            })
-            let explicitRvs = refGet(nameEnv.rowNames).fold([], fn(acc, kv) => {
-                match kv.v { RVar(id) => acc.push(id), _ => acc }
-            })
+            }).sort()
+            let explicitRvs = refGet(nameEnv.rowNames).fold([], fn(acc, _, v) => {
+                match v { RVar(id) => acc.pushUnique(id), _ => acc }
+            }).sort()
 
             if explicitTvs.len() > 0 {
               let checkOpPolyBare = fn(t: Ty) => {
@@ -2139,6 +2273,16 @@ fn inferModuleBody(
               }
               paramTys.each(checkOpPolyBare)
               checkOpPolyBare(retTy)
+            }
+
+            if explicitRvs.len() > 0 {
+              let checkOpPolyRow = fn(t: Ty) => {
+                if hasOpPolyLayoutDepTy(explicitRvs, t) {
+                  fail("operation-polymorphic row variable in '" ++ effDecl.name ++ "." ++ op.name ++ "' cannot appear inside record or function type '" ++ ppTy(t) ++ "'; parameterize 'effect " ++ effDecl.name ++ "<...>' or use a generic function instead")
+                } else { () }
+              }
+              paramTys.each(checkOpPolyRow)
+              checkOpPolyRow(retTy)
             }
 
             { name: op.name, tyVars: explicitTvs, rowVars: explicitRvs, paramTys: paramTys, retTy: retTy }
@@ -2165,13 +2309,13 @@ fn inferModuleBody(
             } else if md.params.len() == 0 {
               fail("trait method '" ++ td.name ++ "." ++ md.name ++ "' must take at least 1 parameter ('self: " ++ td.param ++ "')")
             } else {
-              let exInit = md.tyParams.fold({ exVars: [], names: mapSetStr([], td.param, TVar(selfVid)), bounds: [] }, fn(bAcc, tp) => {
+              let exInit = md.tyParams.fold({ exVars: [], names: Map.empty().set(td.param, TVar(selfVid)), bounds: [] }, fn(bAcc, tp) => {
                   if tp.name == td.param {
                     fail("method type parameter '" ++ tp.name ++ "' shadows trait parameter in '" ++ td.name ++ "." ++ md.name ++ "'")
                   } else {
                     let vid = freshId(st)
                     let bs = tp.bounds.map(fn(trNm) => { traitName: trNm, tyVar: vid })
-                    { exVars: bAcc.exVars.push(vid), names: mapSetStr(bAcc.names, tp.name, TVar(vid)), bounds: bAcc.bounds.concat(bs) }
+                    { exVars: bAcc.exVars.push(vid), names: bAcc.names.set(tp.name, TVar(vid)), bounds: bAcc.bounds.concat(bs) }
                   }
               })
               let nameEnv = mkTyNameEnv(exInit.names)
@@ -2199,15 +2343,16 @@ fn inferModuleBody(
                   er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
                 }
               }
-              let allExTvs = refGet(nameEnv.tyNames).fold(exInit.exVars, fn(acc, kv) => {
-                  match kv.v {
-                    TVar(id) => if id == selfVid || acc.contains(id) { acc } else { acc.push(id) },
+              let implicitEx = refGet(nameEnv.tyNames).fold([], fn(acc, _, v) => {
+                  match v {
+                    TVar(id) => if id == selfVid || exInit.exVars.contains(id) || acc.contains(id) { acc } else { acc.push(id) },
                     _ => acc
                   }
-              })
-              let allRvs = refGet(nameEnv.rowNames).fold([], fn(acc, kv) => {
-                  match kv.v { RVar(id) => acc.pushUnique(id), _ => acc }
-              })
+              }).sort()
+              let allExTvs = exInit.exVars.concat(implicitEx)
+              let allRvs = refGet(nameEnv.rowNames).fold([], fn(acc, _, v) => {
+                  match v { RVar(id) => acc.pushUnique(id), _ => acc }
+              }).sort()
               mAcc.push({
                   name: md.name,
                   selfTyVar: selfVid,
@@ -2315,10 +2460,10 @@ fn inferModuleBody(
           })
 
           // Probe target type to extract `headKey` and initial `TImplInfo`
-          let probeInit = fullTyParams.fold({ vars: [], names: [], constraints: [] }, fn(acc, tp) => {
+          let probeInit = fullTyParams.fold({ vars: [], names: Map.empty(), constraints: [] }, fn(acc, tp) => {
               let vid = freshId(st)
               let cs = tp.bounds.map(fn(bTr) => { traitName: bTr, tyVar: vid })
-              { vars: acc.vars.push(vid), names: mapSetStr(acc.names, tp.name, TVar(vid)), constraints: acc.constraints.concat(cs) }
+              { vars: acc.vars.push(vid), names: acc.names.set(tp.name, TVar(vid)), constraints: acc.constraints.concat(cs) }
           })
           let probeEnv = mkTyNameEnv(probeInit.names)
           let probeTgt = elaborateTyExpr(st, aliasMap, enumArityMap, probeEnv, kind.tgtTe)
@@ -2471,7 +2616,7 @@ fn inferModuleBody(
       refSet(st.wanted, [])
       let specBuild = scc.fold({ specs: [], sccEnv: env, explicitBounds: [] }, fn(acc, fnDecl) => {
           refSet(st.currSpan, fnDecl.span)
-          let tpInit = fnDecl.tyParams.fold({ orderedIds: [], names: [], bounds: [] }, fn(bAcc, tp) => {
+          let tpInit = fnDecl.tyParams.fold({ orderedIds: [], names: Map.empty(), bounds: [] }, fn(bAcc, tp) => {
               let vid = freshId(st)
               tp.bounds.each(fn(bTr) => {
                   if !traitMap.has(bTr) {
@@ -2481,7 +2626,7 @@ fn inferModuleBody(
               let cs = tp.bounds.map(fn(bTr) => { traitName: bTr, tyVar: vid })
               {
                 orderedIds: bAcc.orderedIds.push(vid),
-                names: mapSetStr(bAcc.names, tp.name, TVar(vid)),
+                names: bAcc.names.set(tp.name, TVar(vid)),
                 bounds: bAcc.bounds.concat(cs)
               }
           })
@@ -2520,18 +2665,18 @@ fn inferModuleBody(
               let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ims.targetTyExpr)
               let implCount = ims.implTyParams.len()
               let implVarIds = tpInit.orderedIds.take(implCount)
-              let exBuild = ims.traitMethod.extraTyVars.fold({ tm: mapSetInt([], ims.traitMethod.selfTyVar, elabTgt), idx: 0, ids: [] }, fn(eAcc, tv) => {
+              let exBuild = ims.traitMethod.extraTyVars.fold({ tm: Map.empty().set(ims.traitMethod.selfTyVar, elabTgt), idx: 0, ids: [] }, fn(eAcc, tv) => {
                   let mappedTy = if implCount + eAcc.idx < tpInit.orderedIds.len() {
                     TVar(tpInit.orderedIds[implCount + eAcc.idx])
                   } else {
                     freshTyVar(st)
                   }
                   let mid = match mappedTy { TVar(v) => v, _ => freshId(st) }
-                  { tm: mapSetInt(eAcc.tm, tv, mappedTy), idx: eAcc.idx + 1, ids: eAcc.ids.push(mid) }
+                  { tm: eAcc.tm.set(tv, mappedTy), idx: eAcc.idx + 1, ids: eAcc.ids.push(mid) }
               })
-              let rmBuild = ims.traitMethod.rowVars.fold({ rm: [], rIds: [] }, fn(rAcc, rv) => {
+              let rmBuild = ims.traitMethod.rowVars.fold({ rm: Map.empty(), rIds: [] }, fn(rAcc, rv) => {
                   let rid = freshId(st)
-                  { rm: mapSetInt(rAcc.rm, rv, RVar(rid)), rIds: rAcc.rIds.push(rid) }
+                  { rm: rAcc.rm.set(rv, RVar(rid)), rIds: rAcc.rIds.push(rid) }
               })
               let expPs = ims.traitMethod.paramTys.map(fn(pt) => substVarsTy(exBuild.tm, rmBuild.rm, pt))
               let expRet = substVarsTy(exBuild.tm, rmBuild.rm, ims.traitMethod.retTy)
@@ -2585,10 +2730,10 @@ fn inferModuleBody(
       let mut rigTyMap: Map<Int, String> = Map.empty()
       let mut rigRowMap: Map<Int, String> = Map.empty()
       specBuild.specs.each(fn(sp) => {
-          refGet(sp.nameEnv.tyNames).each(fn(kv) => {
-              if kv.k != "__h" {
-                match zonkTy(st, kv.v) {
-                  TVar(zId) => { rigTyMap = rigTyMap.set(zId, kv.k) },
+          refGet(sp.nameEnv.tyNames).each(fn(k, v) => {
+              if k != "__h" {
+                match zonkTy(st, v) {
+                  TVar(zId) => { rigTyMap = rigTyMap.set(zId, k) },
                   _ => ()
                 }
               } else { () }
@@ -2601,9 +2746,9 @@ fn inferModuleBody(
                 _ => ()
               }
           })
-          refGet(sp.nameEnv.rowNames).each(fn(kv) => {
-              match zonkRow(st, kv.v) {
-                RVar(zId) => { rigRowMap = rigRowMap.set(zId, kv.k) },
+          refGet(sp.nameEnv.rowNames).each(fn(k, v) => {
+              match zonkRow(st, v) {
+                RVar(zId) => { rigRowMap = rigRowMap.set(zId, k) },
                 _ => ()
               }
           })
