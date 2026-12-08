@@ -28,7 +28,7 @@ import {
   isTVar, kClosureTy, isKClosureTy,
   emptyCpsCtx, freshCpsName, directLowerExpr, cpsLowerExpr
 } from "./cps.rowa"
-import { TailLoopTarget, byteArrTypeIdx, ArrayLayout, VariantLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, ensureMutTrailGlobal, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, getVariantLayout, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
+import { TailLoopTarget, byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, FutureRtHelpers, CompRtInfo, CGState, mkCGStateWithExactDeep, mkCGStateWithExtraDeep, mkCGState, addPreSingleType, addRecDef, reserveRecSlot, fillRecSlot, valTypeKey, internHostFuncSig, internFuncSig, internStringData, declareRefFunc, allocFuncIdx, allocTag, putCompiledFunc, cpsStOf, ensureMutTrailGlobal, rowHasDeepEff, cpsRow, cpsTy, getArrayLayout, getRefLayout, getRecordLayout, ensureVariantBaseType, internVariantTag, getVariantPayloadSubType, getEnumBaseIdx, getEnumLayout, getClosureLayout, normEvOpTy, getEvStructLayout, ensureAsyncGcTypes, toValType, boxToAnyRef, unboxFromAnyRef, ensureMonoFn, addFreeLocal, collectFreeLocals, isCapturedByClosure, clauseCanAbort, HandlerTarget, FnCG, mapRemoveStr, captureValType, allocTempLocal, emitPushEvArgs, matchTargetTyArgsLoop, matchTargetTyVars, emitRuntimeHelpers, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
 import { inlineAndLowerFnBody } from "./inline.rowa"
 import { ensureAsyncRtFuncs, emitAsyncTaskBuiltin, emitCompConcurrencyBuiltin, emitZeroForFlatScalar, coerceFlatScalar, CanonVarCaseLayout, resolveCanonVarCases, emitUnboxNominalHandle, emitBoxNominalHandle, emitStoreDisc, emitLoadDisc, emitCanonStoreAt, emitCanonLoadAt, emitCanonLowerIntoFlatSlots, emitCanonLiftFromFlatSlots, emitCabiByteHelpers, allocWaitNodeTypes, emitAsyncCancelHelpers, emitSuspendOnWaitable, emitStreamU8RtHelpers, emitFutureRtHelpersForType, emitWitHostOpClosure, emitAsyncCallbackDispatcher, CompReachResult, collectCompReachability, findWitImportForEffOp } from "./wasi.rowa"
 
@@ -440,23 +440,25 @@ fn emitPatTest(
         TVariant(row) => row,
         other => fail("codegen error: variant pattern on non-variant " ++ ppTy(other))
       }
-      let varLay = getVariantLayout(cg, r)
-      let ctorIdx = varLay.cases.findIdx(fn(c) => c.ctor == ctor)
-      if ctorIdx < 0 {
+      let cases = canonRowFields(r)
+      if !cases.any(fn(c) => c.label == ctor) {
         fail("codegen error: unknown variant tag '" ++ ctor ++ "'")
       } else {
-        let subIdx = varLay.cases[ctorIdx].subIdx
+        let baseIdx = ensureVariantBaseType(cg)
+        let tagId = internVariantTag(cg, ctor)
         let tagCheck = ByteSeq.concatAll([
             insLocalGet(valLocal),
-            insStructGet(varLay.baseTypeIdx, 0),
-            insI32Const(ctorIdx),
+            insStructGet(baseIdx, 0),
+            insI32Const(tagId),
             insI32Ne(),
             insBrIf(failDepth)
         ])
         if isTrivialWildTPat(subPat) {
           tagCheck
         } else {
-          let pLocal = allocTempLocal(fnSt, toValType(cg, payloadTy))
+          let payVt = toValType(cg, closeTy(payloadTy))
+          let subIdx = getVariantPayloadSubType(cg, payVt)
+          let pLocal = allocTempLocal(fnSt, payVt)
           let unpack = ByteSeq.concatAll([
               insLocalGet(valLocal),
               insRefCastNonNull(subIdx),
@@ -1394,13 +1396,15 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: TExpr) -> ByteSeq {
         TVariant(row) => row,
         other => fail("codegen error: tag expects variant type, got " ++ ppTy(other))
       }
-      let varLay = getVariantLayout(cg, r)
-      let ctorIdx = varLay.cases.findIdx(fn(c) => c.ctor == ctor)
-      if ctorIdx < 0 {
+      let cases = canonRowFields(r)
+      let cIdx = cases.findIdx(fn(c) => c.label == ctor)
+      if cIdx < 0 {
         fail("codegen error: missing variant constructor '" ++ ctor ++ "'")
       } else {
-        let subIdx = varLay.cases[ctorIdx].subIdx
-        ByteSeq.concatAll([insI32Const(ctorIdx), emitExpr(cg, fnSt, payload), insStructNew(subIdx)])
+        let tagId = internVariantTag(cg, ctor)
+        let payVt = toValType(cg, closeTy(cases[cIdx].ty))
+        let subIdx = getVariantPayloadSubType(cg, payVt)
+        ByteSeq.concatAll([insI32Const(tagId), emitExpr(cg, fnSt, payload), insStructNew(subIdx)])
       }
     },
 

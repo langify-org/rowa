@@ -45,11 +45,6 @@ pub type ArrayLayout = {
   setFuncIdx: Int
 }
 
-pub type VariantLayout = {
-  baseTypeIdx: Int,
-  cases: Array<{ ctor: String, payloadTy: Ty, subIdx: Int }>
-}
-
 pub type EnumLayout = {
   baseTypeIdx: Int,
   ctors: Array<{ ctor: String, fields: Array<Ty>, subIdx: Int }>
@@ -151,7 +146,10 @@ pub type CGState = {
   arrCache: Ref<Map<String, ArrayLayout>>,
   refCache: Ref<Map<String, Int>>,
   recCache: Ref<Map<String, { structIdx: Int, fields: Array<{ label: String, ty: Ty }> }>>,
-  varCache: Ref<Map<String, VariantLayout>>,
+  varBaseTypeIdx: Ref<Int>,
+  varTagMap: Ref<Map<String, Int>>,
+  nextVarTagId: Ref<Int>,
+  varSubCache: Ref<Map<String, Int>>,
   enumBaseCache: Ref<Map<String, Int>>,
   enumFullCache: Ref<Map<String, EnumLayout>>,
   closCache: Ref<Map<String, ClosureLayout>>,
@@ -201,7 +199,10 @@ pub fn mkCGStateWithExactDeep(tprog: TProgram, exactDeepEffs: Array<String>) -> 
     arrCache: refNew(Map.empty()),
     refCache: refNew(Map.empty()),
     recCache: refNew(Map.empty()),
-    varCache: refNew(Map.empty()),
+    varBaseTypeIdx: refNew(-1),
+    varTagMap: refNew(Map.empty()),
+    nextVarTagId: refNew(0),
+    varSubCache: refNew(Map.empty()),
     enumBaseCache: refNew(Map.empty()),
     enumFullCache: refNew(Map.empty()),
     closCache: refNew(Map.empty()),
@@ -517,21 +518,38 @@ pub fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{
   }
 }
 
-pub fn getVariantLayout(cg: CGState, r: Row) -> VariantLayout {
-  let cases = canonRowFields(r)
-  let key = tyKey(TVariant(r))
-  match refGet(cg.varCache).get(key) {
-    Some(lay) => lay,
+pub fn ensureVariantBaseType(cg: CGState) -> Int {
+  let cur = refGet(cg.varBaseTypeIdx)
+  if cur >= 0 {
+    cur
+  } else {
+    let baseIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
+    refSet(cg.varBaseTypeIdx, baseIdx)
+    baseIdx
+  }
+}
+
+pub fn internVariantTag(cg: CGState, ctor: String) -> Int {
+  match refGet(cg.varTagMap).get(ctor) {
+    Some(id) => id,
     None => {
-      let baseIdx = addRecDef(cg, STStructOpen([], [{ vt: VTI32, isMut: false }]))
-      let caseLayouts = cases.map(fn(c) => {
-          let pVt = toValType(cg, c.ty)
-          let subIdx = addRecDef(cg, STStructSubFinal([baseIdx], [{ vt: VTI32, isMut: false }, { vt: pVt, isMut: false }]))
-          { ctor: c.label, payloadTy: c.ty, subIdx: subIdx }
-      })
-      let lay = { baseTypeIdx: baseIdx, cases: caseLayouts }
-      refSet(cg.varCache, refGet(cg.varCache).set(key, lay))
-      lay
+      let id = refGet(cg.nextVarTagId)
+      refSet(cg.nextVarTagId, id + 1)
+      refSet(cg.varTagMap, refGet(cg.varTagMap).set(ctor, id))
+      id
+    }
+  }
+}
+
+pub fn getVariantPayloadSubType(cg: CGState, payVt: ValType) -> Int {
+  let key = valTypeKey(payVt)
+  match refGet(cg.varSubCache).get(key) {
+    Some(subIdx) => subIdx,
+    None => {
+      let baseIdx = ensureVariantBaseType(cg)
+      let subIdx = addRecDef(cg, STStructSubFinal([baseIdx], [{ vt: VTI32, isMut: false }, { vt: payVt, isMut: false }]))
+      refSet(cg.varSubCache, refGet(cg.varSubCache).set(key, subIdx))
+      subIdx
     }
   }
 }
@@ -702,7 +720,7 @@ pub fn toValType(cg: CGState, t: Ty) -> ValType {
     },
     TVar(_) => VTAnyRef,
     TRecord(r) => VTRefNull(getRecordLayout(cg, r).structIdx),
-    TVariant(r) => VTRefNull(getVariantLayout(cg, r).baseTypeIdx),
+    TVariant(_) => VTRefNull(ensureVariantBaseType(cg)),
     TArrow(ps, ret, ef) => VTRefNull(getClosureLayout(cg, ps, ret, ef).closBaseIdx)
   }
 }

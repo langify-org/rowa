@@ -1,4 +1,4 @@
-import { Eq, Debug, Step(..), loop, Fail, Opt, tryResult, Result(..) } from "std"
+import { Eq, Debug, Step(..), loop, Fail, Opt, range, tryResult, Result(..) } from "std"
 
 effect Yield<a> {
   fn yield(val: a) -> Unit
@@ -175,4 +175,125 @@ pub fn testScopedMutMultiShotBool() -> Bool / {} {
     Amb.flip() => resume(true).concat(resume(false))
   }
   visits == 4 && res == [11, 12, 21, 22]
+}
+
+effect Env<e> {
+  fn ask() -> e
+}
+
+fn openFailFind(id: Int) {
+  if id <= 0 { Fail.fail(NotFound(id)) } else { "user" }
+}
+
+fn openFailPerm(u: String) {
+  if u == "user" { Fail.fail(Forbidden) } else { () }
+}
+
+fn openFailParse(s: String) {
+  if s == "" { Fail.fail(BadInput("age")) } else { 42 }
+}
+
+fn openFailFlow(id: Int, s: String) {
+  let u = openFailFind(id)
+  let age = openFailParse(s)
+  openFailPerm(u)
+  age
+}
+
+fn readOpenEnvX() {
+  Env.ask().x
+}
+
+fn readOpenEnvY() {
+  Env.ask().y
+}
+
+pub fn testOpenVariantErrorUnionBool() -> Bool / {} {
+  let show = fn(r) => match r {
+    Ok(n) => `ok:${n}`,
+    Err(NotFound(id)) => `404:${id}`,
+    Err(BadInput(f)) => `400:${f}`,
+    Err(Forbidden) => "403"
+  }
+  let minId = -2147483647 - 1
+  let r1 = show(tryResult(fn() => openFailFlow(minId, "20")))
+  let r2 = show(tryResult(fn() => openFailFlow(1, "")))
+  let r3 = show(tryResult(fn() => openFailFlow(1, "20")))
+  let envSum = handle {
+    readOpenEnvX() + readOpenEnvY()
+  } with {
+    Env.ask() => resume({ x: 19, y: 23, extra: "ok" })
+  }
+  r1 == "404:-2147483648" && r2 == "400:age" && r3 == "403" && envSum == 42
+}
+
+effect Sched {
+  fn pause() -> Unit
+}
+
+effect Mem {
+  fn read() -> Int
+  fn write(v: Int) -> Unit
+}
+
+effect SchedNondet {
+  fn pick(n: Int) -> Int
+}
+
+enum CoopThread {
+  DoneThread,
+  SuspThread(() -> CoopThread / { Mem })
+}
+
+fn coopIncr() {
+  let v = Mem.read()
+  Sched.pause()
+  Mem.write(v + 1)
+}
+
+fn startCoop(task) -> CoopThread {
+  SuspThread(fn() => handle {
+      task()
+      DoneThread
+    } with {
+      Sched.pause() => SuspThread(fn() => resume(()))
+  })
+}
+
+fn runCoopAll(ts: Array<CoopThread>) -> Unit {
+  let live = ts.filter(fn(t) => match t { SuspThread(_) => true, DoneThread => false })
+  if live.len() == 0 {
+    ()
+  } else {
+    let i = SchedNondet.pick(live.len())
+    match live[i] {
+      SuspThread(k) => runCoopAll(live.set(i, k())),
+      DoneThread => ()
+    }
+  }
+}
+
+pub fn testModelCheckerInterleavingsBool() -> Bool / {} {
+  let finals = handle {
+    let mut cell = 0
+    handle {
+      runCoopAll([startCoop(coopIncr), startCoop(coopIncr)])
+      [cell]
+    } with {
+      Mem.read() => resume(cell),
+      Mem.write(v) => {
+        cell = v
+        resume(())
+      }
+    }
+  } with {
+    SchedNondet.pick(n) => {
+      let mut out = []
+      range(0, n, fn(i) => {
+          out = out.concat(resume(i))
+      })
+      out
+    }
+  }
+  finals == [2, 1, 1, 1, 1, 2]
 }

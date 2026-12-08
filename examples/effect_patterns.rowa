@@ -1,0 +1,304 @@
+// examples/effect_patterns.rowa — Algebraic Effect & Row-Polymorphism Patterns
+//
+// 1. Zero-declaration open-variant error composition (`Fail<[ NotFound(Int) | Forbidden | BadInput(String) ]>`)
+// 2. Cooperative concurrency model checker (enumerating every interleaving with backtrack-safe `let mut`)
+// 3. Exhaustive fault-injection world exploration
+// 4. Policy / cache forwarding layer (`handle` wrapping outer `handle`)
+// 5. Deterministic record & replay
+// 6. Dry-run infrastructure plan extraction
+// 7. In-process middleware composition (`link(up, down)` === `rowac compose`)
+// 8. Exact Bayesian inference in 15 lines
+
+import { Debug, Fail, Map, Result(..), range, tryResult } from "std"
+
+// --- 1. Zero-Declaration Open-Variant Error Composition ---
+
+fn findUser(id: Int) {
+  if id <= 0 { Fail.fail(NotFound(id)) } else { "user" }
+}
+
+fn checkPerm(name: String) {
+  if name == "user" { Fail.fail(Forbidden) } else { () }
+}
+
+fn parseAge(s: String) {
+  if s == "" { Fail.fail(BadInput("age")) } else { 42 }
+}
+
+fn userFlow(id: Int, s: String) {
+  let u = findUser(id)
+  let age = parseAge(s)
+  checkPerm(u)
+  age
+}
+
+pub fn demoOpenErrorUnion() -> String / {} {
+  let show = fn(r) => match r {
+    Ok(n) => `ok ${n}`,
+    Err(NotFound(id)) => `404 #${id}`,
+    Err(BadInput(f)) => `400 ${f}`,
+    Err(Forbidden) => "403"
+  }
+  let a = show(tryResult(fn() => userFlow(0, "20")))
+  let b = show(tryResult(fn() => userFlow(1, "")))
+  let c = show(tryResult(fn() => userFlow(1, "20")))
+  `${a} / ${b} / ${c}`
+}
+
+// --- 2. Cooperative Concurrency Model Checker ---
+
+effect Sched {
+  fn pause() -> Unit
+}
+
+effect Mem {
+  fn read() -> Int
+  fn write(v: Int) -> Unit
+}
+
+effect Nondet {
+  fn pick(n: Int) -> Int
+}
+
+enum Thread {
+  Finished,
+  Suspended(() -> Thread / { Mem })
+}
+
+fn nonAtomicIncr() {
+  let v = Mem.read()
+  Sched.pause()
+  Mem.write(v + 1)
+}
+
+fn startThread(task) -> Thread {
+  Suspended(fn() => handle {
+      task()
+      Finished
+    } with {
+      Sched.pause() => Suspended(fn() => resume(()))
+  })
+}
+
+fn isLiveThread(t: Thread) -> Bool {
+  match t {
+    Suspended(_) => true,
+    Finished => false
+  }
+}
+
+fn runAllThreads(threads: Array<Thread>) -> Unit {
+  let live = threads.filter(isLiveThread)
+  if live.len() == 0 {
+    ()
+  } else {
+    let i = Nondet.pick(live.len())
+    match live[i] {
+      Suspended(k) => runAllThreads(live.set(i, k())),
+      Finished => ()
+    }
+  }
+}
+
+pub fn demoModelChecker() -> String / {} {
+  let finals = handle {
+    let mut cell = 0
+    handle {
+      runAllThreads([startThread(nonAtomicIncr), startThread(nonAtomicIncr)])
+      [cell]
+    } with {
+      Mem.read() => resume(cell),
+      Mem.write(v) => {
+        cell = v
+        resume(())
+      }
+    }
+  } with {
+    Nondet.pick(n) => {
+      let mut out = []
+      range(0, n, fn(i) => {
+          out = out.concat(resume(i))
+      })
+      out
+    }
+  }
+  let lost = finals.filter(fn(x) => x != 2).len()
+  `${finals.len()} schedules, finals=${finals.debug()}, lost-update in ${lost}`
+}
+
+// --- 3. Exhaustive Fault-Injection World Exploration ---
+
+effect Net {
+  fn send(msg: String) -> Result<Int, String>
+}
+
+fn sendWithRetry(msg: String, tries: Int) -> Result<Int, String> {
+  if tries <= 0 {
+    Err("gave-up")
+  } else {
+    match Net.send(msg) {
+      Ok(n) => Ok(n),
+      Err(_) => sendWithRetry(msg, tries - 1)
+    }
+  }
+}
+
+fn transfer() -> String {
+  let a = sendWithRetry("debit", 2)
+  let b = sendWithRetry("credit", 2)
+  match (a, b) {
+    (Ok(_), Ok(_)) => "committed",
+    (Ok(_), Err(_)) => "HALF-APPLIED",
+    (Err(_), _) => "aborted"
+  }
+}
+
+pub fn demoFaultWorlds() -> String / {} {
+  let worlds = handle {
+    [transfer()]
+  } with {
+    Net.send(_) => resume(Ok(1)).concat(resume(Err("timeout")))
+  }
+  let half = worlds.filter(fn(w) => w == "HALF-APPLIED").len()
+  `${worlds.len()} worlds, half-applied=${half}`
+}
+
+// --- 4. Policy / Cache Layer Forwarding & 5. Record / Replay ---
+
+effect Kv {
+  fn get(key: String) -> String
+}
+
+fn withCache(f) {
+  let mut cache: Map<String, String> = Map.empty()
+  handle {
+    f()
+  } with {
+    Kv.get(k) => match cache.get(k) {
+      Some(v) => resume(v),
+      None => {
+        let v = Kv.get(k)
+        cache = cache.set(k, v)
+        resume(v)
+      }
+    }
+  }
+}
+
+pub fn demoCacheAndReplay() -> String / {} {
+  let mut backendHits = 0
+  let cachedOut = handle {
+    withCache(fn() => Kv.get("a") ++ Kv.get("b") ++ Kv.get("a") ++ Kv.get("a"))
+  } with {
+    Kv.get(k) => {
+      backendHits = backendHits + 1
+      resume(`<${k}>`)
+    }
+  }
+
+  let business = fn() => {
+    let u = Kv.get("user")
+    let p = Kv.get("plan:" ++ u)
+    `${u}:${p}`
+  }
+  let mut tape: Array<String> = []
+  let live = handle {
+    business()
+  } with {
+    Kv.get(k) => {
+      let v = if k == "user" { "alice" } else { "pro" }
+      tape = tape.push(v)
+      resume(v)
+    }
+  }
+  let mut cursor = 0
+  let replayed = handle {
+    business()
+  } with {
+    Kv.get(_) => {
+      let v = tape[cursor]
+      cursor = cursor + 1
+      resume(v)
+    }
+  }
+  `${cachedOut} hits=${backendHits} | same=${live == replayed}`
+}
+
+// --- 6. Dry-Run Plan Extraction & 7. In-Process Middleware Composition ---
+
+effect Infra {
+  fn create(name: String) -> Int
+  fn delete(id: Int) -> Unit
+}
+
+effect Next {
+  fn call(req: { path: String, user: String }) -> { status: Int, body: String }
+}
+
+fn link(up, down) {
+  fn(req) => handle {
+    up(req)
+  } with {
+    Next.call(r) => resume(down(r))
+  }
+}
+
+pub fn demoDryRunAndCompose() -> String / {} {
+  let mut plan: Array<String> = []
+  let mut fakeId = 1000
+  let _ = handle {
+    let db = Infra.create("db-v2")
+    let cache = Infra.create("cache")
+    Infra.delete(7)
+    db + cache
+  } with {
+    Infra.create(n) => {
+      plan = plan.push(`+ ${n}`)
+      fakeId = fakeId + 1
+      resume(fakeId)
+    },
+    Infra.delete(id) => {
+      plan = plan.push(`- #${id}`)
+      resume(())
+    }
+  }
+
+  let authMw = fn(req) => if req.user == "" { { status: 401, body: "who?" } } else { Next.call(req) }
+  let tagMw = fn(req) => {
+    let res = Next.call(req)
+    { ...res, body: res.body ++ " [tagged]" }
+  }
+  let app = fn(req) => { status: 200, body: `hi ${req.user}@${req.path}` }
+  let stack = link(authMw, link(tagMw, app))
+  let okRes = stack({ path: "/x", user: "shin" })
+  let denyRes = stack({ path: "/x", user: "" })
+  `${String.join(plan, ", ")} | ${okRes.status}:${okRes.body} | ${denyRes.status}`
+}
+
+// --- 8. Exact Bayesian Inference ---
+
+effect Prob {
+  fn flip(p: Float) -> Bool
+  fn reject() -> a
+}
+
+pub fn demoBayes() -> Int / {} {
+  let dist = handle {
+    let rain = Prob.flip(0.2)
+    let sprinkler = Prob.flip(if rain { 0.01 } else { 0.4 })
+    let wet = if rain || sprinkler { Prob.flip(0.9) } else { Prob.flip(0.01) }
+    let res = if wet { rain } else { Prob.reject() }
+    [{ v: res, w: 1.0 }]
+  } with {
+    Prob.flip(p) => {
+      let t = resume(true).map(fn(x) => { ...x, w: x.w * p })
+      let f = resume(false).map(fn(x) => { ...x, w: x.w * (1.0 - p) })
+      t.concat(f)
+    },
+    Prob.reject() => []
+  }
+  let total = dist.fold(0.0, fn(acc, x) => acc + x.w)
+  let rainy = dist.fold(0.0, fn(acc, x) => if x.v { acc + x.w } else { acc })
+  // P(rain | wet) ~= 0.380736 -> scaled by 10000 => 3807
+  ((rainy / total) * 10000.0).toInt()
+}

@@ -17,6 +17,16 @@ grep -q 'demoEffectsOk() => DONE: Write rowa in Lean 4' <<<"$OUT1"
 grep -q 'demoEffectsAbort() => ABORTED => forbidden: guest' <<<"$OUT1"
 grep -q 'demoClosuresAndRec() => 140' <<<"$OUT1"
 
+echo "=== 1b. Effect Patterns & Model Checker E2E ==="
+OUT1B="$($ROWA run examples/effect_patterns.rowa)"
+echo "$OUT1B"
+grep -q 'demoOpenErrorUnion() => 404 #0 / 400 age / 403' <<<"$OUT1B"
+grep -q 'demoModelChecker() => 6 schedules, finals=\[2, 1, 1, 1, 1, 2\], lost-update in 4' <<<"$OUT1B"
+grep -q 'demoFaultWorlds() => 9 worlds, half-applied=2' <<<"$OUT1B"
+grep -q 'demoCacheAndReplay() => <a><b><a><a> hits=2 | same=true' <<<"$OUT1B"
+grep -q 'demoDryRunAndCompose() => + db-v2, + cache, - #7 | 200:hi shin@/x \[tagged\] | 401' <<<"$OUT1B"
+grep -q 'demoBayes() => 3807' <<<"$OUT1B"
+
 echo "=== 2. Edge Cases E2E ==="
 OUT2="$($ROWA run tests/unit/edge_cases.rowa)"
 echo "$OUT2"
@@ -912,7 +922,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "53 passed, 0 failed across 12 file(s)" <<<"$TEST_OUT"
+grep -q "55 passed, 0 failed across 12 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }

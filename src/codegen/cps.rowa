@@ -100,7 +100,10 @@ fn collectSccIoRowVars(e: TExpr, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> {
     TELocalVar(_, _) | TEMutVarGet(_, _) | TETopFnRef(_, _, _, _) => acc,
     TESccFnRef(_, t) => {
       match t {
-        TArrow(ps, ret, _) => collectVarsTy(TArrow(ps, ret, REmpty), acc),
+        TArrow(ps, ret, eff) => {
+          let a1 = collectVarsTy(TArrow(ps, ret, REmpty), acc)
+          flattenRow(eff).items.fold(a1, fn(a, it) => collectVarsTy(it.ty, a))
+        },
         _ => acc
       }
     },
@@ -243,7 +246,8 @@ pub fn stripSlackRowVarsProgram(tprog: TProgram) -> TProgram {
       let ioVars = if keepAll {
         { tvs: [], rvs: decl.rowVars }
       } else {
-        let v0 = collectVarsTy(TArrow(decl.params.map(fn(p) => p.ty), decl.retTy, REmpty), { tvs: [], rvs: [] })
+        let vParamsRet = collectVarsTy(TArrow(decl.params.map(fn(p) => p.ty), decl.retTy, REmpty), { tvs: [], rvs: [] })
+        let v0 = flattenRow(decl.effRow).items.fold(vParamsRet, fn(acc, it) => collectVarsTy(it.ty, acc))
         collectSccIoRowVars(decl.body, v0)
       }
       let keepMask = decl.rowVars.map(fn(rv) => keepAll || ioVars.rvs.contains(rv))
