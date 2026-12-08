@@ -1,10 +1,4 @@
-import { Opt(..) } from "std/option"
-import { Step(..), loop, repeat, range } from "std/loop"
-import { strLt, maxInt } from "std/cmp"
-import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueStr, arrSortBy, arrEach } from "std/array"
-import { strJoin, strStartsWith } from "std/string"
-import { bcat, bcatAll, ByteSeq(..) } from "std/bytes"
-import { smapEmpty, smapGet, smapHas, smapSet, smapValues, imapEmpty, imapGet, imapSet, StrMap, IntMap, Map } from "std/map"
+import { Opt(..), Step(..), loop, repeat, range, max, ByteSeq(..), Map } from "std"
 import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
 import { TyExpr, BinOp(..) } from "../frontend/syntax.rowa"
 import { collectTPatBoundVars, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..) } from "../infer/types.rowa"
@@ -54,8 +48,8 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
         NoneVal => NoneVal
       }
       let waitRetCode = match compAsyncOpt {
-        SomeVal(_) => bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]),
-        NoneVal => bcat(insI32Const(0), insRefI31())
+        SomeVal(_) => ByteSeq.concatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]),
+        NoneVal => insI32Const(0).concat(insRefI31())
       }
 
       let scopeNewF = allocFuncIdx(cg)
@@ -87,9 +81,9 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       let cancelHostCode = match compAsyncOpt {
         SomeVal(rt) => {
           if rt.cancelFiberFuncIdx > 0 {
-            bcatAll([
+            ByteSeq.concatAll([
                 insLocalGet(0), insStructGet(cIdx, 1), insI32Const(0), insI32GtS(),
-                insIfElse(BTEmpty, bcatAll([insLocalGet(0), insStructGet(cIdx, 1), insCall(rt.cancelFiberFuncIdx)]), NoneVal)
+                insIfElse(BTEmpty, ByteSeq.concatAll([insLocalGet(0), insStructGet(cIdx, 1), insCall(rt.cancelFiberFuncIdx)]), NoneVal)
             ])
           } else {
             BEmpty
@@ -100,11 +94,11 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, taskCancelF, {
           typeIdx: internFuncSig(cg, [cVt], [VTI32]),
           locals: [],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
               insIfElse(
                 BTEmpty,
-                bcatAll([
+                ByteSeq.concatAll([
                     insLocalGet(0), insI32Const(2), insStructSet(cIdx, 0),
                     insLocalGet(0), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
                     cancelHostCode
@@ -119,11 +113,11 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, scopeNewF, {
           typeIdx: internFuncSig(cg, [], [scVt]),
           locals: [],
-          code: bcat(insRefNullType(tnIdx), insStructNew(scIdx))
+          code: insRefNullType(tnIdx).concat(insStructNew(scIdx))
       })
 
       // 3. `scopeCleanup(scope) -> i32`
-      let clnLoop = bcatAll([
+      let clnLoop = ByteSeq.concatAll([
           insLocalGet(1), insRefIsNull(), insBrIf(1),
           insLocalGet(1), insStructGet(tnIdx, 0), insCall(taskCancelF), insDrop(),
           insLocalGet(1), insStructGet(tnIdx, 1), insLocalSet(1),
@@ -132,7 +126,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, scopeCleanupF, {
           typeIdx: internFuncSig(cg, [scVt], [VTI32]),
           locals: [tnVt],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               insLocalGet(0), insStructGet(scIdx, 0), insLocalSet(1),
               insBlock(BTEmpty, insLoop(BTEmpty, clnLoop)),
               insLocalGet(0), insRefNullType(tnIdx), insStructSet(scIdx, 0),
@@ -144,7 +138,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, taskNewDoneF, {
           typeIdx: internFuncSig(cg, [scVt, VTAnyRef], [cVt]),
           locals: [cVt],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               insI32Const(1), insI32Const(0), insLocalGet(1), insRefNullType(kLay.closBaseIdx), insI32Const(0),
               insStructNew(cIdx), insLocalSet(2),
               insLocalGet(0),
@@ -158,7 +152,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
 
       // 5. `taskNewPending(scope) -> $TaskCell`
       let allocFidCode = match compAsyncOpt {
-        SomeVal(_) => bcatAll([
+        SomeVal(_) => ByteSeq.concatAll([
             insGlobalGet(3), insLocalTee(1), insI32Const(1), insI32Add(), insGlobalSet(3),
             insLocalGet(1), insGlobalSet(2)
         ]),
@@ -167,7 +161,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, taskNewPendingF, {
           typeIdx: internFuncSig(cg, [scVt], [cVt]),
           locals: [VTI32, cVt],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               allocFidCode,
               insI32Const(0), insLocalGet(1), insRefNullAny(), insRefNullType(kLay.closBaseIdx), insI32Const(0),
               insStructNew(cIdx), insLocalSet(2),
@@ -184,21 +178,21 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       let fnStTC = newDummyFnSt(2)
       let wLocTC = allocTempLocal(fnStTC, kVt)
       let restoreWaiterFidTC = match compAsyncOpt {
-        SomeVal(_) => bcatAll([insLocalGet(0), insStructGet(cIdx, 4), insGlobalSet(2)]),
+        SomeVal(_) => ByteSeq.concatAll([insLocalGet(0), insStructGet(cIdx, 4), insGlobalSet(2)]),
         NoneVal => BEmpty
       }
-      let codeTC = bcatAll([
+      let codeTC = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
           insIfElse(
             BTVal(VTAnyRef),
-            bcatAll([
+            ByteSeq.concatAll([
                 insLocalGet(0), insLocalGet(1), insStructSet(cIdx, 2),
                 insLocalGet(0), insI32Const(1), insStructSet(cIdx, 0),
                 insLocalGet(0), insStructGet(cIdx, 3), insLocalTee(wLocTC), insRefIsNull(),
                 insIfElse(
                   BTVal(VTAnyRef),
                   waitRetCode,
-                  SomeVal(bcatAll([
+                  SomeVal(ByteSeq.concatAll([
                         insLocalGet(0), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
                         restoreWaiterFidTC,
                         emitInvokeKCont(cg, fnStTC, insLocalGet(wLocTC), insLocalGet(1))
@@ -218,7 +212,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, taskGetSyncF, {
           typeIdx: internFuncSig(cg, [cVt], [VTAnyRef]),
           locals: [],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Ne(),
               insIfElse(BTEmpty, insUnreachable(), NoneVal),
               insLocalGet(0), insStructGet(cIdx, 2)
@@ -229,19 +223,19 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       let fnStAw = newDummyFnSt(2)
       let stLocAw = allocTempLocal(fnStAw, VTI32)
       let setWaiterFidAw = match compAsyncOpt {
-        SomeVal(_) => bcatAll([insLocalGet(0), insGlobalGet(2), insStructSet(cIdx, 4)]),
+        SomeVal(_) => ByteSeq.concatAll([insLocalGet(0), insGlobalGet(2), insStructSet(cIdx, 4)]),
         NoneVal => BEmpty
       }
-      let codeAw = bcatAll([
+      let codeAw = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(cIdx, 0), insLocalTee(stLocAw), insI32Const(1), insI32Eq(),
           insIfElse(
             BTVal(VTAnyRef),
-            emitInvokeKCont(cg, fnStAw, insLocalGet(1), bcat(insLocalGet(0), insStructGet(cIdx, 2))),
-            SomeVal(bcatAll([
+            emitInvokeKCont(cg, fnStAw, insLocalGet(1), insLocalGet(0).concat(insStructGet(cIdx, 2))),
+            SomeVal(ByteSeq.concatAll([
                   insLocalGet(stLocAw), insI32Eqz(),
                   insIfElse(
                     BTVal(VTAnyRef),
-                    bcatAll([
+                    ByteSeq.concatAll([
                         insLocalGet(0), insLocalGet(1), insStructSet(cIdx, 3),
                         setWaiterFidAw,
                         waitRetCode
@@ -261,16 +255,16 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       putCompiledFunc(cg, taskRaceSyncF, {
           typeIdx: internFuncSig(cg, [cVt, cVt], [VTI32]),
           locals: [],
-          code: bcatAll([
+          code: ByteSeq.concatAll([
               insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
               insIfElse(
                 BTVal(VTI32),
-                bcatAll([insLocalGet(1), insCall(taskCancelF), insDrop(), insI32Const(0)]),
-                SomeVal(bcatAll([
+                ByteSeq.concatAll([insLocalGet(1), insCall(taskCancelF), insDrop(), insI32Const(0)]),
+                SomeVal(ByteSeq.concatAll([
                       insLocalGet(1), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
                       insIfElse(
                         BTVal(VTI32),
-                        bcatAll([insLocalGet(0), insCall(taskCancelF), insDrop(), insI32Const(1)]),
+                        ByteSeq.concatAll([insLocalGet(0), insCall(taskCancelF), insDrop(), insI32Const(1)]),
                         SomeVal(insUnreachable())
                       )
                 ]))
@@ -293,16 +287,16 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
       let fnStRW = newDummyFnSt(2)
       let envLocRW = allocTempLocal(fnStRW, VTRefNull(raceClosSubIdx))
       let restoreFidRW = match compAsyncOpt {
-        SomeVal(_) => bcatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 4), insGlobalSet(2)]),
+        SomeVal(_) => ByteSeq.concatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 4), insGlobalSet(2)]),
         NoneVal => BEmpty
       }
-      let codeRW = bcatAll([
+      let codeRW = ByteSeq.concatAll([
           insLocalGet(0), insRefCastNonNull(raceClosSubIdx), insLocalTee(envLocRW),
           insStructGet(raceClosSubIdx, 1), insStructGet(flagRefIdx, 0),
           insIfElse(
             BTVal(VTAnyRef),
             waitRetCode,
-            SomeVal(bcatAll([
+            SomeVal(ByteSeq.concatAll([
                   insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 1), insI32Const(1), insStructSet(flagRefIdx, 0),
                   insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 2), insRefNullType(kLay.closBaseIdx), insStructSet(cIdx, 3),
                   insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 2), insCall(taskCancelF), insDrop(),
@@ -310,8 +304,8 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
                   emitInvokeKCont(
                     cg,
                     fnStRW,
-                    bcat(insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 3)),
-                    bcatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 5), insRefI31()])
+                    insLocalGet(envLocRW).concat(insStructGet(raceClosSubIdx, 3)),
+                    ByteSeq.concatAll([insLocalGet(envLocRW), insStructGet(raceClosSubIdx, 5), insRefI31()])
                   )
             ]))
           )
@@ -329,23 +323,23 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
         SomeVal(_) => insGlobalGet(2),
         NoneVal => insI32Const(0)
       }
-      let codeRC = bcatAll([
+      let codeRC = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
           insIfElse(
             BTVal(VTAnyRef),
-            bcatAll([
+            ByteSeq.concatAll([
                 insLocalGet(1), insCall(taskCancelF), insDrop(),
-                emitInvokeKCont(cg, fnStRC, insLocalGet(2), bcat(insI32Const(0), insRefI31()))
+                emitInvokeKCont(cg, fnStRC, insLocalGet(2), insI32Const(0).concat(insRefI31()))
             ]),
-            SomeVal(bcatAll([
+            SomeVal(ByteSeq.concatAll([
                   insLocalGet(1), insStructGet(cIdx, 0), insI32Const(1), insI32Eq(),
                   insIfElse(
                     BTVal(VTAnyRef),
-                    bcatAll([
+                    ByteSeq.concatAll([
                         insLocalGet(0), insCall(taskCancelF), insDrop(),
-                        emitInvokeKCont(cg, fnStRC, insLocalGet(2), bcat(insI32Const(1), insRefI31()))
+                        emitInvokeKCont(cg, fnStRC, insLocalGet(2), insI32Const(1).concat(insRefI31()))
                     ]),
-                    SomeVal(bcatAll([
+                    SomeVal(ByteSeq.concatAll([
                           insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
                           insLocalGet(1), insStructGet(cIdx, 0), insI32Eqz(),
                           insI32Or(), insI32Eqz(),
@@ -355,7 +349,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
                           insLocalGet(0), insStructGet(cIdx, 0), insI32Eqz(),
                           insIfElse(
                             BTEmpty,
-                            bcatAll([
+                            ByteSeq.concatAll([
                                 insLocalGet(0),
                                 insRefFunc(onRaceWinF), insLocalGet(flagLocRC), insLocalGet(1), insLocalGet(2), insLocalGet(fidLocRC), insI32Const(0),
                                 insStructNew(raceClosSubIdx),
@@ -367,7 +361,7 @@ pub fn ensureAsyncRtFuncs(cg: CGState) -> AsyncRtFuncs {
                           insLocalGet(1), insStructGet(cIdx, 0), insI32Eqz(),
                           insIfElse(
                             BTEmpty,
-                            bcatAll([
+                            ByteSeq.concatAll([
                                 insLocalGet(1),
                                 insRefFunc(onRaceWinF), insLocalGet(flagLocRC), insLocalGet(0), insLocalGet(2), insLocalGet(fidLocRC), insI32Const(1),
                                 insStructNew(raceClosSubIdx),
@@ -408,8 +402,8 @@ pub fn emitAsyncTaskBuiltin(
   } else if bName == "__setCurrFiber" {
     let fCode = argCodes[0]
     match refGet(cg.compRtOpt) {
-      SomeVal(rt) => if rt.wsNewIdx > 0 { bcatAll([fCode, insGlobalSet(2), insI32Const(0)]) } else { bcatAll([fCode, insDrop(), insI32Const(0)]) },
-      NoneVal => bcatAll([fCode, insDrop(), insI32Const(0)])
+      SomeVal(rt) => if rt.wsNewIdx > 0 { ByteSeq.concatAll([fCode, insGlobalSet(2), insI32Const(0)]) } else { ByteSeq.concatAll([fCode, insDrop(), insI32Const(0)]) },
+      NoneVal => ByteSeq.concatAll([fCode, insDrop(), insI32Const(0)])
     }
   } else if bName == "__enterBgFiber" {
     match refGet(cg.compRtOpt) {
@@ -417,7 +411,7 @@ pub fn emitAsyncTaskBuiltin(
         if rt.wsNewIdx > 0 {
           let oldLoc = allocTempLocal(fnSt, VTI32)
           let fidLoc = allocTempLocal(fnSt, VTI32)
-          bcatAll([
+          ByteSeq.concatAll([
               insGlobalGet(2), insLocalSet(oldLoc),
               insGlobalGet(3), insLocalTee(fidLoc), insI32Const(1), insI32Add(), insGlobalSet(3),
               insLocalGet(fidLoc), insGlobalSet(2),
@@ -433,26 +427,26 @@ pub fn emitAsyncTaskBuiltin(
     match refGet(cg.compRtOpt) {
       SomeVal(rt) => {
         if rt.wsNewIdx > 0 {
-          bcatAll([
+          ByteSeq.concatAll([
               insGlobalGet(4), insI32Const(0), insI32Ne(),
               insGlobalGet(1), insRefIsNull(),
               insI32And(),
               insIfElse(
                 BTVal(VTAnyRef),
-                bcatAll([
+                ByteSeq.concatAll([
                     insI32Const(0), insGlobalSet(4),
                     insGlobalGet(0), insI32Const(0), insI32Ne(),
-                    insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(rt.wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+                    insIfElse(BTEmpty, ByteSeq.concatAll([insGlobalGet(0), insCall(rt.wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
                     insI32Const(0), insRefI31()
                 ]),
-                SomeVal(bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]))
+                SomeVal(ByteSeq.concatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()]))
               )
           ])
         } else {
-          bcat(insI32Const(0), insRefI31())
+          insI32Const(0).concat(insRefI31())
         }
       },
-      NoneVal => bcat(insI32Const(0), insRefI31())
+      NoneVal => insI32Const(0).concat(insRefI31())
     }
   } else {
     let ar = ensureAsyncRtFuncs(cg)
@@ -460,23 +454,23 @@ pub fn emitAsyncTaskBuiltin(
     if bName == "__scopeNew" {
       callOp(ar.scopeNewIdx)
     } else if bName == "__scopeCleanup" {
-      bcat(argCodes[0], callOp(ar.scopeCleanupIdx))
+      argCodes[0].concat(callOp(ar.scopeCleanupIdx))
     } else if bName == "__taskNewDone" {
-      bcatAll([argCodes[0], argCodes[1], callOp(ar.taskNewDoneIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(ar.taskNewDoneIdx)])
     } else if bName == "__taskNewPending" {
-      bcat(argCodes[0], callOp(ar.taskNewPendingIdx))
+      argCodes[0].concat(callOp(ar.taskNewPendingIdx))
     } else if bName == "__taskComplete" {
-      bcatAll([argCodes[0], argCodes[1], callOp(ar.taskCompleteIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(ar.taskCompleteIdx)])
     } else if bName == "__taskGetSync" {
-      bcat(argCodes[0], callOp(ar.taskGetSyncIdx))
+      argCodes[0].concat(callOp(ar.taskGetSyncIdx))
     } else if bName == "__taskAwait$cps" {
-      bcatAll([argCodes[0], argCodes[1], callOp(ar.taskAwaitCpsIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(ar.taskAwaitCpsIdx)])
     } else if bName == "__taskCancel" {
-      bcat(argCodes[0], callOp(ar.taskCancelIdx))
+      argCodes[0].concat(callOp(ar.taskCancelIdx))
     } else if bName == "__taskRaceSync" {
-      bcatAll([argCodes[0], argCodes[1], callOp(ar.taskRaceSyncIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(ar.taskRaceSyncIdx)])
     } else {
-      bcatAll([argCodes[0], argCodes[1], argCodes[2], callOp(ar.taskRaceCpsIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(ar.taskRaceCpsIdx)])
     }
   }
 }
@@ -497,13 +491,13 @@ pub fn emitCompConcurrencyBuiltin(
   if bName == "streamNew" {
     callOp(rt.streamU8NewFuncIdx)
   } else if bName == "streamDropReadable" {
-    bcat(argCodes[0], callOp(rt.streamU8DropRFuncIdx))
+    argCodes[0].concat(callOp(rt.streamU8DropRFuncIdx))
   } else if bName == "streamDropWritable" {
-    bcat(argCodes[0], callOp(rt.streamU8DropWFuncIdx))
+    argCodes[0].concat(callOp(rt.streamU8DropWFuncIdx))
   } else if bName == "streamReadBytes$cps" {
-    bcatAll([argCodes[0], argCodes[1], argCodes[2], callOp(rt.streamU8ReadCpsFuncIdx)])
+    ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(rt.streamU8ReadCpsFuncIdx)])
   } else if bName == "streamWriteBytes$cps" {
-    bcatAll([argCodes[0], argCodes[1], argCodes[2], callOp(rt.streamU8WriteCpsFuncIdx)])
+    ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(rt.streamU8WriteCpsFuncIdx)])
   } else {
     let elemTy = if bName == "futureNew" {
       extractFutureElemTy(resTy)
@@ -511,20 +505,20 @@ pub fn emitCompConcurrencyBuiltin(
       extractFutureElemTy(arg0Ty)
     }
     let key = tyKey(closeTy(elemTy))
-    let fh = match smapGet(rt.futHelpers, key) {
+    let fh = match rt.futHelpers.get(key) {
       SomeVal(h) => h,
       NoneVal => fail(`codegen internal error: missing Future runtime helpers for '${key}'`)
     }
     if bName == "futureNew" {
       callOp(fh.newFuncIdx)
     } else if bName == "futureDropReadable" {
-      bcat(argCodes[0], callOp(fh.dropRFuncIdx))
+      argCodes[0].concat(callOp(fh.dropRFuncIdx))
     } else if bName == "futureDropWritable" {
-      bcat(argCodes[0], callOp(fh.dropWFuncIdx))
+      argCodes[0].concat(callOp(fh.dropWFuncIdx))
     } else if bName == "futureAwait$cps" {
-      bcatAll([argCodes[0], argCodes[1], callOp(fh.awaitCpsFuncIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(fh.awaitCpsFuncIdx)])
     } else {
-      bcatAll([argCodes[0], argCodes[1], argCodes[2], callOp(fh.writeCpsFuncIdx)])
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(fh.writeCpsFuncIdx)])
     }
   }
 }
@@ -533,7 +527,7 @@ pub fn emitZeroForFlatScalar(fs: FlatScalar) -> ByteSeq {
   match fs {
     FSI32 => insI32Const(0),
     FSI64 => insI64ConstSmall(0),
-    FSF32 => bcat(insI32Const(0), insF32ReinterpretI32()),
+    FSF32 => insI32Const(0).concat(insF32ReinterpretI32()),
     FSF64 => insF64ConstDec("0.0")
   }
 }
@@ -548,8 +542,8 @@ pub fn coerceFlatScalar(fromFs: FlatScalar, toFs: FlatScalar) -> ByteSeq {
     (FSI32, FSF32) => insF32ReinterpretI32(),
     (FSI32, FSI64) => insI64ExtendI32U(),
     (FSI64, FSI32) => insI32WrapI64(),
-    (FSF32, FSI64) => bcat(insI32ReinterpretF32(), insI64ExtendI32U()),
-    (FSI64, FSF32) => bcat(insI32WrapI64(), insF32ReinterpretI32()),
+    (FSF32, FSI64) => insI32ReinterpretF32().concat(insI64ExtendI32U()),
+    (FSI64, FSF32) => insI32WrapI64().concat(insF32ReinterpretI32()),
     (FSF64, FSI64) => insI64ReinterpretF64(),
     (FSI64, FSF64) => insF64ReinterpretI64(),
     _ => BEmpty
@@ -594,7 +588,7 @@ pub fn resolveCanonVarCases(cg: CGState, ct: CanonTy, rowaTy: Ty) -> { baseTypeI
       }
     },
     CVariant(_, _, _, cs, payOff, _, _) => {
-      let mapped = arrMapIdx(cs, fn(idx, c) => {
+      let mapped = cs.mapIdx(fn(idx, c) => {
           let cl = eLay.ctors[idx]
           let hasF = arrLen(cl.fields) > 0
           let fTy = if hasF { cl.fields[0] } else { TUnit }
@@ -612,7 +606,7 @@ pub fn emitUnboxNominalHandle(cg: CGState, rowaTy: Ty, valCode: ByteSeq) -> Byte
     other => fail(`codegen internal error: expected nominal handle enum, got ${ppTy(other)}`)
   }
   let subIdx = eLay.ctors[0].subIdx
-  bcatAll([valCode, insRefCastNonNull(subIdx), insStructGet(subIdx, 1)])
+  ByteSeq.concatAll([valCode, insRefCastNonNull(subIdx), insStructGet(subIdx, 1)])
 }
 
 pub fn emitBoxNominalHandle(cg: CGState, rowaTy: Ty, handleCode: ByteSeq) -> ByteSeq {
@@ -621,17 +615,17 @@ pub fn emitBoxNominalHandle(cg: CGState, rowaTy: Ty, handleCode: ByteSeq) -> Byt
     other => fail(`codegen internal error: expected nominal handle enum, got ${ppTy(other)}`)
   }
   let subIdx = eLay.ctors[0].subIdx
-  bcatAll([insI32Const(0), handleCode, insStructNew(subIdx)])
+  ByteSeq.concatAll([insI32Const(0), handleCode, insStructNew(subIdx)])
 }
 
 pub fn emitStoreDisc(addrLocal: Int, off: Int, dsz: Int, discCode: ByteSeq) -> ByteSeq {
   let stOp = if dsz == 1 { insI32Store8(off) } else if dsz == 2 { insI32Store16(off) } else { insI32Store(off) }
-  bcatAll([insLocalGet(addrLocal), discCode, stOp])
+  ByteSeq.concatAll([insLocalGet(addrLocal), discCode, stOp])
 }
 
 pub fn emitLoadDisc(addrLocal: Int, off: Int, dsz: Int) -> ByteSeq {
   let ldOp = if dsz == 1 { insI32Load8U(off) } else if dsz == 2 { insI32Load16U(off) } else { insI32Load(off) }
-  bcat(insLocalGet(addrLocal), ldOp)
+  insLocalGet(addrLocal).concat(ldOp)
 }
 
 // Store a Rowa WasmGC value (`valCode` of `rowaTy`) into linear memory at `local.get(addrLocal) + staticOff`
@@ -646,20 +640,20 @@ pub fn emitCanonStoreAt(
   valCode: ByteSeq
 ) -> ByteSeq {
   match ct {
-    CBool => bcatAll([insLocalGet(addrLocal), valCode, insI32Const(1), insI32And(), insI32Store8(staticOff)]),
-    CS8 | CU8 => bcatAll([insLocalGet(addrLocal), valCode, insI32Store8(staticOff)]),
-    CS16 | CU16 => bcatAll([insLocalGet(addrLocal), valCode, insI32Store16(staticOff)]),
-    CS32 | CU32 | CChar => bcatAll([insLocalGet(addrLocal), valCode, insI32Store(staticOff)]),
-    CS64 | CU64 => bcatAll([insLocalGet(addrLocal), valCode, insI64Store(staticOff)]),
-    CF32 => bcatAll([insLocalGet(addrLocal), valCode, insF32DemoteF64(), insF32Store(staticOff)]),
-    CF64 => bcatAll([insLocalGet(addrLocal), valCode, insF64Store(staticOff)]),
+    CBool => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insI32Const(1), insI32And(), insI32Store8(staticOff)]),
+    CS8 | CU8 => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insI32Store8(staticOff)]),
+    CS16 | CU16 => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insI32Store16(staticOff)]),
+    CS32 | CU32 | CChar => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insI32Store(staticOff)]),
+    CS64 | CU64 => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insI64Store(staticOff)]),
+    CF32 => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insF32DemoteF64(), insF32Store(staticOff)]),
+    CF64 => ByteSeq.concatAll([insLocalGet(addrLocal), valCode, insF64Store(staticOff)]),
     COwn(_, _, _) | CBorrow(_, _, _) | CStream(_, _) | CFuture(_, _) => {
-      bcatAll([insLocalGet(addrLocal), emitUnboxNominalHandle(cg, rowaTy, valCode), insI32Store(staticOff)])
+      ByteSeq.concatAll([insLocalGet(addrLocal), emitUnboxNominalHandle(cg, rowaTy, valCode), insI32Store(staticOff)])
     },
     CString => {
       let arrLoc = allocTempLocal(fnSt, VTRefNull(byteArrTypeIdx()))
       let ptrLoc = allocTempLocal(fnSt, VTI32)
-      bcatAll([
+      ByteSeq.concatAll([
           valCode, insLocalTee(arrLoc),
           insCall(rt.lowerBytesIdx), insLocalSet(ptrLoc),
           insLocalGet(addrLocal), insLocalGet(ptrLoc), insI32Store(staticOff),
@@ -671,7 +665,7 @@ pub fn emitCanonStoreAt(
       if isByteSlice {
         let arrLoc = allocTempLocal(fnSt, VTRefNull(byteArrTypeIdx()))
         let ptrLoc = allocTempLocal(fnSt, VTI32)
-        bcatAll([
+        ByteSeq.concatAll([
             valCode, insLocalTee(arrLoc),
             insCall(rt.lowerBytesIdx), insLocalSet(ptrLoc),
             insLocalGet(addrLocal), insLocalGet(ptrLoc), insI32Store(staticOff),
@@ -691,17 +685,17 @@ pub fn emitCanonStoreAt(
         let elemAddrLoc = allocTempLocal(fnSt, VTI32)
         let elSz = canonTySize(elCt)
         let elAl = canonTyAlign(elCt)
-        let loopBody = bcatAll([
+        let loopBody = ByteSeq.concatAll([
             insLocalGet(iLoc), insLocalGet(lenLoc), insI32GeS(), insBrIf(1),
             insLocalGet(ptrLoc), insLocalGet(iLoc), insI32Const(elSz), insI32Mul(), insI32Add(), insLocalSet(elemAddrLoc),
             emitCanonStoreAt(
               cg, fnSt, rt, elCt, elRowaTy, elemAddrLoc, 0,
-              bcatAll([insLocalGet(arrLoc), insLocalGet(iLoc), insArrayGet(lay.rawIdx)])
+              ByteSeq.concatAll([insLocalGet(arrLoc), insLocalGet(iLoc), insArrayGet(lay.rawIdx)])
             ),
             insLocalGet(iLoc), insI32Const(1), insI32Add(), insLocalSet(iLoc),
             insBr(0)
         ])
-        bcatAll([
+        ByteSeq.concatAll([
             valCode, insLocalTee(viewLoc), insStructGet(lay.viewIdx, 0), insLocalSet(lenLoc),
             insLocalGet(viewLoc), insStructGet(lay.viewIdx, 1), insStructGet(lay.bufIdx, 1), insLocalSet(arrLoc),
             insI32Const(0), insI32Const(0), insI32Const(elAl),
@@ -720,23 +714,23 @@ pub fn emitCanonStoreAt(
         other => fail(`codegen internal error: CRecord expected TRecord, got ${ppTy(other)}`)
       }
       let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
-      let initCode = bcat(valCode, insLocalSet(recLoc))
+      let initCode = valCode.concat(insLocalSet(recLoc))
       loop({ i: 0, code: initCode }, fn(st) => {
           if st.i >= arrLen(fs) {
             Done(st.code)
           } else {
             let f = fs[st.i]
-            let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == f.rowaName)
+            let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == f.rowaName)
             let fRowaTy = rLay.fields[sIdx].ty
-            let fVal = bcat(insLocalGet(recLoc), insStructGet(rLay.structIdx, sIdx))
-            let nextCode = bcat(st.code, emitCanonStoreAt(cg, fnSt, rt, f.ty, fRowaTy, addrLocal, staticOff + f.offset, fVal))
+            let fVal = insLocalGet(recLoc).concat(insStructGet(rLay.structIdx, sIdx))
+            let nextCode = st.code.concat(emitCanonStoreAt(cg, fnSt, rt, f.ty, fRowaTy, addrLocal, staticOff + f.offset, fVal))
             Next({ i: st.i + 1, code: nextCode })
           }
       })
     },
     CFlags(items, sz, _) => {
       if sz == 0 {
-        bcat(valCode, insDrop())
+        valCode.concat(insDrop())
       } else {
         let rLay = match closeTy(rowaTy) {
           TRecord(r) => getRecordLayout(cg, r),
@@ -747,16 +741,16 @@ pub fn emitCanonStoreAt(
             if st.i >= arrLen(items) {
               Done(st.code)
             } else {
-              let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == items[st.i].rowaName)
-              let term = bcatAll([
+              let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == items[st.i].rowaName)
+              let term = ByteSeq.concatAll([
                   insLocalGet(recLoc), insStructGet(rLay.structIdx, sIdx),
                   insI32Const(1), insI32And(),
                   insI32Const(st.i), insI32Shl()
               ])
-              Next({ i: st.i + 1, code: bcatAll([st.code, term, insI32Or()]) })
+              Next({ i: st.i + 1, code: ByteSeq.concatAll([st.code, term, insI32Or()]) })
             }
         })
-        bcatAll([
+        ByteSeq.concatAll([
             valCode, insLocalSet(recLoc),
             emitStoreDisc(addrLocal, staticOff, sz, bitsCode)
         ])
@@ -767,7 +761,7 @@ pub fn emitCanonStoreAt(
         TEnum(en, targs) => getEnumLayout(cg, en, targs),
         other => fail(`codegen internal error: CEnum expected TEnum, got ${ppTy(other)}`)
       }
-      let discCode = bcat(valCode, insStructGet(eLay.baseTypeIdx, 0))
+      let discCode = valCode.concat(insStructGet(eLay.baseTypeIdx, 0))
       emitStoreDisc(addrLocal, staticOff, sz, discCode)
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
@@ -784,16 +778,16 @@ pub fn emitCanonStoreAt(
             let storeTag = emitStoreDisc(addrLocal, staticOff, dsz, insI32Const(st.ci))
             let storePay = match c.canonPayloadOpt {
               SomeVal(pCt) => {
-                let fVal = bcatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
+                let fVal = ByteSeq.concatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
                 emitCanonStoreAt(cg, fnSt, rt, pCt, c.rowaFieldTy, addrLocal, staticOff + vInfo.payOff, fVal)
               },
               NoneVal => BEmpty
             }
-            let branchBody = bcat(storeTag, storePay)
+            let branchBody = storeTag.concat(storePay)
             let nextAcc = if st.ci == lastIdx {
               branchBody
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(tagLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTEmpty, branchBody, SomeVal(st.acc))
               ])
@@ -801,7 +795,7 @@ pub fn emitCanonStoreAt(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([
+      ByteSeq.concatAll([
           valCode, insLocalTee(vLoc), insStructGet(vInfo.baseTypeIdx, 0), insLocalSet(tagLoc),
           cascade
       ])
@@ -820,20 +814,20 @@ pub fn emitCanonLoadAt(
   staticOff: Int
 ) -> ByteSeq {
   match ct {
-    CBool => bcatAll([insLocalGet(addrLocal), insI32Load8U(staticOff), insI32Const(0), insI32Ne()]),
-    CS8 => bcat(insLocalGet(addrLocal), insI32Load8S(staticOff)),
-    CU8 => bcat(insLocalGet(addrLocal), insI32Load8U(staticOff)),
-    CS16 => bcat(insLocalGet(addrLocal), insI32Load16S(staticOff)),
-    CU16 => bcat(insLocalGet(addrLocal), insI32Load16U(staticOff)),
-    CS32 | CU32 | CChar => bcat(insLocalGet(addrLocal), insI32Load(staticOff)),
-    CS64 | CU64 => bcat(insLocalGet(addrLocal), insI64Load(staticOff)),
-    CF32 => bcatAll([insLocalGet(addrLocal), insF32Load(staticOff), insF64PromoteF32()]),
-    CF64 => bcat(insLocalGet(addrLocal), insF64Load(staticOff)),
+    CBool => ByteSeq.concatAll([insLocalGet(addrLocal), insI32Load8U(staticOff), insI32Const(0), insI32Ne()]),
+    CS8 => insLocalGet(addrLocal).concat(insI32Load8S(staticOff)),
+    CU8 => insLocalGet(addrLocal).concat(insI32Load8U(staticOff)),
+    CS16 => insLocalGet(addrLocal).concat(insI32Load16S(staticOff)),
+    CU16 => insLocalGet(addrLocal).concat(insI32Load16U(staticOff)),
+    CS32 | CU32 | CChar => insLocalGet(addrLocal).concat(insI32Load(staticOff)),
+    CS64 | CU64 => insLocalGet(addrLocal).concat(insI64Load(staticOff)),
+    CF32 => ByteSeq.concatAll([insLocalGet(addrLocal), insF32Load(staticOff), insF64PromoteF32()]),
+    CF64 => insLocalGet(addrLocal).concat(insF64Load(staticOff)),
     COwn(_, _, _) | CBorrow(_, _, _) | CStream(_, _) | CFuture(_, _) => {
-      emitBoxNominalHandle(cg, rowaTy, bcat(insLocalGet(addrLocal), insI32Load(staticOff)))
+      emitBoxNominalHandle(cg, rowaTy, insLocalGet(addrLocal).concat(insI32Load(staticOff)))
     },
     CString => {
-      bcatAll([
+      ByteSeq.concatAll([
           insLocalGet(addrLocal), insI32Load(staticOff),
           insLocalGet(addrLocal), insI32Load(staticOff + 4),
           insCall(rt.liftBytesIdx)
@@ -842,7 +836,7 @@ pub fn emitCanonLoadAt(
     CList(elCt) => {
       let isByteSlice = match closeTy(rowaTy) { TBytes => true, _ => false }
       if isByteSlice {
-        bcatAll([
+        ByteSeq.concatAll([
             insLocalGet(addrLocal), insI32Load(staticOff),
             insLocalGet(addrLocal), insI32Load(staticOff + 4),
             insCall(rt.liftBytesIdx)
@@ -859,7 +853,7 @@ pub fn emitCanonLoadAt(
         let iLoc = allocTempLocal(fnSt, VTI32)
         let elemAddrLoc = allocTempLocal(fnSt, VTI32)
         let elSz = canonTySize(elCt)
-        let loopBody = bcatAll([
+        let loopBody = ByteSeq.concatAll([
             insLocalGet(iLoc), insLocalGet(lenLoc), insI32GeS(), insBrIf(1),
             insLocalGet(ptrLoc), insLocalGet(iLoc), insI32Const(elSz), insI32Mul(), insI32Add(), insLocalSet(elemAddrLoc),
             insLocalGet(dstLoc),
@@ -869,7 +863,7 @@ pub fn emitCanonLoadAt(
             insLocalGet(iLoc), insI32Const(1), insI32Add(), insLocalSet(iLoc),
             insBr(0)
         ])
-        bcatAll([
+        ByteSeq.concatAll([
             insLocalGet(addrLocal), insI32Load(staticOff), insLocalSet(ptrLoc),
             insLocalGet(addrLocal), insI32Load(staticOff + 4), insLocalTee(lenLoc),
             insArrayNewDefault(lay.rawIdx), insLocalSet(dstLoc),
@@ -893,10 +887,10 @@ pub fn emitCanonLoadAt(
             Done(st)
           } else {
             let f = fs[st.i]
-            let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == f.rowaName)
+            let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == f.rowaName)
             let fTy = rLay.fields[sIdx].ty
             let loc = allocTempLocal(fnSt, toValType(cg, fTy))
-            let nextPre = bcatAll([st.preCode, emitCanonLoadAt(cg, fnSt, rt, f.ty, fTy, addrLocal, staticOff + f.offset), insLocalSet(loc)])
+            let nextPre = ByteSeq.concatAll([st.preCode, emitCanonLoadAt(cg, fnSt, rt, f.ty, fTy, addrLocal, staticOff + f.offset), insLocalSet(loc)])
             let nextLocs = arrPush(st.fieldLocs, { rowaName: f.rowaName, loc: loc })
             Next({ i: st.i + 1, fieldLocs: nextLocs, preCode: nextPre })
           }
@@ -906,14 +900,14 @@ pub fn emitCanonLoadAt(
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
-            let hitLoc = match arrFind(loaded.fieldLocs, fn(fl) => fl.rowaName == lbl) {
+            let hitLoc = match loaded.fieldLocs.find(fn(fl) => fl.rowaName == lbl) {
               SomeVal(fl) => fl.loc,
               NoneVal => fail(`codegen internal error: missing record field '${lbl}' in CRecord load`)
             }
-            Next({ k: st.k + 1, code: bcat(st.code, insLocalGet(hitLoc)) })
+            Next({ k: st.k + 1, code: st.code.concat(insLocalGet(hitLoc)) })
           }
       })
-      bcatAll([loaded.preCode, pushOrdered, insStructNew(rLay.structIdx)])
+      ByteSeq.concatAll([loaded.preCode, pushOrdered, insStructNew(rLay.structIdx)])
     },
     CFlags(items, sz, _) => {
       let rLay = match closeTy(rowaTy) {
@@ -927,15 +921,15 @@ pub fn emitCanonLoadAt(
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
-            let bitIdx = arrFindIdx(items, fn(it) => it.rowaName == lbl)
-            let nextCode = bcatAll([
+            let bitIdx = items.findIdx(fn(it) => it.rowaName == lbl)
+            let nextCode = ByteSeq.concatAll([
                 st.code,
                 insLocalGet(bitsLoc), insI32Const(bitIdx), insI32ShrU(), insI32Const(1), insI32And()
             ])
             Next({ k: st.k + 1, code: nextCode })
           }
       })
-      bcatAll([loadBits, insLocalSet(bitsLoc), pushFields, insStructNew(rLay.structIdx)])
+      ByteSeq.concatAll([loadBits, insLocalSet(bitsLoc), pushFields, insStructNew(rLay.structIdx)])
     },
     CEnum(_, _, _, cases, sz, _) => {
       let eLay = match closeTy(rowaTy) {
@@ -950,11 +944,11 @@ pub fn emitCanonLoadAt(
             Done(st.acc)
           } else {
             let subIdx = eLay.ctors[st.ci].subIdx
-            let mk = bcat(insI32Const(st.ci), insStructNew(subIdx))
+            let mk = insI32Const(st.ci).concat(insStructNew(subIdx))
             let nextAcc = if st.ci == lastIdx {
               mk
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(discLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTVal(resVt), mk, SomeVal(st.acc))
               ])
@@ -962,7 +956,7 @@ pub fn emitCanonLoadAt(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([emitLoadDisc(addrLocal, staticOff, sz), insLocalSet(discLoc), cascade])
+      ByteSeq.concatAll([emitLoadDisc(addrLocal, staticOff, sz), insLocalSet(discLoc), cascade])
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
@@ -977,7 +971,7 @@ pub fn emitCanonLoadAt(
             let c = vInfo.cases[st.ci]
             let mk = match c.canonPayloadOpt {
               SomeVal(pCt) => {
-                bcatAll([
+                ByteSeq.concatAll([
                     insI32Const(st.ci),
                     emitCanonLoadAt(cg, fnSt, rt, pCt, c.rowaFieldTy, addrLocal, staticOff + vInfo.payOff),
                     insStructNew(c.subIdx)
@@ -985,16 +979,16 @@ pub fn emitCanonLoadAt(
               },
               NoneVal => {
                 if c.hasRowaField {
-                  bcatAll([insI32Const(st.ci), insI32Const(0), insStructNew(c.subIdx)])
+                  ByteSeq.concatAll([insI32Const(st.ci), insI32Const(0), insStructNew(c.subIdx)])
                 } else {
-                  bcat(insI32Const(st.ci), insStructNew(c.subIdx))
+                  insI32Const(st.ci).concat(insStructNew(c.subIdx))
                 }
               }
             }
             let nextAcc = if st.ci == lastIdx {
               mk
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(discLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTVal(resVt), mk, SomeVal(st.acc))
               ])
@@ -1002,7 +996,7 @@ pub fn emitCanonLoadAt(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([emitLoadDisc(addrLocal, staticOff, dsz), insLocalSet(discLoc), cascade])
+      ByteSeq.concatAll([emitLoadDisc(addrLocal, staticOff, dsz), insLocalSet(discLoc), cascade])
     }
   }
 }
@@ -1020,37 +1014,37 @@ pub fn emitCanonLowerIntoFlatSlots(
 ) -> ByteSeq {
   let setSlot = fn(relIdx: Int, ownFs: FlatScalar, exprCode: ByteSeq) => {
     let slot = targetSlots[slotBase + relIdx]
-    bcatAll([exprCode, coerceFlatScalar(ownFs, slot.fs), insLocalSet(slot.loc)])
+    ByteSeq.concatAll([exprCode, coerceFlatScalar(ownFs, slot.fs), insLocalSet(slot.loc)])
   }
   match ct {
-    CBool => setSlot(0, FSI32, bcatAll([valCode, insI32Const(1), insI32And()])),
+    CBool => setSlot(0, FSI32, ByteSeq.concatAll([valCode, insI32Const(1), insI32And()])),
     CS8 => setSlot(0, FSI32, valCode),
-    CU8 => setSlot(0, FSI32, bcatAll([valCode, insI32Const(255), insI32And()])),
+    CU8 => setSlot(0, FSI32, ByteSeq.concatAll([valCode, insI32Const(255), insI32And()])),
     CS16 => setSlot(0, FSI32, valCode),
-    CU16 => setSlot(0, FSI32, bcatAll([valCode, insI32Const(65535), insI32And()])),
+    CU16 => setSlot(0, FSI32, ByteSeq.concatAll([valCode, insI32Const(65535), insI32And()])),
     CS32 | CU32 | CChar => setSlot(0, FSI32, valCode),
     CS64 | CU64 => setSlot(0, FSI64, valCode),
-    CF32 => setSlot(0, FSF32, bcat(valCode, insF32DemoteF64())),
+    CF32 => setSlot(0, FSF32, valCode.concat(insF32DemoteF64())),
     CF64 => setSlot(0, FSF64, valCode),
     COwn(_, _, _) | CBorrow(_, _, _) | CStream(_, _) | CFuture(_, _) => {
       setSlot(0, FSI32, emitUnboxNominalHandle(cg, rowaTy, valCode))
     },
     CString => {
       let arrLoc = allocTempLocal(fnSt, VTRefNull(byteArrTypeIdx()))
-      bcatAll([
+      ByteSeq.concatAll([
           valCode, insLocalSet(arrLoc),
-          setSlot(0, FSI32, bcat(insLocalGet(arrLoc), insCall(rt.lowerBytesIdx))),
-          setSlot(1, FSI32, bcat(insLocalGet(arrLoc), insArrayLen()))
+          setSlot(0, FSI32, insLocalGet(arrLoc).concat(insCall(rt.lowerBytesIdx))),
+          setSlot(1, FSI32, insLocalGet(arrLoc).concat(insArrayLen()))
       ])
     },
     CList(elCt) => {
       let isByteSlice = match closeTy(rowaTy) { TBytes => true, _ => false }
       if isByteSlice {
         let arrLoc = allocTempLocal(fnSt, VTRefNull(byteArrTypeIdx()))
-        bcatAll([
+        ByteSeq.concatAll([
             valCode, insLocalSet(arrLoc),
-            setSlot(0, FSI32, bcat(insLocalGet(arrLoc), insCall(rt.lowerBytesIdx))),
-            setSlot(1, FSI32, bcat(insLocalGet(arrLoc), insArrayLen()))
+            setSlot(0, FSI32, insLocalGet(arrLoc).concat(insCall(rt.lowerBytesIdx))),
+            setSlot(1, FSI32, insLocalGet(arrLoc).concat(insArrayLen()))
         ])
       } else {
         // Reuse linear-memory list store into a 8-byte `(ptr, len)` temp cell, or directly allocate & store!
@@ -1067,17 +1061,17 @@ pub fn emitCanonLowerIntoFlatSlots(
         let elemAddrLoc = allocTempLocal(fnSt, VTI32)
         let elSz = canonTySize(elCt)
         let elAl = canonTyAlign(elCt)
-        let loopBody = bcatAll([
+        let loopBody = ByteSeq.concatAll([
             insLocalGet(iLoc), insLocalGet(lenLoc), insI32GeS(), insBrIf(1),
             insLocalGet(ptrLoc), insLocalGet(iLoc), insI32Const(elSz), insI32Mul(), insI32Add(), insLocalSet(elemAddrLoc),
             emitCanonStoreAt(
               cg, fnSt, rt, elCt, elRowaTy, elemAddrLoc, 0,
-              bcatAll([insLocalGet(arrLoc), insLocalGet(iLoc), insArrayGet(lay.rawIdx)])
+              ByteSeq.concatAll([insLocalGet(arrLoc), insLocalGet(iLoc), insArrayGet(lay.rawIdx)])
             ),
             insLocalGet(iLoc), insI32Const(1), insI32Add(), insLocalSet(iLoc),
             insBr(0)
         ])
-        bcatAll([
+        ByteSeq.concatAll([
             valCode, insLocalTee(viewLoc), insStructGet(lay.viewIdx, 0), insLocalSet(lenLoc),
             insLocalGet(viewLoc), insStructGet(lay.viewIdx, 1), insStructGet(lay.bufIdx, 1), insLocalSet(arrLoc),
             insI32Const(0), insI32Const(0), insI32Const(elAl),
@@ -1096,23 +1090,23 @@ pub fn emitCanonLowerIntoFlatSlots(
         other => fail(`codegen internal error: CRecord flat expected TRecord, got ${ppTy(other)}`)
       }
       let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
-      let initCode = bcat(valCode, insLocalSet(recLoc))
+      let initCode = valCode.concat(insLocalSet(recLoc))
       loop({ i: 0, curSlot: slotBase, code: initCode }, fn(st) => {
           if st.i >= arrLen(fs) {
             Done(st.code)
           } else {
             let f = fs[st.i]
-            let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == f.rowaName)
+            let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == f.rowaName)
             let fTy = rLay.fields[sIdx].ty
-            let fVal = bcat(insLocalGet(recLoc), insStructGet(rLay.structIdx, sIdx))
-            let nextCode = bcat(st.code, emitCanonLowerIntoFlatSlots(cg, fnSt, rt, f.ty, fTy, fVal, targetSlots, st.curSlot))
+            let fVal = insLocalGet(recLoc).concat(insStructGet(rLay.structIdx, sIdx))
+            let nextCode = st.code.concat(emitCanonLowerIntoFlatSlots(cg, fnSt, rt, f.ty, fTy, fVal, targetSlots, st.curSlot))
             Next({ i: st.i + 1, curSlot: st.curSlot + arrLen(canonTyFlat(f.ty)), code: nextCode })
           }
       })
     },
     CFlags(items, sz, _) => {
       if sz == 0 {
-        bcat(valCode, insDrop())
+        valCode.concat(insDrop())
       } else {
         let rLay = match closeTy(rowaTy) {
           TRecord(r) => getRecordLayout(cg, r),
@@ -1123,16 +1117,16 @@ pub fn emitCanonLowerIntoFlatSlots(
             if st.i >= arrLen(items) {
               Done(st.code)
             } else {
-              let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == items[st.i].rowaName)
-              let term = bcatAll([
+              let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == items[st.i].rowaName)
+              let term = ByteSeq.concatAll([
                   insLocalGet(recLoc), insStructGet(rLay.structIdx, sIdx),
                   insI32Const(1), insI32And(),
                   insI32Const(st.i), insI32Shl()
               ])
-              Next({ i: st.i + 1, code: bcatAll([st.code, term, insI32Or()]) })
+              Next({ i: st.i + 1, code: ByteSeq.concatAll([st.code, term, insI32Or()]) })
             }
         })
-        bcatAll([valCode, insLocalSet(recLoc), setSlot(0, FSI32, bitsCode)])
+        ByteSeq.concatAll([valCode, insLocalSet(recLoc), setSlot(0, FSI32, bitsCode)])
       }
     },
     CEnum(_, _, _, _, _, _) => {
@@ -1140,7 +1134,7 @@ pub fn emitCanonLowerIntoFlatSlots(
         TEnum(en, targs) => getEnumLayout(cg, en, targs),
         other => fail(`codegen internal error: CEnum flat expected TEnum, got ${ppTy(other)}`)
       }
-      setSlot(0, FSI32, bcat(valCode, insStructGet(eLay.baseTypeIdx, 0)))
+      setSlot(0, FSI32, valCode.concat(insStructGet(eLay.baseTypeIdx, 0)))
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
@@ -1156,9 +1150,9 @@ pub fn emitCanonLowerIntoFlatSlots(
             let tagCode = setSlot(0, FSI32, insI32Const(st.ci))
             let payRes = match c.canonPayloadOpt {
               SomeVal(pCt) => {
-                let fVal = bcatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
+                let fVal = ByteSeq.concatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
                 {
-                  code: bcat(tagCode, emitCanonLowerIntoFlatSlots(cg, fnSt, rt, pCt, c.rowaFieldTy, fVal, targetSlots, slotBase + 1)),
+                  code: tagCode.concat(emitCanonLowerIntoFlatSlots(cg, fnSt, rt, pCt, c.rowaFieldTy, fVal, targetSlots, slotBase + 1)),
                   usedSlots: arrLen(canonTyFlat(pCt))
                 }
               },
@@ -1171,14 +1165,14 @@ pub fn emitCanonLowerIntoFlatSlots(
                   let zSlot = targetSlots[slotBase + zSt.zIdx]
                   Next({
                       zIdx: zSt.zIdx + 1,
-                      code: bcatAll([zSt.code, emitZeroForFlatScalar(zSlot.fs), insLocalSet(zSlot.loc)])
+                      code: ByteSeq.concatAll([zSt.code, emitZeroForFlatScalar(zSlot.fs), insLocalSet(zSlot.loc)])
                   })
                 }
             })
             let nextAcc = if st.ci == lastIdx {
               branchCode
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(tagLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTEmpty, branchCode, SomeVal(st.acc))
               ])
@@ -1186,7 +1180,7 @@ pub fn emitCanonLowerIntoFlatSlots(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([
+      ByteSeq.concatAll([
           valCode, insLocalTee(vLoc), insStructGet(vInfo.baseTypeIdx, 0), insLocalSet(tagLoc),
           cascade
       ])
@@ -1206,28 +1200,28 @@ pub fn emitCanonLiftFromFlatSlots(
 ) -> ByteSeq {
   let getSlot = fn(relIdx: Int, wantFs: FlatScalar) => {
     let slot = sourceSlots[slotBase + relIdx]
-    bcat(insLocalGet(slot.loc), coerceFlatScalar(slot.fs, wantFs))
+    insLocalGet(slot.loc).concat(coerceFlatScalar(slot.fs, wantFs))
   }
   match ct {
-    CBool => bcatAll([getSlot(0, FSI32), insI32Const(0), insI32Ne()]),
-    CS8 => bcatAll([getSlot(0, FSI32), insI32Const(24), insI32Shl(), insI32Const(24), insI32DivS()]),
-    CU8 => bcatAll([getSlot(0, FSI32), insI32Const(255), insI32And()]),
-    CS16 => bcatAll([getSlot(0, FSI32), insI32Const(16), insI32Shl(), insI32Const(16), insI32DivS()]),
-    CU16 => bcatAll([getSlot(0, FSI32), insI32Const(65535), insI32And()]),
+    CBool => ByteSeq.concatAll([getSlot(0, FSI32), insI32Const(0), insI32Ne()]),
+    CS8 => ByteSeq.concatAll([getSlot(0, FSI32), insI32Const(24), insI32Shl(), insI32Const(24), insI32DivS()]),
+    CU8 => ByteSeq.concatAll([getSlot(0, FSI32), insI32Const(255), insI32And()]),
+    CS16 => ByteSeq.concatAll([getSlot(0, FSI32), insI32Const(16), insI32Shl(), insI32Const(16), insI32DivS()]),
+    CU16 => ByteSeq.concatAll([getSlot(0, FSI32), insI32Const(65535), insI32And()]),
     CS32 | CU32 | CChar => getSlot(0, FSI32),
     CS64 | CU64 => getSlot(0, FSI64),
-    CF32 => bcat(getSlot(0, FSF32), insF64PromoteF32()),
+    CF32 => getSlot(0, FSF32).concat(insF64PromoteF32()),
     CF64 => getSlot(0, FSF64),
     COwn(_, _, _) | CBorrow(_, _, _) | CStream(_, _) | CFuture(_, _) => {
       emitBoxNominalHandle(cg, rowaTy, getSlot(0, FSI32))
     },
     CString => {
-      bcatAll([getSlot(0, FSI32), getSlot(1, FSI32), insCall(rt.liftBytesIdx)])
+      ByteSeq.concatAll([getSlot(0, FSI32), getSlot(1, FSI32), insCall(rt.liftBytesIdx)])
     },
     CList(elCt) => {
       let isByteSlice = match closeTy(rowaTy) { TBytes => true, _ => false }
       if isByteSlice {
-        bcatAll([getSlot(0, FSI32), getSlot(1, FSI32), insCall(rt.liftBytesIdx)])
+        ByteSeq.concatAll([getSlot(0, FSI32), getSlot(1, FSI32), insCall(rt.liftBytesIdx)])
       } else {
         let elRowaTy = match closeTy(rowaTy) {
           TArray(et) => et,
@@ -1240,7 +1234,7 @@ pub fn emitCanonLiftFromFlatSlots(
         let iLoc = allocTempLocal(fnSt, VTI32)
         let elemAddrLoc = allocTempLocal(fnSt, VTI32)
         let elSz = canonTySize(elCt)
-        let loopBody = bcatAll([
+        let loopBody = ByteSeq.concatAll([
             insLocalGet(iLoc), insLocalGet(lenLoc), insI32GeS(), insBrIf(1),
             insLocalGet(ptrLoc), insLocalGet(iLoc), insI32Const(elSz), insI32Mul(), insI32Add(), insLocalSet(elemAddrLoc),
             insLocalGet(dstLoc),
@@ -1250,7 +1244,7 @@ pub fn emitCanonLiftFromFlatSlots(
             insLocalGet(iLoc), insI32Const(1), insI32Add(), insLocalSet(iLoc),
             insBr(0)
         ])
-        bcatAll([
+        ByteSeq.concatAll([
             getSlot(0, FSI32), insLocalSet(ptrLoc),
             getSlot(1, FSI32), insLocalTee(lenLoc),
             insArrayNewDefault(lay.rawIdx), insLocalSet(dstLoc),
@@ -1274,10 +1268,10 @@ pub fn emitCanonLiftFromFlatSlots(
             Done(st)
           } else {
             let f = fs[st.i]
-            let sIdx = arrFindIdx(rLay.fields, fn(rf) => rf.label == f.rowaName)
+            let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == f.rowaName)
             let fTy = rLay.fields[sIdx].ty
             let loc = allocTempLocal(fnSt, toValType(cg, fTy))
-            let nextPre = bcatAll([st.preCode, emitCanonLiftFromFlatSlots(cg, fnSt, rt, f.ty, fTy, sourceSlots, st.curSlot), insLocalSet(loc)])
+            let nextPre = ByteSeq.concatAll([st.preCode, emitCanonLiftFromFlatSlots(cg, fnSt, rt, f.ty, fTy, sourceSlots, st.curSlot), insLocalSet(loc)])
             let nextLocs = arrPush(st.fieldLocs, { rowaName: f.rowaName, loc: loc })
             Next({
                 i: st.i + 1,
@@ -1292,14 +1286,14 @@ pub fn emitCanonLiftFromFlatSlots(
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
-            let hitLoc = match arrFind(lifted.fieldLocs, fn(fl) => fl.rowaName == lbl) {
+            let hitLoc = match lifted.fieldLocs.find(fn(fl) => fl.rowaName == lbl) {
               SomeVal(fl) => fl.loc,
               NoneVal => fail(`codegen internal error: missing record field '${lbl}' in CRecord flat lift`)
             }
-            Next({ k: st.k + 1, code: bcat(st.code, insLocalGet(hitLoc)) })
+            Next({ k: st.k + 1, code: st.code.concat(insLocalGet(hitLoc)) })
           }
       })
-      bcatAll([lifted.preCode, pushOrdered, insStructNew(rLay.structIdx)])
+      ByteSeq.concatAll([lifted.preCode, pushOrdered, insStructNew(rLay.structIdx)])
     },
     CFlags(items, sz, _) => {
       let rLay = match closeTy(rowaTy) {
@@ -1313,15 +1307,15 @@ pub fn emitCanonLiftFromFlatSlots(
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
-            let bitIdx = arrFindIdx(items, fn(it) => it.rowaName == lbl)
-            let nextCode = bcatAll([
+            let bitIdx = items.findIdx(fn(it) => it.rowaName == lbl)
+            let nextCode = ByteSeq.concatAll([
                 st.code,
                 insLocalGet(bitsLoc), insI32Const(bitIdx), insI32ShrU(), insI32Const(1), insI32And()
             ])
             Next({ k: st.k + 1, code: nextCode })
           }
       })
-      bcatAll([loadBits, insLocalSet(bitsLoc), pushFields, insStructNew(rLay.structIdx)])
+      ByteSeq.concatAll([loadBits, insLocalSet(bitsLoc), pushFields, insStructNew(rLay.structIdx)])
     },
     CEnum(_, _, _, cases, _, _) => {
       let eLay = match closeTy(rowaTy) {
@@ -1336,11 +1330,11 @@ pub fn emitCanonLiftFromFlatSlots(
             Done(st.acc)
           } else {
             let subIdx = eLay.ctors[st.ci].subIdx
-            let mk = bcat(insI32Const(st.ci), insStructNew(subIdx))
+            let mk = insI32Const(st.ci).concat(insStructNew(subIdx))
             let nextAcc = if st.ci == lastIdx {
               mk
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(discLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTVal(resVt), mk, SomeVal(st.acc))
               ])
@@ -1348,7 +1342,7 @@ pub fn emitCanonLiftFromFlatSlots(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([getSlot(0, FSI32), insLocalSet(discLoc), cascade])
+      ByteSeq.concatAll([getSlot(0, FSI32), insLocalSet(discLoc), cascade])
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
@@ -1362,7 +1356,7 @@ pub fn emitCanonLiftFromFlatSlots(
             let c = vInfo.cases[st.ci]
             let mk = match c.canonPayloadOpt {
               SomeVal(pCt) => {
-                bcatAll([
+                ByteSeq.concatAll([
                     insI32Const(st.ci),
                     emitCanonLiftFromFlatSlots(cg, fnSt, rt, pCt, c.rowaFieldTy, sourceSlots, slotBase + 1),
                     insStructNew(c.subIdx)
@@ -1370,16 +1364,16 @@ pub fn emitCanonLiftFromFlatSlots(
               },
               NoneVal => {
                 if c.hasRowaField {
-                  bcatAll([insI32Const(st.ci), insI32Const(0), insStructNew(c.subIdx)])
+                  ByteSeq.concatAll([insI32Const(st.ci), insI32Const(0), insStructNew(c.subIdx)])
                 } else {
-                  bcat(insI32Const(st.ci), insStructNew(c.subIdx))
+                  insI32Const(st.ci).concat(insStructNew(c.subIdx))
                 }
               }
             }
             let nextAcc = if st.ci == lastIdx {
               mk
             } else {
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(discLoc), insI32Const(st.ci), insI32Eq(),
                   insIfElse(BTVal(resVt), mk, SomeVal(st.acc))
               ])
@@ -1387,7 +1381,7 @@ pub fn emitCanonLiftFromFlatSlots(
             Next({ ci: st.ci - 1, acc: nextAcc })
           }
       })
-      bcatAll([getSlot(0, FSI32), insLocalSet(discLoc), cascade])
+      ByteSeq.concatAll([getSlot(0, FSI32), insLocalSet(discLoc), cascade])
     }
   }
 }
@@ -1400,7 +1394,7 @@ pub fn emitCabiByteHelpers(cg: CGState, reallocIdx: Int) -> { lowerBytesIdx: Int
   let lowerIdx = allocFuncIdx(cg)
   let lowerSig = internFuncSig(cg, [byteVt], [VTI32])
   // param 0: arr; locals: 1=len, 2=ptr, 3=i
-  let lowerLoop = bcatAll([
+  let lowerLoop = ByteSeq.concatAll([
       insLocalGet(3), insLocalGet(1), insI32GeS(), insBrIf(1),
       insLocalGet(2), insLocalGet(3), insI32Add(),
       insLocalGet(0), insLocalGet(3), insArrayGetU(bArrIdx),
@@ -1408,7 +1402,7 @@ pub fn emitCabiByteHelpers(cg: CGState, reallocIdx: Int) -> { lowerBytesIdx: Int
       insLocalGet(3), insI32Const(1), insI32Add(), insLocalSet(3),
       insBr(0)
   ])
-  let lowerCode = bcatAll([
+  let lowerCode = ByteSeq.concatAll([
       insLocalGet(0), insArrayLen(), insLocalSet(1),
       insI32Const(0), insI32Const(0), insI32Const(1), insLocalGet(1), insCall(reallocIdx), insLocalSet(2),
       insI32Const(0), insLocalSet(3),
@@ -1420,7 +1414,7 @@ pub fn emitCabiByteHelpers(cg: CGState, reallocIdx: Int) -> { lowerBytesIdx: Int
   let liftIdx = allocFuncIdx(cg)
   let liftSig = internFuncSig(cg, [VTI32, VTI32], [byteVt])
   // params: 0=ptr, 1=len; locals: 2=arr, 3=i
-  let liftLoop = bcatAll([
+  let liftLoop = ByteSeq.concatAll([
       insLocalGet(3), insLocalGet(1), insI32GeS(), insBrIf(1),
       insLocalGet(2), insLocalGet(3),
       insLocalGet(0), insLocalGet(3), insI32Add(), insI32Load8U(0),
@@ -1428,7 +1422,7 @@ pub fn emitCabiByteHelpers(cg: CGState, reallocIdx: Int) -> { lowerBytesIdx: Int
       insLocalGet(3), insI32Const(1), insI32Add(), insLocalSet(3),
       insBr(0)
   ])
-  let liftCode = bcatAll([
+  let liftCode = ByteSeq.concatAll([
       insLocalGet(1), insArrayNewDefault(bArrIdx), insLocalSet(2),
       insI32Const(0), insLocalSet(3),
       insBlock(BTEmpty, insLoop(BTEmpty, liftLoop)),
@@ -1474,23 +1468,23 @@ pub fn emitAsyncCancelHelpers(
   let nIdx = waitNodeTypeIdx
   let nVt = VTRefNull(nIdx)
   let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
-  let waitRet = bcatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()])
+  let waitRet = ByteSeq.concatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or(), insRefI31()])
 
   // 1. `$on_cancel_reap(node: (ref $WaitNode), ev: i32, code: i32) -> anyref`
   let onCancelReapF = allocFuncIdx(cg)
   declareRefFunc(cg, onCancelReapF)
-  let onReapCode = bcatAll([
+  let onReapCode = ByteSeq.concatAll([
       insLocalGet(2), insI32Const(2), insI32LtS(),
       insIfElse(
         BTVal(VTAnyRef),
-        bcatAll([
+        ByteSeq.concatAll([
             insLocalGet(0),
             insGlobalGet(1), insRefCastNull(nIdx),
             insStructSet(nIdx, 6),
             insLocalGet(0), insGlobalSet(1),
             waitRet
         ]),
-        SomeVal(bcatAll([
+        SomeVal(ByteSeq.concatAll([
               insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(wJoinIdx),
               insLocalGet(0), insStructGet(nIdx, 0), insCall(subtaskDropIdx),
               insGlobalGet(4), insI32Const(0), insI32Ne(),
@@ -1498,10 +1492,10 @@ pub fn emitAsyncCancelHelpers(
               insI32And(),
               insIfElse(
                 BTVal(VTAnyRef),
-                bcatAll([
+                ByteSeq.concatAll([
                     insI32Const(0), insGlobalSet(4),
                     insGlobalGet(0), insI32Const(0), insI32Ne(),
-                    insIfElse(BTEmpty, bcatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
+                    insIfElse(BTEmpty, ByteSeq.concatAll([insGlobalGet(0), insCall(wsDropIdx), insI32Const(0), insGlobalSet(0)]), NoneVal),
                     insI32Const(0), insRefI31()
                 ]),
                 SomeVal(waitRet)
@@ -1514,33 +1508,33 @@ pub fn emitAsyncCancelHelpers(
   // 2. `$rt_cancel_matching(modeAll: i32, targetFid: i32) -> ()`
   // locals: 2=prev, 3=cur, 4=next, 5=w, 6=rc, 7=reapNode
   let cancelMatchF = allocFuncIdx(cg)
-  let matchLoopBody = bcatAll([
+  let matchLoopBody = ByteSeq.concatAll([
       insLocalGet(3), insRefIsNull(), insBrIf(1),
       insLocalGet(3), insStructGet(nIdx, 6), insLocalSet(4),
       insLocalGet(0),
       insIfElse(
         BTVal(VTI32),
-        bcatAll([insLocalGet(3), insStructGet(nIdx, 7), insI32Const(0), insI32GeS()]),
-        SomeVal(bcatAll([insLocalGet(3), insStructGet(nIdx, 7), insLocalGet(1), insI32Eq()]))
+        ByteSeq.concatAll([insLocalGet(3), insStructGet(nIdx, 7), insI32Const(0), insI32GeS()]),
+        SomeVal(ByteSeq.concatAll([insLocalGet(3), insStructGet(nIdx, 7), insLocalGet(1), insI32Eq()]))
       ),
       insIfElse(
         BTEmpty,
-        bcatAll([
+        ByteSeq.concatAll([
             insLocalGet(2), insRefIsNull(),
             insIfElse(
               BTEmpty,
-              bcat(insLocalGet(4), insGlobalSet(1)),
-              SomeVal(bcatAll([insLocalGet(2), insLocalGet(4), insStructSet(nIdx, 6)]))
+              insLocalGet(4).concat(insGlobalSet(1)),
+              SomeVal(ByteSeq.concatAll([insLocalGet(2), insLocalGet(4), insStructSet(nIdx, 6)]))
             ),
             insLocalGet(3), insStructGet(nIdx, 0), insLocalTee(5), insI32Const(0), insCall(wJoinIdx),
             insLocalGet(3), insStructGet(nIdx, 8), insI32Eqz(),
             insIfElse(
               BTEmpty,
-              bcatAll([
+              ByteSeq.concatAll([
                   insLocalGet(5), insCall(subtaskCancelIdx), insLocalTee(6), insI32Const(-1), insI32Eq(),
                   insIfElse(
                     BTEmpty,
-                    bcatAll([
+                    ByteSeq.concatAll([
                         insLocalGet(5), insGlobalGet(0), insCall(wJoinIdx),
                         insLocalGet(5),
                         insRefFunc(onCancelReapF),
@@ -1553,9 +1547,9 @@ pub fn emitAsyncCancelHelpers(
                         insLocalTee(7),
                         insGlobalSet(1),
                         insLocalGet(2), insRefIsNull(),
-                        insIfElse(BTEmpty, bcat(insLocalGet(7), insLocalSet(2)), NoneVal)
+                        insIfElse(BTEmpty, insLocalGet(7).concat(insLocalSet(2)), NoneVal)
                     ]),
-                    SomeVal(bcat(insLocalGet(5), insCall(subtaskDropIdx)))
+                    SomeVal(insLocalGet(5).concat(insCall(subtaskDropIdx)))
                   )
               ]),
               NoneVal
@@ -1563,7 +1557,7 @@ pub fn emitAsyncCancelHelpers(
             insLocalGet(4), insLocalSet(3),
             insBr(1)
         ]),
-        SomeVal(bcatAll([
+        SomeVal(ByteSeq.concatAll([
               insLocalGet(3), insLocalSet(2),
               insLocalGet(4), insLocalSet(3),
               insBr(1)
@@ -1573,7 +1567,7 @@ pub fn emitAsyncCancelHelpers(
   putCompiledFunc(cg, cancelMatchF, {
       typeIdx: internFuncSig(cg, [VTI32, VTI32], []),
       locals: [nVt, nVt, nVt, VTI32, VTI32, nVt],
-      code: bcatAll([
+      code: ByteSeq.concatAll([
           insRefNullType(nIdx), insLocalSet(2),
           insGlobalGet(1), insRefCastNull(nIdx), insLocalSet(3),
           insBlock(BTEmpty, insLoop(BTEmpty, matchLoopBody))
@@ -1584,14 +1578,14 @@ pub fn emitAsyncCancelHelpers(
   putCompiledFunc(cg, cancelFiberF, {
       typeIdx: internFuncSig(cg, [VTI32], []),
       locals: [],
-      code: bcatAll([insI32Const(0), insLocalGet(0), insCall(cancelMatchF)])
+      code: ByteSeq.concatAll([insI32Const(0), insLocalGet(0), insCall(cancelMatchF)])
   })
 
   let cancelAllF = allocFuncIdx(cg)
   putCompiledFunc(cg, cancelAllF, {
       typeIdx: internFuncSig(cg, [], []),
       locals: [],
-      code: bcatAll([insI32Const(1), insI32Const(0), insCall(cancelMatchF)])
+      code: ByteSeq.concatAll([insI32Const(1), insI32Const(0), insCall(cancelMatchF)])
   })
 
   { cancelFiberFuncIdx: cancelFiberF, cancelAllActiveIdx: cancelAllF }
@@ -1611,7 +1605,7 @@ pub fn emitSuspendOnWaitable(
   fnSt: FnCG
 ) -> ByteSeq {
   let wLoc = allocTempLocal(fnSt, VTI32)
-  bcatAll([
+  ByteSeq.concatAll([
       waitableCode, insLocalTee(wLoc),
       insGlobalGet(0),
       insCall(rt.wJoinIdx),
@@ -1683,7 +1677,7 @@ pub fn emitStreamU8RtHelpers(
     streamU8WriteCpsFuncIdx: 0,
     streamU8DropRFuncIdx: 0,
     streamU8DropWFuncIdx: 0,
-    futHelpers: smapEmpty()
+    futHelpers: Map.empty()
   }
 
   // 1. `streamNew() -> (Stream<Int>, StreamWriter<Int>)`
@@ -1691,9 +1685,9 @@ pub fn emitStreamU8RtHelpers(
   let newSig = internFuncSig(cg, [], [VTRefNull(pairLay.structIdx)])
   let fnStNew = newDummyFnSt(0)
   let pairLoc = allocTempLocal(fnStNew, VTI64)
-  let rxBox = emitBoxNominalHandle(cg, streamRowaTy, bcat(insLocalGet(pairLoc), insI32WrapI64()))
-  let txBox = emitBoxNominalHandle(cg, writerRowaTy, bcatAll([insLocalGet(pairLoc), insI64ConstSmall(32), insI64ShrU(), insI32WrapI64()]))
-  let newCode = bcatAll([
+  let rxBox = emitBoxNominalHandle(cg, streamRowaTy, insLocalGet(pairLoc).concat(insI32WrapI64()))
+  let txBox = emitBoxNominalHandle(cg, writerRowaTy, ByteSeq.concatAll([insLocalGet(pairLoc), insI64ConstSmall(32), insI64ShrU(), insI32WrapI64()]))
+  let newCode = ByteSeq.concatAll([
       insCall(impNewIdx), insLocalSet(pairLoc),
       rxBox, txBox, insStructNew(pairLay.structIdx)
   ])
@@ -1705,7 +1699,7 @@ pub fn emitStreamU8RtHelpers(
   putCompiledFunc(cg, dropRF, {
       typeIdx: dropRSig,
       locals: [],
-      code: bcatAll([emitUnboxNominalHandle(cg, streamRowaTy, insLocalGet(0)), insCall(impDropRIdx), insI32Const(0)])
+      code: ByteSeq.concatAll([emitUnboxNominalHandle(cg, streamRowaTy, insLocalGet(0)), insCall(impDropRIdx), insI32Const(0)])
   })
 
   let dropWF = allocFuncIdx(cg)
@@ -1713,13 +1707,13 @@ pub fn emitStreamU8RtHelpers(
   putCompiledFunc(cg, dropWF, {
       typeIdx: dropWSig,
       locals: [],
-      code: bcatAll([emitUnboxNominalHandle(cg, writerRowaTy, insLocalGet(0)), insCall(impDropWIdx), insI32Const(0)])
+      code: ByteSeq.concatAll([emitUnboxNominalHandle(cg, writerRowaTy, insLocalGet(0)), insCall(impDropWIdx), insI32Const(0)])
   })
 
   // Helper: decode `(bufPtr: i32, rc: i32) -> Bytes` (`(ref null $byte_arr)`!)
   let decodeReadRcF = allocFuncIdx(cg)
   let decodeSig = internFuncSig(cg, [VTI32, VTI32], [VTRefNull(byteArrTypeIdx())])
-  let decodeCode = bcatAll([
+  let decodeCode = ByteSeq.concatAll([
       insLocalGet(0),
       insLocalGet(1), insI32Const(4), insI32ShrU(),
       insCall(rtBaseInfo.liftBytesIdx)
@@ -1731,13 +1725,13 @@ pub fn emitStreamU8RtHelpers(
   declareRefFunc(cg, onReadF)
   let fnStOnR = newDummyFnSt(3)
   let nIdx = rtBaseInfo.waitNodeTypeIdx
-  let onReadCode = bcatAll([
+  let onReadCode = ByteSeq.concatAll([
       insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rtBaseInfo.wJoinIdx),
       emitInvokeKCont(
         cg,
         fnStOnR,
-        bcat(insLocalGet(0), insStructGet(nIdx, 5)),
-        bcatAll([
+        insLocalGet(0).concat(insStructGet(nIdx, 5)),
+        ByteSeq.concatAll([
             insLocalGet(0), insStructGet(nIdx, 2),
             insLocalGet(2),
             insCall(decodeReadRcF)
@@ -1753,7 +1747,7 @@ pub fn emitStreamU8RtHelpers(
   let rxLoc = allocTempLocal(fnStR, VTI32)
   let bufLoc = allocTempLocal(fnStR, VTI32)
   let rcLoc = allocTempLocal(fnStR, VTI32)
-  let readCpsCode = bcatAll([
+  let readCpsCode = ByteSeq.concatAll([
       emitUnboxNominalHandle(cg, streamRowaTy, insLocalGet(0)), insLocalSet(rxLoc),
       insI32Const(0), insI32Const(0), insI32Const(1), insLocalGet(1), insCall(rtBaseInfo.reallocIdx), insLocalSet(bufLoc),
       insLocalGet(rxLoc), insLocalGet(bufLoc), insLocalGet(1), insCall(impReadIdx), insLocalSet(rcLoc),
@@ -1761,7 +1755,7 @@ pub fn emitStreamU8RtHelpers(
       insIfElse(
         BTVal(VTAnyRef),
         emitSuspendOnWaitable(tmpRt, insLocalGet(rxLoc), onReadF, insLocalGet(bufLoc), insI32Const(0), insLocalGet(1), insLocalGet(2), 1, fnStR),
-        SomeVal(emitInvokeKCont(cg, fnStR, insLocalGet(2), bcatAll([insLocalGet(bufLoc), insLocalGet(rcLoc), insCall(decodeReadRcF)])))
+        SomeVal(emitInvokeKCont(cg, fnStR, insLocalGet(2), ByteSeq.concatAll([insLocalGet(bufLoc), insLocalGet(rcLoc), insCall(decodeReadRcF)])))
       )
   ])
   putCompiledFunc(cg, readCpsF, { typeIdx: readCpsSig, locals: refGet(fnStR.extraLocals), code: readCpsCode })
@@ -1776,7 +1770,7 @@ pub fn emitStreamU8RtHelpers(
   let wRcLoc = allocTempLocal(fnStDW, VTI32)
   let wCntLoc = allocTempLocal(fnStDW, VTI32)
   let wStLoc = allocTempLocal(fnStDW, VTI32)
-  let writeLoopBody = bcatAll([
+  let writeLoopBody = ByteSeq.concatAll([
       insLocalGet(2), insLocalGet(3), insI32GeS(), insBrIf(1),
       insLocalGet(0),
       insLocalGet(1), insLocalGet(2), insI32Add(),
@@ -1785,8 +1779,8 @@ pub fn emitStreamU8RtHelpers(
       insLocalGet(wRcLoc), insI32Const(-1), insI32Eq(),
       insIfElse(
         BTEmpty,
-        bcat(
-          emitSuspendOnWaitable(tmpRt, insLocalGet(0), onWriteF, insLocalGet(1), insLocalGet(2), insLocalGet(3), insLocalGet(4), 2, fnStDW),
+
+        emitSuspendOnWaitable(tmpRt, insLocalGet(0), onWriteF, insLocalGet(1), insLocalGet(2), insLocalGet(3), insLocalGet(4), 2, fnStDW).concat(
           insRet()
         ),
         NoneVal
@@ -1797,17 +1791,17 @@ pub fn emitStreamU8RtHelpers(
       insLocalGet(wStLoc), insI32Const(0), insI32Ne(),
       insIfElse(
         BTEmpty,
-        bcat(
-          emitInvokeKCont(cg, fnStDW, insLocalGet(4), bcat(insLocalGet(2), insRefI31())),
+
+        emitInvokeKCont(cg, fnStDW, insLocalGet(4), insLocalGet(2).concat(insRefI31())).concat(
           insRet()
         ),
         NoneVal
       ),
       insBr(0)
   ])
-  let driveCode = bcatAll([
+  let driveCode = ByteSeq.concatAll([
       insBlock(BTEmpty, insLoop(BTEmpty, writeLoopBody)),
-      emitInvokeKCont(cg, fnStDW, insLocalGet(4), bcat(insLocalGet(3), insRefI31()))
+      emitInvokeKCont(cg, fnStDW, insLocalGet(4), insLocalGet(3).concat(insRefI31()))
   ])
   putCompiledFunc(cg, driveWriteF, { typeIdx: driveSig, locals: refGet(fnStDW.extraLocals), code: driveCode })
 
@@ -1815,7 +1809,7 @@ pub fn emitStreamU8RtHelpers(
   let fnStOnW = newDummyFnSt(3)
   let newOffLoc = allocTempLocal(fnStOnW, VTI32)
   let totLoc = allocTempLocal(fnStOnW, VTI32)
-  let onWriteCode = bcatAll([
+  let onWriteCode = ByteSeq.concatAll([
       insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rtBaseInfo.wJoinIdx),
       insLocalGet(0), insStructGet(nIdx, 3),
       insLocalGet(2), insI32Const(4), insI32ShrU(),
@@ -1824,8 +1818,8 @@ pub fn emitStreamU8RtHelpers(
       insLocalGet(2), insI32Const(15), insI32And(), insI32Const(0), insI32Ne(),
       insIfElse(
         BTVal(VTAnyRef),
-        emitInvokeKCont(cg, fnStOnW, bcat(insLocalGet(0), insStructGet(nIdx, 5)), bcat(insLocalGet(newOffLoc), insRefI31())),
-        SomeVal(bcatAll([
+        emitInvokeKCont(cg, fnStOnW, insLocalGet(0).concat(insStructGet(nIdx, 5)), insLocalGet(newOffLoc).concat(insRefI31())),
+        SomeVal(ByteSeq.concatAll([
               insLocalGet(0), insStructGet(nIdx, 0),
               insLocalGet(0), insStructGet(nIdx, 2),
               insLocalGet(newOffLoc),
@@ -1842,13 +1836,13 @@ pub fn emitStreamU8RtHelpers(
   let writeCpsSig = internFuncSig(cg, [toValType(cg, writerRowaTy), VTRefNull(byteArrTypeIdx()), VTRefNull(kLay.closBaseIdx)], [VTAnyRef])
   let fnStW = newDummyFnSt(3)
   let wLenLoc = allocTempLocal(fnStW, VTI32)
-  let writeCpsCode = bcatAll([
+  let writeCpsCode = ByteSeq.concatAll([
       insLocalGet(1), insArrayLen(), insLocalTee(wLenLoc),
       insI32Eqz(),
       insIfElse(
         BTVal(VTAnyRef),
-        emitInvokeKCont(cg, fnStW, insLocalGet(2), bcat(insI32Const(0), insRefI31())),
-        SomeVal(bcatAll([
+        emitInvokeKCont(cg, fnStW, insLocalGet(2), insI32Const(0).concat(insRefI31())),
+        SomeVal(ByteSeq.concatAll([
               emitUnboxNominalHandle(cg, writerRowaTy, insLocalGet(0)),
               insLocalGet(1), insCall(rtBaseInfo.lowerBytesIdx),
               insI32Const(0),
@@ -1895,12 +1889,12 @@ pub fn emitFutureRtHelpersForType(
       let sig = internFuncSig(cg, [], [VTRefNull(pairLay.structIdx)])
       let fnSt = newDummyFnSt(0)
       let pairLoc = allocTempLocal(fnSt, VTI64)
-      let rxBox = emitBoxNominalHandle(cg, futRowaTy, bcat(insLocalGet(pairLoc), insI32WrapI64()))
-      let txBox = emitBoxNominalHandle(cg, wrtRowaTy, bcatAll([insLocalGet(pairLoc), insI64ConstSmall(32), insI64ShrU(), insI32WrapI64()]))
+      let rxBox = emitBoxNominalHandle(cg, futRowaTy, insLocalGet(pairLoc).concat(insI32WrapI64()))
+      let txBox = emitBoxNominalHandle(cg, wrtRowaTy, ByteSeq.concatAll([insLocalGet(pairLoc), insI64ConstSmall(32), insI64ShrU(), insI32WrapI64()]))
       putCompiledFunc(cg, f, {
           typeIdx: sig,
           locals: refGet(fnSt.extraLocals),
-          code: bcatAll([insCall(impNew), insLocalSet(pairLoc), rxBox, txBox, insStructNew(pairLay.structIdx)])
+          code: ByteSeq.concatAll([insCall(impNew), insLocalSet(pairLoc), rxBox, txBox, insStructNew(pairLay.structIdx)])
       })
       f
     }
@@ -1914,7 +1908,7 @@ pub fn emitFutureRtHelpersForType(
       putCompiledFunc(cg, f, {
           typeIdx: sig,
           locals: [],
-          code: bcatAll([emitUnboxNominalHandle(cg, futRowaTy, insLocalGet(0)), insCall(impDropR), insI32Const(0)])
+          code: ByteSeq.concatAll([emitUnboxNominalHandle(cg, futRowaTy, insLocalGet(0)), insCall(impDropR), insI32Const(0)])
       })
       f
     }
@@ -1928,7 +1922,7 @@ pub fn emitFutureRtHelpersForType(
       putCompiledFunc(cg, f, {
           typeIdx: sig,
           locals: [],
-          code: bcatAll([emitUnboxNominalHandle(cg, wrtRowaTy, insLocalGet(0)), insCall(impDropW), insI32Const(0)])
+          code: ByteSeq.concatAll([emitUnboxNominalHandle(cg, wrtRowaTy, insLocalGet(0)), insCall(impDropW), insI32Const(0)])
       })
       f
     }
@@ -1942,13 +1936,13 @@ pub fn emitFutureRtHelpersForType(
       let fnStOn = newDummyFnSt(3)
       let ptrLocOn = allocTempLocal(fnStOn, VTI32)
       let liftOn = match elemCanonOpt {
-        SomeVal(eCt) => bcat(emitCanonLoadAt(cg, fnStOn, rt, eCt, elemRowaTy, ptrLocOn, 0), boxToAnyRef(cg, elemRowaTy)),
-        NoneVal => bcat(insI32Const(0), insRefI31())
+        SomeVal(eCt) => emitCanonLoadAt(cg, fnStOn, rt, eCt, elemRowaTy, ptrLocOn, 0).concat(boxToAnyRef(cg, elemRowaTy)),
+        NoneVal => insI32Const(0).concat(insRefI31())
       }
-      let onCode = bcatAll([
+      let onCode = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rt.wJoinIdx),
           insLocalGet(0), insStructGet(nIdx, 2), insLocalSet(ptrLocOn),
-          emitInvokeKCont(cg, fnStOn, bcat(insLocalGet(0), insStructGet(nIdx, 5)), liftOn)
+          emitInvokeKCont(cg, fnStOn, insLocalGet(0).concat(insStructGet(nIdx, 5)), liftOn)
       ])
       putCompiledFunc(cg, onReadF, { typeIdx: rt.waitHandlerSigIdx, locals: refGet(fnStOn.extraLocals), code: onCode })
 
@@ -1958,13 +1952,13 @@ pub fn emitFutureRtHelpersForType(
       let rxLoc = allocTempLocal(fnSt, VTI32)
       let retPtrLoc = allocTempLocal(fnSt, VTI32)
       let rcLoc = allocTempLocal(fnSt, VTI32)
-      let sz = match elemCanonOpt { SomeVal(eCt) => maxInt(4, canonTySize(eCt)), NoneVal => 4 }
+      let sz = match elemCanonOpt { SomeVal(eCt) => max(4, canonTySize(eCt)), NoneVal => 4 }
       let al = match elemCanonOpt { SomeVal(eCt) => canonTyAlign(eCt), NoneVal => 4 }
       let liftSync = match elemCanonOpt {
-        SomeVal(eCt) => bcat(emitCanonLoadAt(cg, fnSt, rt, eCt, elemRowaTy, retPtrLoc, 0), boxToAnyRef(cg, elemRowaTy)),
-        NoneVal => bcat(insI32Const(0), insRefI31())
+        SomeVal(eCt) => emitCanonLoadAt(cg, fnSt, rt, eCt, elemRowaTy, retPtrLoc, 0).concat(boxToAnyRef(cg, elemRowaTy)),
+        NoneVal => insI32Const(0).concat(insRefI31())
       }
-      let code = bcatAll([
+      let code = ByteSeq.concatAll([
           emitUnboxNominalHandle(cg, futRowaTy, insLocalGet(0)), insLocalSet(rxLoc),
           insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(rt.reallocIdx), insLocalSet(retPtrLoc),
           insLocalGet(rxLoc), insLocalGet(retPtrLoc), insCall(impRead), insLocalSet(rcLoc),
@@ -1986,13 +1980,13 @@ pub fn emitFutureRtHelpersForType(
       let onWriteF = allocFuncIdx(cg)
       declareRefFunc(cg, onWriteF)
       let fnStOn = newDummyFnSt(3)
-      let onCode = bcatAll([
+      let onCode = ByteSeq.concatAll([
           insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rt.wJoinIdx),
           emitInvokeKCont(
             cg,
             fnStOn,
-            bcat(insLocalGet(0), insStructGet(nIdx, 5)),
-            bcatAll([insLocalGet(2), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])
+            insLocalGet(0).concat(insStructGet(nIdx, 5)),
+            ByteSeq.concatAll([insLocalGet(2), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])
           )
       ])
       putCompiledFunc(cg, onWriteF, { typeIdx: rt.waitHandlerSigIdx, locals: refGet(fnStOn.extraLocals), code: onCode })
@@ -2003,13 +1997,13 @@ pub fn emitFutureRtHelpersForType(
       let txLoc = allocTempLocal(fnSt, VTI32)
       let valPtrLoc = allocTempLocal(fnSt, VTI32)
       let rcLoc = allocTempLocal(fnSt, VTI32)
-      let sz = match elemCanonOpt { SomeVal(eCt) => maxInt(4, canonTySize(eCt)), NoneVal => 4 }
+      let sz = match elemCanonOpt { SomeVal(eCt) => max(4, canonTySize(eCt)), NoneVal => 4 }
       let al = match elemCanonOpt { SomeVal(eCt) => canonTyAlign(eCt), NoneVal => 4 }
       let storeVal = match elemCanonOpt {
         SomeVal(eCt) => emitCanonStoreAt(cg, fnSt, rt, eCt, elemRowaTy, valPtrLoc, 0, insLocalGet(1)),
         NoneVal => BEmpty
       }
-      let code = bcatAll([
+      let code = ByteSeq.concatAll([
           emitUnboxNominalHandle(cg, wrtRowaTy, insLocalGet(0)), insLocalSet(txLoc),
           insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(rt.reallocIdx), insLocalSet(valPtrLoc),
           storeVal,
@@ -2018,7 +2012,7 @@ pub fn emitFutureRtHelpersForType(
           insIfElse(
             BTVal(VTAnyRef),
             emitSuspendOnWaitable(rt, insLocalGet(txLoc), onWriteF, insLocalGet(valPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(2), 4, fnSt),
-            SomeVal(emitInvokeKCont(cg, fnSt, insLocalGet(2), bcatAll([insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])))
+            SomeVal(emitInvokeKCont(cg, fnSt, insLocalGet(2), ByteSeq.concatAll([insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])))
           )
       ])
       putCompiledFunc(cg, f, { typeIdx: sig, locals: refGet(fnSt.extraLocals), code: code })
@@ -2049,7 +2043,7 @@ pub fn emitWitHostOpClosure(
   let wrapFuncIdx = allocFuncIdx(cg)
   declareRefFunc(cg, wrapFuncIdx)
 
-  let isDeepEff = arrContainsStr(cg.deepEffs, effName)
+  let isDeepEff = cg.deepEffs.contains(effName)
   let nParams = arrLen(opInfo.paramTys)
 
   match witImpOpt {
@@ -2066,14 +2060,14 @@ pub fn emitWitHostOpClosure(
       match hit.item {
         UWIResDrop(_, _, _) => {
           let fnSt = newDummyFnSt(1 + nParams + (if isDeepEff { 1 } else { 0 }))
-          let unboxCall = bcatAll([
+          let unboxCall = ByteSeq.concatAll([
               emitUnboxNominalHandle(cg, opInfo.paramTys[0], insLocalGet(1)),
               insCall(coreHostIdx)
           ])
           let code = if isDeepEff {
-            bcat(unboxCall, emitInvokeKCont(cg, fnSt, insLocalGet(1 + nParams), bcat(insI32Const(0), insRefI31())))
+            unboxCall.concat(emitInvokeKCont(cg, fnSt, insLocalGet(1 + nParams), insI32Const(0).concat(insRefI31())))
           } else {
-            bcat(unboxCall, insI32Const(0))
+            unboxCall.concat(insI32Const(0))
           }
           putCompiledFunc(cg, wrapFuncIdx, {
               typeIdx: opLay.closLayout.codeSigIdx,
@@ -2090,40 +2084,40 @@ pub fn emitWitHostOpClosure(
           let mut pushCoreCallArgs = BEmpty
           if cSig.indirectParams {
             let argsPtrLoc = allocTempLocal(fnSt, VTI32)
-            lowerArgsCode = bcatAll([
+            lowerArgsCode = ByteSeq.concatAll([
                 insI32Const(0), insI32Const(0), insI32Const(cSig.indirectParamsAlign), insI32Const(cSig.indirectParamsSize),
                 insCall(rt.reallocIdx), insLocalSet(argsPtrLoc)
             ])
             range(0, nParams, fn(pi) => {
-                lowerArgsCode = bcat(
-                  lowerArgsCode,
+                lowerArgsCode =
+                lowerArgsCode.concat(
                   emitCanonStoreAt(cg, fnSt, rt, cSig.paramTys[pi], closeTy(opInfo.paramTys[pi]), argsPtrLoc, cSig.indirectParamOffsets[pi], insLocalGet(1 + pi))
                 )
             })
             pushCoreCallArgs = insLocalGet(argsPtrLoc)
           } else {
-            let flatSlots = arrMap(cSig.flatParams, fn(fs) => {
+            let flatSlots = cSig.flatParams.map(fn(fs) => {
                 { loc: allocTempLocal(fnSt, flatScalarToValType(fs)), fs: fs }
             })
             let mut curSlot = 0
             range(0, nParams, fn(pi) => {
-                lowerArgsCode = bcat(
-                  lowerArgsCode,
+                lowerArgsCode =
+                lowerArgsCode.concat(
                   emitCanonLowerIntoFlatSlots(cg, fnSt, rt, cSig.paramTys[pi], closeTy(opInfo.paramTys[pi]), insLocalGet(1 + pi), flatSlots, curSlot)
                 )
                 curSlot = curSlot + arrLen(canonTyFlat(cSig.paramTys[pi]))
             })
-            pushCoreCallArgs = arrFold(flatSlots, BEmpty, fn(acc, sl) => bcat(acc, insLocalGet(sl.loc)))
+            pushCoreCallArgs = flatSlots.fold(BEmpty, fn(acc, sl) => acc.concat(insLocalGet(sl.loc)))
           }
 
           let retPtrLoc = if cSig.usesRetPtr { allocTempLocal(fnSt, VTI32) } else { 0 }
           if cSig.usesRetPtr {
-            lowerArgsCode = bcatAll([
+            lowerArgsCode = ByteSeq.concatAll([
                 lowerArgsCode,
                 insI32Const(0), insI32Const(0), insI32Const(cSig.retPtrAlign), insI32Const(cSig.retPtrSize),
                 insCall(rt.reallocIdx), insLocalSet(retPtrLoc)
             ])
-            pushCoreCallArgs = bcat(pushCoreCallArgs, insLocalGet(retPtrLoc))
+            pushCoreCallArgs = pushCoreCallArgs.concat(insLocalGet(retPtrLoc))
           } else { () }
 
           let closedRetTy = closeTy(opInfo.retTy)
@@ -2136,15 +2130,15 @@ pub fn emitWitHostOpClosure(
             let fnStSub = newDummyFnSt(3)
             let subPtrLoc = allocTempLocal(fnStSub, VTI32)
             let liftSubBoxed = match cSig.retOpt {
-              SomeVal(rCt) => bcat(emitCanonLoadAt(cg, fnStSub, rt, rCt, closedRetTy, subPtrLoc, 0), boxToAnyRef(cg, closedRetTy)),
-              NoneVal => bcat(insI32Const(0), insRefI31())
+              SomeVal(rCt) => emitCanonLoadAt(cg, fnStSub, rt, rCt, closedRetTy, subPtrLoc, 0).concat(boxToAnyRef(cg, closedRetTy)),
+              NoneVal => insI32Const(0).concat(insRefI31())
             }
             // Note: only complete when `code == 2` (`Status::Returned`); if `code == 1` (`Started`), re-insert node and keep waiting!
-            let onSubCode = bcatAll([
+            let onSubCode = ByteSeq.concatAll([
                 insLocalGet(2), insI32Const(2), insI32Ne(),
                 insIfElse(
                   BTVal(VTAnyRef),
-                  bcatAll([
+                  ByteSeq.concatAll([
                       insLocalGet(0),
                       insGlobalGet(1), insRefCastNull(nIdx),
                       insStructSet(nIdx, 6),
@@ -2154,11 +2148,11 @@ pub fn emitWitHostOpClosure(
                       insI32Or(),
                       insRefI31()
                   ]),
-                  SomeVal(bcatAll([
+                  SomeVal(ByteSeq.concatAll([
                         insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rt.wJoinIdx),
                         insLocalGet(0), insStructGet(nIdx, 0), insCall(rt.subtaskDropIdx),
                         insLocalGet(0), insStructGet(nIdx, 2), insLocalSet(subPtrLoc),
-                        emitInvokeKCont(cg, fnStSub, bcat(insLocalGet(0), insStructGet(nIdx, 5)), liftSubBoxed)
+                        emitInvokeKCont(cg, fnStSub, insLocalGet(0).concat(insStructGet(nIdx, 5)), liftSubBoxed)
                   ]))
                 )
             ])
@@ -2167,11 +2161,11 @@ pub fn emitWitHostOpClosure(
             let kParamLoc = 1 + nParams
             let rcLoc = allocTempLocal(fnSt, VTI32)
             let liftSyncBoxed = match cSig.retOpt {
-              SomeVal(rCt) => bcat(emitCanonLoadAt(cg, fnSt, rt, rCt, closedRetTy, retPtrLoc, 0), boxToAnyRef(cg, closedRetTy)),
-              NoneVal => bcat(insI32Const(0), insRefI31())
+              SomeVal(rCt) => emitCanonLoadAt(cg, fnSt, rt, rCt, closedRetTy, retPtrLoc, 0).concat(boxToAnyRef(cg, closedRetTy)),
+              NoneVal => insI32Const(0).concat(insRefI31())
             }
             let ptrForNode = if cSig.usesRetPtr { insLocalGet(retPtrLoc) } else { insI32Const(0) }
-            let asyncWrapCode = bcatAll([
+            let asyncWrapCode = ByteSeq.concatAll([
                 lowerArgsCode,
                 pushCoreCallArgs,
                 insCall(coreHostIdx),
@@ -2182,7 +2176,7 @@ pub fn emitWitHostOpClosure(
                   emitInvokeKCont(cg, fnSt, insLocalGet(kParamLoc), liftSyncBoxed),
                   SomeVal(emitSuspendOnWaitable(
                       rt,
-                      bcatAll([insLocalGet(rcLoc), insI32Const(4), insI32ShrU()]),
+                      ByteSeq.concatAll([insLocalGet(rcLoc), insI32Const(4), insI32ShrU()]),
                       onSubF,
                       ptrForNode,
                       insI32Const(0),
@@ -2201,10 +2195,10 @@ pub fn emitWitHostOpClosure(
           } else {
             // Synchronous `canon lower`!
             let callAndLift = match cSig.retOpt {
-              NoneVal => bcatAll([pushCoreCallArgs, insCall(coreHostIdx), insI32Const(0)]),
+              NoneVal => ByteSeq.concatAll([pushCoreCallArgs, insCall(coreHostIdx), insI32Const(0)]),
               SomeVal(rCt) => {
                 if cSig.usesRetPtr {
-                  bcatAll([
+                  ByteSeq.concatAll([
                       pushCoreCallArgs,
                       insCall(coreHostIdx),
                       emitCanonLoadAt(cg, fnSt, rt, rCt, closedRetTy, retPtrLoc, 0)
@@ -2212,7 +2206,7 @@ pub fn emitWitHostOpClosure(
                 } else {
                   let rFs = cSig.flatResults[0]
                   let rSlotLoc = allocTempLocal(fnSt, flatScalarToValType(rFs))
-                  bcatAll([
+                  ByteSeq.concatAll([
                       pushCoreCallArgs,
                       insCall(coreHostIdx),
                       insLocalSet(rSlotLoc),
@@ -2223,12 +2217,12 @@ pub fn emitWitHostOpClosure(
             }
             let fullSyncCode = if isDeepEff {
               let kParamLoc = 1 + nParams
-              bcatAll([
+              ByteSeq.concatAll([
                   lowerArgsCode,
-                  emitInvokeKCont(cg, fnSt, insLocalGet(kParamLoc), bcat(callAndLift, boxToAnyRef(cg, closedRetTy)))
+                  emitInvokeKCont(cg, fnSt, insLocalGet(kParamLoc), callAndLift.concat(boxToAnyRef(cg, closedRetTy)))
               ])
             } else {
-              bcat(lowerArgsCode, callAndLift)
+              lowerArgsCode.concat(callAndLift)
             }
             putCompiledFunc(cg, wrapFuncIdx, {
                 typeIdx: opLay.closLayout.codeSigIdx,
@@ -2240,7 +2234,7 @@ pub fn emitWitHostOpClosure(
       }
     }
   }
-  bcat(insRefFunc(wrapFuncIdx), insStructNew(closSubIdx))
+  insRefFunc(wrapFuncIdx).concat(insStructNew(closSubIdx))
 }
 
 // Emit shared async callback dispatcher `$dispatch_async_cb(ev: i32, w: i32, code: i32) -> i32`
@@ -2249,30 +2243,30 @@ pub fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: In
   let nIdx = rt.waitNodeTypeIdx
   let nVt = VTRefNull(nIdx)
   // params: 0=ev, 1=w, 2=code; locals: 3=prev, 4=cur, 5=matched, 6=nextTmp
-  let loopBody = bcatAll([
+  let loopBody = ByteSeq.concatAll([
       insLocalGet(4), insRefIsNull(), insBrIf(1),
       insLocalGet(4), insStructGet(nIdx, 0), insLocalGet(1), insI32Eq(),
       insIfElse(
         BTEmpty,
-        bcatAll([
+        ByteSeq.concatAll([
             insLocalGet(4), insStructGet(nIdx, 6), insLocalSet(6),
             insLocalGet(3), insRefIsNull(),
             insIfElse(
               BTEmpty,
-              bcat(insLocalGet(6), insGlobalSet(1)),
-              SomeVal(bcatAll([insLocalGet(3), insLocalGet(6), insStructSet(nIdx, 6)]))
+              insLocalGet(6).concat(insGlobalSet(1)),
+              SomeVal(ByteSeq.concatAll([insLocalGet(3), insLocalGet(6), insStructSet(nIdx, 6)]))
             ),
             insLocalGet(4), insLocalSet(5),
             insBr(2)
         ]),
-        SomeVal(bcatAll([
+        SomeVal(ByteSeq.concatAll([
               insLocalGet(4), insLocalSet(3),
               insLocalGet(4), insStructGet(nIdx, 6), insLocalSet(4),
               insBr(1)
         ]))
       )
   ])
-  let code = bcatAll([
+  let code = ByteSeq.concatAll([
       insRefNullType(nIdx), insLocalSet(3),
       insGlobalGet(1), insRefCastNull(nIdx), insLocalSet(4),
       insRefNullType(nIdx), insLocalSet(5),
@@ -2280,14 +2274,14 @@ pub fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: In
       insLocalGet(5), insRefIsNull(),
       insIfElse(
         BTVal(VTI32),
-        bcatAll([
+        ByteSeq.concatAll([
             insI32Const(2),
             insGlobalGet(0), insI32Const(4), insI32Shl(),
             insI32Or()
         ]),
-        SomeVal(bcatAll([
+        SomeVal(ByteSeq.concatAll([
               insLocalGet(5), insStructGet(nIdx, 7), insI32Const(0), insI32GeS(),
-              insIfElse(BTEmpty, bcatAll([insLocalGet(5), insStructGet(nIdx, 7), insGlobalSet(2)]), NoneVal),
+              insIfElse(BTEmpty, ByteSeq.concatAll([insLocalGet(5), insStructGet(nIdx, 7), insGlobalSet(2)]), NoneVal),
               insLocalGet(5), insRefCastNonNull(nIdx),
               insLocalGet(0),
               insLocalGet(2),
@@ -2314,17 +2308,47 @@ pub type CompReachResult = {
   specBodies: Array<TExpr>
 }
 
-pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) -> CompReachResult {
-  let fMap = arrFold(tprog.fns, smapEmpty(), fn(m, f) => smapSet(m, f.name, f))
-  let iMap = arrFold(tprog.impls, smapEmpty(), fn(m, imp) => smapSet(m, `${imp.traitName}\$${imp.headKey}`, imp))
+fn touchFut(
+  curList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
+  elTy0: Ty,
+  opKind: Int
+) -> Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }> {
+  let elTy = closeTy(elTy0)
+  let k = tyKey(elTy)
+  let idx = curList.findIdx(fn(it) => tyKey(it.elemTy) == k)
+  if idx < 0 {
+    arrPush(curList, {
+        elemTy: elTy,
+        hasNew: opKind == 0,
+        hasRead: opKind == 1,
+        hasWrite: opKind == 2,
+        hasDropR: opKind == 3,
+        hasDropW: opKind == 4
+    })
+  } else {
+    let old = curList[idx]
+    arrSet(curList, idx, {
+        elemTy: old.elemTy,
+        hasNew: old.hasNew || opKind == 0,
+        hasRead: old.hasRead || opKind == 1,
+        hasWrite: old.hasWrite || opKind == 2,
+        hasDropR: old.hasDropR || opKind == 3,
+        hasDropW: old.hasDropW || opKind == 4
+    })
+  }
+}
 
-  let mut visited: StrMap<Bool> = smapEmpty()
-  let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row> }> = arrMap(rootExportFnNames, fn(nm) => {
-      match smapGet(fMap, nm) {
+pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>) -> CompReachResult {
+  let fMap = tprog.fns.fold(Map.empty(), fn(m, f) => m.set(f.name, f))
+  let iMap = tprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
+
+  let mut visited: Map<String, Bool> = Map.empty()
+  let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row> }> = rootExportFnNames.map(fn(nm) => {
+      match fMap.get(nm) {
         SomeVal(d) => {
           fnName: nm,
-          tyArgs: arrMap(d.tyVars, fn(_) => TUnit),
-          rowArgs: arrMap(d.rowVars, fn(_) => REmpty)
+          tyArgs: d.tyVars.map(fn(_) => TUnit),
+          rowArgs: d.rowVars.map(fn(_) => REmpty)
         },
         NoneVal => { fnName: nm, tyArgs: [], rowArgs: [] }
       }
@@ -2337,49 +2361,19 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
   let mut futList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }> = []
   let mut specBodies: Array<TExpr> = []
 
-  let touchFut = fn(
-    curList: Array<{ elemTy: Ty, hasNew: Bool, hasRead: Bool, hasWrite: Bool, hasDropR: Bool, hasDropW: Bool }>,
-    elTy0: Ty,
-    opKind: Int
-  ) => {
-    let elTy = closeTy(elTy0)
-    let k = tyKey(elTy)
-    let idx = arrFindIdx(curList, fn(it) => tyKey(it.elemTy) == k)
-    if idx < 0 {
-      arrPush(curList, {
-          elemTy: elTy,
-          hasNew: opKind == 0,
-          hasRead: opKind == 1,
-          hasWrite: opKind == 2,
-          hasDropR: opKind == 3,
-          hasDropW: opKind == 4
-      })
-    } else {
-      let old = curList[idx]
-      arrSet(curList, idx, {
-          elemTy: old.elemTy,
-          hasNew: old.hasNew || opKind == 0,
-          hasRead: old.hasRead || opKind == 1,
-          hasWrite: old.hasWrite || opKind == 2,
-          hasDropR: old.hasDropR || opKind == 3,
-          hasDropW: old.hasDropW || opKind == 4
-      })
-    }
-  }
-
   repeat(fn() => {
       if qHead >= arrLen(queue) {
         Done(())
       } else {
         let item = queue[qHead]
         qHead = qHead + 1
-        let closedTAs = arrMap(item.tyArgs, closeTy)
-        let closedRAs = arrMap(item.rowArgs, closeRow)
-        let keyParts = arrConcat(arrMap(closedTAs, tyKey), arrMap(closedRAs, rowKey))
-        let vKey = `${item.fnName}<${strJoin(keyParts, ",")}>`
-        if !smapHas(visited, vKey) {
-          visited = smapSet(visited, vKey, true)
-          match smapGet(fMap, item.fnName) {
+        let closedTAs = item.tyArgs.map(closeTy)
+        let closedRAs = item.rowArgs.map(closeRow)
+        let keyParts = closedTAs.map(tyKey).concat(closedRAs.map(rowKey))
+        let vKey = `${item.fnName}<${String.join(keyParts, ",")}>`
+        if !visited.has(vKey) {
+          visited = visited.set(vKey, true)
+          match fMap.get(item.fnName) {
             NoneVal => (),
             SomeVal(decl) => {
               let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
@@ -2401,26 +2395,26 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                       TETraitCall(tr, mn, stTy, exTys, rAs, args, _, _) => {
                         let closedSelf = closeTy(stTy)
                         let hk = match tyHeadKeyOpt(closedSelf) { SomeVal(k) => k, NoneVal => "" }
-                        match smapGet(iMap, `${tr}\$${hk}`) {
+                        match iMap.get(`${tr}\$${hk}`) {
                           SomeVal(impInfo) => {
-                            match arrFind(impInfo.methods, fn(m) => m.methodName == mn) {
+                            match impInfo.methods.find(fn(m) => m.methodName == mn) {
                               SomeVal(mm) => {
                                 let tmImp = matchTargetTyVars(impInfo.targetTy, closedSelf, [])
-                                let implTyArgs = arrMap(impInfo.tyVars, fn(tv) => mapGetIntOr(tmImp, tv, TUnit))
-                                queue = arrPush(queue, { fnName: mm.implFnName, tyArgs: arrConcat(implTyArgs, exTys), rowArgs: rAs })
+                                let implTyArgs = impInfo.tyVars.map(fn(tv) => mapGetIntOr(tmImp, tv, TUnit))
+                                queue = arrPush(queue, { fnName: mm.implFnName, tyArgs: implTyArgs.concat(exTys), rowArgs: rAs })
                               },
                               NoneVal => ()
                             }
                           },
                           NoneVal => ()
                         }
-                        arrConcat(st.work, args)
+                        st.work.concat(args)
                       },
                       TEPerform(en, on, args, _) => {
-                        if !arrAny(usedOps, fn(u) => u.effName == en && u.opName == on) {
+                        if !usedOps.any(fn(u) => u.effName == en && u.opName == on) {
                           usedOps = arrPush(usedOps, { effName: en, opName: on })
                         } else { () }
-                        arrConcat(st.work, args)
+                        st.work.concat(args)
                       },
                       TEBuiltin(bNm, args, resTy) => {
                         if bNm == "streamNew" || bNm == "streamReadBytes" || bNm == "streamWriteBytes" || bNm == "streamDropReadable" || bNm == "streamDropWritable" {
@@ -2438,7 +2432,7 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                         } else if bNm == "asyncScope" || bNm == "asyncSpawn" || bNm == "asyncAwait" || bNm == "asyncCancel" || bNm == "asyncRaceIndex" {
                           usesTasks = true
                         } else { () }
-                        arrConcat(st.work, args)
+                        st.work.concat(args)
                       },
                       TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
                       TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => {
@@ -2452,28 +2446,32 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                         arrPush(arrPush(arrPush(st.work, c), tb), eb)
                       },
                       TEApp(f, args, _, _) => {
-                        arrConcat(arrPush(st.work, f), args)
+                        arrPush(st.work, f).concat(args)
                       },
                       TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) => {
-                        arrConcat(st.work, args)
+                        st.work.concat(args)
                       },
                       TERecLit(fs, _) => {
-                        arrFold(fs, st.work, fn(w, f) => arrPush(w, f.expr))
+                        fs.fold(st.work, fn(w, f) => arrPush(w, f.expr))
                       },
                       TERecUpdate(b, fs, _) => {
-                        arrFold(fs, arrPush(st.work, b), fn(w, f) => arrPush(w, f.expr))
+                        fs.fold(arrPush(st.work, b), fn(w, f) => arrPush(w, f.expr))
                       },
                       TEMatch(s, arms, _) => {
-                        arrFold(arms, arrPush(st.work, s), fn(w, arm) => {
+                        arms.fold(arrPush(st.work, s), fn(w, arm) => {
                             let w1 = match arm.guard { SomeVal(g) => arrPush(w, g), NoneVal => w }
                             arrPush(w1, arm.body)
                         })
                       },
                       TEHandle(_, b, cs, _, _) => {
-                        arrFold(cs, arrPush(st.work, b), fn(w, cl) => {
+                        cs.fold(arrPush(st.work, b), fn(w, cl) => {
                             match cl { THClause(_, _, _, _, cb) => arrPush(w, cb) }
                         })
-                      }
+                      },
+                      TETailLoop(_, ps, b, _) => {
+                        ps.fold(arrPush(st.work, b), fn(w, p) => arrPush(w, p.init))
+                      },
+                      TEJump(_, args, _) => st.work.concat(args)
                     }
                     Next({ work: nextWork, ei: st.ei + 1 })
                   }
@@ -2500,7 +2498,7 @@ pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, 
             } else {
               let ifc = pkg.interfaces[ii]
               if ifc.canonId == effName {
-                match arrFind(ifc.funcs, fn(wf) => wf.rowaName == opName) {
+                match ifc.funcs.find(fn(wf) => wf.rowaName == opName) {
                   SomeVal(wf) => Done(SomeVal(UWIFunc(ifc, wf, impName))),
                   NoneVal => Next(ii + 1)
                 }
@@ -2516,7 +2514,7 @@ pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, 
                             if opName == "drop" {
                               Done(SomeVal(UWIResDrop(ifc, res.witName, impName)))
                             } else {
-                              match arrFind(res.methods, fn(m) => m.rowaName == opName) {
+                              match res.methods.find(fn(m) => m.rowaName == opName) {
                                 SomeVal(m) => Done(SomeVal(UWIFunc(ifc, m, impName))),
                                 NoneVal => Next(ti + 1)
                               }

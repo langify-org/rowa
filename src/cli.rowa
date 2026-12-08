@@ -1,16 +1,11 @@
 world "wasi:cli/command@0.3.0"
 
-import { Opt(..) } from "std/option"
-import { Result(..), tryResult } from "std/result"
-import { Step(..), loop, repeat, range } from "std/loop"
-import { arrMap, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsInt, arrContainsStr } from "std/array"
-import { strJoin, strStartsWith, strContains, strEndsWith, strIndexOf } from "std/string"
-import { smapEmpty, smapGet, smapHas, smapSet, StrMap, Map } from "std/map"
-import { jsonParse, jsonStringify, Json } from "std/json"
+import { Opt(..), Result(..), tryResult, Step(..), loop, repeat, range, findRange, Map } from "std"
+import { Json(..) } from "std/encoding/json"
 import {
   getArgs, getEnvVar, println, eprintln,
-  openStdin, closeStdin, readLspFrameFromStream, writeLspFrameToStdout,
-  fsReadBytes, fsReadFile, fsWriteBytes
+  openStdin, closeStdin, writeStdoutBytes,
+  readBytes, readFile, writeBytes
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import { Span, Diag } from "./std.rowa"
@@ -30,7 +25,7 @@ import {
 import { WitResolvedWorld, WitRegistry } from "./wit/idl.rowa"
 import { composeComponentBytes } from "./codegen/compose.rowa"
 import {
-  normalizePath, resolveImportPathWithStd, isWitSpec, resolveWitFilePath, witDepsDirForStd,
+  normalizePath, resolveImportPathWithStd, resolveImportCandidatesWithStd, isWitSpec, resolveWitFilePath, witDepsDirForStd,
   loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
   LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./wit/loader.rowa"
@@ -43,8 +38,8 @@ import { formatRowaSource } from "./tools/fmt.rowa"
 // Phase A preloads the source/WIT DAG via WASI 0.3 `Fs`, keeping Phase B compilation 100% pure (`/ {}`) in memory.
 
 fn stripWitFragment(spec: String) -> String {
-  let h = strIndexOf(spec, "#")
-  if h >= 0 { strSlice(spec, 0, h) } else { spec }
+  let h = spec.indexOf("#")
+  if h >= 0 { spec.slice(0, h) } else { spec }
 }
 
 fn parseRowaAstQuiet(filePath: String, src: String) -> Opt<Program> / {} {
@@ -60,19 +55,26 @@ fn preloadFilesForEntry(
   stdRoot: String,
   entryPath: String,
   overlayDocs: Array<OpenDoc>,
-  initCache: StrMap<Result<String, String>>
-) -> StrMap<Result<String, String>> {
+  initCache: Map<String, Result<String, String>>
+) -> Map<String, Result<String, String>> {
   let mut cache = initCache
   let mut queue: Array<String> = []
-  let mut queued: StrMap<Bool> = smapEmpty()
+  let mut queued: Map<String, Bool> = Map.empty()
 
-  // Seed prelude `std/*` & vendored `wit/deps/*.wit`
-  let stdMods = ["traits", "cmp", "option", "result", "loop", "array", "string", "bytes", "map", "set", "json", "async", "http", "wasi"]
+  // Seed 6-layer prelude `std/*` & vendored `wit/deps/*.wit`
+  let stdMods = [
+    "mod",
+    "trait/cmp", "trait/hash", "trait/fmt",
+    "prim/unit", "prim/bool", "prim/int", "prim/float", "prim/char",
+    "control/fail", "control/option", "control/result", "control/loop",
+    "collections/array", "collections/bytes", "collections/string", "collections/map", "collections/set",
+    "wasi/mod", "wasi/async", "wasi/cli", "wasi/fs"
+  ]
   stdMods.each(fn(m) => {
       let p = resolveImportPathWithStd(stdRoot, entryPath, `std/${m}`)
-      if !smapHas(queued, p) {
-        queued = smapSet(queued, p, true)
-        queue = arrPush(queue, p)
+      if !queued.has(p) {
+        queued = queued.set(p, true)
+        queue = queue.push(p)
       } else { () }
   })
 
@@ -80,34 +82,34 @@ fn preloadFilesForEntry(
   let witFiles = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
   witFiles.each(fn(wf) => {
       let wp = normalizePath(`${depsDir}/${wf}`)
-      if !smapHas(cache, wp) {
-        cache = smapSet(cache, wp, fsReadFile(wp))
+      if !cache.has(wp) {
+        cache = cache.set(wp, readFile(wp))
       } else { () }
   })
 
   let entryCanon = normalizePath(entryPath)
-  if !smapHas(queued, entryCanon) {
-    queued = smapSet(queued, entryCanon, true)
-    queue = arrPush(queue, entryCanon)
+  if !queued.has(entryCanon) {
+    queued = queued.set(entryCanon, true)
+    queue = queue.push(entryCanon)
   } else { () }
 
   let mut qHead = 0
   repeat(fn() => {
-      if qHead >= arrLen(queue) {
+      if qHead >= queue.len() {
         Done(())
       } else {
         let curPath = queue[qHead]
         qHead = qHead + 1
 
-        let srcOpt = match arrFind(overlayDocs, fn(d) => d.path == curPath) {
+        let srcOpt = match overlayDocs.find(fn(d) => d.path == curPath) {
           SomeVal(doc) => SomeVal(doc.src),
           NoneVal => {
-            match smapGet(cache, curPath) {
+            match cache.get(curPath) {
               SomeVal(OkVal(s)) => SomeVal(s),
               SomeVal(ErrVal(_)) => NoneVal,
               NoneVal => {
-                let r = fsReadFile(curPath)
-                cache = smapSet(cache, curPath, r)
+                let r = readFile(curPath)
+                cache = cache.set(curPath, r)
                 match r {
                   OkVal(s) => SomeVal(s),
                   ErrVal(_) => NoneVal
@@ -120,25 +122,27 @@ fn preloadFilesForEntry(
         match srcOpt {
           NoneVal => (),
           SomeVal(src) => {
-            if strEndsWith(curPath, ".rowa") {
+            if curPath.endsWith(".rowa") {
               match parseRowaAstQuiet(curPath, src) {
                 NoneVal => (),
                 SomeVal(ast) => {
                   ast.imports.each(fn(imp) => {
-                      let dep = resolveImportPathWithStd(stdRoot, curPath, imp)
-                      if !smapHas(queued, dep) {
-                        queued = smapSet(queued, dep, true)
-                        queue = arrPush(queue, dep)
-                      } else { () }
+                      let cands = resolveImportCandidatesWithStd(stdRoot, curPath, imp)
+                      cands.each(fn(dep) => {
+                          if !queued.has(dep) {
+                            queued = queued.set(dep, true)
+                            queue = queue.push(dep)
+                          } else { () }
+                      })
                   })
                   ast.importDecls.each(fn(id) => {
                       let spec = id.fromSpec
                       if isWitSpec(spec) {
                         let base = stripWitFragment(spec)
-                        if strEndsWith(base, ".wit") {
+                        if base.endsWith(".wit") {
                           let wp = resolveWitFilePath(curPath, base)
-                          if !smapHas(cache, wp) {
-                            cache = smapSet(cache, wp, fsReadFile(wp))
+                          if !cache.has(wp) {
+                            cache = cache.set(wp, readFile(wp))
                           } else { () }
                         } else { () }
                       } else { () }
@@ -146,10 +150,10 @@ fn preloadFilesForEntry(
                   match ast.worldOpt {
                     SomeVal(wd) => {
                       let base = stripWitFragment(wd.spec)
-                      if strEndsWith(base, ".wit") {
+                      if base.endsWith(".wit") {
                         let wp = resolveWitFilePath(curPath, base)
-                        if !smapHas(cache, wp) {
-                          cache = smapSet(cache, wp, fsReadFile(wp))
+                        if !cache.has(wp) {
+                          cache = cache.set(wp, readFile(wp))
                         } else { () }
                       } else { () }
                     },
@@ -166,26 +170,26 @@ fn preloadFilesForEntry(
   cache
 }
 
-fn cacheLookupRead(cache: StrMap<Result<String, String>>, rawPath: String) -> Result<String, String> / {} {
+fn cacheLookupRead(cache: Map<String, Result<String, String>>, rawPath: String) -> Result<String, String> / {} {
   let canon = normalizePath(rawPath)
-  match smapGet(cache, canon) {
+  match cache.get(canon) {
     SomeVal(r) => r,
     NoneVal => ErrVal(`cannot read '${rawPath}': no such file or directory`)
   }
 }
 
 fn formatRootDecls(root: TProgram) -> String {
-  let visibleEnums = arrFilter(root.enums, fn(en) => arrLen(en.ctors) == 0 || !strStartsWith(en.ctors[0].name, "__"))
-  let enumLines = arrMap(visibleEnums, formatTEnumSignature)
-  let visibleEffs = arrFilter(root.effects, fn(ef) => ef.name != "Async")
-  let effLines = arrMap(visibleEffs, formatTEffectSignature)
-  let visibleFns = arrFilter(root.fns, fn(f) => !strStartsWith(f.name, "__impl$") && !strStartsWith(f.name, "__inh$") && !strStartsWith(f.name, "__wit_exp$"))
-  let fnLines = arrMap(visibleFns, formatTFnSignature)
-  strJoin(arrConcat(enumLines, arrConcat(effLines, fnLines)), "\n")
+  let visibleEnums = root.enums.filter(fn(en) => en.ctors.len() == 0 || !en.ctors[0].name.startsWith("__"))
+  let enumLines = visibleEnums.map(formatTEnumSignature)
+  let visibleEffs = root.effects.filter(fn(ef) => ef.name != "Async")
+  let effLines = visibleEffs.map(formatTEffectSignature)
+  let visibleFns = root.fns.filter(fn(f) => !f.name.startsWith("__impl$") && !f.name.startsWith("__inh$") && !f.name.startsWith("__wit_exp$"))
+  let fnLines = visibleFns.map(formatTFnSignature)
+  String.join(enumLines.concat(effLines.concat(fnLines)), "\n")
 }
 
 // Phase B: 100% Pure In-Memory Compiler Entrypoints (`/ {}` — zero `Async`, zero CPS bloat!)
-fn pureCheckWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<String, String>>) -> Result<String, String> / {} {
+fn pureCheckWithCache(stdRoot: String, inPath: String, cache: Map<String, Result<String, String>>) -> Result<String, String> / {} {
   handle {
     handle {
       let res = loadAndInferEntryWithStd(stdRoot, inPath)
@@ -199,20 +203,20 @@ fn pureCheckWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<Stri
   }
 }
 
-fn pureBuildWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<String, String>>) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
+fn pureBuildWithCache(stdRoot: String, inPath: String, cache: Map<String, Result<String, String>>) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
   handle {
     handle {
       let res = loadAndInferEntryWithStd(stdRoot, inPath)
       let built = match res.worldOpt {
         SomeVal(world) => {
           let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
-          let expNames = arrMap(world.exports, fn(ifc) => ifc.canonId)
-          { bytes: compBytes, exports: `component(${world.canonId}: ${strJoin(expNames, ", ")})` }
+          let expNames = world.exports.map(fn(ifc) => ifc.canonId)
+          { bytes: compBytes, exports: `component(${world.canonId}: ${String.join(expNames, ", ")})` }
         },
         NoneVal => {
           let coreBytes = compileProgramToWasm(res.linked)
-          let pubNames = arrMap(arrFilter(res.linked.fns, isExportablePubFn), fn(f) => f.name)
-          { bytes: coreBytes, exports: strJoin(pubNames, ", ") }
+          let pubNames = res.linked.fns.filter(isExportablePubFn).map(fn(f) => f.name)
+          { bytes: coreBytes, exports: String.join(pubNames, ", ") }
         }
       }
       OkVal(built)
@@ -226,7 +230,7 @@ fn pureBuildWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<Stri
 }
 
 fn formatHarnessImportPath(inPath: String) -> String {
-  if strStartsWith(inPath, "/") || strStartsWith(inPath, "./") || strStartsWith(inPath, "../") {
+  if inPath.startsWith("/") || inPath.startsWith("./") || inPath.startsWith("../") {
     inPath
   } else {
     "./" ++ inPath
@@ -235,8 +239,8 @@ fn formatHarnessImportPath(inPath: String) -> String {
 
 fn escapeRowaStr(s: String) -> String {
   let mut acc = ""
-  range(0, strLen(s), fn(i) => {
-      let b = strByteAt(s, i)
+  range(0, s.len(), fn(i) => {
+      let b = s.byteAt(i)
       if b == 34 {
         acc = acc ++ "\\\""
       } else if b == 92 {
@@ -244,7 +248,7 @@ fn escapeRowaStr(s: String) -> String {
       } else if b == 10 {
         acc = acc ++ "\\n"
       } else {
-        acc = acc ++ strFromByte(b)
+        acc = acc ++ String.fromByte(b)
       }
   })
   acc
@@ -254,7 +258,7 @@ fn formatValExprForTy(callExpr: String, retTy: Ty) -> String {
   match closeTy(retTy) {
     TInt => "intToStr(" ++ callExpr ++ ")",
     TInt64 => "(int64ToStr(" ++ callExpr ++ ") ++ \"L\")",
-    TFloat => "floatToStr(" ++ callExpr ++ ")",
+    TFloat => "`${" ++ callExpr ++ "}`",
     TBool => "(if " ++ callExpr ++ " { \"true\" } else { \"false\" })",
     TStr => callExpr,
     TBytes => "(\"<Bytes \" ++ intToStr(bytesLen(" ++ callExpr ++ ")) ++ \"B>\")",
@@ -265,21 +269,20 @@ fn formatValExprForTy(callExpr: String, retTy: Ty) -> String {
 
 fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String {
   let impSpec = escapeRowaStr(formatHarnessImportPath(inPath))
-  let names = strJoin(arrMap(fns, fn(f) => f.name), ", ")
-  let calls = arrMap(fns, fn(f) => {
+  let names = String.join(fns.map(fn(f) => f.name), ", ")
+  let calls = fns.map(fn(f) => {
       let fmtE = formatValExprForTy(f.name ++ "()", f.retTy)
       "    println(\"" ++ escapeRowaStr(f.name) ++ "() => \" ++ " ++ fmtE ++ ")"
   })
-  strJoin([
+  String.join([
       "world \"wasi:cli/command@0.3.0\"",
-      "import { floatToStr } from \"std/traits\"",
-      "import { Result(..) } from \"std/result\"",
+      "import { Result(..) } from \"std\"",
       "import { println } from \"std/wasi\"",
       "import { Run } from \"wasi:cli@0.3.0\"",
       "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
       "pub impl Run {",
       "  fn run() -> Result<Unit, Unit> {",
-      strJoin(calls, "\n"),
+      String.join(calls, "\n"),
       "    OkVal(())",
       "  }",
       "}"
@@ -289,11 +292,11 @@ fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String {
 fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl>) -> String {
   let impSpec = escapeRowaStr(formatHarnessImportPath(inPath))
   let escRel = escapeRowaStr(displayRel)
-  let names = strJoin(arrMap(fns, fn(f) => f.name), ", ")
-  let steps = arrMap(fns, fn(f) => {
+  let names = String.join(fns.map(fn(f) => f.name), ", ")
+  let steps = fns.map(fn(f) => {
       let escFn = escapeRowaStr(f.name)
       match closeTy(f.retTy) {
-        TBool => strJoin([
+        TBool => String.join([
             "    if " ++ f.name ++ "() {",
             "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
             "      passed = passed + 1",
@@ -302,10 +305,10 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
             "      failed = failed + 1",
             "    }"
           ], "\n"),
-        TStr => strJoin([
+        TStr => String.join([
             "    {",
             "      let s = " ++ f.name ++ "()",
-            "      if strStartsWith(s, \"FAIL:\") || strStartsWith(s, \"ERR:\") {",
+            "      if s.startsWith(\"FAIL:\") || s.startsWith(\"ERR:\") {",
             "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
             "        failed = failed + 1",
             "      } else {",
@@ -316,18 +319,16 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
           ], "\n"),
         other => {
           let fmtE = formatValExprForTy(f.name ++ "()", other)
-          strJoin([
+          String.join([
               "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
               "    passed = passed + 1"
             ], "\n")
         }
       }
   })
-  strJoin([
+  String.join([
       "world \"wasi:cli/command@0.3.0\"",
-      "import { floatToStr } from \"std/traits\"",
-      "import { Result(..) } from \"std/result\"",
-      "import { strStartsWith } from \"std/string\"",
+      "import { Result(..) } from \"std\"",
       "import { println, eprintln } from \"std/wasi\"",
       "import { Run } from \"wasi:cli@0.3.0\"",
       "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
@@ -335,7 +336,7 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
       "  fn run() -> Result<Unit, Unit> {",
       "    let mut passed = 0",
       "    let mut failed = 0",
-      strJoin(steps, "\n"),
+      String.join(steps, "\n"),
       "    println(\"__ROWA_TEST_COUNTS__:\" ++ intToStr(passed) ++ \":\" ++ intToStr(failed))",
       "    if failed == 0 { OkVal(()) } else { ErrVal(()) }",
       "  }",
@@ -343,7 +344,7 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
     ], "\n")
 }
 
-fn pureCompileVirtualHarness(stdRoot: String, cache: StrMap<Result<String, String>>, virtualPath: String, virtualSrc: String) -> Bytes {
+fn pureCompileVirtualHarness(stdRoot: String, cache: Map<String, Result<String, String>>, virtualPath: String, virtualSrc: String) -> Bytes {
   let vCanon = normalizePath(virtualPath)
   let hRes = handle {
     loadAndInferEntryWithStd(stdRoot, virtualPath)
@@ -367,7 +368,7 @@ fn pureCompileRunWithCache(
   stdRoot: String,
   inPath: String,
   targetFn: String,
-  cache: StrMap<Result<String, String>>
+  cache: Map<String, Result<String, String>>
 ) -> Result<{ kind: String, bytes: Bytes }, String> / {} {
   handle {
     let res = handle {
@@ -383,14 +384,14 @@ fn pureCompileRunWithCache(
       },
       NoneVal => {
         let _ = compileProgramToWasm(res.linked)
-        let pubFns = arrFilter(res.root.fns, fn(f) => isExportablePubFn(f) && arrLen(f.params) == 0)
-        let selected = if strLen(targetFn) > 0 {
-          arrFilter(pubFns, fn(f) => f.name == targetFn)
+        let pubFns = res.root.fns.filter(fn(f) => isExportablePubFn(f) && f.params.len() == 0)
+        let selected = if targetFn.len() > 0 {
+          pubFns.filter(fn(f) => f.name == targetFn)
         } else {
           pubFns
         }
-        if arrLen(selected) == 0 {
-          if strLen(targetFn) > 0 {
+        if selected.len() == 0 {
+          if targetFn.len() > 0 {
             ErrVal("no zero-argument 'pub fn " ++ targetFn ++ "' found in '" ++ inPath ++ "'")
           } else {
             ErrVal("no zero-argument 'pub fn' found to run in '" ++ inPath ++ "'")
@@ -412,7 +413,7 @@ fn pureCompileTestWithCache(
   inPath: String,
   displayRel: String,
   filterStr: String,
-  cache: StrMap<Result<String, String>>
+  cache: Map<String, Result<String, String>>
 ) -> Result<{ kind: String, bytes: Bytes }, String> / {} {
   handle {
     let res = handle {
@@ -427,12 +428,12 @@ fn pureCompileTestWithCache(
         OkVal({ kind: "SKIP", bytes: compBytes })
       },
       NoneVal => {
-        let testFns = arrFilter(res.root.fns, fn(f) => {
-            isExportablePubFn(f) && arrLen(f.params) == 0 && strStartsWith(f.name, "test") &&
-            (strLen(filterStr) == 0 || strContains(f.name, filterStr) || strContains(displayRel, filterStr))
+        let testFns = res.root.fns.filter(fn(f) => {
+            isExportablePubFn(f) && f.params.len() == 0 && f.name.startsWith("test") &&
+            (filterStr.len() == 0 || f.name.contains(filterStr) || displayRel.contains(filterStr))
         })
-        if arrLen(testFns) == 0 {
-          OkVal({ kind: "SKIP", bytes: strToBytes("") })
+        if testFns.len() == 0 {
+          OkVal({ kind: "SKIP", bytes: "".toBytes() })
         } else {
           let hSrc = buildTestHarnessSource(inPath, displayRel, testFns)
           let compBytes = pureCompileVirtualHarness(stdRoot, cache, "__rowa_test_harness__.rowa", hSrc)
@@ -447,7 +448,7 @@ fn pureCompileTestWithCache(
 
 fn extractLspTargetPathOpt(msgJson: String) -> Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }> / {} {
   let r: Result<Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }>, String> = tryResult(fn() => {
-      let req = jsonParse(msgJson).orFail()
+      let req = Json.parse(msgJson).orFail()
       let method = req.field("method").str()
       let params = req.get("params")
       match params {
@@ -457,15 +458,15 @@ fn extractLspTargetPathOpt(msgJson: String) -> Opt<{ path: String, isSave: Bool,
             NoneVal => NoneVal,
             SomeVal(td) => {
               let uri = td.field("uri").str()
-              if strLen(uri) == 0 {
+              if uri.len() == 0 {
                 NoneVal
               } else {
-                let p = if strStartsWith(uri, "file://") { normalizePath(strSlice(uri, 7, strLen(uri))) } else { normalizePath(uri) }
+                let p = if uri.startsWith("file://") { normalizePath(uri.slice(7, uri.len())) } else { normalizePath(uri) }
                 let openText = if method == "textDocument/didOpen" {
                   SomeVal({ uri: uri, text: td.field("text").str() })
                 } else if method == "textDocument/didChange" {
                   let cs = pr.field("contentChanges").arr()
-                  if arrLen(cs) > 0 { SomeVal({ uri: uri, text: cs[arrLen(cs) - 1].field("text").str() }) } else { NoneVal }
+                  if cs.len() > 0 { SomeVal({ uri: uri, text: cs[cs.len() - 1].field("text").str() }) } else { NoneVal }
                 } else {
                   NoneVal
                 }
@@ -482,11 +483,105 @@ fn extractLspTargetPathOpt(msgJson: String) -> Opt<{ path: String, isSave: Bool,
   }
 }
 
+fn findCrlfCrlf(s: String) -> Int {
+  findRange(0, s.len() - 3, fn(i) => {
+      s.byteAt(i) == 13 && s.byteAt(i + 1) == 10 && s.byteAt(i + 2) == 13 && s.byteAt(i + 3) == 10
+  }).unwrapOr(-1)
+}
+
+fn parseContentLengthHeader(hdr: String) -> Opt<Int> {
+  let n = hdr.len()
+  let mut lineStart = 0
+  let mut i = 0
+  let mut found: Opt<Int> = NoneVal
+  repeat(fn() => {
+      if i > n {
+        Done(())
+      } else {
+        let isEnd = i == n || (i + 1 < n && hdr.byteAt(i) == 13 && hdr.byteAt(i + 1) == 10)
+        if isEnd {
+          let line = hdr.slice(lineStart, i)
+          if line.startsWith("Content-Length:") || line.startsWith("content-length:") {
+            let p = loop(15, fn(cur) => {
+                if cur < line.len() && (line.byteAt(cur) == 32 || line.byteAt(cur) == 9) {
+                  Next(cur + 1)
+                } else {
+                  Done(cur)
+                }
+            })
+            if p < line.len() {
+              found = SomeVal(Int.parseDecimal(line.slice(p, line.len())))
+            } else { () }
+          } else { () }
+          i = i + 2
+          lineStart = i
+        } else {
+          i = i + 1
+        }
+        Next(())
+      }
+  })
+  found
+}
+
+fn readLspFrameFromStream(rx: Stream<Int>, bufInit: String) -> Opt<(String, String)> {
+  let hdrRead = loop(bufInit, fn(curBuf) => {
+      let sIdx = findCrlfCrlf(curBuf)
+      if sIdx >= 0 {
+        Done({ buf: curBuf, sep: sIdx, eof: false })
+      } else {
+        let chunk = rx.readBytes(16384)
+        if chunk.len() == 0 {
+          Done({ buf: curBuf, sep: -1, eof: true })
+        } else {
+          Next(curBuf ++ chunk.toStr())
+        }
+      }
+  })
+  if hdrRead.eof || hdrRead.sep < 0 {
+    NoneVal
+  } else {
+    let hdr = hdrRead.buf.slice(0, hdrRead.sep)
+    match parseContentLengthHeader(hdr) {
+      NoneVal => NoneVal,
+      SomeVal(bodyLen) => {
+        let bodyStart = hdrRead.sep + 4
+        let needed = bodyStart + bodyLen
+        let fullBuf = loop(hdrRead.buf, fn(curBuf) => {
+            if curBuf.len() >= needed {
+              Done(curBuf)
+            } else {
+              let chunk = rx.readBytes(needed - curBuf.len())
+              if chunk.len() == 0 {
+                Done(curBuf)
+              } else {
+                Next(curBuf ++ chunk.toStr())
+              }
+            }
+        })
+        if fullBuf.len() < needed {
+          NoneVal
+        } else {
+          let frame = fullBuf.slice(bodyStart, needed)
+          let rest = fullBuf.slice(needed, fullBuf.len())
+          SomeVal((frame, rest))
+        }
+      }
+    }
+  }
+}
+
+fn writeLspFrameToStdout(payload: String) {
+  let bodyBytes = payload.toBytes()
+  let header = "Content-Length: " ++ intToStr(bodyBytes.len()) ++ "\r\n\r\n"
+  writeStdoutBytes((header ++ payload).toBytes())
+}
+
 fn pureLspStepWithCache(
   stdRoot: String,
   st: LspState,
   frame: String,
-  cache: StrMap<Result<String, String>>
+  cache: Map<String, Result<String, String>>
 ) -> { state: LspState, out: Array<Json>, exit: Bool } / {} {
   handle {
     lspStepDirect(stdRoot, st, frame)
@@ -499,7 +594,7 @@ fn pureLspStepWithCache(
 fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
   let (rx, fut) = openStdin()
   let mut st = lspInitialState()
-  let mut cache: StrMap<Result<String, String>> = smapEmpty()
+  let mut cache: Map<String, Result<String, String>> = Map.empty()
   let mut buf = ""
   repeat(fn() => {
       match readLspFrameFromStream(rx, buf) {
@@ -510,13 +605,13 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
             NoneVal => (),
             SomeVal(info) => {
               if info.isSave {
-                cache = smapEmpty()
+                cache = Map.empty()
               } else { () }
               let previewDocs = match info.openTextOpt {
                 NoneVal => st.docs,
                 SomeVal(ot) => {
-                  let filtered = arrFilter(st.docs, fn(d) => d.path != info.path)
-                  arrPush(filtered, { path: info.path, uri: ot.uri, src: ot.text })
+                  let filtered = st.docs.filter(fn(d) => d.path != info.path)
+                  filtered.push({ path: info.path, uri: ot.uri, src: ot.text })
                 }
               }
               cache = preloadFilesForEntry(stdRoot, info.path, previewDocs, cache)
@@ -525,7 +620,7 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
           let step = pureLspStepWithCache(stdRoot, st, frame, cache)
           st = step.state
           step.out.each(fn(msg) => {
-              let _ = writeLspFrameToStdout(jsonStringify(msg))
+              let _ = writeLspFrameToStdout(msg.stringify())
           })
           if step.exit {
             Done(())
@@ -540,15 +635,15 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
 }
 
 fn defaultWasmOutPath(inPath: String) -> String {
-  if strEndsWith(inPath, ".rowa") {
-    strSlice(inPath, 0, strLen(inPath) - 5) ++ ".wasm"
+  if inPath.endsWith(".rowa") {
+    inPath.slice(0, inPath.len() - 5) ++ ".wasm"
   } else {
     inPath ++ ".wasm"
   }
 }
 
 fn printUsage() -> Unit {
-  eprintln(strJoin([
+  eprintln(String.join([
         "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
         "",
         "Usage:",
@@ -565,7 +660,7 @@ fn printUsage() -> Unit {
 fn pureComposeComponents(
   stdRoot: String,
   extraWitFiles: Array<String>,
-  witCache: StrMap<Result<String, String>>,
+  witCache: Map<String, Result<String, String>>,
   compItems: Array<{ label: String, bytes: Bytes }>
 ) -> Result<{ bytes: Bytes, wired: Array<String>, exports: Array<String> }, String> / {} {
   handle {
@@ -573,7 +668,7 @@ fn pureComposeComponents(
     extraWitFiles.each(fn(wf) => {
         reg = ensureWitFileInRegistry(reg, wf).reg
     })
-    let n = arrLen(compItems)
+    let n = compItems.len()
     let mut curBytes = compItems[n - 1].bytes
     let mut curLabel = compItems[n - 1].label
     let mut allWired: Array<String> = []
@@ -587,8 +682,8 @@ fn pureComposeComponents(
           curBytes = r.bytes
           curLabel = `${up.label}+${curLabel}`
           r.wired.each(fn(w) => {
-              if !arrContainsStr(allWired, w) {
-                allWired = arrPush(allWired, w)
+              if !allWired.contains(w) {
+                allWired = allWired.push(w)
               } else { () }
           })
           finalExports = r.exports
@@ -607,7 +702,7 @@ pub impl Run {
   fn run() -> Result<Unit, Unit> {
     let rawArgs = getArgs()
     let envStd = match getEnvVar("ROWA_STD_DIR") {
-      SomeVal(s) => if strLen(s) > 0 { s } else { "std" },
+      SomeVal(s) => if s.len() > 0 { s } else { "std" },
       NoneVal => "std"
     }
 
@@ -615,20 +710,20 @@ pub impl Run {
     let mut args: Array<String> = []
     let mut i = 1
     repeat(fn() => {
-        if i >= arrLen(rawArgs) {
+        if i >= rawArgs.len() {
           Done(())
-        } else if rawArgs[i] == "--std" && i + 1 < arrLen(rawArgs) {
+        } else if rawArgs[i] == "--std" && i + 1 < rawArgs.len() {
           stdRoot = rawArgs[i + 1]
           i = i + 2
           Next(())
         } else {
-          args = arrPush(args, rawArgs[i])
+          args = args.push(rawArgs[i])
           i = i + 1
           Next(())
         }
     })
 
-    if arrLen(args) == 0 {
+    if args.len() == 0 {
       printUsage()
       ErrVal(())
     } else {
@@ -638,21 +733,21 @@ pub impl Run {
       } else if cmd == "fmt" {
         let mut checkOnly = false
         let mut targets: Array<String> = []
-        range(1, arrLen(args), fn(fi) => {
+        range(1, args.len(), fn(fi) => {
             if args[fi] == "--check" {
               checkOnly = true
             } else {
-              targets = arrPush(targets, args[fi])
+              targets = targets.push(args[fi])
             }
         })
-        if arrLen(targets) == 0 {
+        if targets.len() == 0 {
           eprintln("✗ 'rowac fmt' requires at least one .rowa file")
           ErrVal(())
         } else {
           let mut badCount = 0
           let mut changedCount = 0
           targets.each(fn(fp) => {
-              match fsReadFile(fp) {
+              match readFile(fp) {
                 ErrVal(re) => {
                   eprintln(`✗ ${re}`)
                   badCount = badCount + 1
@@ -669,7 +764,7 @@ pub impl Run {
                           eprintln(`✗ ${fp} is not formatted (run 'rowac fmt' to fix)`)
                           badCount = badCount + 1
                         } else {
-                          match fsWriteBytes(fp, strToBytes(formatted)) {
+                          match writeBytes(fp, formatted.toBytes()) {
                             OkVal(_) => {
                               changedCount = changedCount + 1
                               println(`✓ Formatted ${fp}`)
@@ -690,23 +785,23 @@ pub impl Run {
             ErrVal(())
           } else {
             if checkOnly {
-              println(`✓ All ${arrLen(targets)} file(s) are properly formatted`)
+              println(`✓ All ${targets.len()} file(s) are properly formatted`)
             } else if changedCount == 0 {
-              println(`✓ All ${arrLen(targets)} file(s) already formatted`)
+              println(`✓ All ${targets.len()} file(s) already formatted`)
             } else { () }
             OkVal(())
           }
         }
       } else if cmd == "check" {
-        if arrLen(args) < 2 {
+        if args.len() < 2 {
           printUsage()
           ErrVal(())
         } else {
           let inPath = args[1]
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
+          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
           match pureCheckWithCache(stdRoot, inPath, cache) {
             OkVal(summary) => {
-              if strLen(summary) > 0 { println(summary) } else { () }
+              if summary.len() > 0 { println(summary) } else { () }
               OkVal(())
             },
             ErrVal(err) => {
@@ -716,7 +811,7 @@ pub impl Run {
           }
         }
       } else if cmd == "build" {
-        if arrLen(args) < 2 {
+        if args.len() < 2 {
           printUsage()
           ErrVal(())
         } else {
@@ -724,9 +819,9 @@ pub impl Run {
           let mut outPath = defaultWasmOutPath(inPath)
           let mut j = 2
           repeat(fn() => {
-              if j >= arrLen(args) {
+              if j >= args.len() {
                 Done(())
-              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+              } else if args[j] == "-o" && j + 1 < args.len() {
                 outPath = args[j + 1]
                 j = j + 2
                 Next(())
@@ -735,16 +830,16 @@ pub impl Run {
                 Next(())
               }
           })
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
+          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
           match pureBuildWithCache(stdRoot, inPath, cache) {
             ErrVal(err) => {
               eprintln(`✗ ${err}`)
               ErrVal(())
             },
             OkVal(built) => {
-              match fsWriteBytes(outPath, built.bytes) {
+              match writeBytes(outPath, built.bytes) {
                 OkVal(_) => {
-                  println(`✓ Built ${outPath} (${bytesLen(built.bytes)} bytes) — exports: ${built.exports}`)
+                  println(`✓ Built ${outPath} (${built.bytes.len()} bytes) — exports: ${built.exports}`)
                   OkVal(())
                 },
                 ErrVal(ioErr) => {
@@ -761,46 +856,46 @@ pub impl Run {
         let mut outPath = "composed.wasm"
         let mut j = 1
         repeat(fn() => {
-            if j >= arrLen(args) {
+            if j >= args.len() {
               Done(())
-            } else if args[j] == "-o" && j + 1 < arrLen(args) {
+            } else if args[j] == "-o" && j + 1 < args.len() {
               outPath = args[j + 1]
               j = j + 2
               Next(())
-            } else if args[j] == "--wit" && j + 1 < arrLen(args) {
-              extraWits = arrPush(extraWits, args[j + 1])
+            } else if args[j] == "--wit" && j + 1 < args.len() {
+              extraWits = extraWits.push(args[j + 1])
               j = j + 2
               Next(())
             } else {
-              compPaths = arrPush(compPaths, args[j])
+              compPaths = compPaths.push(args[j])
               j = j + 1
               Next(())
             }
         })
-        if arrLen(compPaths) < 2 {
+        if compPaths.len() < 2 {
           eprintln("✗ 'rowac compose' requires at least 2 component .wasm files (<upstream.wasm> <downstream.wasm>)")
           printUsage()
           ErrVal(())
         } else {
-          let mut witCache: StrMap<Result<String, String>> = smapEmpty()
+          let mut witCache: Map<String, Result<String, String>> = Map.empty()
           let depsDir = witDepsDirForStd(stdRoot)
           let baseWits = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
           baseWits.each(fn(bw) => {
               let wp = normalizePath(`${depsDir}/${bw}`)
-              witCache = smapSet(witCache, wp, fsReadFile(wp))
+              witCache = witCache.set(wp, readFile(wp))
           })
           extraWits.each(fn(ew) => {
               let wp = normalizePath(ew)
-              witCache = smapSet(witCache, wp, fsReadFile(wp))
+              witCache = witCache.set(wp, readFile(wp))
           })
           let mut loadedComps: Array<{ label: String, bytes: Bytes }> = []
           let mut readErrOpt: Opt<String> = NoneVal
           loop(0, fn(cpi) => {
-              if cpi >= arrLen(compPaths) || readErrOpt.isSome() {
+              if cpi >= compPaths.len() || readErrOpt.isSome() {
                 Done(())
               } else {
-                match fsReadBytes(compPaths[cpi]) {
-                  OkVal(bs) => { loadedComps = arrPush(loadedComps, { label: compPaths[cpi], bytes: bs }) },
+                match readBytes(compPaths[cpi]) {
+                  OkVal(bs) => { loadedComps = loadedComps.push({ label: compPaths[cpi], bytes: bs }) },
                   ErrVal(e) => { readErrOpt = SomeVal(e) }
                 }
                 Next(cpi + 1)
@@ -818,9 +913,9 @@ pub impl Run {
                   ErrVal(())
                 },
                 OkVal(composed) => {
-                  match fsWriteBytes(outPath, composed.bytes) {
+                  match writeBytes(outPath, composed.bytes) {
                     OkVal(_) => {
-                      println(`✓ Composed ${outPath} (${bytesLen(composed.bytes)} bytes) — wired: [${strJoin(composed.wired, ", ")}] — exports: [${strJoin(composed.exports, ", ")}]`)
+                      println(`✓ Composed ${outPath} (${composed.bytes.len()} bytes) — wired: [${String.join(composed.wired, ", ")}] — exports: [${String.join(composed.exports, ", ")}]`)
                       OkVal(())
                     },
                     ErrVal(ioErr) => {
@@ -834,7 +929,7 @@ pub impl Run {
           }
         }
       } else if cmd == "compile-run" {
-        if arrLen(args) < 4 {
+        if args.len() < 4 {
           printUsage()
           ErrVal(())
         } else {
@@ -843,13 +938,13 @@ pub impl Run {
           let mut targetFn = ""
           let mut j = 2
           repeat(fn() => {
-              if j >= arrLen(args) {
+              if j >= args.len() {
                 Done(())
-              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+              } else if args[j] == "-o" && j + 1 < args.len() {
                 outPath = args[j + 1]
                 j = j + 2
                 Next(())
-              } else if args[j] == "--fn" && j + 1 < arrLen(args) {
+              } else if args[j] == "--fn" && j + 1 < args.len() {
                 targetFn = args[j + 1]
                 j = j + 2
                 Next(())
@@ -858,14 +953,14 @@ pub impl Run {
                 Next(())
               }
           })
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
+          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
           match pureCompileRunWithCache(stdRoot, inPath, targetFn, cache) {
             ErrVal(err) => {
               eprintln(`✗ ${err}`)
               ErrVal(())
             },
             OkVal(built) => {
-              match fsWriteBytes(outPath, built.bytes) {
+              match writeBytes(outPath, built.bytes) {
                 OkVal(_) => {
                   println(built.kind)
                   OkVal(())
@@ -879,7 +974,7 @@ pub impl Run {
           }
         }
       } else if cmd == "compile-test" {
-        if arrLen(args) < 4 {
+        if args.len() < 4 {
           printUsage()
           ErrVal(())
         } else {
@@ -889,17 +984,17 @@ pub impl Run {
           let mut filterStr = ""
           let mut j = 2
           repeat(fn() => {
-              if j >= arrLen(args) {
+              if j >= args.len() {
                 Done(())
-              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+              } else if args[j] == "-o" && j + 1 < args.len() {
                 outPath = args[j + 1]
                 j = j + 2
                 Next(())
-              } else if args[j] == "--label" && j + 1 < arrLen(args) {
+              } else if args[j] == "--label" && j + 1 < args.len() {
                 displayRel = args[j + 1]
                 j = j + 2
                 Next(())
-              } else if args[j] == "--filter" && j + 1 < arrLen(args) {
+              } else if args[j] == "--filter" && j + 1 < args.len() {
                 filterStr = args[j + 1]
                 j = j + 2
                 Next(())
@@ -908,7 +1003,7 @@ pub impl Run {
                 Next(())
               }
           })
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
+          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
           match pureCompileTestWithCache(stdRoot, inPath, displayRel, filterStr, cache) {
             ErrVal(err) => {
               eprintln(`✗ ${err}`)
@@ -919,7 +1014,7 @@ pub impl Run {
                 println("SKIP")
                 OkVal(())
               } else {
-                match fsWriteBytes(outPath, built.bytes) {
+                match writeBytes(outPath, built.bytes) {
                   OkVal(_) => {
                     println("TEST")
                     OkVal(())

@@ -1,11 +1,22 @@
-import { Result, OkVal, ErrVal } from "./result.rowa"
-import { arrMap } from "./array.rowa"
+import { Result, OkVal, ErrVal } from "../control/result.rowa"
 
-// std/async.rowa — Function-Color-Free WASI 0.3 Structured Concurrency & Stream/Future Methods!
+// std/wasi/async.rowa — Function-Color-Free WASI 0.3 Structured Concurrency & Stream/Future Methods!
 // Multiplexes region-scoped fibers (`AsyncScope<h>`, `Task<h, a>`) over Component Model `waitable-set` + `subtask.cancel`,
 // and degrades to 100% deterministic zero-host execution inside pure Core Wasm 3.0 / `handle`-mocked tests.
 
-impl<h> AsyncScope<h> {
+fn asyncArrMapLoop(xs, f, i: Int, n: Int, acc) {
+  if i >= n {
+    acc
+  } else {
+    asyncArrMapLoop(xs, f, i + 1, n, arrPush(acc, f(xs[i])))
+  }
+}
+
+fn asyncArrMap(xs, f) {
+  asyncArrMapLoop(xs, f, 0, arrLen(xs), [])
+}
+
+pub impl<h> AsyncScope<h> {
   pub fn spawn(self: AsyncScope<h>, thunk) {
     asyncSpawn(self, thunk)
   }
@@ -19,7 +30,7 @@ impl<h> AsyncScope<h> {
   }
 }
 
-impl<h, a> Task<h, a> {
+pub impl<h, a> Task<h, a> {
   pub fn await(self: Task<h, a>) -> a {
     asyncAwait(self)
   }
@@ -29,7 +40,7 @@ impl<h, a> Task<h, a> {
   }
 }
 
-impl<a> Future<a> {
+pub impl<a> Future<a> {
   pub fn await(self: Future<a>) -> a {
     futureAwait(self)
   }
@@ -45,7 +56,7 @@ impl<a> Future<a> {
   }
 }
 
-impl<a> FutureWriter<a> {
+pub impl<a> FutureWriter<a> {
   pub fn write(self: FutureWriter<a>, val: a) -> Bool {
     futureWrite(self, val)
   }
@@ -55,25 +66,25 @@ impl<a> FutureWriter<a> {
   }
 }
 
-impl Stream<Int> {
+pub impl Stream<Int> {
   pub fn readBytes(self: Stream<Int>, maxBytes: Int) -> Bytes {
     streamReadBytes(self, maxBytes)
   }
 }
 
-impl<a> Stream<a> {
+pub impl<a> Stream<a> {
   pub fn drop(self: Stream<a>) -> Unit {
     streamDropReadable(self)
   }
 }
 
-impl StreamWriter<Int> {
+pub impl StreamWriter<Int> {
   pub fn writeBytes(self: StreamWriter<Int>, data: Bytes) -> Int {
     streamWriteBytes(self, data)
   }
 }
 
-impl<a> StreamWriter<a> {
+pub impl<a> StreamWriter<a> {
   pub fn drop(self: StreamWriter<a>) -> Unit {
     streamDropWritable(self)
   }
@@ -100,15 +111,15 @@ pub fn both3(f1, f2, f3) {
 
 pub fn all(thunks) {
   asyncScope(fn(s) => {
-      let tasks = arrMap(thunks, fn(th) => s.spawn(th))
-      arrMap(tasks, fn(t) => t.await())
+      let tasks = asyncArrMap(thunks, fn(th) => s.spawn(th))
+      asyncArrMap(tasks, fn(t) => t.await())
   })
 }
 
 pub fn parMap(xs, f) {
   asyncScope(fn(s) => {
-      let tasks = arrMap(xs, fn(x) => s.spawn(fn() => f(x)))
-      arrMap(tasks, fn(t) => t.await())
+      let tasks = asyncArrMap(xs, fn(x) => s.spawn(fn() => f(x)))
+      asyncArrMap(tasks, fn(t) => t.await())
   })
 }
 

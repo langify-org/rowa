@@ -46,6 +46,7 @@ grep -q 'testLoopCombinatorsAndBreak() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
 grep -q 'testRunStRegions() => 35:230' <<<"$OUT2D"
 grep -q 'testBreakEffectAndTemplates() => v=5,hit=1:-7,r=14..16,inner=\[OkVal("ok")\]' <<<"$OUT2D"
+grep -q 'testUserDefinedCombinatorInlining() => 45:15|127:12|55:15' <<<"$OUT2D"
 
 echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
 OUT2E="$($ROWA run tests/unit/traits_and_methods.rowa)"
@@ -274,7 +275,7 @@ echo "✓ Caught stateful closure passed to pure '/ {}' callback: $(cat "$TMPDIR
 
 # 4p. `breakWith` across `spawn` fiber boundary rejected by static `SpawnSafe` linearity check!
 cat > "$TMPDIR_TEST/bad_break_spawn.rowa" <<'EOF'
-import { withBreak, breakWith } from "std/loop"
+import { withBreak, breakWith } from "std"
 pub fn main() -> Int {
   withBreak(fn() => {
     asyncScope(fn(s) => {
@@ -290,7 +291,7 @@ echo "✓ Caught 'breakWith' across 'spawn' fiber boundary: $(cat "$TMPDIR_TEST/
 
 # 4p2. Module-wide wildcard `import { .. }` rejected (constructor bulk import must be scoped to an enum)!
 cat > "$TMPDIR_TEST/bad_wildcard_imp.rowa" <<'EOF'
-import { .. } from "std/option"
+import { .. } from "std"
 pub fn main() -> Int { 0 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_wildcard_imp.rowa" 2>"$TMPDIR_TEST/err16b.txt"; then exit 1; fi
@@ -316,7 +317,7 @@ echo "✓ Caught legacy 'while' loop syntax: $(cat "$TMPDIR_TEST/err16d.txt")"
 
 # 4q. Missing trait implementation rejected with call-site span caret!
 cat > "$TMPDIR_TEST/bad_missing_trait.rowa" <<'EOF'
-import { Debug } from "std/traits"
+import { Debug } from "std"
 enum Opaque { MkOpaque }
 pub fn main() -> String { MkOpaque.debug() }
 EOF
@@ -326,7 +327,7 @@ echo "✓ Caught missing trait implementation: $(cat "$TMPDIR_TEST/err17.txt")"
 
 # 4r. Duplicate conflicting trait impl rejected by coherence check!
 cat > "$TMPDIR_TEST/bad_dup_impl.rowa" <<'EOF'
-import { Debug } from "std/traits"
+import { Debug } from "std"
 enum Color { Red }
 impl Debug for Color { fn debug(self) -> String { "r1" } }
 impl Debug for Color { fn debug(self) -> String { "r2" } }
@@ -338,7 +339,7 @@ echo "✓ Caught duplicate conflicting trait impl: $(cat "$TMPDIR_TEST/err18.txt
 
 # 4s. Undeclared trait bound inside generic `impl` rejected!
 cat > "$TMPDIR_TEST/bad_impl_bound.rowa" <<'EOF'
-import { Debug } from "std/traits"
+import { Debug } from "std"
 enum Wrap<a> { MkWrap(a) }
 impl<a> Debug for Wrap<a> {
   fn debug(self) -> String {
@@ -406,8 +407,7 @@ echo "✓ Caught invalid modulo on Float: $(cat "$TMPDIR_TEST/err24.txt")"
 
 # 4y. Parameterized effect type mismatch (`Fail<Int>` vs `Fail<String>`) rejected!
 cat > "$TMPDIR_TEST/bad_fail_ty_mismatch.rowa" <<'EOF'
-import { Fail } from "std/option"
-import { Result, tryResult } from "std/result"
+import { Fail, Result, tryResult } from "std"
 pub fn main() -> Result<Int, String> {
   tryResult(fn() => {
     let _ = Fail.fail("boom")
@@ -471,7 +471,7 @@ echo "✓ Caught reified continuation hiding outer effect row: $(cat "$TMPDIR_TE
 
 # 4zc. Wildcard / namespace imports forbidden (Law 5 of PHILOSOPHY.md)!
 cat > "$TMPDIR_TEST/bad_wildcard_import.rowa" <<'EOF'
-import "std/option"
+import "std"
 pub fn main() -> Int { 0 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_wildcard_import.rowa" 2>"$TMPDIR_TEST/err29.txt"; then exit 1; fi
@@ -561,9 +561,7 @@ grep -q "non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept op
 echo "✓ Caught multi-shot handler crossing spawn boundary: $(cat "$TMPDIR_TEST/err36.txt")"
 
 cat > "$TMPDIR_TEST/bad_spawn_abort.rowa" <<'EOF'
-import { Fail } from "std/option"
-import { tryResult, Result } from "std/result"
-import { parMap } from "std/async"
+import { Fail, tryResult, Result, parMap } from "std"
 pub fn bad() -> Result<Array<Int>, String> {
   tryResult(fn() => parMap([1, 2], fn(x) => if x == 2 { Fail.fail("boom") } else { x }))
 }
@@ -596,6 +594,102 @@ EOF
 if $ROWA check "$TMPDIR_TEST/bad_spawn_delegated.rowa" 2>"$TMPDIR_TEST/err38.txt"; then exit 1; fi
 grep -q "non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary" "$TMPDIR_TEST/err38.txt"
 echo "✓ Caught delegated multi-shot effect smuggled through tail-resumptive handler across spawn: $(cat "$TMPDIR_TEST/err38.txt")"
+
+# 4zh. Multi-file `pub import { ... } from "..."` re-exports (Enum(..), trait, effect, fn, static/instance methods) & `<dir>/mod.rowa` resolution!
+mkdir -p "$TMPDIR_TEST/pkg"
+cat > "$TMPDIR_TEST/pkg/types.rowa" <<'EOF'
+pub enum Token {
+  Num(Int),
+  Word(String)
+}
+
+pub impl Token {
+  pub fn num(n: Int) -> Token { Num(n) }
+  pub fn label(self) -> String {
+    match self {
+      Num(n) => `num:${n}`,
+      Word(s) => `word:${s}`
+    }
+  }
+}
+
+pub trait Describable<a> {
+  fn describe(self) -> String
+}
+
+pub impl Describable for Token {
+  fn describe(self) -> String { `<${self.label()}>` }
+}
+
+pub trait HiddenTrait<a> {
+  fn secretTag(self) -> String
+}
+
+pub effect Counter {
+  fn nextId() -> Int
+}
+
+pub fn hiddenFn() -> Int { 999 }
+EOF
+
+cat > "$TMPDIR_TEST/pkg/ops.rowa" <<'EOF'
+import { Token(..) } from "./types.rowa"
+
+pub fn makeTagged(s: String) -> Token {
+  Word(`tag-${s}`)
+}
+EOF
+
+cat > "$TMPDIR_TEST/pkg/mod.rowa" <<'EOF'
+pub import { Token(..), Describable, Counter } from "./types.rowa"
+import { HiddenTrait, hiddenFn } from "./types.rowa"
+pub import { makeTagged } from "./ops.rowa"
+
+pub fn runPkg(n: Int) -> String / { Counter } {
+  let id = Counter.nextId()
+  let t = Token.num(n + id)
+  `${t.label()}/${t.describe()}`
+}
+EOF
+
+cat > "$TMPDIR_TEST/pkg_main.rowa" <<'EOF'
+import { Token(..), Describable, Counter, makeTagged, runPkg } from "./pkg"
+
+fn showItem<a: Describable>(x: a) -> String { x.describe() }
+
+pub fn testPkgReexports() -> String / {} {
+  let a = Num(41)
+  let b = Token.num(7)
+  let c = makeTagged("rowa")
+  let pkgOut = handle {
+    runPkg(3)
+  } with {
+    Counter.nextId() => resume(10)
+  }
+  `${a.label()}|${showItem(b)}|${c.describe()}|${pkgOut}`
+}
+EOF
+
+OUT_PKG="$($ROWA run "$TMPDIR_TEST/pkg_main.rowa")"
+echo "$OUT_PKG"
+grep -q 'testPkgReexports() => num:41|<num:7>|<word:tag-rowa>|num:13/<num:13>' <<<"$OUT_PKG"
+echo "✓ Multi-file pub import re-exports + <dir>/mod.rowa entrypoint passed!"
+
+cat > "$TMPDIR_TEST/bad_reexport_fn.rowa" <<'EOF'
+import { hiddenFn } from "./pkg"
+pub fn main() -> Int { hiddenFn() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_reexport_fn.rowa" 2>"$TMPDIR_TEST/err39.txt"; then exit 1; fi
+grep -q "does not export 'hiddenFn'" "$TMPDIR_TEST/err39.txt"
+echo "✓ Non-pub-reexported fn blocked across <dir>/mod.rowa: $(cat "$TMPDIR_TEST/err39.txt")"
+
+cat > "$TMPDIR_TEST/bad_reexport_trait.rowa" <<'EOF'
+import { HiddenTrait } from "./pkg"
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_reexport_trait.rowa" 2>"$TMPDIR_TEST/err40.txt"; then exit 1; fi
+grep -q "does not export 'HiddenTrait'" "$TMPDIR_TEST/err40.txt"
+echo "✓ Non-pub-reexported trait blocked across <dir>/mod.rowa: $(cat "$TMPDIR_TEST/err40.txt")"
 
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build src/cli.rowa -o "$TMPDIR_TEST/stage1.wasm"
@@ -756,8 +850,7 @@ echo "=== 8. Self-Hosted Language Server ('./bin/rowac lsp') Stdio JSON-RPC 2.0 
 echo "=== 9. Comment-Preserving Formatter ('./bin/rowac fmt [--check]') E2E ==="
 cat > "$TMPDIR_TEST/messy_fmt.rowa" <<'EOF'
 // Header comment preserved
-import {Eq} from "std/traits"
-import {Opt,NoneVal,  SomeVal} from "std/option"
+import {Eq,Opt,NoneVal,  SomeVal} from "std"
 
 
 /* Multi-line block comment
@@ -769,7 +862,7 @@ if (n<0) {
 } else {
 let inc = fn(x)=>x+1
 let rec={...{count:0},count:inc(n)}
-rec.count + arrLen(xs)
+rec.count + xs.len()
 }
 }
 EOF

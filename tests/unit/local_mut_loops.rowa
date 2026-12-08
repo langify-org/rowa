@@ -1,9 +1,4 @@
-import { Debug } from "std/traits"
-import { Opt(..) } from "std/option"
-import { Result(OkVal) } from "std/result"
-import { Step(..), loop, repeat, whileDo, range, findRange, findRangeRev, withBreak, breakWith } from "std/loop"
-import { arrFold } from "std/array"
-import { strJoin } from "std/string"
+import { Debug, Opt(..), Result(OkVal), Step(..), loop, repeat, whileDo, range, findRange, findRangeRev, withBreak, breakWith } from "std"
 
 effect Tick {
   fn step(delta: Int) -> Int
@@ -70,7 +65,7 @@ pub fn testScopedMutInClosures() -> String / {} {
     a + b
   } with {
     Tick.step(d) => {
-      log = arrPush(log, `${d}`)
+      log = log.push(`${d}`)
       let mut k = 0
       let mut acc = 0
       whileDo(fn() => k < 3, fn() => {
@@ -80,7 +75,7 @@ pub fn testScopedMutInClosures() -> String / {} {
       resume(acc)
     }
   }
-  `${total}#${count}|${res}:${strJoin(log, ",")}`
+  `${total}#${count}|${res}:${String.join(log, ",")}`
 }
 
 fn bumpCell(r: Ref<Int>, delta: Int) -> Int {
@@ -124,4 +119,61 @@ pub fn testBreakEffectAndTemplates() -> String / {} {
   let ok = OkVal("ok")
   let nestedTmpl = `v=${visited},hit=${negHit.unwrapOr("none")},r=${ { a: fwd, b: rev }.a }..${rev},inner=${`[${ok.debug()}]`}`
   nestedTmpl
+}
+
+fn foldRangeCustom(cur: Int, end: Int, acc, step) {
+  if cur >= end {
+    acc
+  } else {
+    foldRangeCustom(cur + 1, end, step(acc, cur), step)
+  }
+}
+
+fn myWhile(cond, body) {
+  if cond() {
+    body()
+    myWhile(cond, body)
+  } else { () }
+}
+
+// 5. Arbitrary user-defined self-tail-recursive higher-order combinators inlined with caller `let mut` & `withBreak`/`breakWith`!
+pub fn testUserDefinedCombinatorInlining() -> String / {} {
+  let mut mutAcc = 0
+  let foldedBreak = withBreak(fn() => {
+      foldRangeCustom(1, 100, 10, fn(acc, i) => {
+          mutAcc = mutAcc + i
+          if i == 5 {
+            breakWith(acc + mutAcc)
+          } else {
+            acc + i * 2
+          }
+      })
+  })
+
+  let mut k = 0
+  let mut evenSum = 0
+  let whileBreak = withBreak(fn() => {
+      myWhile(fn() => k < 100, fn() => {
+          k = k + 1
+          if k % 2 == 0 {
+            evenSum = evenSum + k
+          } else { () }
+          if k == 7 {
+            breakWith(evenSum * 10 + k)
+          } else { () }
+      })
+      -1
+  })
+
+  let mut fullSum = 0
+  let fullFold = foldRangeCustom(1, 6, 0, fn(acc, i) => {
+      fullSum = fullSum + i
+      acc + i * i
+  })
+
+  `${foldedBreak}:${mutAcc}|${whileBreak}:${evenSum}|${fullFold}:${fullSum}`
+}
+
+pub fn testUserDefinedCombinatorBool() -> Bool / {} {
+  testUserDefinedCombinatorInlining() == "45:15|127:12|55:15"
 }

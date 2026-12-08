@@ -1,11 +1,6 @@
-import { Opt(..) } from "std/option"
-import { Result(..) } from "std/result"
-import { Step(..), loop, repeat, range, findRange } from "std/loop"
-import { maxInt } from "std/cmp"
-import { arrMap, arrFilter, arrFold, arrTake, arrAny } from "std/array"
-import { strJoin, strStartsWith, strTrim, repeatChar, isDigit, isUpper, isIdentStart, isIdentCont } from "std/string"
+import { Opt(..), Result(..), Step(..), loop, repeat, range, findRange, max, isDigit, isUpper } from "std"
 import { fail, Diag } from "../std.rowa"
-import { matchRowaTwoSym, isRowaSingleSym, scanRowaNumberLiteral } from "../frontend/syntax.rowa"
+import { isIdentStart, isIdentCont, matchRowaTwoSym, isRowaSingleSym, scanRowaNumberLiteral } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
 
 // src/tools/fmt.rowa — Comment-Preserving, Idempotent, AST-Verified Source Formatter (`rowac fmt`) in Pure Rowa!
@@ -20,59 +15,59 @@ fn mkFmtTok(kind: String, text: String) -> FmtTok / {} {
 }
 
 fn stripCr(s: String) -> String / {} {
-  let n = strLen(s)
-  if findRange(0, n, fn(k) => strByteAt(s, k) == 13).isNone() {
+  let n = s.len()
+  if findRange(0, n, fn(k) => s.byteAt(k) == 13).isNone() {
     s
   } else {
     let mut out = ""
     range(0, n, fn(i) => {
-        let b = strByteAt(s, i)
-        if b != 13 { out = out ++ strFromByte(b) } else { () }
+        let b = s.byteAt(i)
+        if b != 13 { out = out ++ String.fromByte(b) } else { () }
     })
     out
   }
 }
 
 fn trimRightSpaces(s: String) -> String / {} {
-  let end = loop(strLen(s), fn(e) => {
+  let end = loop(s.len(), fn(e) => {
       if e > 0 {
-        let b = strByteAt(s, e - 1)
+        let b = s.byteAt(e - 1)
         if b == 32 || b == 9 || b == 13 { Next(e - 1) } else { Done(e) }
       } else {
         Done(0)
       }
   })
-  strSlice(s, 0, end)
+  s.slice(0, end)
 }
 
 fn scanFmtTemplateEnd(src: String, startIdx: Int) -> Int / { Diag } {
-  let n = strLen(src)
+  let n = src.len()
   let mut i = startIdx
   let mut closed = false
   repeat(fn() => {
       if i >= n || closed {
         Done(())
       } else {
-        let cb = strByteAt(src, i)
+        let cb = src.byteAt(i)
         if cb == 96 {
           i = i + 1
           closed = true
         } else if cb == 92 {
           i = i + 2
-        } else if cb == 36 && i + 1 < n && strByteAt(src, i + 1) == 123 {
+        } else if cb == 36 && i + 1 < n && src.byteAt(i + 1) == 123 {
           i = i + 2
           let mut depth = 1
           repeat(fn() => {
               if i >= n || depth <= 0 {
                 Done(())
               } else {
-                let eb = strByteAt(src, i)
+                let eb = src.byteAt(i)
                 if eb == 34 {
                   i = loop(i + 1, fn(p) => {
                       if p >= n {
                         Done(p)
                       } else {
-                        let sb = strByteAt(src, p)
+                        let sb = src.byteAt(p)
                         if sb == 34 {
                           Done(p + 1)
                         } else if sb == 92 {
@@ -84,15 +79,15 @@ fn scanFmtTemplateEnd(src: String, startIdx: Int) -> Int / { Diag } {
                   })
                 } else if eb == 96 {
                   i = scanFmtTemplateEnd(src, i + 1)
-                } else if eb == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+                } else if eb == 47 && i + 1 < n && src.byteAt(i + 1) == 47 {
                   i = loop(i + 2, fn(p) => {
-                      if p < n && strByteAt(src, p) != 10 { Next(p + 1) } else { Done(p) }
+                      if p < n && src.byteAt(p) != 10 { Next(p + 1) } else { Done(p) }
                   })
-                } else if eb == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+                } else if eb == 47 && i + 1 < n && src.byteAt(i + 1) == 42 {
                   i = loop(i + 2, fn(p) => {
                       if p + 1 >= n {
                         Done(p)
-                      } else if strByteAt(src, p) == 42 && strByteAt(src, p + 1) == 47 {
+                      } else if src.byteAt(p) == 42 && src.byteAt(p + 1) == 47 {
                         Done(p + 2)
                       } else {
                         Next(p + 1)
@@ -127,31 +122,31 @@ fn scanFmtTemplateEnd(src: String, startIdx: Int) -> Int / { Diag } {
 
 fn lexFmtTokens(src0: String) -> Array<FmtTok> / { Diag } {
   let src = stripCr(src0)
-  let n = strLen(src)
+  let n = src.len()
   let mut i = 0
   let mut acc: Array<FmtTok> = []
   repeat(fn() => {
       if i >= n {
         Done(())
       } else {
-        let b = strByteAt(src, i)
+        let b = src.byteAt(i)
         if b == 10 {
-          acc = arrPush(acc, mkFmtTok("nl", "\n"))
+          acc = acc.push(mkFmtTok("nl", "\n"))
           i = i + 1
         } else if b == 32 || b == 9 {
           i = i + 1
-        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+        } else if b == 47 && i + 1 < n && src.byteAt(i + 1) == 47 {
           let start = i
           i = loop(i + 2, fn(p) => {
-              if p < n && strByteAt(src, p) != 10 { Next(p + 1) } else { Done(p) }
+              if p < n && src.byteAt(p) != 10 { Next(p + 1) } else { Done(p) }
           })
-          acc = arrPush(acc, mkFmtTok("line_comment", trimRightSpaces(strSlice(src, start, i))))
-        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+          acc = acc.push(mkFmtTok("line_comment", trimRightSpaces(src.slice(start, i))))
+        } else if b == 47 && i + 1 < n && src.byteAt(i + 1) == 42 {
           let start = i
           let res = loop(i + 2, fn(p) => {
               if p + 1 >= n {
                 Done({ pos: p, closed: false })
-              } else if strByteAt(src, p) == 42 && strByteAt(src, p + 1) == 47 {
+              } else if src.byteAt(p) == 42 && src.byteAt(p + 1) == 47 {
                 Done({ pos: p + 2, closed: true })
               } else {
                 Next(p + 1)
@@ -161,14 +156,14 @@ fn lexFmtTokens(src0: String) -> Array<FmtTok> / { Diag } {
             fail("unterminated block comment")
           }
           i = res.pos
-          acc = arrPush(acc, mkFmtTok("block_comment", strSlice(src, start, i)))
+          acc = acc.push(mkFmtTok("block_comment", src.slice(start, i)))
         } else if b == 34 {
           let start = i
           let res = loop(i + 1, fn(p) => {
               if p >= n {
                 Done({ pos: p, closed: false })
               } else {
-                let cb = strByteAt(src, p)
+                let cb = src.byteAt(p)
                 if cb == 34 {
                   Done({ pos: p + 1, closed: true })
                 } else if cb == 92 {
@@ -182,34 +177,34 @@ fn lexFmtTokens(src0: String) -> Array<FmtTok> / { Diag } {
             fail("unterminated string literal")
           }
           i = res.pos
-          acc = arrPush(acc, mkFmtTok("str", strSlice(src, start, i)))
+          acc = acc.push(mkFmtTok("str", src.slice(start, i)))
         } else if b == 96 {
           let start = i
           let endIdx = scanFmtTemplateEnd(src, i + 1)
-          acc = arrPush(acc, mkFmtTok("str", strSlice(src, start, endIdx)))
+          acc = acc.push(mkFmtTok("str", src.slice(start, endIdx)))
           i = endIdx
         } else if isDigit(b) {
-          let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].text == "."
+          let prevIsDot = acc.len() > 0 && acc[acc.len() - 1].text == "."
           let numRes = scanRowaNumberLiteral(src, i, prevIsDot)
-          acc = arrPush(acc, mkFmtTok("word", strSlice(src, i, numRes.endIdx)))
+          acc = acc.push(mkFmtTok("word", src.slice(i, numRes.endIdx)))
           i = numRes.endIdx
         } else if isIdentStart(b) {
           let start = i
           let j = loop(i + 1, fn(p) => {
-              if p < n && isIdentCont(strByteAt(src, p)) { Next(p + 1) } else { Done(p) }
+              if p < n && isIdentCont(src.byteAt(p)) { Next(p + 1) } else { Done(p) }
           })
-          acc = arrPush(acc, mkFmtTok("word", strSlice(src, start, j)))
+          acc = acc.push(mkFmtTok("word", src.slice(start, j)))
           i = j
-        } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
-          acc = arrPush(acc, mkFmtTok("sym", "..."))
+        } else if b == 46 && i + 2 < n && src.byteAt(i + 1) == 46 && src.byteAt(i + 2) == 46 {
+          acc = acc.push(mkFmtTok("sym", "..."))
           i = i + 3
         } else {
-          let two = if i + 1 < n { matchRowaTwoSym(b, strByteAt(src, i + 1)) } else { "" }
+          let two = if i + 1 < n { matchRowaTwoSym(b, src.byteAt(i + 1)) } else { "" }
           if two != "" {
-            acc = arrPush(acc, mkFmtTok("sym", two))
+            acc = acc.push(mkFmtTok("sym", two))
             i = i + 2
           } else if isRowaSingleSym(b) {
-            acc = arrPush(acc, mkFmtTok("sym", strFromByte(b)))
+            acc = acc.push(mkFmtTok("sym", String.fromByte(b)))
             i = i + 1
           } else {
             fail(`unexpected character byte ${b}`)
@@ -227,7 +222,7 @@ fn isDisallowedInsideTypeAngle(tok: FmtTok) -> Bool / {} {
   } else if tok.kind == "word" {
     match tok.text {
       "let" | "mut" | "if" | "else" | "match" | "handle" | "with" | "resume" | "true" | "false" => true,
-      _ => isDigit(strByteAt(tok.text, 0))
+      _ => isDigit(tok.text.byteAt(0))
     }
   } else {
     match tok.text {
@@ -252,8 +247,8 @@ fn isUnaryMinusPrevRole(role: String, txt: String) -> Bool / {} {
 }
 
 fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
-  let n = arrLen(toks)
-  let mut roles = arrMap(toks, fn(t) => t.text)
+  let n = toks.len()
+  let mut roles = toks.map(fn(t) => t.text)
   let mut i = 0
   repeat(fn() => {
       if i >= n {
@@ -262,7 +257,7 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
         if toks[i].kind == "sym" && toks[i].text == "<" && i > 0 {
           let prev = toks[i - 1]
           let canOpenGen = prev.kind == "word" && (
-            isUpper(strByteAt(prev.text, 0)) ||
+            isUpper(prev.text.byteAt(0)) ||
             prev.text == "impl" ||
             (i >= 2 && toks[i - 2].text == "fn")
           )
@@ -295,13 +290,13 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
               let mut d2 = 0
               range(i, scan.k + 1, fn(m) => {
                   if toks[m].kind == "sym" && toks[m].text == "<" {
-                    roles = arrSet(roles, m, "gen_lt")
+                    roles = roles.set(m, "gen_lt")
                     d2 = d2 + 1
                   } else if toks[m].kind == "sym" && toks[m].text == ">" && d2 > 0 {
-                    roles = arrSet(roles, m, "gen_gt")
+                    roles = roles.set(m, "gen_gt")
                     d2 = d2 - 1
                   } else if toks[m].kind == "sym" && toks[m].text == ">>" && d2 >= 2 {
-                    roles = arrSet(roles, m, "gen_gt2")
+                    roles = roles.set(m, "gen_gt2")
                     d2 = d2 - 2
                   } else { () }
               })
@@ -324,7 +319,7 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
           isUnaryMinusPrevRole(roles[prevCodeIdx], toks[prevCodeIdx].text)
         }
         if isUnary {
-          roles = arrSet(roles, j, "unary_minus")
+          roles = roles.set(j, "unary_minus")
         } else { () }
       } else { () }
       if tk.kind != "line_comment" && tk.kind != "block_comment" {
@@ -377,7 +372,7 @@ fn needsSpaceBetween(prev: FmtTok, prevRole: String, curr: FmtTok, currRole: Str
 }
 
 fn countLeadingClosers(toks: Array<FmtTok>) -> Int / {} {
-  let n = arrLen(toks)
+  let n = toks.len()
   loop(0, fn(i) => {
       if i < n {
         let t = toks[i]
@@ -393,7 +388,7 @@ fn countLeadingClosers(toks: Array<FmtTok>) -> Int / {} {
 }
 
 fn netBracketDelta(toks: Array<FmtTok>) -> Int / {} {
-  arrFold(toks, 0, fn(d, t) => {
+  toks.fold(0, fn(d, t) => {
       if t.kind == "sym" {
         if t.text == "{" || t.text == "(" || t.text == "[" {
           d + 1
@@ -410,26 +405,26 @@ fn netBracketDelta(toks: Array<FmtTok>) -> Int / {} {
 
 fn formatBlockCommentMultiline(raw: String, indentStr: String) -> String / {} {
   let lines = raw.split("\n")
-  if arrLen(lines) <= 1 {
+  if lines.len() <= 1 {
     raw
   } else {
     let mut out: Array<String> = [lines[0]]
-    range(1, arrLen(lines), fn(i) => {
-        let trimmed = strTrim(lines[i])
-        if strStartsWith(trimmed, "*") {
-          out = arrPush(out, `${indentStr} ${trimmed}`)
-        } else if strLen(trimmed) == 0 {
-          out = arrPush(out, "")
+    range(1, lines.len(), fn(i) => {
+        let trimmed = lines[i].trim()
+        if trimmed.startsWith("*") {
+          out = out.push(`${indentStr} ${trimmed}`)
+        } else if trimmed.len() == 0 {
+          out = out.push("")
         } else {
-          out = arrPush(out, `${indentStr}${trimmed}`)
+          out = out.push(`${indentStr}${trimmed}`)
         }
     })
-    strJoin(out, "\n")
+    String.join(out, "\n")
   }
 }
 
 fn renderFormattedLine(toks: Array<FmtTok>, indentDepth: Int) -> String / {} {
-  let indentStr = repeatChar(32, indentDepth * 2)
+  let indentStr = String.repeatByte(32, indentDepth * 2)
   let roles = computeTokenRolesOnLine(toks)
   let mut line = indentStr
   toks.eachIdx(fn(i, curr) => {
@@ -469,14 +464,14 @@ pub fn formatRowaSource(filePath: String, src: String) -> Result<String, String>
           let mut curLine: Array<FmtTok> = []
           allToks.each(fn(tok) => {
               if tok.kind == "nl" {
-                lines = arrPush(lines, curLine)
+                lines = lines.push(curLine)
                 curLine = []
               } else {
-                curLine = arrPush(curLine, tok)
+                curLine = curLine.push(tok)
               }
           })
-          if arrLen(curLine) > 0 {
-            lines = arrPush(lines, curLine)
+          if curLine.len() > 0 {
+            lines = lines.push(curLine)
           } else { () }
 
           // Render lines with 2-space structural indentation & max 1 consecutive blank line
@@ -484,34 +479,34 @@ pub fn formatRowaSource(filePath: String, src: String) -> Result<String, String>
           let mut depth = 0
           let mut prevBlank = true
           lines.each(fn(lnToks) => {
-              if arrLen(lnToks) == 0 {
+              if lnToks.len() == 0 {
                 if !prevBlank {
-                  outLines = arrPush(outLines, "")
+                  outLines = outLines.push("")
                   prevBlank = true
                 } else { () }
               } else {
                 let closers = countLeadingClosers(lnToks)
-                let lineDepth = maxInt(0, depth - closers)
-                outLines = arrPush(outLines, renderFormattedLine(lnToks, lineDepth))
-                depth = maxInt(0, depth + netBracketDelta(lnToks))
+                let lineDepth = max(0, depth - closers)
+                outLines = outLines.push(renderFormattedLine(lnToks, lineDepth))
+                depth = max(0, depth + netBracketDelta(lnToks))
                 prevBlank = false
               }
           })
 
           // Strip trailing blank lines if present
-          let keepLen = loop(arrLen(outLines), fn(len) => {
-              if len > 0 && strLen(outLines[len - 1]) == 0 {
+          let keepLen = loop(outLines.len(), fn(len) => {
+              if len > 0 && outLines[len - 1].len() == 0 {
                 Next(len - 1)
               } else {
                 Done(len)
               }
           })
-          outLines = arrTake(outLines, keepLen)
+          outLines = outLines.take(keepLen)
 
-          let formatted = if arrLen(outLines) == 0 {
+          let formatted = if outLines.len() == 0 {
             ""
           } else {
-            `${strJoin(outLines, "\n")}\n`
+            `${String.join(outLines, "\n")}\n`
           }
 
           // Safety invariant: formatted output MUST re-parse without error!

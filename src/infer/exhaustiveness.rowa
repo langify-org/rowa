@@ -1,8 +1,4 @@
-import { Opt(..) } from "std/option"
-import { minInt } from "std/cmp"
-import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
-import { strJoin, strStartsWith, strSplit } from "std/string"
-import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapRemove, smapFold, smapValues, StrMap, Map } from "std/map"
+import { Opt(..), Map } from "std"
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
@@ -26,11 +22,11 @@ fn mergeDisjointBinds(
   b1: Array<{ name: String, ty: Ty }>,
   b2: Array<{ name: String, ty: Ty }>
 ) -> Array<{ name: String, ty: Ty }> {
-  arrFold(b2, b1, fn(acc, kv) => {
-      if arrAny(acc, fn(ex) => ex.name == kv.name) {
+  b2.fold(b1, fn(acc, kv) => {
+      if acc.any(fn(ex) => ex.name == kv.name) {
         fail(`duplicate pattern variable '${kv.name}' in the same pattern`)
       } else {
-        arrPush(acc, kv)
+        acc.push(kv)
       }
   })
 }
@@ -44,7 +40,7 @@ fn inferSubPatsLoop(
   accPats: Array<{ pat: TPat, fieldTy: Ty }>,
   accBinds: Array<{ name: String, ty: Ty }>
 ) -> { pats: Array<{ pat: TPat, fieldTy: Ty }>, binds: Array<{ name: String, ty: Ty }> } {
-  if i >= arrLen(pats) {
+  if i >= pats.len() {
     { pats: accPats, binds: accBinds }
   } else {
     let ft = expTys[i]
@@ -56,7 +52,7 @@ fn inferSubPatsLoop(
       pats,
       expTys,
       i + 1,
-      arrPush(accPats, { pat: sub.tpat, fieldTy: zonkTy(st, ft) }),
+      accPats.push({ pat: sub.tpat, fieldTy: zonkTy(st, ft) }),
       merged
     )
   }
@@ -93,21 +89,21 @@ pub fn inferPat(
       { tpat: TPLitUnit, binds: [] }
     },
     PatRecord(fields) => {
-      let _ = arrFold(fields, [], fn(seen, f) => {
-          if arrContainsStr(seen, f.label) {
+      let _ = fields.fold([], fn(seen, f) => {
+          if seen.contains(f.label) {
             fail(`duplicate field '${f.label}' in record pattern`)
           } else {
-            arrPush(seen, f.label)
+            seen.push(f.label)
           }
       })
-      let fSpecs = arrMap(fields, fn(f) => { label: f.label, pat: f.pat, ft: freshTyVar(st) })
+      let fSpecs = fields.map(fn(f) => { label: f.label, pat: f.pat, ft: freshTyVar(st) })
       let restRow = freshRowVar(st)
-      let expRow = arrFold(arrReverse(fSpecs), restRow, fn(acc, fs) => RExtend(fs.label, fs.ft, acc))
+      let expRow = fSpecs.reverse().fold(restRow, fn(acc, fs) => RExtend(fs.label, fs.ft, acc))
       unifyTy(st, expectedTy, TRecord(expRow))
-      let built = arrFold(fSpecs, { tfs: [], binds: [] }, fn(acc, fs) => {
+      let built = fSpecs.fold({ tfs: [], binds: [] }, fn(acc, fs) => {
           let sub = inferPat(st, ctx, fs.ft, fs.pat)
           {
-            tfs: arrPush(acc.tfs, { label: fs.label, pat: sub.tpat, fieldTy: zonkTy(st, fs.ft) }),
+            tfs: acc.tfs.push({ label: fs.label, pat: sub.tpat, fieldTy: zonkTy(st, fs.ft) }),
             binds: mergeDisjointBinds(acc.binds, sub.binds)
           }
       })
@@ -126,28 +122,28 @@ pub fn inferPat(
       }
       match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, effectiveEnumOpt, ctorName) {
         SomeVal(eInfo) => {
-          let ctorEntry = match arrFind(eInfo.ctors, fn(c) => c.name == ctorName) {
+          let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
             SomeVal(c) => c,
             NoneVal => fail(`enum '${eInfo.name}' has no constructor '${ctorName}'`)
           }
-          if arrLen(subPats) != arrLen(ctorEntry.fields) {
-            fail(`pattern '${ctorName}' expects ${arrLen(ctorEntry.fields)} binding(s), got ${arrLen(subPats)}`)
+          if subPats.len() != ctorEntry.fields.len() {
+            fail(`pattern '${ctorName}' expects ${ctorEntry.fields.len()} binding(s), got ${subPats.len()}`)
           } else {
-            let inst = arrFold(eInfo.tyVars, { tm: [], instArgs: [] }, fn(acc, tv) => {
+            let inst = eInfo.tyVars.fold({ tm: [], instArgs: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
-                { tm: mapSetInt(acc.tm, tv, ft), instArgs: arrPush(acc.instArgs, ft) }
+                { tm: mapSetInt(acc.tm, tv, ft), instArgs: acc.instArgs.push(ft) }
             })
             let enumTy = TEnum(eInfo.name, inst.instArgs)
             unifyTy(st, expectedTy, enumTy)
-            let instFields = arrMap(ctorEntry.fields, fn(ft) => substVarsTy(inst.tm, [], ft))
+            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, [], ft))
             let subRes = inferSubPatsLoop(st, ctx, subPats, instFields, 0, [], [])
             { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
           }
         },
         NoneVal => {
-          if arrLen(subPats) > 1 {
-            fail(`structural variant pattern '${ctorName}' takes at most 1 payload pattern, got ${arrLen(subPats)}`)
-          } else if arrLen(subPats) == 0 {
+          if subPats.len() > 1 {
+            fail(`structural variant pattern '${ctorName}' takes at most 1 payload pattern, got ${subPats.len()}`)
+          } else if subPats.len() == 0 {
             let restRow = freshRowVar(st)
             unifyTy(st, expectedTy, TVariant(RExtend(ctorName, TUnit, restRow)))
             {
@@ -171,11 +167,11 @@ pub fn inferPat(
     PatOr(p1, p2) => {
       let r1 = inferPat(st, ctx, expectedTy, p1)
       let r2 = inferPat(st, ctx, expectedTy, p2)
-      if arrLen(r1.binds) != arrLen(r2.binds) {
+      if r1.binds.len() != r2.binds.len() {
         fail("OR-pattern alternatives must bind the exact same variables")
       } else {
-        let unifiedBinds = arrMap(r1.binds, fn(b1) => {
-            match arrFind(r2.binds, fn(b2) => b2.name == b1.name) {
+        let unifiedBinds = r1.binds.map(fn(b1) => {
+            match r2.binds.find(fn(b2) => b2.name == b1.name) {
               SomeVal(b2) => {
                 unifyTy(st, b1.ty, b2.ty)
                 { name: b1.name, ty: zonkTy(st, b1.ty) }
@@ -190,11 +186,11 @@ pub fn inferPat(
 }
 
 fn arrDropFirstPatLoop(xs: Array<TPat>, i: Int, acc: Array<TPat>) -> Array<TPat> {
-  if i >= arrLen(xs) { acc } else { arrDropFirstPatLoop(xs, i + 1, arrPush(acc, xs[i])) }
+  if i >= xs.len() { acc } else { arrDropFirstPatLoop(xs, i + 1, acc.push(xs[i])) }
 }
 
 fn arrDropFirstTyLoop(xs: Array<Ty>, i: Int, acc: Array<Ty>) -> Array<Ty> {
-  if i >= arrLen(xs) { acc } else { arrDropFirstTyLoop(xs, i + 1, arrPush(acc, xs[i])) }
+  if i >= xs.len() { acc } else { arrDropFirstTyLoop(xs, i + 1, acc.push(xs[i])) }
 }
 
 fn expandLeadingOrRow(row: Array<TPat>) -> Array<Array<TPat>> {
@@ -202,9 +198,7 @@ fn expandLeadingOrRow(row: Array<TPat>) -> Array<Array<TPat>> {
   let rest = arrDropFirstPatLoop(row, 1, [])
   match head {
     TPOr(p1, p2, _) => {
-      arrConcat(
-        expandLeadingOrRow(arrConcat([p1], rest)),
-        expandLeadingOrRow(arrConcat([p2], rest))
+      expandLeadingOrRow([p1].concat(rest)).concat(expandLeadingOrRow([p2].concat(rest))
       )
     },
     _ => [row]
@@ -212,7 +206,7 @@ fn expandLeadingOrRow(row: Array<TPat>) -> Array<Array<TPat>> {
 }
 
 fn expandMatrixCol0(matrix: Array<Array<TPat>>) -> Array<Array<TPat>> {
-  arrFold(matrix, [], fn(acc, row) => arrConcat(acc, expandLeadingOrRow(row)))
+  matrix.fold([], fn(acc, row) => acc.concat(expandLeadingOrRow(row)))
 }
 
 fn isWildLike(p: TPat) -> Bool {
@@ -224,9 +218,9 @@ fn isWildLike(p: TPat) -> Bool {
 }
 
 fn defaultMatrix(matrix: Array<Array<TPat>>) -> Array<Array<TPat>> {
-  arrFold(matrix, [], fn(acc, row) => {
+  matrix.fold([], fn(acc, row) => {
       if isWildLike(row[0]) {
-        arrPush(acc, arrDropFirstPatLoop(row, 1, []))
+        acc.push(arrDropFirstPatLoop(row, 1, []))
       } else {
         acc
       }
@@ -235,19 +229,19 @@ fn defaultMatrix(matrix: Array<Array<TPat>>) -> Array<Array<TPat>> {
 
 fn checkBoolCases(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   val: Bool
 ) -> Opt<String> {
-  let spec = arrFold(matrix, [], fn(acc, row) => {
+  let spec = matrix.fold([], fn(acc, row) => {
       let h = row[0]
       let tail = arrDropFirstPatLoop(row, 1, [])
       if isWildLike(h) {
-        arrPush(acc, tail)
+        acc.push(tail)
       } else {
         match h {
-          TPLitBool(b) => if b == val { arrPush(acc, tail) } else { acc },
+          TPLitBool(b) => if b == val { acc.push(tail) } else { acc },
           _ => acc
         }
       }
@@ -260,24 +254,24 @@ fn checkBoolCases(
 
 fn checkIntLiteralsLoop(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   lits: Array<Int>,
   i: Int
 ) -> Opt<String> {
-  if i >= arrLen(lits) {
+  if i >= lits.len() {
     NoneVal
   } else {
     let target = lits[i]
-    let spec = arrFold(matrix, [], fn(acc, row) => {
+    let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
         let tail = arrDropFirstPatLoop(row, 1, [])
         if isWildLike(h) {
-          arrPush(acc, tail)
+          acc.push(tail)
         } else {
           match h {
-            TPLitInt(n) => if n == target { arrPush(acc, tail) } else { acc },
+            TPLitInt(n) => if n == target { acc.push(tail) } else { acc },
             _ => acc
           }
         }
@@ -291,24 +285,24 @@ fn checkIntLiteralsLoop(
 
 fn checkStrLiteralsLoop(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   lits: Array<String>,
   i: Int
 ) -> Opt<String> {
-  if i >= arrLen(lits) {
+  if i >= lits.len() {
     NoneVal
   } else {
     let target = lits[i]
-    let spec = arrFold(matrix, [], fn(acc, row) => {
+    let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
         let tail = arrDropFirstPatLoop(row, 1, [])
         if isWildLike(h) {
-          arrPush(acc, tail)
+          acc.push(tail)
         } else {
           match h {
-            TPLitStr(s) => if s == target { arrPush(acc, tail) } else { acc },
+            TPLitStr(s) => if s == target { acc.push(tail) } else { acc },
             _ => acc
           }
         }
@@ -321,7 +315,7 @@ fn checkStrLiteralsLoop(
 }
 
 fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Array<{ k: Int, v: Ty }>) -> Array<{ k: Int, v: Ty }> {
-  if i >= arrLen(vars) || i >= arrLen(args) {
+  if i >= vars.len() || i >= args.len() {
     acc
   } else {
     zipSubstEnumLoop(vars, args, i + 1, mapSetInt(acc, vars[i], args[i]))
@@ -330,7 +324,7 @@ fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Array<{ k: I
 
 fn checkEnumCtorsLoop(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   enumName: String,
   tm: Array<{ k: Int, v: Ty }>,
   ctors: Array<{ name: String, fields: Array<Ty> }>,
@@ -338,22 +332,22 @@ fn checkEnumCtorsLoop(
   restTys: Array<Ty>,
   i: Int
 ) -> Opt<String> {
-  if i >= arrLen(ctors) {
+  if i >= ctors.len() {
     NoneVal
   } else {
     let c = ctors[i]
-    let instFields = arrMap(c.fields, fn(ft) => zonkTy(st, substVarsTy(tm, [], ft)))
-    let wildSubs = arrMap(instFields, fn(ft) => TPWild(ft))
-    let spec = arrFold(matrix, [], fn(acc, row) => {
+    let instFields = c.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, [], ft)))
+    let wildSubs = instFields.map(fn(ft) => TPWild(ft))
+    let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
         let tail = arrDropFirstPatLoop(row, 1, [])
         if isWildLike(h) {
-          arrPush(acc, arrConcat(wildSubs, tail))
+          acc.push(wildSubs.concat(tail))
         } else {
           match h {
             TPEnumCtor(_, _, cName, sps) => {
               if cName == c.name {
-                arrPush(acc, arrConcat(arrMap(sps, fn(sp) => sp.pat), tail))
+                acc.push(sps.map(fn(sp) => sp.pat).concat(tail))
               } else {
                 acc
               }
@@ -362,7 +356,7 @@ fn checkEnumCtorsLoop(
           }
         }
     })
-    match checkExhaustiveMatrix(st, enums, spec, arrConcat(instFields, restTys)) {
+    match checkExhaustiveMatrix(st, enums, spec, instFields.concat(restTys)) {
       SomeVal(_) => SomeVal(`missing enum case '${enumName}.${c.name}' in match`),
       NoneVal => checkEnumCtorsLoop(st, enums, enumName, tm, ctors, matrix, restTys, i + 1)
     }
@@ -371,27 +365,27 @@ fn checkEnumCtorsLoop(
 
 fn checkVariantCasesLoop(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   cases: Array<{ label: String, ty: Ty }>,
   matrix: Array<Array<TPat>>,
   restTys: Array<Ty>,
   i: Int
 ) -> Opt<String> {
-  if i >= arrLen(cases) {
+  if i >= cases.len() {
     NoneVal
   } else {
     let c = cases[i]
     let pTy = zonkTy(st, c.ty)
-    let spec = arrFold(matrix, [], fn(acc, row) => {
+    let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
         let tail = arrDropFirstPatLoop(row, 1, [])
         if isWildLike(h) {
-          arrPush(acc, arrConcat([TPWild(pTy)], tail))
+          acc.push([TPWild(pTy)].concat(tail))
         } else {
           match h {
             TPVariantTag(_, tag, subPat, _) => {
               if tag == c.label {
-                arrPush(acc, arrConcat([subPat], tail))
+                acc.push([subPat].concat(tail))
               } else {
                 acc
               }
@@ -400,7 +394,7 @@ fn checkVariantCasesLoop(
           }
         }
     })
-    match checkExhaustiveMatrix(st, enums, spec, arrConcat([pTy], restTys)) {
+    match checkExhaustiveMatrix(st, enums, spec, [pTy].concat(restTys)) {
       SomeVal(_) => SomeVal(`missing variant case '${c.label}'`),
       NoneVal => checkVariantCasesLoop(st, enums, cases, matrix, restTys, i + 1)
     }
@@ -408,31 +402,31 @@ fn checkVariantCasesLoop(
 }
 
 fn dedupRowItems(items: Array<{ label: String, ty: Ty }>) -> Array<{ label: String, ty: Ty }> {
-  arrFold(items, [], fn(acc, it) => {
-      if arrAny(acc, fn(ex) => ex.label == it.label) { acc } else { arrPush(acc, it) }
+  items.fold([], fn(acc, it) => {
+      if acc.any(fn(ex) => ex.label == it.label) { acc } else { acc.push(it) }
   })
 }
 
 pub fn checkExhaustiveMatrix(
   st: InferSt,
-  enums: StrMap<TEnumInfo>,
+  enums: Map<String, TEnumInfo>,
   rawMatrix: Array<Array<TPat>>,
   colTys: Array<Ty>
 ) -> Opt<String> {
-  if arrLen(colTys) == 0 {
-    if arrLen(rawMatrix) > 0 { NoneVal } else { SomeVal("_") }
-  } else if arrLen(rawMatrix) == 0 {
+  if colTys.len() == 0 {
+    if rawMatrix.len() > 0 { NoneVal } else { SomeVal("_") }
+  } else if rawMatrix.len() == 0 {
     SomeVal("_")
   } else {
     let matrix = expandMatrixCol0(rawMatrix)
-    if arrAll(matrix, fn(row) => isWildLike(row[0])) {
+    if matrix.all(fn(row) => isWildLike(row[0])) {
       checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), arrDropFirstTyLoop(colTys, 1, []))
     } else {
       let t0 = zonkTy(st, colTys[0])
       let restTys = arrDropFirstTyLoop(colTys, 1, [])
       match t0 {
         TUnit => {
-          let spec = arrMap(matrix, fn(row) => arrDropFirstPatLoop(row, 1, []))
+          let spec = matrix.map(fn(row) => arrDropFirstPatLoop(row, 1, []))
           checkExhaustiveMatrix(st, enums, spec, restTys)
         },
         TBool => {
@@ -447,8 +441,8 @@ pub fn checkExhaustiveMatrix(
           }
         },
         TInt => {
-          let lits = arrFold(matrix, [], fn(acc, row) => {
-              match row[0] { TPLitInt(n) => pushUniqueInt(acc, n), _ => acc }
+          let lits = matrix.fold([], fn(acc, row) => {
+              match row[0] { TPLitInt(n) => acc.pushUnique(n), _ => acc }
           })
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
             SomeVal(_) => SomeVal("non-exhaustive integer match (add '_' catch-all)"),
@@ -462,8 +456,8 @@ pub fn checkExhaustiveMatrix(
           }
         },
         TStr => {
-          let lits = arrFold(matrix, [], fn(acc, row) => {
-              match row[0] { TPLitStr(s) => pushUniqueStr(acc, s), _ => acc }
+          let lits = matrix.fold([], fn(acc, row) => {
+              match row[0] { TPLitStr(s) => acc.pushUnique(s), _ => acc }
           })
           match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
             SomeVal(_) => SomeVal("non-exhaustive string match (add '_' catch-all)"),
@@ -473,48 +467,48 @@ pub fn checkExhaustiveMatrix(
         TRecord(r) => {
           let flat = flattenRow(zonkRow(st, r))
           let fields = dedupRowItems(flat.items)
-          let fTys = arrMap(fields, fn(f) => zonkTy(st, f.ty))
-          let spec = arrMap(matrix, fn(row) => {
+          let fTys = fields.map(fn(f) => zonkTy(st, f.ty))
+          let spec = matrix.map(fn(row) => {
               let h = row[0]
               let tail = arrDropFirstPatLoop(row, 1, [])
               let subCols = match h {
                 TPRecord(_, pfs) => {
-                  arrMap(fields, fn(rf) => {
-                      match arrFind(pfs, fn(pf) => pf.label == rf.label) {
+                  fields.map(fn(rf) => {
+                      match pfs.find(fn(pf) => pf.label == rf.label) {
                         SomeVal(pf) => pf.pat,
                         NoneVal => TPWild(zonkTy(st, rf.ty))
                       }
                   })
                 },
-                _ => arrMap(fTys, fn(ft) => TPWild(ft))
+                _ => fTys.map(fn(ft) => TPWild(ft))
               }
-              arrConcat(subCols, tail)
+              subCols.concat(tail)
           })
-          checkExhaustiveMatrix(st, enums, spec, arrConcat(fTys, restTys))
+          checkExhaustiveMatrix(st, enums, spec, fTys.concat(restTys))
         },
         TEnum(enumName, tyArgs) => {
-          let eInfo = match smapGet(enums, enumName) {
+          let eInfo = match enums.get(enumName) {
             SomeVal(info) => info,
             NoneVal => fail(`unknown enum '${enumName}'`)
           }
-          let usedNames = arrFold(matrix, [], fn(acc, row) => {
+          let usedNames = matrix.fold([], fn(acc, row) => {
               match row[0] {
-                TPEnumCtor(_, _, cName, _) => pushUniqueStr(acc, cName),
+                TPEnumCtor(_, _, cName, _) => acc.pushUnique(cName),
                 _ => acc
               }
           })
           let tm = zipSubstEnumLoop(eInfo.tyVars, tyArgs, 0, [])
-          if arrLen(usedNames) < arrLen(eInfo.ctors) {
+          if usedNames.len() < eInfo.ctors.len() {
             match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
               SomeVal(_) => {
-                let missingCtor = match arrFind(eInfo.ctors, fn(c) => !arrContainsStr(usedNames, c.name)) {
+                let missingCtor = match eInfo.ctors.find(fn(c) => !usedNames.contains(c.name)) {
                   SomeVal(mc) => mc.name,
                   NoneVal => "_"
                 }
                 SomeVal(`missing enum case '${enumName}.${missingCtor}' in match`)
               },
               NoneVal => {
-                let usedCtors = arrFilter(eInfo.ctors, fn(c) => arrContainsStr(usedNames, c.name))
+                let usedCtors = eInfo.ctors.filter(fn(c) => usedNames.contains(c.name))
                 checkEnumCtorsLoop(st, enums, enumName, tm, usedCtors, matrix, restTys, 0)
               }
             }

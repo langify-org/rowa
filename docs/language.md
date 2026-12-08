@@ -11,7 +11,7 @@ Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming lan
 Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
 
 - Introduces no single-purpose control keywords (`while`/`for`/`break`/`continue`, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring.
-- Expresses iteration solely through functions: coinductive `std/loop` combinators (`Step<s, a> { Next(s), Done(a) }`) and `Array` methods compile to zero-allocation Wasm loops and tail calls.
+- Expresses iteration solely through functions: coinductive combinators (`Step<s, a> { Next(s), Done(a) }`, `loop`), `Array` methods, and user-defined higher-order combinators compile to zero-allocation Wasm loops and tail calls.
 - Expresses error propagation, cross-closure early exit (0-shot `Break<a>`), dependency injection, generators, and async suspension uniformly via direct-style calls and `handle ... with`.
 - Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic call-site sub-effecting.
 
@@ -38,6 +38,6 @@ Guarantees type and effect safety through machine-checked proofs and determinist
 
 ## Evolving Surface
 
-- **Surface and module ergonomics**: Enum-scoped constructor imports (`import { Enum(..), Enum(C1, C2) } from "..."`) with module-wide wildcards forbidden, visibility rules, and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
-- **WIT mapping and stdlib APIs**: Primitive/resource representation details, `std/loop` (`Step<s, a>`, `Break<a>`) and `Array` iteration combinators, and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection)
-- **Compilation and runtime representation**: CPS, exception (`try_table`), WasmGC memory layouts, and zero-allocation loop and tail-call lowering
+- **Surface and module ergonomics**: Enum-scoped constructor imports and explicit re-exports (`import` / `pub import { Symbol, Enum(..) } from "..."`) with module-wide wildcards (`..`) forbidden, directory entrypoint resolution `<dir>/mod.rowa` (`"std"`, `"std/wasi"`, `"./pkg"`), dot-methods alongside static associated functions `Type.fn(...)`, and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
+- **WIT mapping and stdlib APIs**: Primitive/resource representation details, the 6-layer unidirectional DAG behind the public entrypoints (`"std"`, `"std/encoding/json"`, `"std/wasi"`, `"std/wasi/http"`), method-only APIs with zero C-style prefix wrappers for unified `Map<k, v>`, `Set<k>`, and iteration combinators (`Step<s, a>`, `Break<a>`, `Array`), and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection)
+- **Compilation and runtime representation**: CPS, exception (`try_table`), WasmGC memory layouts, and general immediate-lambda beta-inlining, case-of-known-constructor `match` simplification, and self-tail-recursion-to-loop lowering without hardcoded stdlib names

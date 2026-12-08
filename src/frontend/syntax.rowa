@@ -1,8 +1,13 @@
-import { Opt } from "std/option"
-import { Step(..), loop } from "std/loop"
-import { arrFold, pushUniqueStr } from "std/array"
-import { isDigit } from "std/string"
+import { Opt, Step(..), loop, isDigit, isAlpha } from "std"
 import { Span } from "../std.rowa"
+
+pub fn isIdentStart(b: Int) -> Bool / {} {
+  isAlpha(b) || b == 95
+}
+
+pub fn isIdentCont(b: Int) -> Bool / {} {
+  isAlpha(b) || isDigit(b) || b == 95
+}
 
 // src/frontend/syntax.rowa — Complete Rowa Surface AST defined in Rowa itself!
 
@@ -178,6 +183,7 @@ pub type ImportItem = {
 }
 
 pub type ImportDecl = {
+  isPub: Bool,
   items: Array<ImportItem>,
   isWildcardLegacy: Bool,
   fromSpec: String,
@@ -226,25 +232,25 @@ pub fn isRowaSingleSym(b: Int) -> Bool / {} {
 }
 
 fn skipDigits(src: String, n: Int, start: Int) -> Int / {} {
-  loop(start, fn(i) => if i < n && isDigit(strByteAt(src, i)) { Next(i + 1) } else { Done(i) })
+  loop(start, fn(i) => if i < n && isDigit(src.byteAt(i)) { Next(i + 1) } else { Done(i) })
 }
 
 pub fn scanRowaNumberLiteral(src: String, start: Int, prevIsDot: Bool) -> { kind: String, endIdx: Int } / {} {
-  let n = strLen(src)
+  let n = src.len()
   let j = skipDigits(src, n, start + 1)
-  if j < n && strByteAt(src, j) == 76 {
+  if j < n && src.byteAt(j) == 76 {
     { kind: "int64", endIdx: j + 1 }
   } else {
     let mut k = j
     let mut isFlt = false
-    if !prevIsDot && k + 1 < n && strByteAt(src, k) == 46 && isDigit(strByteAt(src, k + 1)) {
+    if !prevIsDot && k + 1 < n && src.byteAt(k) == 46 && isDigit(src.byteAt(k + 1)) {
       isFlt = true
       k = skipDigits(src, n, k + 2)
     }
-    if !prevIsDot && k < n && (strByteAt(src, k) == 101 || strByteAt(src, k) == 69) {
+    if !prevIsDot && k < n && (src.byteAt(k) == 101 || src.byteAt(k) == 69) {
       let ep0 = k + 1
-      let ep = if ep0 < n && (strByteAt(src, ep0) == 43 || strByteAt(src, ep0) == 45) { ep0 + 1 } else { ep0 }
-      if ep < n && isDigit(strByteAt(src, ep)) {
+      let ep = if ep0 < n && (src.byteAt(ep0) == 43 || src.byteAt(ep0) == 45) { ep0 + 1 } else { ep0 }
+      if ep < n && isDigit(src.byteAt(ep)) {
         isFlt = true
         k = skipDigits(src, n, ep + 1)
       }
@@ -260,13 +266,13 @@ pub fn scanRowaNumberLiteral(src: String, start: Int, prevIsDot: Bool) -> { kind
 pub fn collectPatBoundVars(pat: Pattern, acc: Array<String>) -> Array<String> / {} {
   match pat {
     PatWild => acc,
-    PatVar(v) => pushUniqueStr(acc, v),
+    PatVar(v) => acc.pushUnique(v),
     PatLitInt(_) => acc,
     PatLitBool(_) => acc,
     PatLitStr(_) => acc,
     PatLitUnit => acc,
-    PatRecord(fs) => arrFold(fs, acc, fn(a, f) => collectPatBoundVars(f.pat, a)),
-    PatCtor(_, _, ps) => arrFold(ps, acc, fn(a, p) => collectPatBoundVars(p, a)),
+    PatRecord(fs) => fs.fold(acc, fn(a, f) => collectPatBoundVars(f.pat, a)),
+    PatCtor(_, _, ps) => ps.fold(acc, fn(a, p) => collectPatBoundVars(p, a)),
     PatOr(p1, p2) => collectPatBoundVars(p2, collectPatBoundVars(p1, acc))
   }
 }

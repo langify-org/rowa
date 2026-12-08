@@ -45,7 +45,7 @@ lake build Rowa.Soundness
 .
 ├── docs/                         # Domain philosophies (language, documentation)
 ├── bin/rowac                     # Wasmtime WASI 0.3 CLI launcher with .cwasm AOT cache
-├── src/                          # Self-hosted compiler, linker, and tooling (Layer 0 -> Layer 6 DAG)
+├── src/                          # Self-hosted compiler, linker, and tooling (20 modules, Layer 0 -> Layer 6 DAG)
 │   ├── std.rowa                  # Layer 0: Span, Diag effect, base map helpers
 │   ├── frontend/                 # Layer 1: Surface AST, shared lexer primitives, parser
 │   │   ├── syntax.rowa
@@ -57,20 +57,28 @@ lake build Rowa.Soundness
 │   │   └── engine.rowa           #   Expression, trait, Rank-2 region, and SCC inference engine
 │   ├── wit/                      # Layer 3: WIT frontend and module DAG loader
 │   │   ├── idl.rowa              #   `.wit` parser, world resolver, effect synthesizer
-│   │   └── loader.rowa           #   Path canonicalizer, symbol hygiene, acyclic DAG loader
-│   ├── codegen/                  # Layer 4: CPS, WasmGC, WASI 0.3, and Component binary engine
+│   │   └── loader.rowa           #   Path normalization (`<dir>/mod.rowa`), `pub import` hygiene, acyclic DAG loader
+│   ├── codegen/                  # Layer 4: CPS, optimization, WasmGC, WASI 0.3, and Component binary engine
 │   │   ├── wasm.rowa             #   Core WebAssembly 3.0 binary encoder
 │   │   ├── component.rowa        #   Component Model Canonical ABI encoder
 │   │   ├── compose.rowa          #   `rowac compose` component binary linker
 │   │   ├── cps.rowa              #   Leijen slack elimination, 3-tier selective CPS + prompts
 │   │   ├── layout.rowa           #   Persistent Append-Owning Slice WasmGC layouts
+│   │   ├── inline.rowa           #   General immediate-lambda beta-inliner, `match` simplifier, tail-recursion-to-loop pass
 │   │   ├── wasi.rowa             #   WASI 0.3 `waitable-set` scheduler, Canonical ABI lift/lower
 │   │   └── emit.rowa             #   Core Wasm 3.0 expression emitter, top-level compile driver
 │   ├── tools/                    # Layer 5: Developer tooling
 │   │   ├── fmt.rowa              #   Comment-preserving, idempotent formatter (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` entrypoint
-├── std/                          # Standard library (traits, cmp, option, result, loop, array, string, bytes, map, set, json, async, wasi, http)
+├── std/                          # Standard library (6-layer unidirectional DAG; public entrypoints: "std", "std/encoding/json", "std/wasi", "std/wasi/http")
+│   ├── mod.rowa                  #   "std" re-export entrypoint
+│   ├── trait/                    #   Layer 1: Pure contracts (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
+│   ├── prim/                     #   Layer 2: 1-type-1-file scalar impls (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
+│   ├── control/                  #   Layer 3: Control and coinductive loops (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
+│   ├── collections/              #   Layer 4: Method-only collections (`array.rowa`, `bytes.rowa`, `string.rowa`, unified `map.rowa`, `set.rowa`)
+│   ├── encoding/                 #   Layer 5: Data encodings (`json.rowa` — "std/encoding/json")
+│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `fs.rowa`, `http.rowa` — "std/wasi/http")
 ├── wit/deps/                     # Vendored WASI 0.3 (`@0.3.0`) WIT package definitions
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`) and 3-stage fixed-point scripts
 ├── scripts/sync_wasi_wit.sh      # Upstream WASI 0.3 WIT synchronization script

@@ -1,0 +1,265 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Hash } from "../trait/hash.rowa"
+import { Debug } from "../trait/fmt.rowa"
+import { Opt(..) } from "../control/option.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// std/collections/array.rowa — Immutable WasmGC Array methods and trait implementations
+
+fn fillLoop(rem: Int, elem: a, acc: Array<a>) -> Array<a> {
+  if rem <= 0 { acc } else { fillLoop(rem - 1, elem, arrPush(acc, elem)) }
+}
+
+fn mapLoop(xs, f, i: Int, acc) {
+  if i >= arrLen(xs) {
+    acc
+  } else {
+    let v = f(xs[i])
+    mapLoop(xs, f, i + 1, arrPush(acc, v))
+  }
+}
+
+fn mapIdxLoop(xs, f, i: Int, acc) {
+  if i >= arrLen(xs) {
+    acc
+  } else {
+    let v = f(i, xs[i])
+    mapIdxLoop(xs, f, i + 1, arrPush(acc, v))
+  }
+}
+
+fn filterLoop(xs, pred, i: Int, acc) {
+  if i >= arrLen(xs) {
+    acc
+  } else {
+    let item = xs[i]
+    let nextAcc = if pred(item) { arrPush(acc, item) } else { acc }
+    filterLoop(xs, pred, i + 1, nextAcc)
+  }
+}
+
+fn foldLoop(xs, acc, f, i: Int) {
+  if i >= arrLen(xs) {
+    acc
+  } else {
+    foldLoop(xs, f(acc, xs[i]), f, i + 1)
+  }
+}
+
+fn eachLoop(xs: Array<a>, f, i: Int) -> Unit {
+  if i >= arrLen(xs) {
+    ()
+  } else {
+    f(xs[i])
+    eachLoop(xs, f, i + 1)
+  }
+}
+
+fn eachIdxLoop(xs: Array<a>, f, i: Int) -> Unit {
+  if i >= arrLen(xs) {
+    ()
+  } else {
+    f(i, xs[i])
+    eachIdxLoop(xs, f, i + 1)
+  }
+}
+
+fn anyLoop(xs, pred, i: Int) -> Bool {
+  if i >= arrLen(xs) {
+    false
+  } else if pred(xs[i]) {
+    true
+  } else {
+    anyLoop(xs, pred, i + 1)
+  }
+}
+
+fn allLoop(xs, pred, i: Int) -> Bool {
+  if i >= arrLen(xs) {
+    true
+  } else if pred(xs[i]) {
+    allLoop(xs, pred, i + 1)
+  } else {
+    false
+  }
+}
+
+fn findLoop(xs, pred, i: Int) {
+  if i >= arrLen(xs) {
+    NoneVal
+  } else {
+    let x = xs[i]
+    if pred(x) { SomeVal(x) } else { findLoop(xs, pred, i + 1) }
+  }
+}
+
+fn findIdxLoop(xs, pred, i: Int) -> Int {
+  if i >= arrLen(xs) {
+    -1
+  } else if pred(xs[i]) {
+    i
+  } else {
+    findIdxLoop(xs, pred, i + 1)
+  }
+}
+
+fn revLoop(xs, i: Int, acc) {
+  if i < 0 {
+    acc
+  } else {
+    revLoop(xs, i - 1, arrPush(acc, xs[i]))
+  }
+}
+
+fn sliceLoop(xs, endIdx: Int, i: Int, acc) {
+  if i >= endIdx || i >= arrLen(xs) {
+    acc
+  } else {
+    sliceLoop(xs, endIdx, i + 1, arrPush(acc, xs[i]))
+  }
+}
+
+fn concatLoop(b, i: Int, acc) {
+  if i >= arrLen(b) {
+    acc
+  } else {
+    concatLoop(b, i + 1, arrPush(acc, b[i]))
+  }
+}
+
+fn mergeArrays(left: Array<a>, right: Array<a>, li: Int, ri: Int, lt: (a, a) -> Bool, acc: Array<a>) -> Array<a> {
+  let ln = arrLen(left)
+  let rn = arrLen(right)
+  if li >= ln && ri >= rn {
+    acc
+  } else if li >= ln {
+    mergeArrays(left, right, li, ri + 1, lt, arrPush(acc, right[ri]))
+  } else if ri >= rn {
+    mergeArrays(left, right, li + 1, ri, lt, arrPush(acc, left[li]))
+  } else if lt(right[ri], left[li]) {
+    mergeArrays(left, right, li, ri + 1, lt, arrPush(acc, right[ri]))
+  } else {
+    mergeArrays(left, right, li + 1, ri, lt, arrPush(acc, left[li]))
+  }
+}
+
+fn mergeSort(xs: Array<a>, lt: (a, a) -> Bool) -> Array<a> {
+  let n = arrLen(xs)
+  if n <= 1 {
+    xs
+  } else {
+    let mid = n / 2
+    let left = sliceLoop(xs, mid, 0, [])
+    let right = sliceLoop(xs, n, mid, [])
+    mergeArrays(mergeSort(left, lt), mergeSort(right, lt), 0, 0, lt, [])
+  }
+}
+
+pub impl<a> Array<a> {
+  pub fn fill(count: Int, elem: a) -> Array<a> {
+    fillLoop(count, elem, [])
+  }
+  pub fn len(self) -> Int { arrLen(self) }
+  pub fn isEmpty(self) -> Bool { arrLen(self) == 0 }
+  pub fn push(self, item: a) -> Array<a> { arrPush(self, item) }
+  pub fn pushUnique<a: Eq>(self, item: a) -> Array<a> {
+    if anyLoop(self, fn(x) => x.eq(item), 0) { self } else { arrPush(self, item) }
+  }
+  pub fn set(self, idx: Int, item: a) -> Array<a> { arrSet(self, idx, item) }
+  pub fn get(self, idx: Int) -> Opt<a> {
+    if idx >= 0 && idx < arrLen(self) { SomeVal(self[idx]) } else { NoneVal }
+  }
+  pub fn map(self, f) { mapLoop(self, f, 0, []) }
+  pub fn mapIdx(self, f) { mapIdxLoop(self, f, 0, []) }
+  pub fn filter(self, pred) { filterLoop(self, pred, 0, []) }
+  pub fn fold(self, init, f) { foldLoop(self, init, f, 0) }
+  pub fn each(self, f) -> Unit { eachLoop(self, f, 0) }
+  pub fn eachIdx(self, f) -> Unit { eachIdxLoop(self, f, 0) }
+  pub fn any(self, pred) -> Bool { anyLoop(self, pred, 0) }
+  pub fn all(self, pred) -> Bool { allLoop(self, pred, 0) }
+  pub fn find(self, pred) { findLoop(self, pred, 0) }
+  pub fn findIdx(self, pred) -> Int { findIdxLoop(self, pred, 0) }
+  pub fn reverse(self) -> Array<a> { revLoop(self, arrLen(self) - 1, []) }
+  pub fn slice(self, startIdx: Int, endIdx: Int) -> Array<a> {
+    let st = if startIdx < 0 { 0 } else { startIdx }
+    sliceLoop(self, endIdx, st, [])
+  }
+  pub fn take(self, count: Int) -> Array<a> {
+    sliceLoop(self, count, 0, [])
+  }
+  pub fn drop(self, count: Int) -> Array<a> {
+    let st = if count < 0 { 0 } else { count }
+    sliceLoop(self, arrLen(self), st, [])
+  }
+  pub fn concat(self, other: Array<a>) -> Array<a> { concatLoop(other, 0, self) }
+  pub fn contains<a: Eq>(self, target: a) -> Bool {
+    anyLoop(self, fn(x) => x.eq(target), 0)
+  }
+  pub fn sort<a: Ord>(self) -> Array<a> {
+    mergeSort(self, fn(x, y) => x.cmp(y) < 0)
+  }
+  pub fn sortBy(self, lt: (a, a) -> Bool) -> Array<a> {
+    mergeSort(self, lt)
+  }
+}
+
+fn arrEqAt(a: Array<a>, b: Array<a>, n: Int, i: Int) -> Bool {
+  if i >= n {
+    true
+  } else if !a[i].eq(b[i]) {
+    false
+  } else {
+    arrEqAt(a, b, n, i + 1)
+  }
+}
+
+pub impl<a: Eq> Eq for Array<a> {
+  fn eq(self, other: Array<a>) -> Bool {
+    let n = arrLen(self)
+    if n != arrLen(other) {
+      false
+    } else {
+      arrEqAt(self, other, n, 0)
+    }
+  }
+}
+
+fn arrCmpAt(a: Array<a>, b: Array<a>, na: Int, nb: Int, i: Int) -> Int {
+  if i >= na && i >= nb {
+    0
+  } else if i >= na {
+    -1
+  } else if i >= nb {
+    1
+  } else {
+    let c = a[i].cmp(b[i])
+    if c != 0 { c } else { arrCmpAt(a, b, na, nb, i + 1) }
+  }
+}
+
+pub impl<a: Ord> Ord for Array<a> {
+  fn cmp(self, other: Array<a>) -> Int {
+    arrCmpAt(self, other, arrLen(self), arrLen(other), 0)
+  }
+}
+
+pub impl<a: Hash> Hash for Array<a> {
+  fn hash(self) -> Int {
+    let n = arrLen(self)
+    loop({ i: 0, h: -2128831035 ^ n }, fn(st) => {
+        if st.i >= n {
+          Done(st.h)
+        } else {
+          Next({ i: st.i + 1, h: (st.h * 16777619) ^ self[st.i].hash() })
+        }
+    })
+  }
+}
+
+pub impl<a: Debug> Debug for Array<a> {
+  fn debug(self) -> String {
+    let parts = mapLoop(self, fn(x) => x.debug(), 0, [])
+    let inner = foldLoop(parts, "", fn(acc, p) => if strLen(acc) == 0 { p } else { acc ++ ", " ++ p }, 0)
+    "[" ++ inner ++ "]"
+  }
+}

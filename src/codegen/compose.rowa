@@ -1,9 +1,4 @@
-import { Opt(..) } from "std/option"
-import { Step(..), repeat, range } from "std/loop"
-import { arrMap, arrFilter, arrFold, arrConcat, arrAny, arrContainsStr, pushUniqueStr } from "std/array"
-import { strJoin } from "std/string"
-import { bone, bmany, bcat, bcatAll, byteSeqToBytes, ByteSeq } from "std/bytes"
-import { smapEmpty, smapGet, smapHas, smapSet, StrMap } from "std/map"
+import { Opt(..), Step(..), repeat, range, ByteSeq, Map } from "std"
 import { fail, Span, Diag } from "../std.rowa"
 import { uleb128, encodeVec, encodeName, encodeSection } from "./wasm.rowa"
 import {
@@ -423,7 +418,7 @@ fn parseCompTypeDefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ fnsOpt: Opt<Array
                               NoneVal => NoneVal,
                               SomeVal(ed) => {
                                 if ed.sort == 1 {
-                                  fns = pushUniqueStr(fns, enm.str)
+                                  fns = fns.pushUnique(enm.str)
                                 } else { () }
                                 SomeVal(ed.next)
                               }
@@ -605,7 +600,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
               if sb.val == 3 && compTypesAccurate {
                 compTypes = arrPush(compTypes, NoneVal)
               } else if sb.val == 5 {
-                exports = pushUniqueStr(exports, nm.str)
+                exports = exports.pushUnique(nm.str)
               } else { () }
               p = nextP
           })
@@ -622,7 +617,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
 fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<WitInterface> / { Diag } {
   let mut seeds: Array<WitInterface> = []
   seedIds.each(fn(id) => {
-      if !arrAny(seeds, fn(x) => x.canonId == id) {
+      if !seeds.any(fn(x) => x.canonId == id) {
         match lookupWitInterface(reg, id) {
           SomeVal(ifc) => { seeds = arrPush(seeds, ifc) },
           NoneVal => fail(`compose error: unknown WIT interface '${id}' (pass '--wit <file.wit>' to register custom WIT packages)`)
@@ -635,9 +630,22 @@ fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<
 
 fn mergeUsedFnsOpt(a: Opt<Array<String>>, b: Opt<Array<String>>) -> Opt<Array<String>> / {} {
   match (a, b) {
-    (SomeVal(xs), SomeVal(ys)) => SomeVal(arrFold(ys, xs, pushUniqueStr)),
+    (SomeVal(xs), SomeVal(ys)) => SomeVal(ys.fold(xs, fn(acc, x) => acc.pushUnique(x))),
     _ => NoneVal
   }
+}
+
+fn addHostImportReq(
+  imp: CompImportSummary,
+  seeds0: Array<String>,
+  map0: Map<String, Opt<Array<String>>>
+) -> { seeds: Array<String>, map: Map<String, Opt<Array<String>>> } / {} {
+  let seeds1 = seeds0.pushUnique(imp.ifcId)
+  let merged = match map0.get(imp.ifcId) {
+    SomeVal(prev) => mergeUsedFnsOpt(prev, imp.usedFnsOpt),
+    NoneVal => imp.usedFnsOpt
+  }
+  { seeds: seeds1, map: map0.set(imp.ifcId, merged) }
 }
 
 pub fn composeComponentBytes(
@@ -650,31 +658,22 @@ pub fn composeComponentBytes(
   let innerInfo = scanComponentBinary(innerLabel, innerBytes)
   let outerInfo = scanComponentBinary(outerLabel, outerBytes)
 
-  let wiredIfaces = arrFold(outerInfo.imports, [], fn(acc, imp) => {
-      if arrContainsStr(innerInfo.exports, imp.ifcId) {
-        pushUniqueStr(acc, imp.ifcId)
+  let wiredIfaces = outerInfo.imports.fold([], fn(acc, imp) => {
+      if innerInfo.exports.contains(imp.ifcId) {
+        acc.pushUnique(imp.ifcId)
       } else {
         acc
       }
   })
 
   if arrLen(wiredIfaces) == 0 {
-    let upImps = strJoin(arrMap(outerInfo.imports, fn(i) => i.ifcId), ", ")
-    let dnExps = strJoin(innerInfo.exports, ", ")
+    let upImps = String.join(outerInfo.imports.map(fn(i) => i.ifcId), ", ")
+    let dnExps = String.join(innerInfo.exports, ", ")
     fail(`compose error: upstream '${outerLabel}' imports [${upImps}] which do not match any exported interface of downstream '${innerLabel}' [${dnExps}]`)
   }
 
   let mut seedIds: Array<String> = []
-  let mut usedFnsByIface: StrMap<Opt<Array<String>>> = smapEmpty()
-
-  let addHostImportReq = fn(imp: CompImportSummary, seeds0: Array<String>, map0: StrMap<Opt<Array<String>>>) => {
-    let seeds1 = pushUniqueStr(seeds0, imp.ifcId)
-    let merged = match smapGet(map0, imp.ifcId) {
-      SomeVal(prev) => mergeUsedFnsOpt(prev, imp.usedFnsOpt),
-      NoneVal => imp.usedFnsOpt
-    }
-    { seeds: seeds1, map: smapSet(map0, imp.ifcId, merged) }
-  }
+  let mut usedFnsByIface: Map<String, Opt<Array<String>>> = Map.empty()
 
   innerInfo.imports.each(fn(imp) => {
       let r = addHostImportReq(imp, seedIds, usedFnsByIface)
@@ -682,7 +681,7 @@ pub fn composeComponentBytes(
       usedFnsByIface = r.map
   })
   outerInfo.imports.each(fn(imp) => {
-      if !arrContainsStr(wiredIfaces, imp.ifcId) {
+      if !wiredIfaces.contains(imp.ifcId) {
         let r = addHostImportReq(imp, seedIds, usedFnsByIface)
         seedIds = r.seeds
         usedFnsByIface = r.map
@@ -692,20 +691,20 @@ pub fn composeComponentBytes(
   let hostIfaces = collectComposedHostIfaces(reg, seedIds)
   let finalUsedFnsMap = usedFnsByIface
   let initHost = encodeHostWitImportSections(reg, hostIfaces, fn(ifc) => {
-      let filterOpt = match smapGet(finalUsedFnsMap, ifc.canonId) {
+      let filterOpt = match finalUsedFnsMap.get(ifc.canonId) {
         SomeVal(fo) => fo,
         NoneVal => SomeVal([])
       }
-      let allIfcFuncs = arrFold(ifc.types, [], fn(acc, td) => {
+      let allIfcFuncs = ifc.types.fold([], fn(acc, td) => {
           match td.kind {
-            WTDResource(res) => arrConcat(acc, res.methods),
+            WTDResource(res) => acc.concat(res.methods),
             _ => acc
           }
       }).concat(ifc.funcs)
-      arrFilter(allIfcFuncs, fn(wf) => {
+      allIfcFuncs.filter(fn(wf) => {
           let expFnName = witExportFuncName(ifc, wf)
           match filterOpt {
-            SomeVal(names) => arrContainsStr(names, expFnName),
+            SomeVal(names) => names.contains(expFnName),
             NoneVal => true
           }
       })
@@ -725,42 +724,42 @@ pub fn composeComponentBytes(
 
       // 3. Instantiate downstream component (`compIdx = 0`) in Section 5!
       let hostMap = initHost.instByIface
-      let innerArgs = arrMap(innerInfo.imports, fn(imp) => {
-          let idx = match smapGet(hostMap, imp.ifcId) {
+      let innerArgs = innerInfo.imports.map(fn(imp) => {
+          let idx = match hostMap.get(imp.ifcId) {
             SomeVal(ii) => ii,
             NoneVal => fail(`compose encoder error: missing host instance for '${imp.ifcId}'`)
           }
-          bcatAll([encodeName(imp.ifcId), bone(5), uleb128(idx)])
+          ByteSeq.concatAll([encodeName(imp.ifcId), ByteSeq.one(5), uleb128(idx)])
       })
-      pushSection(5, encodeVec([bcatAll([bone(0), uleb128(0), encodeVec(innerArgs, fn(x) => x)])], fn(x) => x))
+      pushSection(5, encodeVec([ByteSeq.concatAll([ByteSeq.one(0), uleb128(0), encodeVec(innerArgs, fn(x) => x)])], fn(x) => x))
       let innerInstIdx = refGet(nextCompInstIdx)
       refSet(nextCompInstIdx, innerInstIdx + 1)
 
       // 4. Alias wired interfaces from downstream instance in Section 6!
-      let mut wiredMap: StrMap<Int> = smapEmpty()
+      let mut wiredMap: Map<String, Int> = Map.empty()
       wiredIfaces.each(fn(wIfc) => {
           pushSection(6, encodeVec([
-                bcatAll([bone(5), bone(0), uleb128(innerInstIdx), encodeName(wIfc)])
+                ByteSeq.concatAll([ByteSeq.one(5), ByteSeq.one(0), uleb128(innerInstIdx), encodeName(wIfc)])
               ], fn(x) => x))
           let wIdx = refGet(nextCompInstIdx)
           refSet(nextCompInstIdx, wIdx + 1)
-          wiredMap = smapSet(wiredMap, wIfc, wIdx)
+          wiredMap = wiredMap.set(wIfc, wIdx)
       })
 
       // 5. Instantiate upstream component (`compIdx = 1`) in Section 5, wiring `wiredMap` + `hostMap`!
-      let outerArgs = arrMap(outerInfo.imports, fn(imp) => {
-          let idx = match smapGet(wiredMap, imp.ifcId) {
+      let outerArgs = outerInfo.imports.map(fn(imp) => {
+          let idx = match wiredMap.get(imp.ifcId) {
             SomeVal(wIdx) => wIdx,
             NoneVal => {
-              match smapGet(hostMap, imp.ifcId) {
+              match hostMap.get(imp.ifcId) {
                 SomeVal(hIdx) => hIdx,
                 NoneVal => fail(`compose encoder error: missing instance for '${imp.ifcId}'`)
               }
             }
           }
-          bcatAll([encodeName(imp.ifcId), bone(5), uleb128(idx)])
+          ByteSeq.concatAll([encodeName(imp.ifcId), ByteSeq.one(5), uleb128(idx)])
       })
-      pushSection(5, encodeVec([bcatAll([bone(0), uleb128(1), encodeVec(outerArgs, fn(x) => x)])], fn(x) => x))
+      pushSection(5, encodeVec([ByteSeq.concatAll([ByteSeq.one(0), uleb128(1), encodeVec(outerArgs, fn(x) => x)])], fn(x) => x))
       let outerInstIdx = refGet(nextCompInstIdx)
       refSet(nextCompInstIdx, outerInstIdx + 1)
 
@@ -768,38 +767,38 @@ pub fn composeComponentBytes(
       let mut finalExports: Array<String> = []
       outerInfo.exports.each(fn(expIfc) => {
           pushSection(6, encodeVec([
-                bcatAll([bone(5), bone(0), uleb128(outerInstIdx), encodeName(expIfc)])
+                ByteSeq.concatAll([ByteSeq.one(5), ByteSeq.one(0), uleb128(outerInstIdx), encodeName(expIfc)])
               ], fn(x) => x))
           let aliasedIdx = refGet(nextCompInstIdx)
           refSet(nextCompInstIdx, aliasedIdx + 1)
           pushSection(11, encodeVec([
-                bcatAll([bone(0), encodeName(expIfc), bone(5), uleb128(aliasedIdx), bone(0)])
+                ByteSeq.concatAll([ByteSeq.one(0), encodeName(expIfc), ByteSeq.one(5), uleb128(aliasedIdx), ByteSeq.one(0)])
               ], fn(x) => x))
           refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
           finalExports = arrPush(finalExports, expIfc)
       })
 
       innerInfo.exports.each(fn(dExp) => {
-          if !arrContainsStr(wiredIfaces, dExp) && !arrContainsStr(finalExports, dExp) {
+          if !wiredIfaces.contains(dExp) && !finalExports.contains(dExp) {
             pushSection(6, encodeVec([
-                  bcatAll([bone(5), bone(0), uleb128(innerInstIdx), encodeName(dExp)])
+                  ByteSeq.concatAll([ByteSeq.one(5), ByteSeq.one(0), uleb128(innerInstIdx), encodeName(dExp)])
                 ], fn(x) => x))
             let aliasedIdx = refGet(nextCompInstIdx)
             refSet(nextCompInstIdx, aliasedIdx + 1)
             pushSection(11, encodeVec([
-                  bcatAll([bone(0), encodeName(dExp), bone(5), uleb128(aliasedIdx), bone(0)])
+                  ByteSeq.concatAll([ByteSeq.one(0), encodeName(dExp), ByteSeq.one(5), uleb128(aliasedIdx), ByteSeq.one(0)])
                 ], fn(x) => x))
             refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
             finalExports = arrPush(finalExports, dExp)
           } else { () }
       })
 
-      let compHeader = bmany([0, 97, 115, 109, 13, 0, 1, 0])
-      byteSeqToBytes(bcat(compHeader, bcatAll(refGet(sectionsRef))))
+      let compHeader = ByteSeq.many([0, 97, 115, 109, 13, 0, 1, 0])
+      compHeader.concat(ByteSeq.concatAll(refGet(sectionsRef))).toBytes()
   })
 
-  let outExports = arrFold(innerInfo.exports, outerInfo.exports, fn(acc, dExp) => {
-      if !arrContainsStr(wiredIfaces, dExp) && !arrContainsStr(acc, dExp) { arrPush(acc, dExp) } else { acc }
+  let outExports = innerInfo.exports.fold(outerInfo.exports, fn(acc, dExp) => {
+      if !wiredIfaces.contains(dExp) && !acc.contains(dExp) { arrPush(acc, dExp) } else { acc }
   })
   { bytes: outBytes, wired: wiredIfaces, exports: outExports }
 }

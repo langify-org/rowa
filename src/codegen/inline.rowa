@@ -1,0 +1,1291 @@
+import { Opt(..), Step(..), loop, range, Map } from "std"
+import { mapGetStr, mapGetStrOr, mapSetStr, Span } from "../std.rowa"
+import { texprTy, substVarsRow, TFnDecl, Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..) } from "../infer/types.rowa"
+import {
+  CpsState, closeTy, closeRow, substAndCloseTExpr,
+  rowHasDeepEffs, isKClosureTy, tyKey, rowKey,
+  zipSubstTyLoop, zipSubstRowLoop
+} from "./cps.rowa"
+
+// src/codegen/inline.rowa — General Higher-Order Immediate-Lambda Beta-Inliner,
+// Case-of-Known-Constructor Simplifier & Self-Tail-Recursion-to-Loop Pass!
+//
+// Zero hardcoded stdlib function names: any idiomatic higher-order combinator
+// (`loop`, `repeat`, `whileDo`, `range`, `findRange`, `withBreak`, `Array.map`,
+// `Array.filter`, `Array.fold`, `Array.each`, `Array.any`, `Opt.map`, or user code)
+// applied to immediate lambdas lowers automatically to zero-allocation Wasm loops.
+
+fn rowHasDeepEff(cpsSt: CpsState, r: Row) -> Bool {
+  rowHasDeepEffs(cpsSt.deepEffs, r)
+}
+
+fn freshInlId(cpsSt: CpsState) -> Int {
+  let n = refGet(cpsSt.nextCpsId)
+  refSet(cpsSt.nextCpsId, n + 1)
+  n
+}
+
+fn freshInlVar(cpsSt: CpsState, base: String) -> String {
+  `__inl\$${freshInlId(cpsSt)}\$${base}`
+}
+
+fn tyListEq(a: Array<Ty>, b: Array<Ty>) -> Bool {
+  if a.len() != b.len() {
+    false
+  } else {
+    loop(0, fn(i) => {
+        if i >= a.len() {
+          Done(true)
+        } else if tyKey(closeTy(a[i])) != tyKey(closeTy(b[i])) {
+          Done(false)
+        } else {
+          Next(i + 1)
+        }
+    })
+  }
+}
+
+fn rowListEq(a: Array<Row>, b: Array<Row>) -> Bool {
+  if a.len() != b.len() {
+    false
+  } else {
+    loop(0, fn(i) => {
+        if i >= a.len() {
+          Done(true)
+        } else if rowKey(closeRow(a[i])) != rowKey(closeRow(b[i])) {
+          Done(false)
+        } else {
+          Next(i + 1)
+        }
+    })
+  }
+}
+
+fn containsResumeOrDeep(cpsSt: CpsState, e: TExpr) -> Bool {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => false,
+    TEResume(_, _) => true,
+    TELam(_, body, eff, _) => rowHasDeepEff(cpsSt, eff) || containsResumeOrDeep(cpsSt, body),
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) => {
+      containsResumeOrDeep(cpsSt, x)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => {
+      containsResumeOrDeep(cpsSt, l) || containsResumeOrDeep(cpsSt, r)
+    },
+    TEIf(c, tb, eb, _) => {
+      containsResumeOrDeep(cpsSt, c) || containsResumeOrDeep(cpsSt, tb) || containsResumeOrDeep(cpsSt, eb)
+    },
+    TEApp(f, args, callEff, _) => {
+      rowHasDeepEff(cpsSt, callEff) || containsResumeOrDeep(cpsSt, f) || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+    },
+    TETraitCall(_, _, _, _, _, args, callEff, _) => {
+      rowHasDeepEff(cpsSt, callEff) || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+    },
+    TEPerform(en, _, args, _) => {
+      cpsSt.deepEffs.contains(en) || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+    },
+    TEBuiltin(bName, args, _) => {
+      let deepAsync = cpsSt.deepEffs.contains("Async")
+      let deepScope = cpsSt.deepEffs.contains("AsyncScope")
+      let bDeep =
+      ((bName == "asyncScope" || bName == "asyncSpawn" || bName == "asyncAwait" || bName == "asyncRaceIndex") && deepScope) ||
+      (bName == "asyncSpawnBg" && deepAsync) ||
+      ((bName == "streamReadBytes" || bName == "streamWriteBytes" || bName == "futureAwait" || bName == "futureWrite") && deepAsync)
+      bDeep || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+    },
+    TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) | TEJump(_, args, _) => {
+      args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+    },
+    TERecLit(fs, _) => fs.any(fn(f) => containsResumeOrDeep(cpsSt, f.expr)),
+    TERecUpdate(b, fs, _) => containsResumeOrDeep(cpsSt, b) || fs.any(fn(f) => containsResumeOrDeep(cpsSt, f.expr)),
+    TEMatch(s, arms, _) => {
+      containsResumeOrDeep(cpsSt, s) || arms.any(fn(a) => {
+          let gDeep = match a.guard { SomeVal(g) => containsResumeOrDeep(cpsSt, g), NoneVal => false }
+          gDeep || containsResumeOrDeep(cpsSt, a.body)
+      })
+    },
+    TEHandle(handledEffs, b, cs, _, _) => {
+      handledEffs.any(fn(en) => cpsSt.deepEffs.contains(en)) ||
+      containsResumeOrDeep(cpsSt, b) ||
+      cs.any(fn(cl) => match cl { THClause(_, _, _, _, cb) => containsResumeOrDeep(cpsSt, cb) })
+    },
+    TETailLoop(_, ps, b, _) => {
+      ps.any(fn(p) => containsResumeOrDeep(cpsSt, p.init)) || containsResumeOrDeep(cpsSt, b)
+    }
+  }
+}
+
+fn astSize(e: TExpr) -> Int {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => 1,
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => 1 + astSize(x),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => {
+      1 + astSize(l) + astSize(r)
+    },
+    TEIf(c, tb, eb, _) => 1 + astSize(c) + astSize(tb) + astSize(eb),
+    TEApp(f, args, _, _) => args.fold(1 + astSize(f), fn(n, a) => n + astSize(a)),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) | TEJump(_, args, _) => {
+      args.fold(1, fn(n, a) => n + astSize(a))
+    },
+    TERecLit(fs, _) => fs.fold(1, fn(n, f) => n + astSize(f.expr)),
+    TERecUpdate(b, fs, _) => fs.fold(1 + astSize(b), fn(n, f) => n + astSize(f.expr)),
+    TEMatch(s, arms, _) => {
+      arms.fold(1 + astSize(s), fn(n, a) => {
+          let gn = match a.guard { SomeVal(g) => astSize(g), NoneVal => 0 }
+          n + 1 + gn + astSize(a.body)
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      cs.fold(1 + astSize(b), fn(n, cl) => match cl { THClause(_, _, _, _, cb) => n + 1 + astSize(cb) })
+    },
+    TETailLoop(_, ps, b, _) => ps.fold(1 + astSize(b), fn(n, p) => n + astSize(p.init))
+  }
+}
+
+fn alphaRenamePat(
+  cpsSt: CpsState,
+  patRen: Array<{ k: String, v: String }>,
+  pat: TPat
+) -> { pat: TPat, patRen: Array<{ k: String, v: String }> } {
+  match pat {
+    TPWild(t) => { pat: TPWild(t), patRen: patRen },
+    TPLitInt(n) => { pat: TPLitInt(n), patRen: patRen },
+    TPLitBool(b) => { pat: TPLitBool(b), patRen: patRen },
+    TPLitStr(s) => { pat: TPLitStr(s), patRen: patRen },
+    TPLitUnit => { pat: TPLitUnit, patRen: patRen },
+    TPVar(v, t) => {
+      match mapGetStr(patRen, v) {
+        SomeVal(existing) => { pat: TPVar(existing, t), patRen: patRen },
+        NoneVal => {
+          let fv = freshInlVar(cpsSt, v)
+          { pat: TPVar(fv, t), patRen: mapSetStr(patRen, v, fv) }
+        }
+      }
+    },
+    TPRecord(t, fs) => {
+      let r = fs.fold({ fs: [], patRen: patRen }, fn(acc, f) => {
+          let sub = alphaRenamePat(cpsSt, acc.patRen, f.pat)
+          { fs: acc.fs.push({ label: f.label, pat: sub.pat, fieldTy: f.fieldTy }), patRen: sub.patRen }
+      })
+      { pat: TPRecord(t, r.fs), patRen: r.patRen }
+    },
+    TPVariantTag(t, tag, inner, ft) => {
+      let sub = alphaRenamePat(cpsSt, patRen, inner)
+      { pat: TPVariantTag(t, tag, sub.pat, ft), patRen: sub.patRen }
+    },
+    TPEnumCtor(t, en, ctor, fs) => {
+      let r = fs.fold({ fs: [], patRen: patRen }, fn(acc, f) => {
+          let sub = alphaRenamePat(cpsSt, acc.patRen, f.pat)
+          { fs: acc.fs.push({ pat: sub.pat, fieldTy: f.fieldTy }), patRen: sub.patRen }
+      })
+      { pat: TPEnumCtor(t, en, ctor, r.fs), patRen: r.patRen }
+    },
+    TPOr(p1, p2, t) => {
+      let s1 = alphaRenamePat(cpsSt, patRen, p1)
+      let s2 = alphaRenamePat(cpsSt, s1.patRen, p2)
+      { pat: TPOr(s1.pat, s2.pat, t), patRen: s2.patRen }
+    }
+  }
+}
+
+fn alphaRenameExpr(cpsSt: CpsState, ren: Array<{ k: String, v: String }>, e: TExpr) -> TExpr {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => e,
+    TELocalVar(x, t) => TELocalVar(mapGetStrOr(ren, x, x), t),
+    TEMutVarGet(x, t) => TEMutVarGet(mapGetStrOr(ren, x, x), t),
+    TEMutAssign(x, rhs, t) => TEMutAssign(mapGetStrOr(ren, x, x), alphaRenameExpr(cpsSt, ren, rhs), t),
+    TEUnaryNeg(x) => TEUnaryNeg(alphaRenameExpr(cpsSt, ren, x)),
+    TEUnaryNot(x) => TEUnaryNot(alphaRenameExpr(cpsSt, ren, x)),
+    TEField(x, lbl, t) => TEField(alphaRenameExpr(cpsSt, ren, x), lbl, t),
+    TETag(c, x, t) => TETag(c, alphaRenameExpr(cpsSt, ren, x), t),
+    TEResume(x, t) => TEResume(alphaRenameExpr(cpsSt, ren, x), t),
+    TEBinOp(op, l, r, t) => TEBinOp(op, alphaRenameExpr(cpsSt, ren, l), alphaRenameExpr(cpsSt, ren, r), t),
+    TEArrIndex(l, r, t) => TEArrIndex(alphaRenameExpr(cpsSt, ren, l), alphaRenameExpr(cpsSt, ren, r), t),
+    TELetIn(x, v, vt, b, t) => {
+      let fx = freshInlVar(cpsSt, x)
+      TELetIn(fx, alphaRenameExpr(cpsSt, ren, v), vt, alphaRenameExpr(cpsSt, mapSetStr(ren, x, fx), b), t)
+    },
+    TELetMut(x, v, vt, b, t) => {
+      let fx = freshInlVar(cpsSt, x)
+      TELetMut(fx, alphaRenameExpr(cpsSt, ren, v), vt, alphaRenameExpr(cpsSt, mapSetStr(ren, x, fx), b), t)
+    },
+    TEIf(c, tb, eb, t) => {
+      TEIf(alphaRenameExpr(cpsSt, ren, c), alphaRenameExpr(cpsSt, ren, tb), alphaRenameExpr(cpsSt, ren, eb), t)
+    },
+    TELam(ps, body, eff, t) => {
+      let r = ps.fold({ ps: [], ren: ren }, fn(acc, p) => {
+          let fp = freshInlVar(cpsSt, p.name)
+          { ps: acc.ps.push({ name: fp, ty: p.ty }), ren: mapSetStr(acc.ren, p.name, fp) }
+      })
+      TELam(r.ps, alphaRenameExpr(cpsSt, r.ren, body), eff, t)
+    },
+    TEApp(f, args, eff, t) => {
+      TEApp(alphaRenameExpr(cpsSt, ren, f), args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), eff, t)
+    },
+    TEBuiltin(b, args, t) => TEBuiltin(b, args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), t),
+    TEArrLit(args, et, t) => TEArrLit(args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), et, t),
+    TEEnumCtor(en, c, args, t) => TEEnumCtor(en, c, args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), t),
+    TETraitCall(tr, mn, st, ex, rs, args, ef, t) => {
+      TETraitCall(tr, mn, st, ex, rs, args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), ef, t)
+    },
+    TEPerform(ef, op, args, t) => TEPerform(ef, op, args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), t),
+    TERecLit(fs, t) => TERecLit(fs.map(fn(f) => { label: f.label, expr: alphaRenameExpr(cpsSt, ren, f.expr) }), t),
+    TERecUpdate(b, fs, t) => {
+      TERecUpdate(alphaRenameExpr(cpsSt, ren, b), fs.map(fn(f) => { label: f.label, expr: alphaRenameExpr(cpsSt, ren, f.expr) }), t)
+    },
+    TEMatch(scr, arms, t) => {
+      let scr1 = alphaRenameExpr(cpsSt, ren, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let pr = alphaRenamePat(cpsSt, [], arm.pat)
+          let armRen = pr.patRen.fold(ren, fn(m, kv) => mapSetStr(m, kv.k, kv.v))
+          let g1 = match arm.guard {
+            SomeVal(ge) => SomeVal(alphaRenameExpr(cpsSt, armRen, ge)),
+            NoneVal => NoneVal
+          }
+          { pat: pr.pat, guard: g1, body: alphaRenameExpr(cpsSt, armRen, arm.body) }
+      })
+      TEMatch(scr1, arms1, t)
+    },
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            THClause(en, on, ps, ort, cb) => {
+              let r = ps.fold({ ps: [], ren: ren }, fn(acc, p) => {
+                  let fp = freshInlVar(cpsSt, p.name)
+                  { ps: acc.ps.push({ name: fp, ty: p.ty }), ren: mapSetStr(acc.ren, p.name, fp) }
+              })
+              THClause(en, on, r.ps, ort, alphaRenameExpr(cpsSt, r.ren, cb))
+            }
+          }
+      })
+      TEHandle(efs, alphaRenameExpr(cpsSt, ren, body), cs1, outEff, t)
+    },
+    TETailLoop(lid, ps, body, t) => {
+      let r = ps.fold({ ps: [], ren: ren }, fn(acc, p) => {
+          let fp = freshInlVar(cpsSt, p.name)
+          let init1 = alphaRenameExpr(cpsSt, ren, p.init)
+          { ps: acc.ps.push({ name: fp, ty: p.ty, init: init1 }), ren: mapSetStr(acc.ren, p.name, fp) }
+      })
+      TETailLoop(lid, r.ps, alphaRenameExpr(cpsSt, r.ren, body), t)
+    },
+    TEJump(lid, args, t) => TEJump(lid, args.map(fn(a) => alphaRenameExpr(cpsSt, ren, a)), t)
+  }
+}
+
+fn containsFnRef(targetFn: String, e: TExpr) -> Bool {
+  match e {
+    TETopFnRef(nm, _, _, _) | TESccFnRef(nm, _) => nm == targetFn,
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) => false,
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => containsFnRef(targetFn, x),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => {
+      containsFnRef(targetFn, l) || containsFnRef(targetFn, r)
+    },
+    TEIf(c, tb, eb, _) => containsFnRef(targetFn, c) || containsFnRef(targetFn, tb) || containsFnRef(targetFn, eb),
+    TEApp(f, args, _, _) => containsFnRef(targetFn, f) || args.any(fn(a) => containsFnRef(targetFn, a)),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) | TEJump(_, args, _) => {
+      args.any(fn(a) => containsFnRef(targetFn, a))
+    },
+    TERecLit(fs, _) => fs.any(fn(f) => containsFnRef(targetFn, f.expr)),
+    TERecUpdate(b, fs, _) => containsFnRef(targetFn, b) || fs.any(fn(f) => containsFnRef(targetFn, f.expr)),
+    TEMatch(s, arms, _) => {
+      containsFnRef(targetFn, s) || arms.any(fn(a) => {
+          let gHas = match a.guard { SomeVal(g) => containsFnRef(targetFn, g), NoneVal => false }
+          gHas || containsFnRef(targetFn, a.body)
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      containsFnRef(targetFn, b) || cs.any(fn(cl) => match cl { THClause(_, _, _, _, cb) => containsFnRef(targetFn, cb) })
+    },
+    TETailLoop(_, ps, b, _) => ps.any(fn(p) => containsFnRef(targetFn, p.init)) || containsFnRef(targetFn, b)
+  }
+}
+
+type SelfTailInfo = {
+  ok: Bool,
+  tailCount: Int,
+  invMask: Array<Bool>
+}
+
+fn mergeSelfTailInfo(a: SelfTailInfo, b: SelfTailInfo) -> SelfTailInfo {
+  {
+    ok: a.ok && b.ok,
+    tailCount: a.tailCount + b.tailCount,
+    invMask: a.invMask.mapIdx(fn(i, flg) => flg && b.invMask[i])
+  }
+}
+
+fn checkSelfTailOnly(
+  calleeName: String,
+  expTAs: Array<Ty>,
+  expRAs: Array<Row>,
+  paramNames: Array<String>,
+  inTail: Bool,
+  e: TExpr
+) -> SelfTailInfo {
+  let allTrue = paramNames.map(fn(_) => true)
+  let okZero = { ok: true, tailCount: 0, invMask: allTrue }
+  let bad = { ok: false, tailCount: 0, invMask: allTrue }
+  match e {
+    TETopFnRef(nm, _, _, _) | TESccFnRef(nm, _) => if nm == calleeName { bad } else { okZero },
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) => okZero,
+    TELam(_, body, _, _) => if containsFnRef(calleeName, body) { bad } else { okZero },
+    TEHandle(_, body, cs, _, _) => {
+      if containsFnRef(calleeName, body) || cs.any(fn(cl) => match cl { THClause(_, _, _, _, cb) => containsFnRef(calleeName, cb) }) {
+        bad
+      } else {
+        okZero
+      }
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEResume(x, _) => {
+      if containsFnRef(calleeName, x) { bad } else { okZero }
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
+      if containsFnRef(calleeName, l) || containsFnRef(calleeName, r) { bad } else { okZero }
+    },
+    TELetIn(x, v, _, b, _) => {
+      if containsFnRef(calleeName, v) || paramNames.contains(x) {
+        bad
+      } else {
+        checkSelfTailOnly(calleeName, expTAs, expRAs, paramNames, inTail, b)
+      }
+    },
+    TELetMut(x, v, _, b, _) => {
+      if containsFnRef(calleeName, v) || paramNames.contains(x) {
+        bad
+      } else {
+        checkSelfTailOnly(calleeName, expTAs, expRAs, paramNames, inTail, b)
+      }
+    },
+    TEIf(c, tb, eb, _) => {
+      if containsFnRef(calleeName, c) {
+        bad
+      } else {
+        mergeSelfTailInfo(
+          checkSelfTailOnly(calleeName, expTAs, expRAs, paramNames, inTail, tb),
+          checkSelfTailOnly(calleeName, expTAs, expRAs, paramNames, inTail, eb)
+        )
+      }
+    },
+    TEMatch(scr, arms, _) => {
+      if containsFnRef(calleeName, scr) {
+        bad
+      } else {
+        arms.fold(okZero, fn(acc, arm) => {
+            let gHas = match arm.guard { SomeVal(g) => containsFnRef(calleeName, g), NoneVal => false }
+            if !acc.ok || gHas {
+              bad
+            } else {
+              mergeSelfTailInfo(acc, checkSelfTailOnly(calleeName, expTAs, expRAs, paramNames, inTail, arm.body))
+            }
+        })
+      }
+    },
+    TEApp(f, recArgs, _, _) => {
+      let selfHitOpt = match f {
+        TETopFnRef(nm, subTAs, subRAs, _) => {
+          if nm == calleeName {
+            SomeVal({ tas: subTAs, ras: subRAs })
+          } else {
+            NoneVal
+          }
+        },
+        _ => NoneVal
+      }
+      match selfHitOpt {
+        SomeVal(hit) => {
+          if !inTail || recArgs.len() != paramNames.len() ||
+          !tyListEq(hit.tas, expTAs) || !rowListEq(hit.ras, expRAs) ||
+          recArgs.any(fn(a) => containsFnRef(calleeName, a)) {
+            bad
+          } else {
+            let mask = paramNames.mapIdx(fn(idx, pNm) => {
+                match recArgs[idx] {
+                  TELocalVar(v, _) => v == pNm,
+                  _ => false
+                }
+            })
+            { ok: true, tailCount: 1, invMask: mask }
+          }
+        },
+        NoneVal => {
+          if containsFnRef(calleeName, f) || recArgs.any(fn(a) => containsFnRef(calleeName, a)) {
+            bad
+          } else {
+            okZero
+          }
+        }
+      }
+    },
+    _ => if containsFnRef(calleeName, e) { bad } else { okZero }
+  }
+}
+
+fn containsLocalVar(varName: String, e: TExpr) -> Bool {
+  match e {
+    TELocalVar(x, _) | TEMutVarGet(x, _) => x == varName,
+    TEMutAssign(x, rhs, _) => x == varName || containsLocalVar(varName, rhs),
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => false,
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) => containsLocalVar(varName, x),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => containsLocalVar(varName, l) || containsLocalVar(varName, r),
+    TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
+      containsLocalVar(varName, v) || (x != varName && containsLocalVar(varName, b))
+    },
+    TEIf(c, tb, eb, _) => containsLocalVar(varName, c) || containsLocalVar(varName, tb) || containsLocalVar(varName, eb),
+    TELam(ps, body, _, _) => !ps.any(fn(p) => p.name == varName) && containsLocalVar(varName, body),
+    TEApp(f, args, _, _) => containsLocalVar(varName, f) || args.any(fn(a) => containsLocalVar(varName, a)),
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) | TEJump(_, args, _) => {
+      args.any(fn(a) => containsLocalVar(varName, a))
+    },
+    TERecLit(fs, _) => fs.any(fn(f) => containsLocalVar(varName, f.expr)),
+    TERecUpdate(b, fs, _) => containsLocalVar(varName, b) || fs.any(fn(f) => containsLocalVar(varName, f.expr)),
+    TEMatch(s, arms, _) => {
+      containsLocalVar(varName, s) || arms.any(fn(a) => {
+          let gHas = match a.guard { SomeVal(g) => containsLocalVar(varName, g), NoneVal => false }
+          gHas || containsLocalVar(varName, a.body)
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      containsLocalVar(varName, b) || cs.any(fn(cl) => {
+          match cl {
+            THClause(_, _, ps, _, cb) => !ps.any(fn(p) => p.name == varName) && containsLocalVar(varName, cb)
+          }
+      })
+    },
+    TETailLoop(_, ps, b, _) => {
+      ps.any(fn(p) => containsLocalVar(varName, p.init)) ||
+      (!ps.any(fn(p) => p.name == varName) && containsLocalVar(varName, b))
+    }
+  }
+}
+
+type CbUseInfo = {
+  ok: Bool,
+  uses: Int
+}
+
+fn mergeCbUse(a: CbUseInfo, b: CbUseInfo) -> CbUseInfo {
+  { ok: a.ok && b.ok, uses: a.uses + b.uses }
+}
+
+fn checkCallbackUsage(
+  cbName: String,
+  selfTailOpt: Opt<{ fnName: String, paramIdx: Int }>,
+  e: TExpr
+) -> CbUseInfo {
+  let ok0 = { ok: true, uses: 0 }
+  let bad = { ok: false, uses: 0 }
+  match e {
+    TELocalVar(x, _) | TEMutVarGet(x, _) => if x == cbName { bad } else { ok0 },
+    TEMutAssign(x, rhs, _) => if x == cbName { bad } else { checkCallbackUsage(cbName, selfTailOpt, rhs) },
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => ok0,
+    TELam(ps, body, _, _) => {
+      if ps.any(fn(p) => p.name == cbName) || !containsLocalVar(cbName, body) {
+        ok0
+      } else {
+        bad
+      }
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) => {
+      checkCallbackUsage(cbName, selfTailOpt, x)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
+      mergeCbUse(checkCallbackUsage(cbName, selfTailOpt, l), checkCallbackUsage(cbName, selfTailOpt, r))
+    },
+    TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
+      let u1 = checkCallbackUsage(cbName, selfTailOpt, v)
+      if x == cbName { u1 } else { mergeCbUse(u1, checkCallbackUsage(cbName, selfTailOpt, b)) }
+    },
+    TEIf(c, tb, eb, _) => {
+      mergeCbUse(
+        checkCallbackUsage(cbName, selfTailOpt, c),
+        mergeCbUse(checkCallbackUsage(cbName, selfTailOpt, tb), checkCallbackUsage(cbName, selfTailOpt, eb))
+      )
+    },
+    TEApp(f, args, _, _) => {
+      let isDirectCbCall = match f {
+        TELocalVar(v, _) => v == cbName,
+        _ => false
+      }
+      if isDirectCbCall {
+        args.fold({ ok: true, uses: 1 }, fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
+      } else {
+        let topFnOpt = match f {
+          TETopFnRef(fnNm, _, _, _) => SomeVal(fnNm),
+          _ => NoneVal
+        }
+        match topFnOpt {
+          SomeVal(fnNm) => {
+            args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(ok0, fn(acc, it) => {
+                let isCbVar = match it.a { TELocalVar(v, _) => v == cbName, _ => false }
+                if isCbVar {
+                  let isSelfInv = match selfTailOpt {
+                    SomeVal(st) => st.fnName == fnNm && st.paramIdx == it.idx,
+                    NoneVal => false
+                  }
+                  if isSelfInv { acc } else { mergeCbUse(acc, { ok: true, uses: 1 }) }
+                } else {
+                  mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, it.a))
+                }
+            })
+          },
+          NoneVal => {
+            args.fold(checkCallbackUsage(cbName, selfTailOpt, f), fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
+          }
+        }
+      }
+    },
+    TEBuiltin(bName, args, _) => {
+      if bName == "runSt" && args.len() == 1 {
+        checkCallbackUsage(cbName, selfTailOpt, args[0])
+      } else {
+        args.fold(ok0, fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
+      }
+    },
+    TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) | TETraitCall(_, _, _, _, _, args, _, _) |
+    TEPerform(_, _, args, _) | TEJump(_, args, _) => {
+      args.fold(ok0, fn(acc, a) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, a)))
+    },
+    TERecLit(fs, _) => fs.fold(ok0, fn(acc, f) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, f.expr))),
+    TERecUpdate(b, fs, _) => {
+      fs.fold(checkCallbackUsage(cbName, selfTailOpt, b), fn(acc, f) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, f.expr)))
+    },
+    TEMatch(s, arms, _) => {
+      arms.fold(checkCallbackUsage(cbName, selfTailOpt, s), fn(acc, arm) => {
+          let gU = match arm.guard { SomeVal(g) => checkCallbackUsage(cbName, selfTailOpt, g), NoneVal => ok0 }
+          mergeCbUse(acc, mergeCbUse(gU, checkCallbackUsage(cbName, selfTailOpt, arm.body)))
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      cs.fold(checkCallbackUsage(cbName, selfTailOpt, b), fn(acc, cl) => {
+          match cl {
+            THClause(_, _, ps, _, cb) => {
+              if ps.any(fn(p) => p.name == cbName) { acc } else { mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, cb)) }
+            }
+          }
+      })
+    },
+    TETailLoop(_, ps, b, _) => {
+      let u1 = ps.fold(ok0, fn(acc, p) => mergeCbUse(acc, checkCallbackUsage(cbName, selfTailOpt, p.init)))
+      if ps.any(fn(p) => p.name == cbName) { u1 } else { mergeCbUse(u1, checkCallbackUsage(cbName, selfTailOpt, b)) }
+    }
+  }
+}
+
+fn applyBetaLam(cpsSt: CpsState, lamExpr: TExpr, callArgs: Array<TExpr>, callRetTy: Ty) -> TExpr {
+  match alphaRenameExpr(cpsSt, [], lamExpr) {
+    TELam(lps, lBody, _, _) => {
+      if lps.len() != callArgs.len() {
+        TEApp(lamExpr, callArgs, REmpty, callRetTy)
+      } else {
+        let mut res = lBody
+        let n = lps.len()
+        range(0, n, fn(k) => {
+            let idx = n - 1 - k
+            let lp = lps[idx]
+            res = TELetIn(lp.name, callArgs[idx], lp.ty, res, callRetTy)
+        })
+        res
+      }
+    },
+    other => TEApp(other, callArgs, REmpty, callRetTy)
+  }
+}
+
+type TailRewriteSpec = {
+  fnName: String,
+  loopId: Int,
+  keptIdxs: Array<Int>,
+  retTy: Ty
+}
+
+fn rewriteInlinedBody(
+  cpsSt: CpsState,
+  cbMap: Array<{ k: String, v: TExpr }>,
+  tailOpt: Opt<TailRewriteSpec>,
+  inTail: Bool,
+  e: TExpr
+) -> TExpr {
+  match e {
+    TELocalVar(x, _) => {
+      match mapGetStr(cbMap, x) {
+        SomeVal(lamE) => alphaRenameExpr(cpsSt, [], lamE),
+        NoneVal => e
+      }
+    },
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => e,
+    TEMutAssign(x, rhs, t) => TEMutAssign(x, rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, rhs), t),
+    TEUnaryNeg(x) => TEUnaryNeg(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x)),
+    TEUnaryNot(x) => TEUnaryNot(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x)),
+    TEField(x, l, t) => TEField(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), l, t),
+    TETag(c, x, t) => TETag(c, rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
+    TEResume(x, t) => TEResume(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
+    TEBinOp(op, l, r, t) => {
+      TEBinOp(op, rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, l), rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, r), t)
+    },
+    TEArrIndex(l, r, t) => {
+      TEArrIndex(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, l), rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, r), t)
+    },
+    TELetIn(x, v, vt, b, t) => {
+      TELetIn(
+        x,
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v),
+        vt,
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, b),
+        t
+      )
+    },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(
+        x,
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v),
+        vt,
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, b),
+        t
+      )
+    },
+    TEIf(c, tb, eb, t) => {
+      TEIf(
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, c),
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, tb),
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, eb),
+        t
+      )
+    },
+    TELam(ps, body, eff, t) => TELam(ps, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), eff, t),
+    TEApp(f, args, eff, t) => {
+      let selfJumpOpt = if inTail {
+        match (tailOpt, f) {
+          (SomeVal(ts), TETopFnRef(fnNm, _, _, _)) => if ts.fnName == fnNm { SomeVal(ts) } else { NoneVal },
+          _ => NoneVal
+        }
+      } else {
+        NoneVal
+      }
+      match selfJumpOpt {
+        SomeVal(ts) => {
+          let jumpArgs = ts.keptIdxs.map(fn(idx) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, args[idx]))
+          TEJump(ts.loopId, jumpArgs, ts.retTy)
+        },
+        NoneVal => {
+          let cbHitOpt = match f {
+            TELocalVar(v, _) => mapGetStr(cbMap, v),
+            _ => NoneVal
+          }
+          let args1 = args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a))
+          match cbHitOpt {
+            SomeVal(lamE) => applyBetaLam(cpsSt, lamE, args1, t),
+            NoneVal => TEApp(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, f), args1, eff, t)
+          }
+        }
+      }
+    },
+    TEBuiltin(b, args, t) => TEBuiltin(b, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), t),
+    TEArrLit(args, et, t) => TEArrLit(args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), et, t),
+    TEEnumCtor(en, c, args, t) => TEEnumCtor(en, c, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), t),
+    TETraitCall(tr, mn, st, ex, rs, args, ef, t) => {
+      TETraitCall(tr, mn, st, ex, rs, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), ef, t)
+    },
+    TEPerform(ef, op, args, t) => TEPerform(ef, op, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), t),
+    TERecLit(fs, t) => TERecLit(fs.map(fn(f) => { label: f.label, expr: rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, f.expr) }), t),
+    TERecUpdate(b, fs, t) => {
+      TERecUpdate(
+        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, b),
+        fs.map(fn(f) => { label: f.label, expr: rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, f.expr) }),
+        t
+      )
+    },
+    TEMatch(scr, arms, t) => {
+      let scr1 = rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard {
+            SomeVal(ge) => SomeVal(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, ge)),
+            NoneVal => NoneVal
+          }
+          { pat: arm.pat, guard: g1, body: rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, arm.body) }
+      })
+      simplifyMatch(cpsSt, scr1, arms1, t)
+    },
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            THClause(en, on, ps, ort, cb) => THClause(en, on, ps, ort, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, cb))
+          }
+      })
+      TEHandle(efs, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), cs1, outEff, t)
+    },
+    TETailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, p.init) })
+      TETailLoop(lid, ps1, rewriteInlinedBody(cpsSt, cbMap, NoneVal, false, body), t)
+    },
+    TEJump(lid, args, t) => TEJump(lid, args.map(fn(a) => rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, a)), t)
+  }
+}
+
+fn freshCopyArms(
+  cpsSt: CpsState,
+  arms: Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>
+) -> Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }> {
+  arms.map(fn(arm) => {
+      let pr = alphaRenamePat(cpsSt, [], arm.pat)
+      let g1 = match arm.guard {
+        SomeVal(ge) => SomeVal(alphaRenameExpr(cpsSt, pr.patRen, ge)),
+        NoneVal => NoneVal
+      }
+      { pat: pr.pat, guard: g1, body: alphaRenameExpr(cpsSt, pr.patRen, arm.body) }
+  })
+}
+
+fn tryMatchKnownCtorArm(
+  cpsSt: CpsState,
+  enName: String,
+  ctorName: String,
+  ctorArgs: Array<TExpr>,
+  scrExpr: TExpr,
+  arms: Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>,
+  resTy: Ty
+) -> Opt<TExpr> {
+  loop(0, fn(idx) => {
+      if idx >= arms.len() {
+        Done(NoneVal)
+      } else {
+        let arm = arms[idx]
+        if arm.guard.isSome() {
+          Done(NoneVal)
+        } else {
+          match arm.pat {
+            TPWild(_) => {
+              let mut res = arm.body
+              let n = ctorArgs.len()
+              range(0, n, fn(k) => {
+                  let j = n - 1 - k
+                  let ca = ctorArgs[j]
+                  res = TELetIn(freshInlVar(cpsSt, "_w"), ca, texprTy(ca), res, resTy)
+              })
+              Done(SomeVal(res))
+            },
+            TPVar(v, vt) => {
+              let fv = freshInlVar(cpsSt, v)
+              Done(SomeVal(TELetIn(fv, scrExpr, vt, alphaRenameExpr(cpsSt, mapSetStr([], v, fv), arm.body), resTy)))
+            },
+            TPEnumCtor(_, pEn, pCtor, subPats) => {
+              if pEn == enName && pCtor == ctorName && subPats.len() == ctorArgs.len() {
+                let allSimple = subPats.all(fn(sp) => {
+                    match sp.pat {
+                      TPVar(_, _) | TPWild(_) => true,
+                      _ => false
+                    }
+                })
+                if !allSimple {
+                  Done(NoneVal)
+                } else {
+                  let mut ren: Array<{ k: String, v: String }> = []
+                  let mut binds: Array<{ name: String, val: TExpr, ty: Ty }> = []
+                  subPats.eachIdx(fn(si, sp) => {
+                      match sp.pat {
+                        TPVar(vNm, vTy) => {
+                          let fv = freshInlVar(cpsSt, vNm)
+                          ren = mapSetStr(ren, vNm, fv)
+                          binds = binds.push({ name: fv, val: ctorArgs[si], ty: vTy })
+                        },
+                        _ => {
+                          let fv = freshInlVar(cpsSt, "_f")
+                          binds = binds.push({ name: fv, val: ctorArgs[si], ty: sp.fieldTy })
+                        }
+                      }
+                  })
+                  let mut res = alphaRenameExpr(cpsSt, ren, arm.body)
+                  let nb = binds.len()
+                  range(0, nb, fn(k) => {
+                      let b = binds[nb - 1 - k]
+                      res = TELetIn(b.name, b.val, b.ty, res, resTy)
+                  })
+                  Done(SomeVal(res))
+                }
+              } else if pEn == enName && pCtor != ctorName {
+                Next(idx + 1)
+              } else {
+                Done(NoneVal)
+              }
+            },
+            _ => Done(NoneVal)
+          }
+        }
+      }
+  })
+}
+
+fn simplifyMatch(
+  cpsSt: CpsState,
+  scr: TExpr,
+  arms: Array<{ pat: TPat, guard: Opt<TExpr>, body: TExpr }>,
+  resTy: Ty
+) -> TExpr {
+  match scr {
+    TELetIn(x, v, vt, b, _) => {
+      let fx = freshInlVar(cpsSt, x)
+      let b1 = alphaRenameExpr(cpsSt, mapSetStr([], x, fx), b)
+      TELetIn(fx, v, vt, simplifyMatch(cpsSt, b1, arms, resTy), resTy)
+    },
+    TELetMut(x, v, vt, b, _) => {
+      let fx = freshInlVar(cpsSt, x)
+      let b1 = alphaRenameExpr(cpsSt, mapSetStr([], x, fx), b)
+      TELetMut(fx, v, vt, simplifyMatch(cpsSt, b1, arms, resTy), resTy)
+    },
+    TEIf(cond, tb, eb, _) => {
+      if arms.all(fn(a) => a.guard.isNone() && astSize(a.body) <= 6) {
+        let armsElse = freshCopyArms(cpsSt, arms)
+        TEIf(cond, simplifyMatch(cpsSt, tb, arms, resTy), simplifyMatch(cpsSt, eb, armsElse, resTy), resTy)
+      } else {
+        TEMatch(scr, arms, resTy)
+      }
+    },
+    TEMatch(innerScr, innerArms, _) => {
+      if innerArms.len() <= 16 && arms.all(fn(a) => a.guard.isNone() && astSize(a.body) <= 6) {
+        let liftedArms = innerArms.map(fn(ia) => {
+            { ...ia, body: simplifyMatch(cpsSt, ia.body, freshCopyArms(cpsSt, arms), resTy) }
+        })
+        TEMatch(innerScr, liftedArms, resTy)
+      } else {
+        TEMatch(scr, arms, resTy)
+      }
+    },
+    TEEnumCtor(enName, ctorName, cArgs, _) => {
+      match tryMatchKnownCtorArm(cpsSt, enName, ctorName, cArgs, scr, arms, resTy) {
+        SomeVal(reduced) => reduced,
+        NoneVal => TEMatch(scr, arms, resTy)
+      }
+    },
+    _ => TEMatch(scr, arms, resTy)
+  }
+}
+
+fn isInlinableImmLam(cpsSt: CpsState, a: TExpr) -> Bool {
+  match a {
+    TELam(ps, body, eff, _) => {
+      !rowHasDeepEff(cpsSt, eff) &&
+      !ps.any(fn(p) => isKClosureTy(p.ty)) &&
+      !containsResumeOrDeep(cpsSt, body)
+    },
+    _ => false
+  }
+}
+
+fn tryInlineHigherOrderCall(
+  cpsSt: CpsState,
+  fnMap: Map<String, TFnDecl>,
+  depth: Int,
+  calleeName: String,
+  cTyArgs: Array<Ty>,
+  cRowArgs: Array<Row>,
+  inlinedArgs: Array<TExpr>,
+  callEff: Row,
+  retTy: Ty
+) -> Opt<TExpr> {
+  if depth >= 6 || rowHasDeepEff(cpsSt, callEff) {
+    NoneVal
+  } else {
+    let closedTAs = cTyArgs.map(closeTy)
+    let closedRAs = cRowArgs.map(closeRow)
+    let hasAnyLam = inlinedArgs.any(fn(a) => isInlinableImmLam(cpsSt, a))
+    if !hasAnyLam {
+      NoneVal
+    } else {
+      match fnMap.get(calleeName) {
+        NoneVal => NoneVal,
+        SomeVal(decl) => {
+          if decl.params.len() != inlinedArgs.len() ||
+          decl.tyVars.len() != closedTAs.len() ||
+          decl.rowVars.len() != closedRAs.len() {
+            NoneVal
+          } else {
+            let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
+            let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
+            let calleeEff = closeRow(substVarsRow(tm, rm, decl.effRow))
+            if rowHasDeepEff(cpsSt, calleeEff) {
+              NoneVal
+            } else {
+              let rawCalleeBody = substAndCloseTExpr(tm, rm, decl.body)
+              let sz = astSize(rawCalleeBody)
+              if sz > 52 || containsResumeOrDeep(cpsSt, rawCalleeBody) {
+                NoneVal
+              } else {
+                // Alpha-rename callee parameters & local bindings first so names are 100% hygienic!
+                let pSetup = decl.params.mapIdx(fn(idx, p) => {
+                    let fp = freshInlVar(cpsSt, p.name)
+                    let pTy = texprTy(inlinedArgs[idx])
+                    { orig: p.name, fresh: fp, ty: pTy, isLam: isInlinableImmLam(cpsSt, inlinedArgs[idx]) }
+                })
+                let initRen = pSetup.fold([], fn(m, ps) => mapSetStr(m, ps.orig, ps.fresh))
+                let calleeBody = alphaRenameExpr(cpsSt, initRen, rawCalleeBody)
+                let freshParamNames = pSetup.map(fn(ps) => ps.fresh)
+
+                if !containsFnRef(calleeName, calleeBody) {
+                  // Case A: Non-recursive thin higher-order wrapper (e.g. `Array.map`, `range`, `withBreak`, `Opt.map`)!
+                  if sz > 28 {
+                    NoneVal
+                  } else {
+                    let mut cbsOk = true
+                    let mut cbMap: Array<{ k: String, v: TExpr }> = []
+                    pSetup.eachIdx(fn(idx, ps) => {
+                        if ps.isLam {
+                          let u = checkCallbackUsage(ps.fresh, NoneVal, calleeBody)
+                          let lamSz = astSize(inlinedArgs[idx])
+                          if u.ok && (u.uses <= 1 || lamSz <= 24) {
+                            cbMap = mapSetStr(cbMap, ps.fresh, inlinedArgs[idx])
+                          } else {
+                            cbsOk = false
+                          }
+                        } else { () }
+                    })
+                    if !cbsOk || cbMap.isEmpty() {
+                      NoneVal
+                    } else {
+                      let unfolded = rewriteInlinedBody(cpsSt, cbMap, NoneVal, true, calleeBody)
+                      let mut wrapped = unfolded
+                      let n = pSetup.len()
+                      range(0, n, fn(k) => {
+                          let idx = n - 1 - k
+                          let ps = pSetup[idx]
+                          if mapGetStr(cbMap, ps.fresh).isNone() {
+                            wrapped = TELetIn(ps.fresh, inlinedArgs[idx], ps.ty, wrapped, retTy)
+                          } else { () }
+                      })
+                      SomeVal(inlineExpr(cpsSt, fnMap, depth + 1, wrapped))
+                    }
+                  }
+                } else {
+                  // Case B: Self-tail-recursive higher-order combinator (e.g. `loop`, `repeat`, `whileDo`, `rangeStep`, `mapLoop`)!
+                  let tailInfo = checkSelfTailOnly(calleeName, closedTAs, closedRAs, freshParamNames, true, calleeBody)
+                  if !tailInfo.ok || tailInfo.tailCount == 0 {
+                    NoneVal
+                  } else {
+                    let mut cbMap: Array<{ k: String, v: TExpr }> = []
+                    pSetup.eachIdx(fn(idx, ps) => {
+                        if ps.isLam && tailInfo.invMask[idx] {
+                          let u = checkCallbackUsage(ps.fresh, SomeVal({ fnName: calleeName, paramIdx: idx }), calleeBody)
+                          let lamSz = astSize(inlinedArgs[idx])
+                          if u.ok && (u.uses <= 1 || lamSz <= 24) {
+                            cbMap = mapSetStr(cbMap, ps.fresh, inlinedArgs[idx])
+                          } else { () }
+                        } else { () }
+                    })
+                    if cbMap.isEmpty() {
+                      NoneVal
+                    } else {
+                      let loopId = freshInlId(cpsSt)
+                      let mut invBinds: Array<{ name: String, ty: Ty, init: TExpr }> = []
+                      let mut loopParams: Array<{ name: String, ty: Ty, init: TExpr }> = []
+                      let mut keptIdxs: Array<Int> = []
+                      pSetup.eachIdx(fn(idx, ps) => {
+                          if mapGetStr(cbMap, ps.fresh).isSome() {
+                            ()
+                          } else if tailInfo.invMask[idx] {
+                            invBinds = invBinds.push({ name: ps.fresh, ty: ps.ty, init: inlinedArgs[idx] })
+                          } else {
+                            loopParams = loopParams.push({ name: ps.fresh, ty: ps.ty, init: inlinedArgs[idx] })
+                            keptIdxs = keptIdxs.push(idx)
+                          }
+                      })
+                      let tailSpec = { fnName: calleeName, loopId: loopId, keptIdxs: keptIdxs, retTy: retTy }
+                      let body1 = rewriteInlinedBody(cpsSt, cbMap, SomeVal(tailSpec), true, calleeBody)
+                      let body2 = inlineExpr(cpsSt, fnMap, depth + 1, body1)
+                      let mut res: TExpr = TETailLoop(loopId, loopParams, body2, retTy)
+                      let ni = invBinds.len()
+                      range(0, ni, fn(k) => {
+                          let ib = invBinds[ni - 1 - k]
+                          res = TELetIn(ib.name, ib.init, ib.ty, res, retTy)
+                      })
+                      SomeVal(res)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn inlineExpr(cpsSt: CpsState, fnMap: Map<String, TFnDecl>, depth: Int, e: TExpr) -> TExpr {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => e,
+    TEMutAssign(x, rhs, t) => TEMutAssign(x, inlineExpr(cpsSt, fnMap, depth, rhs), t),
+    TEUnaryNeg(x) => TEUnaryNeg(inlineExpr(cpsSt, fnMap, depth, x)),
+    TEUnaryNot(x) => TEUnaryNot(inlineExpr(cpsSt, fnMap, depth, x)),
+    TEField(x, l, t) => TEField(inlineExpr(cpsSt, fnMap, depth, x), l, t),
+    TETag(c, x, t) => TETag(c, inlineExpr(cpsSt, fnMap, depth, x), t),
+    TEResume(x, t) => TEResume(inlineExpr(cpsSt, fnMap, depth, x), t),
+    TEBinOp(op, l, r, t) => TEBinOp(op, inlineExpr(cpsSt, fnMap, depth, l), inlineExpr(cpsSt, fnMap, depth, r), t),
+    TEArrIndex(l, r, t) => TEArrIndex(inlineExpr(cpsSt, fnMap, depth, l), inlineExpr(cpsSt, fnMap, depth, r), t),
+    TELetIn(x, v, vt, b, t) => {
+      TELetIn(x, inlineExpr(cpsSt, fnMap, depth, v), vt, inlineExpr(cpsSt, fnMap, depth, b), t)
+    },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(x, inlineExpr(cpsSt, fnMap, depth, v), vt, inlineExpr(cpsSt, fnMap, depth, b), t)
+    },
+    TEIf(c, tb, eb, t) => {
+      TEIf(inlineExpr(cpsSt, fnMap, depth, c), inlineExpr(cpsSt, fnMap, depth, tb), inlineExpr(cpsSt, fnMap, depth, eb), t)
+    },
+    TELam(ps, body, eff, t) => TELam(ps, inlineExpr(cpsSt, fnMap, depth, body), eff, t),
+    TEApp(f, args, callEff, retTy) => {
+      let args1 = args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a))
+      match f {
+        TETopFnRef(calleeName, cTyArgs, cRowArgs, _) => {
+          match tryInlineHigherOrderCall(cpsSt, fnMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
+            SomeVal(inlined) => inlined,
+            NoneVal => TEApp(f, args1, callEff, retTy)
+          }
+        },
+        TELam(_, _, lamEff, _) => {
+          if !rowHasDeepEff(cpsSt, callEff) && !rowHasDeepEff(cpsSt, lamEff) && isInlinableImmLam(cpsSt, f) {
+            applyBetaLam(cpsSt, f, args1, retTy)
+          } else {
+            TEApp(inlineExpr(cpsSt, fnMap, depth, f), args1, callEff, retTy)
+          }
+        },
+        _ => TEApp(inlineExpr(cpsSt, fnMap, depth, f), args1, callEff, retTy)
+      }
+    },
+    TEBuiltin(b, args, t) => TEBuiltin(b, args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), t),
+    TEArrLit(args, et, t) => TEArrLit(args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), et, t),
+    TEEnumCtor(en, c, args, t) => TEEnumCtor(en, c, args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), t),
+    TETraitCall(tr, mn, st, ex, rs, args, ef, t) => {
+      TETraitCall(tr, mn, st, ex, rs, args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), ef, t)
+    },
+    TEPerform(ef, op, args, t) => TEPerform(ef, op, args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), t),
+    TERecLit(fs, t) => TERecLit(fs.map(fn(f) => { label: f.label, expr: inlineExpr(cpsSt, fnMap, depth, f.expr) }), t),
+    TERecUpdate(b, fs, t) => {
+      TERecUpdate(inlineExpr(cpsSt, fnMap, depth, b), fs.map(fn(f) => { label: f.label, expr: inlineExpr(cpsSt, fnMap, depth, f.expr) }), t)
+    },
+    TEMatch(scr, arms, t) => {
+      let scr1 = inlineExpr(cpsSt, fnMap, depth, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard {
+            SomeVal(ge) => SomeVal(inlineExpr(cpsSt, fnMap, depth, ge)),
+            NoneVal => NoneVal
+          }
+          { pat: arm.pat, guard: g1, body: inlineExpr(cpsSt, fnMap, depth, arm.body) }
+      })
+      simplifyMatch(cpsSt, scr1, arms1, t)
+    },
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            THClause(en, on, ps, ort, cb) => THClause(en, on, ps, ort, inlineExpr(cpsSt, fnMap, depth, cb))
+          }
+      })
+      TEHandle(efs, inlineExpr(cpsSt, fnMap, depth, body), cs1, outEff, t)
+    },
+    TETailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: inlineExpr(cpsSt, fnMap, depth, p.init) })
+      TETailLoop(lid, ps1, inlineExpr(cpsSt, fnMap, depth, body), t)
+    },
+    TEJump(lid, args, t) => TEJump(lid, args.map(fn(a) => inlineExpr(cpsSt, fnMap, depth, a)), t)
+  }
+}
+
+// --- First-Order Modulo-Tail-Recursion Loopification (`fn f(p) { ... f(p') }` -> `TETailLoop`) ---
+
+fn countTailSelfCalls(
+  selfName: String,
+  expTAs: Array<Ty>,
+  expRAs: Array<Row>,
+  arity: Int,
+  e: TExpr
+) -> Int {
+  match e {
+    TELetIn(_, _, _, b, _) | TELetMut(_, _, _, b, _) => countTailSelfCalls(selfName, expTAs, expRAs, arity, b),
+    TEIf(_, tb, eb, _) => {
+      countTailSelfCalls(selfName, expTAs, expRAs, arity, tb) +
+      countTailSelfCalls(selfName, expTAs, expRAs, arity, eb)
+    },
+    TEMatch(_, arms, _) => {
+      arms.fold(0, fn(n, arm) => n + countTailSelfCalls(selfName, expTAs, expRAs, arity, arm.body))
+    },
+    TEApp(TETopFnRef(nm, subTAs, subRAs, _), recArgs, _, _) => {
+      if nm == selfName && recArgs.len() == arity && tyListEq(subTAs, expTAs) && rowListEq(subRAs, expRAs) {
+        1
+      } else {
+        0
+      }
+    },
+    _ => 0
+  }
+}
+
+fn rewriteTopTailSelfCalls(
+  selfName: String,
+  expTAs: Array<Ty>,
+  expRAs: Array<Row>,
+  loopId: Int,
+  arity: Int,
+  retTy: Ty,
+  e: TExpr
+) -> TExpr {
+  match e {
+    TELetIn(x, v, vt, b, t) => {
+      TELetIn(x, v, vt, rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, b), t)
+    },
+    TELetMut(x, v, vt, b, t) => {
+      TELetMut(x, v, vt, rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, b), t)
+    },
+    TEIf(c, tb, eb, t) => {
+      TEIf(
+        c,
+        rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, tb),
+        rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, eb),
+        t
+      )
+    },
+    TEMatch(scr, arms, t) => {
+      let arms1 = arms.map(fn(arm) => {
+          { ...arm, body: rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, arm.body) }
+      })
+      TEMatch(scr, arms1, t)
+    },
+    TEApp(TETopFnRef(nm, subTAs, subRAs, _), recArgs, _, _) => {
+      if nm == selfName && recArgs.len() == arity && tyListEq(subTAs, expTAs) && rowListEq(subRAs, expRAs) {
+        TEJump(loopId, recArgs, retTy)
+      } else {
+        e
+      }
+    },
+    _ => e
+  }
+}
+
+fn renameFreeLocalsOnly(ren: Array<{ k: String, v: String }>, e: TExpr) -> TExpr {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => e,
+    TELocalVar(x, t) => TELocalVar(mapGetStrOr(ren, x, x), t),
+    TEMutVarGet(x, t) => TEMutVarGet(mapGetStrOr(ren, x, x), t),
+    TEMutAssign(x, rhs, t) => TEMutAssign(mapGetStrOr(ren, x, x), renameFreeLocalsOnly(ren, rhs), t),
+    TEUnaryNeg(x) => TEUnaryNeg(renameFreeLocalsOnly(ren, x)),
+    TEUnaryNot(x) => TEUnaryNot(renameFreeLocalsOnly(ren, x)),
+    TEField(x, l, t) => TEField(renameFreeLocalsOnly(ren, x), l, t),
+    TETag(c, x, t) => TETag(c, renameFreeLocalsOnly(ren, x), t),
+    TEResume(x, t) => TEResume(renameFreeLocalsOnly(ren, x), t),
+    TEBinOp(op, l, r, t) => TEBinOp(op, renameFreeLocalsOnly(ren, l), renameFreeLocalsOnly(ren, r), t),
+    TEArrIndex(l, r, t) => TEArrIndex(renameFreeLocalsOnly(ren, l), renameFreeLocalsOnly(ren, r), t),
+    TELetIn(x, v, vt, b, t) => {
+      let ren1 = ren.filter(fn(kv) => kv.k != x)
+      TELetIn(x, renameFreeLocalsOnly(ren, v), vt, renameFreeLocalsOnly(ren1, b), t)
+    },
+    TELetMut(x, v, vt, b, t) => {
+      let ren1 = ren.filter(fn(kv) => kv.k != x)
+      TELetMut(x, renameFreeLocalsOnly(ren, v), vt, renameFreeLocalsOnly(ren1, b), t)
+    },
+    TEIf(c, tb, eb, t) => {
+      TEIf(renameFreeLocalsOnly(ren, c), renameFreeLocalsOnly(ren, tb), renameFreeLocalsOnly(ren, eb), t)
+    },
+    TELam(ps, body, eff, t) => {
+      let ren1 = ren.filter(fn(kv) => !ps.any(fn(p) => p.name == kv.k))
+      TELam(ps, renameFreeLocalsOnly(ren1, body), eff, t)
+    },
+    TEApp(f, args, eff, t) => TEApp(renameFreeLocalsOnly(ren, f), args.map(fn(a) => renameFreeLocalsOnly(ren, a)), eff, t),
+    TEBuiltin(b, args, t) => TEBuiltin(b, args.map(fn(a) => renameFreeLocalsOnly(ren, a)), t),
+    TEArrLit(args, et, t) => TEArrLit(args.map(fn(a) => renameFreeLocalsOnly(ren, a)), et, t),
+    TEEnumCtor(en, c, args, t) => TEEnumCtor(en, c, args.map(fn(a) => renameFreeLocalsOnly(ren, a)), t),
+    TETraitCall(tr, mn, st, ex, rs, args, ef, t) => {
+      TETraitCall(tr, mn, st, ex, rs, args.map(fn(a) => renameFreeLocalsOnly(ren, a)), ef, t)
+    },
+    TEPerform(ef, op, args, t) => TEPerform(ef, op, args.map(fn(a) => renameFreeLocalsOnly(ren, a)), t),
+    TERecLit(fs, t) => TERecLit(fs.map(fn(f) => { label: f.label, expr: renameFreeLocalsOnly(ren, f.expr) }), t),
+    TERecUpdate(b, fs, t) => {
+      TERecUpdate(renameFreeLocalsOnly(ren, b), fs.map(fn(f) => { label: f.label, expr: renameFreeLocalsOnly(ren, f.expr) }), t)
+    },
+    TEMatch(scr, arms, t) => {
+      let scr1 = renameFreeLocalsOnly(ren, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let pVars = collectPatNamesLocal(arm.pat, [])
+          let ren1 = ren.filter(fn(kv) => !pVars.contains(kv.k))
+          let g1 = match arm.guard {
+            SomeVal(ge) => SomeVal(renameFreeLocalsOnly(ren1, ge)),
+            NoneVal => NoneVal
+          }
+          { pat: arm.pat, guard: g1, body: renameFreeLocalsOnly(ren1, arm.body) }
+      })
+      TEMatch(scr1, arms1, t)
+    },
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            THClause(en, on, ps, ort, cb) => {
+              let ren1 = ren.filter(fn(kv) => !ps.any(fn(p) => p.name == kv.k))
+              THClause(en, on, ps, ort, renameFreeLocalsOnly(ren1, cb))
+            }
+          }
+      })
+      TEHandle(efs, renameFreeLocalsOnly(ren, body), cs1, outEff, t)
+    },
+    TETailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: renameFreeLocalsOnly(ren, p.init) })
+      let ren1 = ren.filter(fn(kv) => !ps.any(fn(p) => p.name == kv.k))
+      TETailLoop(lid, ps1, renameFreeLocalsOnly(ren1, body), t)
+    },
+    TEJump(lid, args, t) => TEJump(lid, args.map(fn(a) => renameFreeLocalsOnly(ren, a)), t)
+  }
+}
+
+fn collectPatNamesLocal(pat: TPat, acc: Array<String>) -> Array<String> {
+  match pat {
+    TPWild(_) | TPLitInt(_) | TPLitBool(_) | TPLitStr(_) | TPLitUnit => acc,
+    TPVar(v, _) => acc.pushUnique(v),
+    TPRecord(_, fs) => fs.fold(acc, fn(a, f) => collectPatNamesLocal(f.pat, a)),
+    TPVariantTag(_, _, inner, _) => collectPatNamesLocal(inner, acc),
+    TPEnumCtor(_, _, _, fs) => fs.fold(acc, fn(a, f) => collectPatNamesLocal(f.pat, a)),
+    TPOr(p1, p2, _) => collectPatNamesLocal(p2, collectPatNamesLocal(p1, acc))
+  }
+}
+
+pub fn inlineAndLowerFnBody(
+  cpsSt: CpsState,
+  fnMap: Map<String, TFnDecl>,
+  selfName: String,
+  selfTyArgs: Array<Ty>,
+  selfRowArgs: Array<Row>,
+  selfParams: Array<{ name: String, ty: Ty }>,
+  retTy: Ty,
+  isDeepFn: Bool,
+  body0: TExpr
+) -> TExpr {
+  let body1 = inlineExpr(cpsSt, fnMap, 0, body0)
+  if isDeepFn || containsResumeOrDeep(cpsSt, body1) {
+    body1
+  } else {
+    let closedTAs = selfTyArgs.map(closeTy)
+    let closedRAs = selfRowArgs.map(closeRow)
+    let arity = selfParams.len()
+    if countTailSelfCalls(selfName, closedTAs, closedRAs, arity, body1) == 0 {
+      body1
+    } else {
+      let loopId = freshInlId(cpsSt)
+      let mut ren: Array<{ k: String, v: String }> = []
+      let loopParams = selfParams.map(fn(p) => {
+          let fp = freshInlVar(cpsSt, p.name)
+          ren = mapSetStr(ren, p.name, fp)
+          { name: fp, ty: p.ty, init: TELocalVar(p.name, p.ty) }
+      })
+      let renamedBody = renameFreeLocalsOnly(ren, body1)
+      let loopedBody = rewriteTopTailSelfCalls(selfName, closedTAs, closedRAs, loopId, arity, retTy, renamedBody)
+      TETailLoop(loopId, loopParams, loopedBody, retTy)
+    }
+  }
+}

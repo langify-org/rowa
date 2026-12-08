@@ -1,9 +1,4 @@
-import { Opt(..) } from "std/option"
-import { Result(..) } from "std/result"
-import { Step(..), loop, findRange, findRangeRev } from "std/loop"
-import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsStr, pushUniqueStr } from "std/array"
-import { strJoin } from "std/string"
-import { smapEmpty, smapGet, smapSet, mapEmpty, StrMap, Map } from "std/map"
+import { Opt(..), Result(..), Step(..), loop, findRange, findRangeRev, Map } from "std"
 import { formatDiagnostic, fail, mapGetStrOr, mapSetStr, mapSetInt, Span, Diag } from "../std.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
@@ -35,12 +30,12 @@ pub fn fsWriteOrFail(path: String, data: Bytes) -> Unit {
 // --- Pure Path Normalization & Relative Import Resolution ---
 
 fn lastSlashIdx(s: String) -> Int {
-  findRangeRev(0, s.len(), fn(i) => strByteAt(s, i) == 47).unwrapOr(-1)
+  findRangeRev(0, s.len(), fn(i) => s.byteAt(i) == 47).unwrapOr(-1)
 }
 
 fn hasExtension(p: String) -> Bool {
   let startIdx = lastSlashIdx(p) + 1
-  match findRange(startIdx, p.len(), fn(i) => strByteAt(p, i) == 46) {
+  match findRange(startIdx, p.len(), fn(i) => p.byteAt(i) == 46) {
     SomeVal(dotIdx) => dotIdx > startIdx,
     NoneVal => false
   }
@@ -50,7 +45,7 @@ pub fn normalizePath(p: String) -> String {
   if p.isEmpty() {
     "."
   } else {
-    let isAbs = strByteAt(p, 0) == 47
+    let isAbs = p.byteAt(0) == 47
     let rawSegs = p.split("/")
     let mut segs = []
     rawSegs.each(fn(seg) => {
@@ -67,7 +62,7 @@ pub fn normalizePath(p: String) -> String {
           segs = segs.push(seg)
         }
     })
-    let joined = strJoin(segs, "/")
+    let joined = String.join(segs, "/")
     if isAbs {
       "/" ++ joined
     } else if joined.isEmpty() {
@@ -90,14 +85,16 @@ fn parentDir(p: String) -> String {
 }
 
 pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String {
-  if impStr.startsWith("std/") && impStr.len() > 4 {
+  let root = if stdRoot.len() > 0 { stdRoot } else { "std" }
+  if impStr == "std" {
+    normalizePath(`${root}/mod.rowa`)
+  } else if impStr.startsWith("std/") && impStr.len() > 4 {
     let rel = impStr.slice(4, impStr.len())
     let withExt = if hasExtension(rel) { rel } else { `${rel}.rowa` }
-    let root = if stdRoot.len() > 0 { stdRoot } else { "std" }
     normalizePath(`${root}/${withExt}`)
   } else {
     let withExt = if hasExtension(impStr) { impStr } else { `${impStr}.rowa` }
-    if withExt.len() > 0 && strByteAt(withExt, 0) == 47 {
+    if withExt.len() > 0 && withExt.byteAt(0) == 47 {
       normalizePath(withExt)
     } else {
       let dir = parentDir(fromFile)
@@ -107,6 +104,31 @@ pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: Strin
         _ => normalizePath(`${dir}/${withExt}`)
       }
     }
+  }
+}
+
+pub fn resolveImportCandidatesWithStd(stdRoot: String, fromFile: String, impStr: String) -> Array<String> {
+  let p0 = resolveImportPathWithStd(stdRoot, fromFile, impStr)
+  if impStr == "std" || hasExtension(impStr) {
+    [p0]
+  } else if p0.endsWith(".rowa") && p0.len() > 5 {
+    let dirBase = p0.slice(0, p0.len() - 5)
+    [p0, normalizePath(`${dirBase}/mod.rowa`)]
+  } else {
+    [p0]
+  }
+}
+
+pub fn resolveExistingImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String / { Fs } {
+  let cands = resolveImportCandidatesWithStd(stdRoot, fromFile, impStr)
+  if cands.len() <= 1 {
+    cands[0]
+  } else if Fs.tryReadFile(cands[0]).isOk() {
+    cands[0]
+  } else if Fs.tryReadFile(cands[1]).isOk() {
+    cands[1]
+  } else {
+    cands[0]
   }
 }
 
@@ -124,14 +146,14 @@ fn renameTyExpr(
   match te {
     TyCon(name) => TyCon(mapGetStrOr(tyRen, name, name)),
     TyApp(name, args) => {
-      TyApp(mapGetStrOr(tyRen, name, name), arrMap(args, fn(a) => renameTyExpr(tyRen, effRen, a)))
+      TyApp(mapGetStrOr(tyRen, name, name), args.map(fn(a) => renameTyExpr(tyRen, effRen, a)))
     },
     TyVar(v) => TyVar(v),
     TyRecord(fs, rest) => {
-      TyRecord(arrMap(fs, fn(f) => { label: f.label, ty: renameTyExpr(tyRen, effRen, f.ty) }), rest)
+      TyRecord(fs.map(fn(f) => { label: f.label, ty: renameTyExpr(tyRen, effRen, f.ty) }), rest)
     },
     TyVariant(cs, rest) => {
-      let cs1 = arrMap(cs, fn(c) => {
+      let cs1 = cs.map(fn(c) => {
           let p1 = match c.payload {
             SomeVal(pt) => SomeVal(renameTyExpr(tyRen, effRen, pt)),
             NoneVal => NoneVal
@@ -143,14 +165,14 @@ fn renameTyExpr(
     TyArrow(ps, ret, effOpt) => {
       let eff1 = match effOpt {
         SomeVal(er) => {
-          let items1 = arrMap(er.effs, fn(it) => {
-              { name: mapGetStrOr(effRen, it.name, it.name), args: arrMap(it.args, fn(a) => renameTyExpr(tyRen, effRen, a)) }
+          let items1 = er.effs.map(fn(it) => {
+              { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
           })
           SomeVal({ effs: items1, rest: er.rest })
         },
         NoneVal => NoneVal
       }
-      TyArrow(arrMap(ps, fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
+      TyArrow(ps.map(fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
     }
   }
 }
@@ -168,14 +190,14 @@ fn renamePattern(
     PatLitStr(s) => PatLitStr(s),
     PatLitUnit => PatLitUnit,
     PatRecord(fs) => {
-      PatRecord(arrMap(fs, fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }))
+      PatRecord(fs.map(fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }))
     },
     PatCtor(enumOpt, cName, ps) => {
       let eo1 = match enumOpt {
         SomeVal(en) => SomeVal(mapGetStrOr(tyRen, en, en)),
         NoneVal => NoneVal
       }
-      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), arrMap(ps, fn(p) => renamePattern(tyRen, ctorRen, p)))
+      PatCtor(eo1, mapGetStrOr(ctorRen, cName, cName), ps.map(fn(p) => renamePattern(tyRen, ctorRen, p)))
     },
     PatOr(p1, p2) => PatOr(renamePattern(tyRen, ctorRen, p1), renamePattern(tyRen, ctorRen, p2))
   }
@@ -196,27 +218,27 @@ fn renameExpr(
     ELitBool(b) => ELitBool(b),
     ELitStr(s) => ELitStr(s),
     ETemplate(head, parts) => {
-      ETemplate(head, arrMap(parts, fn(p) => { expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, p.expr), suffix: p.suffix }))
+      ETemplate(head, parts.map(fn(p) => { expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, p.expr), suffix: p.suffix }))
     },
     ELitUnit => ELitUnit,
-    EVar(x) => if arrContainsStr(bound, x) { EVar(x) } else { EVar(mapGetStrOr(fnRen, x, x)) },
+    EVar(x) => if bound.contains(x) { EVar(x) } else { EVar(mapGetStrOr(fnRen, x, x)) },
     EUnaryNeg(x) => EUnaryNeg(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
     EUnaryNot(x) => EUnaryNot(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x)),
     EBinOp(op, l, r) => {
       EBinOp(op, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, l), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, r))
     },
     ELetIn(x, v, b) => {
-      ELetIn(x, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, arrPush(bound, x), b))
+      ELetIn(x, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
     },
     ELetMut(x, tyOpt, v, b) => {
       let tyOpt1 = match tyOpt {
         SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)),
         NoneVal => NoneVal
       }
-      ELetMut(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, arrPush(bound, x), b))
+      ELetMut(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
     },
     EAssign(x, rhs) => {
-      let x1 = if arrContainsStr(bound, x) { x } else { mapGetStrOr(fnRen, x, x) }
+      let x1 = if bound.contains(x) { x } else { mapGetStrOr(fnRen, x, x) }
       EAssign(x1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, rhs))
     },
     EIf(c, tb, eb) => {
@@ -226,21 +248,21 @@ fn renameExpr(
         renameExpr(fnRen, tyRen, ctorRen, effRen, bound, eb)
       )
     },
-    ELam(ps, b) => ELam(ps, renameExpr(fnRen, tyRen, ctorRen, effRen, arrConcat(ps, bound), b)),
+    ELam(ps, b) => ELam(ps, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.concat(bound), b)),
     EApp(f, args) => {
-      EApp(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f), arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+      EApp(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f), args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
-    EArrLit(es) => EArrLit(arrMap(es, fn(x) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x))),
+    EArrLit(es) => EArrLit(es.map(fn(x) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, x))),
     EArrIndex(tg, ix) => {
       EArrIndex(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tg), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, ix))
     },
     ERecLit(fs) => {
-      ERecLit(arrMap(fs, fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) }))
+      ERecLit(fs.map(fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) }))
     },
     ERecUpdate(base, fs) => {
       ERecUpdate(
         renameExpr(fnRen, tyRen, ctorRen, effRen, bound, base),
-        arrMap(fs, fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) })
+        fs.map(fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) })
       )
     },
     EField(tg, lbl) => EField(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tg), lbl),
@@ -248,19 +270,22 @@ fn renameExpr(
       EMethodCall(
         renameExpr(fnRen, tyRen, ctorRen, effRen, bound, tg),
         m,
-        arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a))
+        args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a))
       )
     },
-    EQualVar(u, l) => EQualVar(mapGetStrOr(effRen, u, u), l),
+    EQualVar(u, l) => {
+      let u1 = mapGetStrOr(effRen, u, mapGetStrOr(tyRen, u, mapGetStrOr(ctorRen, u, u)))
+      EQualVar(u1, l)
+    },
     ECtor(enumOpt, cName, args) => {
       let eo1 = match enumOpt {
         SomeVal(en) => SomeVal(mapGetStrOr(tyRen, en, en)),
         NoneVal => NoneVal
       }
-      ECtor(eo1, mapGetStrOr(ctorRen, cName, cName), arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+      ECtor(eo1, mapGetStrOr(ctorRen, cName, cName), args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
     EMatch(scr, arms) => {
-      let arms1 = arrMap(arms, fn(arm) => {
+      let arms1 = arms.map(fn(arm) => {
           let bVars = collectPatBoundVars(arm.pat, bound)
           let g1 = match arm.guard {
             SomeVal(ge) => SomeVal(renameExpr(fnRen, tyRen, ctorRen, effRen, bVars, ge)),
@@ -271,13 +296,14 @@ fn renameExpr(
       EMatch(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, scr), arms1)
     },
     EPerform(eff, op, args) => {
-      EPerform(mapGetStrOr(effRen, eff, eff), op, arrMap(args, fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
+      let eff1 = mapGetStrOr(effRen, eff, mapGetStrOr(tyRen, eff, mapGetStrOr(ctorRen, eff, eff)))
+      EPerform(eff1, op, args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
     EHandle(body, cs) => {
-      let cs1 = arrMap(cs, fn(cl) => {
+      let cs1 = cs.map(fn(cl) => {
           match cl {
             HClause(eff, op, ps, cb) => {
-              HClause(mapGetStrOr(effRen, eff, eff), op, ps, renameExpr(fnRen, tyRen, ctorRen, effRen, arrConcat(ps, bound), cb))
+              HClause(mapGetStrOr(effRen, eff, eff), op, ps, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.concat(bound), cb))
             }
           }
       })
@@ -289,8 +315,8 @@ fn renameExpr(
 }
 
 fn renameTyParamBounds(effRen: Array<{ k: String, v: String }>, tps: Array<TyParamBound>) -> Array<TyParamBound> {
-  arrMap(tps, fn(tp) => {
-      { name: tp.name, bounds: arrMap(tp.bounds, fn(b) => mapGetStrOr(effRen, b, b)) }
+  tps.map(fn(tp) => {
+      { name: tp.name, bounds: tp.bounds.map(fn(b) => mapGetStrOr(effRen, b, b)) }
   })
 }
 
@@ -303,20 +329,20 @@ fn mangleModuleSymbols(
   prog: Program
 ) -> Program {
   let idxStr = intToStr(modIdx)
-  let tyRen0 = arrFold(prog.typeAliases, [], fn(m, a) => {
+  let tyRen0 = prog.typeAliases.fold([], fn(m, a) => {
       if !a.isPub && !onlyColliding { mapSetStr(m, a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
   })
-  let enumMangle = arrFold(prog.enums, { tyRen: tyRen0, ctorRen: [] }, fn(acc, ed) => {
-      let collides = !onlyColliding || arrAny(usedEnums, fn(ex) => ex.name == ed.name)
+  let enumMangle = prog.enums.fold({ tyRen: tyRen0, ctorRen: [] }, fn(acc, ed) => {
+      let collides = !onlyColliding || usedEnums.any(fn(ex) => ex.name == ed.name)
       if !ed.isPub && collides {
         let tr1 = mapSetStr(acc.tyRen, ed.name, "__N" ++ idxStr ++ "_" ++ ed.name)
-        let cr1 = arrFold(ed.ctors, acc.ctorRen, fn(cm, c) => mapSetStr(cm, c.name, "__C" ++ idxStr ++ "_" ++ c.name))
+        let cr1 = ed.ctors.fold(acc.ctorRen, fn(cm, c) => mapSetStr(cm, c.name, "__C" ++ idxStr ++ "_" ++ c.name))
         { tyRen: tr1, ctorRen: cr1 }
       } else {
         acc
       }
   })
-  let traitMangle = arrFold(prog.traits, { tyRen: enumMangle.tyRen, effRen: [] }, fn(acc, td) => {
+  let traitMangle = prog.traits.fold({ tyRen: enumMangle.tyRen, effRen: [] }, fn(acc, td) => {
       if !td.isPub && !onlyColliding {
         let mangled = "__Tr" ++ idxStr ++ "_" ++ td.name
         { tyRen: mapSetStr(acc.tyRen, td.name, mangled), effRen: mapSetStr(acc.effRen, td.name, mangled) }
@@ -326,27 +352,27 @@ fn mangleModuleSymbols(
   })
   let tyRen = traitMangle.tyRen
   let ctorRen = enumMangle.ctorRen
-  let effRen = arrFold(prog.effects, traitMangle.effRen, fn(m, e) => {
-      let collides = !onlyColliding || arrAny(usedEffs, fn(ex) => ex.name == e.name)
+  let effRen = prog.effects.fold(traitMangle.effRen, fn(m, e) => {
+      let collides = !onlyColliding || usedEffs.any(fn(ex) => ex.name == e.name)
       if !e.isPub && collides { mapSetStr(m, e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
   })
-  let fnRen = arrFold(prog.fns, [], fn(m, f) => {
-      let collides = !onlyColliding || arrAny(usedFns, fn(ex) => ex.name == f.name)
+  let fnRen = prog.fns.fold([], fn(m, f) => {
+      let collides = !onlyColliding || usedFns.any(fn(ex) => ex.name == f.name)
       if !f.isPub && collides { mapSetStr(m, f.name, "__m" ++ idxStr ++ "_" ++ f.name) } else { m }
   })
 
-  let aliases1 = arrMap(prog.typeAliases, fn(a) => {
+  let aliases1 = prog.typeAliases.map(fn(a) => {
       { ...a, name: mapGetStrOr(tyRen, a.name, a.name), body: renameTyExpr(tyRen, effRen, a.body) }
   })
-  let enums1 = arrMap(prog.enums, fn(ed) => {
-      let cs1 = arrMap(ed.ctors, fn(c) => {
-          { name: mapGetStrOr(ctorRen, c.name, c.name), fields: arrMap(c.fields, fn(ft) => renameTyExpr(tyRen, effRen, ft)) }
+  let enums1 = prog.enums.map(fn(ed) => {
+      let cs1 = ed.ctors.map(fn(c) => {
+          { name: mapGetStrOr(ctorRen, c.name, c.name), fields: c.fields.map(fn(ft) => renameTyExpr(tyRen, effRen, ft)) }
       })
       { ...ed, name: mapGetStrOr(tyRen, ed.name, ed.name), ctors: cs1 }
   })
-  let effects1 = arrMap(prog.effects, fn(e) => {
-      let ops1 = arrMap(e.ops, fn(op) => {
-          let ps1 = arrMap(op.params, fn(p) => {
+  let effects1 = prog.effects.map(fn(e) => {
+      let ops1 = e.ops.map(fn(op) => {
+          let ps1 = op.params.map(fn(p) => {
               let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
               { name: p.name, ty: t1 }
           })
@@ -355,16 +381,16 @@ fn mangleModuleSymbols(
       })
       { ...e, name: mapGetStrOr(effRen, e.name, e.name), ops: ops1 }
   })
-  let traits1 = arrMap(prog.traits, fn(td) => {
-      let ms1 = arrMap(td.methods, fn(md) => {
-          let ps1 = arrMap(md.params, fn(p) => {
+  let traits1 = prog.traits.map(fn(td) => {
+      let ms1 = td.methods.map(fn(md) => {
+          let ps1 = md.params.map(fn(p) => {
               let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
               { name: p.name, ty: t1 }
           })
           let eff1 = match md.effRow {
             SomeVal(er) => {
-              let items1 = arrMap(er.effs, fn(it) => {
-                  { name: mapGetStrOr(effRen, it.name, it.name), args: arrMap(it.args, fn(a) => renameTyExpr(tyRen, effRen, a)) }
+              let items1 = er.effs.map(fn(it) => {
+                  { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
               })
               SomeVal({ effs: items1, rest: er.rest })
             },
@@ -380,14 +406,14 @@ fn mangleModuleSymbols(
       })
       { ...td, name: mapGetStrOr(effRen, td.name, td.name), methods: ms1 }
   })
-  let impls1 = arrMap(prog.impls, fn(imp) => {
+  let impls1 = prog.impls.map(fn(imp) => {
       let trOpt1 = match imp.traitOpt {
         SomeVal(trNm) => SomeVal(mapGetStrOr(effRen, trNm, trNm)),
         NoneVal => NoneVal
       }
-      let ms1 = arrMap(imp.methods, fn(f) => {
-          let pNames = arrMap(f.params, fn(p) => p.name)
-          let ps1 = arrMap(f.params, fn(p) => {
+      let ms1 = imp.methods.map(fn(f) => {
+          let pNames = f.params.map(fn(p) => p.name)
+          let ps1 = f.params.map(fn(p) => {
               let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
               { name: p.name, ty: t1 }
           })
@@ -408,9 +434,9 @@ fn mangleModuleSymbols(
         methods: ms1
       }
   })
-  let fns1 = arrMap(prog.fns, fn(f) => {
-      let pNames = arrMap(f.params, fn(p) => p.name)
-      let ps1 = arrMap(f.params, fn(p) => {
+  let fns1 = prog.fns.map(fn(f) => {
+      let pNames = f.params.map(fn(p) => p.name)
+      let ps1 = f.params.map(fn(p) => {
           let t1 = match p.ty { SomeVal(te) => SomeVal(renameTyExpr(tyRen, effRen, te)), NoneVal => NoneVal }
           { name: p.name, ty: t1 }
       })
@@ -453,7 +479,7 @@ fn splitHashSpec(spec: String) -> { base: String, fragOpt: Opt<String> } {
 }
 
 pub fn resolveWitFilePath(fromFile: String, rawWitPath: String) -> String {
-  if rawWitPath.len() > 0 && strByteAt(rawWitPath, 0) == 47 {
+  if rawWitPath.len() > 0 && rawWitPath.byteAt(0) == 47 {
     normalizePath(rawWitPath)
   } else {
     let dir = parentDir(fromFile)
@@ -501,7 +527,7 @@ pub fn resolveImportTargetPathForLsp(stdRoot: String, fromFile: String, spec: St
 
 fn isStdModulePath(stdRoot: String, canonPath: String) -> Bool {
   let normStd = normalizePath(if stdRoot.len() > 0 { stdRoot } else { "std" })
-  canonPath.startsWith(normStd ++ "/")
+  canonPath.startsWith(normStd ++ "/") || canonPath.startsWith("std/")
 }
 
 fn isPrimitiveHeadKey(hk: String) -> Bool {
@@ -520,7 +546,7 @@ fn projectPreludeInterface(ifc: ModuleInterface) -> ModuleInterface {
     pubEffects: [],
     pubTraits: [],
     pubImpls: ifc.pubImpls,
-    pubInherents: arrFilter(ifc.pubInherents, fn(inh) => isPrimitiveHeadKey(inh.headKey)),
+    pubInherents: ifc.pubInherents.filter(fn(inh) => isPrimitiveHeadKey(inh.headKey)),
     pubFns: [],
     unqualCtors: []
   }
@@ -528,15 +554,15 @@ fn projectPreludeInterface(ifc: ModuleInterface) -> ModuleInterface {
 
 fn collectTyExprTypeCons(te: TyExpr, acc: Array<String>) -> Array<String> {
   match te {
-    TyCon(nm) => pushUniqueStr(acc, nm),
-    TyApp(nm, args) => arrFold(args, pushUniqueStr(acc, nm), fn(a, x) => collectTyExprTypeCons(x, a)),
+    TyCon(nm) => acc.pushUnique(nm),
+    TyApp(nm, args) => args.fold(acc.pushUnique(nm), fn(a, x) => collectTyExprTypeCons(x, a)),
     TyVar(_) => acc,
-    TyRecord(fs, _) => arrFold(fs, acc, fn(a, f) => collectTyExprTypeCons(f.ty, a)),
-    TyVariant(cs, _) => arrFold(cs, acc, fn(a, c) => match c.payload { SomeVal(p) => collectTyExprTypeCons(p, a), NoneVal => a }),
+    TyRecord(fs, _) => fs.fold(acc, fn(a, f) => collectTyExprTypeCons(f.ty, a)),
+    TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { SomeVal(p) => collectTyExprTypeCons(p, a), NoneVal => a }),
     TyArrow(ps, ret, effOpt) => {
-      let a1 = collectTyExprTypeCons(ret, arrFold(ps, acc, fn(a, p) => collectTyExprTypeCons(p, a)))
+      let a1 = collectTyExprTypeCons(ret, ps.fold(acc, fn(a, p) => collectTyExprTypeCons(p, a)))
       match effOpt {
-        SomeVal(er) => arrFold(er.effs, a1, fn(a2, it) => arrFold(it.args, a2, fn(a3, x) => collectTyExprTypeCons(x, a3))),
+        SomeVal(er) => er.effs.fold(a1, fn(a2, it) => it.args.fold(a2, fn(a3, x) => collectTyExprTypeCons(x, a3))),
         NoneVal => a1
       }
     }
@@ -545,13 +571,13 @@ fn collectTyExprTypeCons(te: TyExpr, acc: Array<String>) -> Array<String> {
 
 fn closeImportedAliasDeps(allPubAliases: Array<TypeAliasDecl>, initial: Array<TypeAliasDecl>) -> Array<TypeAliasDecl> {
   loop({ out: initial, idx: 0 }, fn(st) => {
-      if st.idx >= arrLen(st.out) {
+      if st.idx >= st.out.len() {
         Done(st.out)
       } else {
         let refs = collectTyExprTypeCons(st.out[st.idx].body, [])
-        let nextOut = arrFold(refs, st.out, fn(acc, rNm) => {
+        let nextOut = refs.fold(st.out, fn(acc, rNm) => {
             if !acc.any(fn(ex) => ex.name == rNm) {
-              match arrFind(allPubAliases, fn(pa) => pa.name == rNm) {
+              match allPubAliases.find(fn(pa) => pa.name == rNm) {
                 SomeVal(found) => acc.push({ ...found, isPub: false }),
                 NoneVal => acc
               }
@@ -573,6 +599,7 @@ fn projectExplicitRowaImport(
   if impDecl.isWildcardLegacy {
     depIface
   } else {
+    let rePub = impDecl.isPub
     let mut outAliases: Array<TypeAliasDecl> = []
     let mut outEffects: Array<TEffectInfo> = []
     let mut outTraits: Array<TTraitInfo> = []
@@ -581,29 +608,29 @@ fn projectExplicitRowaImport(
     let mut importedTypeHeads: Array<String> = []
 
     impDecl.items.each(fn(item) => {
-        if item.allCtors || arrLen(item.ctors) > 0 {
-          match arrFind(depIface.pubEnums, fn(e) => e.name == item.remote) {
+        if item.allCtors || item.ctors.len() > 0 {
+          match depIface.pubEnums.find(fn(e) => e.name == item.remote) {
             NoneVal => fail(formatDiagnostic(modDisplay, modSrc, item.span, "'" ++ item.remote ++ "' is not an exported enum in module '" ++ impDecl.fromSpec ++ "'")),
             SomeVal(en) => {
-              let enumCtors = arrFilter(depIface.unqualCtors, fn(uc) => uc.enumName == en.name)
-              if arrLen(en.ctors) > 0 && arrLen(enumCtors) == 0 {
+              let enumCtors = depIface.unqualCtors.filter(fn(uc) => uc.enumName == en.name)
+              if en.ctors.len() > 0 && enumCtors.len() == 0 {
                 fail(formatDiagnostic(modDisplay, modSrc, item.span, "'" ++ item.remote ++ "' is not an exported enum in module '" ++ impDecl.fromSpec ++ "'"))
               } else { () }
-              importedTypeHeads = pushUniqueStr(importedTypeHeads, en.name)
+              importedTypeHeads = importedTypeHeads.pushUnique(en.name)
               if item.local != en.name {
-                let ps = arrMapIdx(en.tyVars, fn(idx, _) => "__p" ++ intToStr(idx))
-                let body = if arrLen(ps) == 0 {
+                let ps = en.tyVars.mapIdx(fn(idx, _) => "__p" ++ intToStr(idx))
+                let body = if ps.len() == 0 {
                   TyCon(en.name)
                 } else {
-                  TyApp(en.name, arrMap(ps, fn(p) => TyVar(p)))
+                  TyApp(en.name, ps.map(fn(p) => TyVar(p)))
                 }
-                outAliases = outAliases.push({ isPub: false, name: item.local, params: ps, body: body, span: item.span })
+                outAliases = outAliases.push({ isPub: rePub, name: item.local, params: ps, body: body, span: item.span })
               } else { () }
               if item.allCtors {
                 enumCtors.each(fn(uc) => { outUnqualCtors = outUnqualCtors.push(uc) })
               } else {
                 item.ctors.each(fn(cNm) => {
-                    match arrFind(enumCtors, fn(uc) => uc.ctor == cNm) {
+                    match enumCtors.find(fn(uc) => uc.ctor == cNm) {
                       SomeVal(uc) => { outUnqualCtors = outUnqualCtors.push(uc) },
                       NoneVal => fail(formatDiagnostic(modDisplay, modSrc, item.span, "enum '" ++ item.remote ++ "' in module '" ++ impDecl.fromSpec ++ "' has no constructor '" ++ cNm ++ "'"))
                     }
@@ -614,38 +641,38 @@ fn projectExplicitRowaImport(
         } else {
           let mut matched = false
 
-          match arrFind(depIface.pubAliases, fn(a) => a.name == item.remote) {
+          match depIface.pubAliases.find(fn(a) => a.name == item.remote) {
             SomeVal(a) => {
               matched = true
-              outAliases = outAliases.push({ ...a, isPub: false, name: item.local, span: item.span })
+              outAliases = outAliases.push({ ...a, isPub: rePub, name: item.local, span: item.span })
               match a.body {
-                TyCon(hk) => { importedTypeHeads = pushUniqueStr(importedTypeHeads, hk) },
-                TyApp(hk, _) => { importedTypeHeads = pushUniqueStr(importedTypeHeads, hk) },
+                TyCon(hk) => { importedTypeHeads = importedTypeHeads.pushUnique(hk) },
+                TyApp(hk, _) => { importedTypeHeads = importedTypeHeads.pushUnique(hk) },
                 _ => ()
               }
             },
             NoneVal => ()
           }
 
-          match arrFind(depIface.pubEnums, fn(e) => e.name == item.remote) {
+          match depIface.pubEnums.find(fn(e) => e.name == item.remote) {
             SomeVal(en) => {
               matched = true
-              importedTypeHeads = pushUniqueStr(importedTypeHeads, en.name)
+              importedTypeHeads = importedTypeHeads.pushUnique(en.name)
               if item.local != en.name {
-                let ps = arrMapIdx(en.tyVars, fn(idx, _) => "__p" ++ intToStr(idx))
-                let body = if arrLen(ps) == 0 {
+                let ps = en.tyVars.mapIdx(fn(idx, _) => "__p" ++ intToStr(idx))
+                let body = if ps.len() == 0 {
                   TyCon(en.name)
                 } else {
-                  TyApp(en.name, arrMap(ps, fn(p) => TyVar(p)))
+                  TyApp(en.name, ps.map(fn(p) => TyVar(p)))
                 }
-                outAliases = outAliases.push({ isPub: false, name: item.local, params: ps, body: body, span: item.span })
+                outAliases = outAliases.push({ isPub: rePub, name: item.local, params: ps, body: body, span: item.span })
               } else { () }
             },
             NoneVal => ()
           }
 
-          let ctorHits = arrFilter(depIface.unqualCtors, fn(uc) => uc.ctor == item.remote)
-          if arrLen(ctorHits) > 0 {
+          let ctorHits = depIface.unqualCtors.filter(fn(uc) => uc.ctor == item.remote)
+          if ctorHits.len() > 0 {
             if item.local != item.remote {
               fail(formatDiagnostic(modDisplay, modSrc, item.span, "enum constructor '" ++ item.remote ++ "' cannot be renamed with 'as'; import and rename its enum type instead"))
             }
@@ -653,26 +680,26 @@ fn projectExplicitRowaImport(
             ctorHits.each(fn(uc) => { outUnqualCtors = outUnqualCtors.push(uc) })
           } else { () }
 
-          match arrFind(depIface.pubEffects, fn(ef) => ef.localName == item.remote || ef.name == item.remote) {
+          match depIface.pubEffects.find(fn(ef) => ef.localName == item.remote || ef.name == item.remote) {
             SomeVal(ef) => {
               matched = true
-              outEffects = outEffects.push({ ...ef, isPub: false, localName: item.local })
+              outEffects = outEffects.push({ ...ef, isPub: rePub, localName: item.local })
             },
             NoneVal => ()
           }
 
-          match arrFind(depIface.pubTraits, fn(tr) => tr.name == item.remote) {
+          match depIface.pubTraits.find(fn(tr) => tr.name == item.remote) {
             SomeVal(tr) => {
               if item.local != item.remote {
                 fail(formatDiagnostic(modDisplay, modSrc, item.span, "trait '" ++ item.remote ++ "' cannot be renamed with 'as'"))
               }
               matched = true
-              outTraits = outTraits.push({ ...tr, isPub: false })
+              outTraits = outTraits.push({ ...tr, isPub: rePub })
             },
             NoneVal => ()
           }
 
-          match arrFind(depIface.pubFns, fn(f) => f.name == item.remote) {
+          match depIface.pubFns.find(fn(f) => f.name == item.remote) {
             SomeVal(f) => {
               matched = true
               outFns = outFns.push({ name: item.local, canonName: f.canonName, scheme: f.scheme })
@@ -687,8 +714,8 @@ fn projectExplicitRowaImport(
     })
 
     let closedAliases = closeImportedAliasDeps(depIface.pubAliases, outAliases)
-    let keptInhs = arrFilter(depIface.pubInherents, fn(inh) => {
-        isPrimitiveHeadKey(inh.headKey) || arrContainsStr(importedTypeHeads, inh.headKey)
+    let keptInhs = depIface.pubInherents.filter(fn(inh) => {
+        isPrimitiveHeadKey(inh.headKey) || importedTypeHeads.contains(inh.headKey)
     })
 
     {
@@ -719,8 +746,8 @@ pub fn loadWasiWitRegistry(stdRoot: String) -> WitRegistry / { Fs, Diag } {
 
 pub fn ensureWitFileInRegistry(reg: WitRegistry, witFilePath: String) -> { reg: WitRegistry, pkgs: Array<WitPackage> } / { Fs, Diag } {
   let canon = normalizePath(witFilePath)
-  let existing = arrFilter(reg.packages, fn(p) => p.filePath == canon)
-  if arrLen(existing) > 0 {
+  let existing = reg.packages.filter(fn(p) => p.filePath == canon)
+  if existing.len() > 0 {
     { reg: reg, pkgs: existing }
   } else {
     let src = fsReadOrFail(canon)
@@ -736,7 +763,7 @@ type ElaboratedWitIface = {
 }
 
 fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
-  let localTypeNames = arrMap(ifc.types, fn(td) => td.rowaName)
+  let localTypeNames = ifc.types.map(fn(td) => td.rowaName)
   let mut aliases: Array<TypeAliasDecl> = []
   let mut enums: Array<EnumDecl> = []
   let mut effects: Array<EffectDecl> = []
@@ -765,7 +792,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           })
         },
         WTDRecord(fs) => {
-          let rfs = arrMap(fs, fn(f) => {
+          let rfs = fs.map(fn(f) => {
               { label: f.rowaName, ty: witTyToRowaTyExpr(ifc.canonId, localTypeNames, f.ty) }
           })
           aliases = aliases.push({
@@ -777,7 +804,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           })
         },
         WTDFlags(fls) => {
-          let rfs = arrMap(fls, fn(fl) => { label: fl.rowaName, ty: TyCon("Bool") })
+          let rfs = fls.map(fn(fl) => { label: fl.rowaName, ty: TyCon("Bool") })
           aliases = aliases.push({
               isPub: true,
               name: canonTyNm,
@@ -787,7 +814,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           })
         },
         WTDEnum(cs) => {
-          let ectors = arrMap(cs, fn(c) => { name: c.rowaName, fields: [] })
+          let ectors = cs.map(fn(c) => { name: c.rowaName, fields: [] })
           enums = enums.push({
               isPub: true,
               name: canonTyNm,
@@ -797,7 +824,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           })
         },
         WTDVariant(vcs) => {
-          let vctors = arrMap(vcs, fn(vc) => {
+          let vctors = vcs.map(fn(vc) => {
               let flds = match vc.payload {
                 SomeVal(pt) => [witTyToRowaTyExpr(ifc.canonId, localTypeNames, pt)],
                 NoneVal => []
@@ -824,11 +851,11 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           let mut ops: Array<EffectOpDecl> = []
           let mut dotMethods: Array<FnDecl> = []
           res.methods.each(fn(m) => {
-              let mParams = arrMap(m.params, fn(p) => {
+              let mParams = m.params.map(fn(p) => {
                   { name: p.rowaName, ty: SomeVal(witTyToRowaTyExpr(ifc.canonId, localTypeNames, p.ty)) }
               })
               let fullParams = match m.kind {
-                WFMethod(_) => arrConcat([{ name: "self", ty: SomeVal(TyCon(canonTyNm)) }], mParams),
+                WFMethod(_) => [{ name: "self", ty: SomeVal(TyCon(canonTyNm)) }].concat(mParams),
                 _ => mParams
               }
               let rTe = match m.retTy {
@@ -838,7 +865,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
               ops = ops.push({ name: m.rowaName, params: fullParams, retTy: SomeVal(rTe) })
               match m.kind {
                 WFMethod(_) => {
-                  let callArgs = arrMap(fullParams, fn(fp) => EVar(fp.name))
+                  let callArgs = fullParams.map(fn(fp) => EVar(fp.name))
                   dotMethods = dotMethods.push({
                       isPub: true,
                       name: m.rowaName,
@@ -885,9 +912,9 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
       }
   })
 
-  if arrLen(ifc.funcs) > 0 {
-    let fOps = arrMap(ifc.funcs, fn(f) => {
-        let ps = arrMap(f.params, fn(p) => {
+  if ifc.funcs.len() > 0 {
+    let fOps = ifc.funcs.map(fn(f) => {
+        let ps = f.params.map(fn(p) => {
             { name: p.rowaName, ty: SomeVal(witTyToRowaTyExpr(ifc.canonId, localTypeNames, p.ty)) }
         })
         let rTe = match f.retTy {
@@ -921,15 +948,15 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
 fn ensureElaboratedWitIface(
   reg: WitRegistry,
   baseDepIfaces: Array<ModuleInterface>,
-  elabMapRef: Ref<StrMap<ElaboratedWitIface>>,
+  elabMapRef: Ref<Map<String, ElaboratedWitIface>>,
   elabOrderRef: Ref<Array<ElaboratedWitIface>>,
   nextIdRef: Ref<Int>,
   ifc: WitInterface
 ) -> ElaboratedWitIface {
-  match smapGet(refGet(elabMapRef), ifc.canonId) {
+  match refGet(elabMapRef).get(ifc.canonId) {
     SomeVal(done) => done,
     NoneVal => {
-      let depModIfaces = arrFold(ifc.types, baseDepIfaces, fn(deps, td) => {
+      let depModIfaces = ifc.types.fold(baseDepIfaces, fn(deps, td) => {
           match td.kind {
             WTDUse(srcId, _) => {
               match lookupWitInterface(reg, srcId) {
@@ -948,18 +975,18 @@ fn ensureElaboratedWitIface(
       let res = inferModule(ifc.filePath, "", depModIfaces, synthProg, refGet(nextIdRef))
       refSet(nextIdRef, res.nextId)
 
-      let hasMainEff = arrAny(res.tprog.effects, fn(ef) => ef.name == ifc.canonId)
+      let hasMainEff = res.tprog.effects.any(fn(ef) => ef.name == ifc.canonId)
       let markerEff = { isPub: true, name: ifc.canonId, localName: ifc.canonId, tyParams: [], ops: [] }
-      let finalEffs = if hasMainEff { res.tprog.effects } else { arrPush(res.tprog.effects, markerEff) }
-      let finalPubEffs = if arrAny(res.iface.pubEffects, fn(ef) => ef.name == ifc.canonId) { res.iface.pubEffects } else { arrPush(res.iface.pubEffects, markerEff) }
+      let finalEffs = if hasMainEff { res.tprog.effects } else { res.tprog.effects.push(markerEff) }
+      let finalPubEffs = if res.iface.pubEffects.any(fn(ef) => ef.name == ifc.canonId) { res.iface.pubEffects } else { res.iface.pubEffects.push(markerEff) }
 
       let built = {
         witIface: ifc,
         tprog: { ...res.tprog, effects: finalEffs },
         modIface: { ...res.iface, pubEffects: finalPubEffs }
       }
-      refSet(elabMapRef, smapSet(refGet(elabMapRef), ifc.canonId, built))
-      refSet(elabOrderRef, arrPush(refGet(elabOrderRef), built))
+      refSet(elabMapRef, refGet(elabMapRef).set(ifc.canonId, built))
+      refSet(elabOrderRef, refGet(elabOrderRef).push(built))
       built
     }
   }
@@ -979,7 +1006,7 @@ fn projectWitInterfaceImport(
 
   impDecl.items.each(fn(item) => {
       let mut matched = false
-      match arrFind(ifc.types, fn(td) => td.rowaName == item.remote) {
+      match ifc.types.find(fn(td) => td.rowaName == item.remote) {
         SomeVal(td) => {
           matched = true
           let canonTyNm = canonWitTypeName(ifc.canonId, td.rowaName)
@@ -993,7 +1020,7 @@ fn projectWitInterfaceImport(
           match td.kind {
             WTDResource(res) => {
               let canonResEff = canonWitResEffectName(ifc.canonId, res.rowaName)
-              match arrFind(base.pubEffects, fn(ef) => ef.name == canonResEff) {
+              match base.pubEffects.find(fn(ef) => ef.name == canonResEff) {
                 SomeVal(resEff) => {
                   outEffects = outEffects.push({ ...resEff, isPub: false, localName: item.local })
                 },
@@ -1002,15 +1029,15 @@ fn projectWitInterfaceImport(
             },
             _ => ()
           }
-          if item.allCtors || arrLen(item.ctors) > 0 {
-            let enumCtors = arrFilter(base.unqualCtors, fn(uc) => uc.enumName == canonTyNm)
-            if arrLen(enumCtors) == 0 {
+          if item.allCtors || item.ctors.len() > 0 {
+            let enumCtors = base.unqualCtors.filter(fn(uc) => uc.enumName == canonTyNm)
+            if enumCtors.len() == 0 {
               fail(formatDiagnostic(modDisplay, modSrc, item.span, "'" ++ item.remote ++ "' is not an enum or variant type in WIT interface '" ++ ifc.canonId ++ "'"))
             } else if item.allCtors {
               enumCtors.each(fn(uc) => { outUnqualCtors = outUnqualCtors.push(uc) })
             } else {
               item.ctors.each(fn(cNm) => {
-                  match arrFind(enumCtors, fn(uc) => uc.ctor == cNm) {
+                  match enumCtors.find(fn(uc) => uc.ctor == cNm) {
                     SomeVal(uc) => { outUnqualCtors = outUnqualCtors.push(uc) },
                     NoneVal => fail(formatDiagnostic(modDisplay, modSrc, item.span, "WIT type '" ++ item.remote ++ "' in '" ++ ifc.canonId ++ "' has no constructor '" ++ cNm ++ "'"))
                   }
@@ -1019,17 +1046,17 @@ fn projectWitInterfaceImport(
           } else { () }
         },
         NoneVal => {
-          if item.allCtors || arrLen(item.ctors) > 0 {
+          if item.allCtors || item.ctors.len() > 0 {
             fail(formatDiagnostic(modDisplay, modSrc, item.span, "'" ++ item.remote ++ "' is not an enum or variant type in WIT interface '" ++ ifc.canonId ++ "'"))
           } else { () }
         }
       }
 
       // Also allow importing enum/variant/mock-resource constructors from this WIT interface directly if requested
-      let ctorHits = arrFilter(base.unqualCtors, fn(uc) => {
+      let ctorHits = base.unqualCtors.filter(fn(uc) => {
           uc.ctor == item.remote && uc.enumName.startsWith(ifc.canonId ++ "#")
       })
-      if arrLen(ctorHits) > 0 {
+      if ctorHits.len() > 0 {
         if item.local != item.remote {
           fail(formatDiagnostic(modDisplay, modSrc, item.span, "WIT constructor '" ++ item.remote ++ "' cannot be renamed with 'as'"))
         }
@@ -1038,7 +1065,7 @@ fn projectWitInterfaceImport(
       } else { () }
 
       if item.remote == ifc.rowaName {
-        match arrFind(base.pubEffects, fn(ef) => ef.name == ifc.canonId) {
+        match base.pubEffects.find(fn(ef) => ef.name == ifc.canonId) {
           SomeVal(mainEff) => {
             matched = true
             outEffects = outEffects.push({ ...mainEff, isPub: false, localName: item.local })
@@ -1071,7 +1098,7 @@ fn projectWitImportDecl(
   modSrc: String,
   regRef: Ref<WitRegistry>,
   baseDepIfaces: Array<ModuleInterface>,
-  elabMapRef: Ref<StrMap<ElaboratedWitIface>>,
+  elabMapRef: Ref<Map<String, ElaboratedWitIface>>,
   elabOrderRef: Ref<Array<ElaboratedWitIface>>,
   nextIdRef: Ref<Int>,
   impDecl: ImportDecl
@@ -1087,8 +1114,8 @@ fn projectWitImportDecl(
     match sp.fragOpt {
       SomeVal(ifaceFrag) => {
         let targetRowa = witToPascal(ifaceFrag)
-        let hitOpt = arrFold(loaded.pkgs, NoneVal, fn(acc, pkg) => {
-            if acc.isSome() { acc } else { arrFind(pkg.interfaces, fn(i) => i.witName == ifaceFrag || i.rowaName == targetRowa) }
+        let hitOpt = loaded.pkgs.fold(NoneVal, fn(acc, pkg) => {
+            if acc.isSome() { acc } else { pkg.interfaces.find(fn(i) => i.witName == ifaceFrag || i.rowaName == targetRowa) }
         })
         match hitOpt {
           SomeVal(ifc) => {
@@ -1105,8 +1132,8 @@ fn projectWitImportDecl(
         let mut accAliases: Array<TypeAliasDecl> = []
         let mut accInhs: Array<TInherentInfo> = []
         impDecl.items.each(fn(item) => {
-            let ifcHit = arrFold(loaded.pkgs, NoneVal, fn(acc, pkg) => {
-                if acc.isSome() { acc } else { arrFind(pkg.interfaces, fn(i) => i.rowaName == item.remote) }
+            let ifcHit = loaded.pkgs.fold(NoneVal, fn(acc, pkg) => {
+                if acc.isSome() { acc } else { pkg.interfaces.find(fn(i) => i.rowaName == item.remote) }
             })
             match ifcHit {
               SomeVal(ifc) => {
@@ -1115,7 +1142,7 @@ fn projectWitImportDecl(
                     if !accEnums.any(fn(ex) => ex.name == en.name) { accEnums = accEnums.push(en) } else { () }
                 })
                 elab.modIface.pubInherents.each(fn(inh) => { accInhs = accInhs.push(inh) })
-                match arrFind(elab.modIface.pubEffects, fn(ef) => ef.name == ifc.canonId) {
+                match elab.modIface.pubEffects.find(fn(ef) => ef.name == ifc.canonId) {
                   SomeVal(ef) => { accEffects = accEffects.push({ ...ef, isPub: false, localName: item.local }) },
                   NoneVal => ()
                 }
@@ -1154,7 +1181,7 @@ fn projectWitImportDecl(
         let mut accEffects: Array<TEffectInfo> = []
         let mut accInhs: Array<TInherentInfo> = []
         impDecl.items.each(fn(item) => {
-            match arrFind(pkg.interfaces, fn(i) => i.rowaName == item.remote) {
+            match pkg.interfaces.find(fn(i) => i.rowaName == item.remote) {
               NoneVal => fail(formatDiagnostic(modDisplay, modSrc, item.span, "WIT package '" ++ pkg.pkgId ++ "' has no interface '" ++ item.remote ++ "'")),
               SomeVal(ifc) => {
                 let elab = ensureElaboratedWitIface(refGet(regRef), baseDepIfaces, elabMapRef, elabOrderRef, nextIdRef, ifc)
@@ -1162,7 +1189,7 @@ fn projectWitImportDecl(
                     if !accEnums.any(fn(ex) => ex.name == en.name) { accEnums = accEnums.push(en) } else { () }
                 })
                 elab.modIface.pubInherents.each(fn(inh) => { accInhs = accInhs.push(inh) })
-                match arrFind(elab.modIface.pubEffects, fn(ef) => ef.name == ifc.canonId) {
+                match elab.modIface.pubEffects.find(fn(ef) => ef.name == ifc.canonId) {
                   SomeVal(ef) => { accEffects = accEffects.push({ ...ef, isPub: false, localName: item.local }) },
                   NoneVal => ()
                 }
@@ -1197,13 +1224,13 @@ fn resolveWorldDecl(
     let witPath = resolveWitFilePath(modCanon, sp.base)
     let loaded = ensureWitFileInRegistry(refGet(regRef), witPath)
     refSet(regRef, loaded.reg)
-    let allWorlds = arrFold(loaded.pkgs, [], fn(acc, pkg) => arrConcat(acc, pkg.worlds))
+    let allWorlds = loaded.pkgs.fold([], fn(acc, pkg) => acc.concat(pkg.worlds))
     let chosenOpt = match sp.fragOpt {
-      SomeVal(wNm) => arrFind(allWorlds, fn(w) => w.witName == wNm || w.rowaName == witToPascal(wNm)),
+      SomeVal(wNm) => allWorlds.find(fn(w) => w.witName == wNm || w.rowaName == witToPascal(wNm)),
       NoneVal => {
-        if arrLen(allWorlds) == 1 {
+        if allWorlds.len() == 1 {
           SomeVal(allWorlds[0])
-        } else if arrLen(allWorlds) == 0 {
+        } else if allWorlds.len() == 0 {
           fail(formatDiagnostic(modDisplay, modSrc, wDecl.span, "WIT file '" ++ sp.base ++ "' defines no 'world'"))
         } else {
           fail(formatDiagnostic(modDisplay, modSrc, wDecl.span, "WIT file '" ++ sp.base ++ "' defines multiple worlds; disambiguate as '" ++ sp.base ++ "#<world-name>'"))
@@ -1226,7 +1253,7 @@ fn checkDuplicateImportLocals(modDisplay: String, modSrc: String, impDecls: Arra
   let mut seen: Array<String> = []
   impDecls.each(fn(id) => {
       id.items.each(fn(it) => {
-          if arrContainsStr(seen, it.local) {
+          if seen.contains(it.local) {
             fail(formatDiagnostic(modDisplay, modSrc, it.span, "duplicate imported binding '" ++ it.local ++ "' (rename with 'as')"))
           } else {
             seen = seen.push(it.local)
@@ -1247,7 +1274,7 @@ fn checkWorldSoundnessOnRoot(
   wRes.exports.each(fn(expIfc) => {
       expIfc.funcs.each(fn(op) => {
           let targetFnName = "__wit_exp$" ++ expIfc.canonId ++ "$" ++ op.rowaName
-          match arrFind(rootProg.fns, fn(f) => f.name == targetFnName) {
+          match rootProg.fns.find(fn(f) => f.name == targetFnName) {
             SomeVal(tf) => { exportedFns = exportedFns.push(tf) },
             NoneVal => {
               fail(formatDiagnostic(
@@ -1262,7 +1289,7 @@ fn checkWorldSoundnessOnRoot(
   })
 
   wRes.exportFuncs.each(fn(expFn) => {
-      match arrFind(rootProg.fns, fn(f) => f.isPub && f.name == expFn.rowaName) {
+      match rootProg.fns.find(fn(f) => f.isPub && f.name == expFn.rowaName) {
         SomeVal(tf) => { exportedFns = exportedFns.push(tf) },
         NoneVal => {
           fail(formatDiagnostic(
@@ -1277,7 +1304,7 @@ fn checkWorldSoundnessOnRoot(
 
   // Check that every unhandled effect of every exported component function belongs to `wRes.imports` (or `Async`)!
   exportedFns.each(fn(efn) => {
-      let rm0 = arrFold(efn.rowVars, [], fn(m, rv) => mapSetInt(m, rv, REmpty))
+      let rm0 = efn.rowVars.fold([], fn(m, rv) => mapSetInt(m, rv, REmpty))
       let closedEff = substVarsRow([], rm0, efn.effRow)
       let flat = flattenRow(closedEff)
       flat.items.each(fn(it) => {
@@ -1288,7 +1315,7 @@ fn checkWorldSoundnessOnRoot(
           } else if it.label == "Async" {
             ()
           } else {
-            let allowed = arrAny(wRes.imports, fn(impIfc) => {
+            let allowed = wRes.imports.any(fn(impIfc) => {
                 it.label == impIfc.canonId || it.label.startsWith(impIfc.canonId ++ "$")
             })
             if !allowed {
@@ -1313,14 +1340,14 @@ fn visitDepsLoop(
   curLoaded: Array<LoadedModule>,
   resolvedDeps: Array<String>
 ) -> { loaded: Array<LoadedModule>, deps: Array<String> } {
-  if i >= arrLen(imps) {
+  if i >= imps.len() {
     { loaded: curLoaded, deps: resolvedDeps }
   } else if isWitSpec(imps[i]) {
     visitDepsLoop(stdRoot, canon, imps, i + 1, visiting, curLoaded, resolvedDeps)
   } else {
-    let depPath = resolveImportPathWithStd(stdRoot, canon, imps[i])
-    let nextLoaded = visitModule(stdRoot, depPath, arrPush(visiting, canon), curLoaded)
-    let nextDeps = pushUniqueStr(resolvedDeps, depPath)
+    let depPath = resolveExistingImportPathWithStd(stdRoot, canon, imps[i])
+    let nextLoaded = visitModule(stdRoot, depPath, visiting.push(canon), curLoaded)
+    let nextDeps = resolvedDeps.pushUnique(depPath)
     visitDepsLoop(stdRoot, canon, imps, i + 1, visiting, nextLoaded, nextDeps)
   }
 }
@@ -1332,22 +1359,34 @@ fn visitModule(
   loaded: Array<LoadedModule>
 ) -> Array<LoadedModule> {
   let canon = normalizePath(reqPath)
-  if arrContainsStr(visiting, canon) {
-    let chain = strJoin(arrPush(visiting, canon), " -> ")
+  if visiting.contains(canon) {
+    let chain = String.join(visiting.push(canon), " -> ")
     fail("module error: circular import detected: " ++ chain)
-  } else if arrAny(loaded, fn(m) => m.canonPath == canon) {
+  } else if loaded.any(fn(m) => m.canonPath == canon) {
     loaded
   } else {
     let src = fsReadOrFail(canon)
     let ast = parseProgramAt(reqPath, src)
-    let usesWit = ast.worldOpt.isSome() || arrAny(ast.importDecls, fn(id) => isWitSpec(id.fromSpec))
+    let usesWit = ast.worldOpt.isSome() || ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
     let inStd = isStdModulePath(stdRoot, canon)
     let implicitSpecs = if inStd {
-      if usesWit { ["std/option", "std/result"] } else { [] }
-    } else if usesWit {
-      ["std/traits", "std/option", "std/result", "std/array", "std/string", "std/bytes", "std/async"]
+      if usesWit {
+        ["std/control/option", "std/control/result"]
+      } else {
+        []
+      }
     } else {
-      ["std/traits", "std/array", "std/string", "std/bytes", "std/async"]
+      let baseSpecs = [
+        "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
+        "std/prim/unit", "std/prim/bool", "std/prim/int", "std/prim/float",
+        "std/collections/array", "std/collections/bytes", "std/collections/string",
+        "std/wasi/async"
+      ]
+      if usesWit {
+        baseSpecs.concat(["std/control/option", "std/control/result"])
+      } else {
+        baseSpecs
+      }
     }
     let preSub = visitDepsLoop(stdRoot, canon, implicitSpecs, 0, visiting, loaded, [])
     let sub = visitDepsLoop(stdRoot, canon, ast.imports, 0, visiting, preSub.loaded, [])
@@ -1359,7 +1398,7 @@ fn visitModule(
       preludeDeps: preSub.deps,
       ast: ast
     }
-    arrPush(sub.loaded, entry)
+    sub.loaded.push(entry)
   }
 }
 
@@ -1388,14 +1427,14 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
   if total == 0 {
     fail("module error: empty module graph")
   } else {
-    let anyWit = arrAny(mods, fn(m) => m.ast.worldOpt.isSome() || arrAny(m.ast.importDecls, fn(id) => isWitSpec(id.fromSpec)))
+    let anyWit = mods.any(fn(m) => m.ast.worldOpt.isSome() || m.ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec)))
     runSt(fn() => {
         let regRef = refNew(if anyWit { loadWasiWitRegistry(stdRoot) } else { emptyWitRegistry() })
-        let elabMapRef: Ref<StrMap<ElaboratedWitIface>> = refNew(smapEmpty())
+        let elabMapRef: Ref<Map<String, ElaboratedWitIface>> = refNew(Map.empty())
         let elabOrderRef: Ref<Array<ElaboratedWitIface>> = refNew([])
         let nextIdRef = refNew(0)
 
-        let mut ifaceMap: Map<String, ModuleInterface> = mapEmpty()
+        let mut ifaceMap: Map<String, ModuleInterface> = Map.empty()
         let mut allEnums: Array<TEnumInfo> = []
         let mut allEffects: Array<TEffectInfo> = []
         let mut allImpls: Array<TImplInfo> = []
@@ -1416,8 +1455,8 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
         let mut rootSpans: Array<{ span: Span, ty: Ty }> = []
         let mut resolvedWorldOpt: Opt<WitResolvedWorld> = NoneVal
 
-        let optCanon = resolveImportPathWithStd(stdRoot, entryPath, "std/option")
-        let resCanon = resolveImportPathWithStd(stdRoot, entryPath, "std/result")
+        let optCanon = resolveExistingImportPathWithStd(stdRoot, entryPath, "std/control/option")
+        let resCanon = resolveExistingImportPathWithStd(stdRoot, entryPath, "std/control/result")
 
         mods.eachIdx(fn(idx, m) => {
             let isRoot = idx + 1 == total
@@ -1444,6 +1483,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
             })
 
             // 2. Project explicit Rowa & WIT imports in source order!
+            let mut pubReexportIfaces: Array<ModuleInterface> = []
             m.ast.importDecls.each(fn(impDecl) => {
                 if isWitSpec(impDecl.fromSpec) {
                   let witProj = projectWitImportDecl(
@@ -1458,11 +1498,18 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
                     impDecl
                   )
                   directIfaces = directIfaces.push(witProj)
+                  if impDecl.isPub {
+                    pubReexportIfaces = pubReexportIfaces.push(witProj)
+                  } else { () }
                 } else {
-                  let depCanon = resolveImportPathWithStd(stdRoot, m.canonPath, impDecl.fromSpec)
+                  let depCanon = resolveExistingImportPathWithStd(stdRoot, m.canonPath, impDecl.fromSpec)
                   match ifaceMap.get(depCanon) {
                     SomeVal(depIfc) => {
-                      directIfaces = directIfaces.push(projectExplicitRowaImport(m.displayPath, m.src, depIfc, impDecl))
+                      let proj = projectExplicitRowaImport(m.displayPath, m.src, depIfc, impDecl)
+                      directIfaces = directIfaces.push(proj)
+                      if impDecl.isPub {
+                        pubReexportIfaces = pubReexportIfaces.push(proj)
+                      } else { () }
                     },
                     NoneVal => ()
                   }
@@ -1493,7 +1540,40 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
               inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans)
             }
             refSet(nextIdRef, res.nextId)
-            ifaceMap = ifaceMap.set(m.canonPath, res.iface)
+            let mut mergedPubFns = res.iface.pubFns
+            let mut mergedCtors = res.iface.unqualCtors
+            let mut mergedPubAliases = res.iface.pubAliases
+            let mut mergedPubEffects = res.iface.pubEffects
+            pubReexportIfaces.each(fn(reIfc) => {
+                reIfc.pubFns.each(fn(fnKv) => {
+                    if !mergedPubFns.any(fn(ex) => ex.name == fnKv.name) {
+                      mergedPubFns = mergedPubFns.push(fnKv)
+                    } else { () }
+                })
+                reIfc.unqualCtors.each(fn(uc) => {
+                    if !mergedCtors.any(fn(ex) => ex.ctor == uc.ctor && ex.enumName == uc.enumName) {
+                      mergedCtors = mergedCtors.push(uc)
+                    } else { () }
+                })
+                reIfc.pubAliases.each(fn(al) => {
+                    if !mergedPubAliases.any(fn(ex) => ex.name == al.name) {
+                      mergedPubAliases = mergedPubAliases.push({ ...al, isPub: true })
+                    } else { () }
+                })
+                reIfc.pubEffects.each(fn(ef) => {
+                    if !mergedPubEffects.any(fn(ex) => ex.localName == ef.localName) {
+                      mergedPubEffects = mergedPubEffects.push({ ...ef, isPub: true })
+                    } else { () }
+                })
+            })
+            let mergedIface = {
+              ...res.iface,
+              pubAliases: mergedPubAliases,
+              pubEffects: mergedPubEffects,
+              pubFns: mergedPubFns,
+              unqualCtors: mergedCtors
+            }
+            ifaceMap = ifaceMap.set(m.canonPath, mergedIface)
 
             res.tprog.enums.each(fn(en) => {
                 if !allEnums.any(fn(ex) => ex.name == en.name) { allEnums = allEnums.push(en) } else { () }
@@ -1507,7 +1587,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
 
             if isRoot {
               rootProg = res.tprog
-              rootIface = res.iface
+              rootIface = mergedIface
               rootDepIfaces = directIfaces
               rootSpans = res.spanTypes
               allFns = allFns.concat(res.tprog.fns)
@@ -1546,7 +1626,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
             enums: allEnums,
             effects: allEffects,
             impls: allImpls,
-            fns: arrConcat(witFns, allFns)
+            fns: witFns.concat(allFns)
           },
           root: rootProg,
           rootIface: rootIface,

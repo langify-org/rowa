@@ -45,7 +45,7 @@ lake build Rowa.Soundness
 .
 ├── docs/                         # 領域別の設計思想 (language, documentation)
 ├── bin/rowac                     # Wasmtime WASI 0.3 CLI ランチャ (.cwasm AOT キャッシュ付き)
-├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (Layer 0 -> Layer 6 DAG)
+├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (20 モジュール, Layer 0 -> Layer 6 DAG)
 │   ├── std.rowa                  # Layer 0: Span, Diag エフェクト, 基底マップ操作
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
 │   │   ├── syntax.rowa
@@ -57,20 +57,28 @@ lake build Rowa.Soundness
 │   │   └── engine.rowa           #   式・トレイト・Rank-2 リージョン・SCC 推論エンジン
 │   ├── wit/                      # Layer 3: WIT フロントエンドとモジュール DAG ローダ
 │   │   ├── idl.rowa              #   `.wit` パーサ, world 解決, エフェクト合成
-│   │   └── loader.rowa           #   パス正規化, シンボル衛生, 非巡回 DAG 読み込み
-│   ├── codegen/                  # Layer 4: CPS・WasmGC・WASI 0.3・Component 生成と合成
+│   │   └── loader.rowa           #   パス正規化 (`<dir>/mod.rowa`), `pub import` 衛生, 非巡回 DAG 読み込み
+│   ├── codegen/                  # Layer 4: CPS・最適化・WasmGC・WASI 0.3・Component 生成と合成
 │   │   ├── wasm.rowa             #   Core WebAssembly 3.0 バイナリエンコーダ
 │   │   ├── component.rowa        #   Component Model Canonical ABI エンコーダ
 │   │   ├── compose.rowa          #   `rowac compose` コンポーネントバイナリリンカ
 │   │   ├── cps.rowa              #   Leijen スラック除去, 3-Tier 選択的 CPS + プロンプト変換
 │   │   ├── layout.rowa           #   Persistent Append-Owning Slice WasmGC レイアウト
+│   │   ├── inline.rowa           #   汎用即時ラムダ β インライン化, 既知 `match` 簡約, 自己末尾再帰ループ変換
 │   │   ├── wasi.rowa             #   WASI 0.3 `waitable-set` スケジューラ, Canonical ABI lift/lower
 │   │   └── emit.rowa             #   Core Wasm 3.0 式エミッタ, トップレベルコンパイルドライバ
 │   ├── tools/                    # Layer 5: 開発ツール
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` エントリポイント
-├── std/                          # 標準ライブラリ (traits, cmp, option, result, loop, array, string, bytes, map, set, json, async, wasi, http)
+├── std/                          # 標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http")
+│   ├── mod.rowa                  #   "std" 再エクスポート入口
+│   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
+│   ├── prim/                     #   Layer 2: 1 型 1 ファイル実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
+│   ├── control/                  #   Layer 3: 制御と余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
+│   ├── collections/              #   Layer 4: メソッド中心コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, 統一 `map.rowa`, `set.rowa`)
+│   ├── encoding/                 #   Layer 5: データ形式 (`json.rowa` — "std/encoding/json")
+│   └── wasi/                     #   Layer 6: WASI 0.3 (`mod.rowa` — "std/wasi", `async.rowa`, `cli.rowa`, `fs.rowa`, `http.rowa` — "std/wasi/http")
 ├── wit/deps/                     # 同梱 WASI 0.3 (`@0.3.0`) WIT パッケージ定義
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`) と 3 ステージ不動点検証スクリプト
 ├── scripts/sync_wasi_wit.sh      # 上流 WASI 0.3 WIT 定義の同期スクリプト
