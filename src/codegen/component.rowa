@@ -1,25 +1,21 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
+import { Step(..), loop, repeat, range } from "std/loop"
 import { maxInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsStr, pushUniqueStr, arrEach } from "std/array"
 import { strJoin, strStartsWith } from "std/string"
-import { bsize, bone, bmany, brawStr, bcat, bcatAll, byteSeqToBytes, ByteSeq, BEmpty } from "std/bytes"
+import { bsize, bone, bmany, brawStr, bcat, bcatAll, byteSeqToBytes, ByteSeq(..) } from "std/bytes"
 import { smapEmpty, smapGet, smapHas, smapSet, StrMap, Map } from "std/map"
 import { fail, Span, Diag } from "../std.rowa"
 import { TyExpr } from "../frontend/syntax.rowa"
-import { flattenRow, Ty, Row, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TArray, TEnum, TRecord } from "../infer/types.rowa"
+import { flattenRow, Ty(..), Row } from "../infer/types.rowa"
 import {
   uleb128, sleb128, encodeVec, encodeName, encodeSection, encodeCoreMemHelperModule,
-  ValType, VTI32, VTI64, VTF32, VTF64, StorageType, BlockType, FieldType, SubTypeDef,
+  ValType(..), StorageType, BlockType, FieldType, SubTypeDef,
   TypeGroup, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule
 } from "./wasm.rowa"
 import {
   witToCamel, witToPascal, canonWitTypeName, lookupWitInterface,
-  WitTy, WTBool, WTU8, WTS8, WTU16, WTS16, WTU32, WTS32, WTU64, WTS64,
-  WTF32, WTF64, WTChar, WTString, WTList, WTOption, WTResult, WTTuple,
-  WTOwn, WTBorrow, WTStream, WTFuture, WTNamed,
-  WitFuncKind, WFPlain, WFConstructor, WFStatic, WFMethod,
-  WitFunc, WitResource, WitTypeDefKind, WTDRecord, WTDFlags, WTDEnum,
-  WTDVariant, WTDAlias, WTDResource, WTDUse,
+  WitTy(..), WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..),
   WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry
 } from "../wit/idl.rowa"
 
@@ -57,19 +53,17 @@ pub fn joinFlatScalar(a: FlatScalar, b: FlatScalar) -> FlatScalar {
 
 pub fn joinFlatLists(xs: Array<FlatScalar>, ys: Array<FlatScalar>) -> Array<FlatScalar> {
   let n = maxInt(arrLen(xs), arrLen(ys))
-  let mut i = 0
   let mut out: Array<FlatScalar> = []
-  while i < n {
-    let item = if i < arrLen(xs) && i < arrLen(ys) {
-      joinFlatScalar(xs[i], ys[i])
-    } else if i < arrLen(xs) {
-      xs[i]
-    } else {
-      ys[i]
-    }
-    out = arrPush(out, item)
-    i = i + 1
-  }
+  range(0, n, fn(i) => {
+      let item = if i < arrLen(xs) && i < arrLen(ys) {
+        joinFlatScalar(xs[i], ys[i])
+      } else if i < arrLen(xs) {
+        xs[i]
+      } else {
+        ys[i]
+      }
+      out = arrPush(out, item)
+  })
   out
 }
 
@@ -160,22 +154,22 @@ pub fn canonTyKey(ct: CanonTy) -> String {
     CF64 => "f64",
     CChar => "char",
     CString => "string",
-    CList(el) => "list<" ++ canonTyKey(el) ++ ">",
-    CTuple(fs, _, _) => "tuple<" ++ strJoin(arrMap(fs, fn(f) => canonTyKey(f.ty)), ",") ++ ">",
-    CRecord(fs, _, _) => "rec{" ++ strJoin(arrMap(fs, fn(f) => f.witName ++ ":" ++ canonTyKey(f.ty)), ",") ++ "}",
+    CList(el) => `list<${canonTyKey(el)}>`,
+    CTuple(fs, _, _) => `tuple<${strJoin(arrMap(fs, fn(f) => canonTyKey(f.ty)), ",")}>`,
+    CRecord(fs, _, _) => "rec{" ++ strJoin(arrMap(fs, fn(f) => `${f.witName}:${canonTyKey(f.ty)}`), ",") ++ "}",
     CFlags(fs, _, _) => "flags{" ++ strJoin(arrMap(fs, fn(f) => f.witName), ",") ++ "}",
-    CEnum(ifc, wn, _, _, _, _) => "enum:" ++ ifc ++ "#" ++ wn,
-    COption(inn, _, _, _) => "opt<" ++ canonTyKey(inn) ++ ">",
+    CEnum(ifc, wn, _, _, _, _) => `enum:${ifc}#${wn}`,
+    COption(inn, _, _, _) => `opt<${canonTyKey(inn)}>`,
     CResult(okOpt, errOpt, _, _, _) => {
       let okS = match okOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }
       let erS = match errOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }
-      "res<" ++ okS ++ "," ++ erS ++ ">"
+      `res<${okS},${erS}>`
     },
-    CVariant(ifc, wn, _, _, _, _, _) => "var:" ++ ifc ++ "#" ++ wn,
-    COwn(ifc, rn, _) => "own:" ++ ifc ++ "#" ++ rn,
-    CBorrow(ifc, rn, _) => "borrow:" ++ ifc ++ "#" ++ rn,
-    CStream(elOpt, _) => "stream<" ++ (match elOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }) ++ ">",
-    CFuture(elOpt, _) => "future<" ++ (match elOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }) ++ ">"
+    CVariant(ifc, wn, _, _, _, _, _) => `var:${ifc}#${wn}`,
+    COwn(ifc, rn, _) => `own:${ifc}#${rn}`,
+    CBorrow(ifc, rn, _) => `borrow:${ifc}#${rn}`,
+    CStream(elOpt, _) => `stream<${match elOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }}>`,
+    CFuture(elOpt, _) => `future<${match elOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }}>`
   }
 }
 
@@ -240,17 +234,14 @@ pub fn mkCanonRecord(rawFields: Array<{ witName: String, rowaName: String, ty: C
   let mut cur = 0
   let mut maxAl = 1
   let mut out: Array<CanonRecordField> = []
-  let mut i = 0
-  while i < arrLen(rawFields) {
-    let rf = rawFields[i]
-    let al = canonTyAlign(rf.ty)
-    let sz = canonTySize(rf.ty)
-    let off = alignUp(cur, al)
-    cur = off + sz
-    maxAl = maxInt(maxAl, al)
-    out = arrPush(out, { witName: rf.witName, rowaName: rf.rowaName, ty: rf.ty, offset: off })
-    i = i + 1
-  }
+  rawFields.each(fn(rf) => {
+      let al = canonTyAlign(rf.ty)
+      let sz = canonTySize(rf.ty)
+      let off = alignUp(cur, al)
+      cur = off + sz
+      maxAl = maxInt(maxAl, al)
+      out = arrPush(out, { witName: rf.witName, rowaName: rf.rowaName, ty: rf.ty, offset: off })
+  })
   let totalSz = alignUp(cur, maxAl)
   if isTuple { CTuple(out, totalSz, maxAl) } else { CRecord(out, totalSz, maxAl) }
 }
@@ -263,12 +254,12 @@ pub fn mkCanonFlags(items: Array<{ witName: String, rowaName: String }>) -> Cano
 }
 
 pub fn mkCanonStream(elemOpt: Opt<CanonTy>) -> CanonTy {
-  let k = "stream<" ++ (match elemOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }) ++ ">"
+  let k = `stream<${match elemOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }}>`
   CStream(elemOpt, k)
 }
 
 pub fn mkCanonFuture(elemOpt: Opt<CanonTy>) -> CanonTy {
-  let k = "future<" ++ (match elemOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }) ++ ">"
+  let k = `future<${match elemOpt { SomeVal(t) => canonTyKey(t), NoneVal => "_" }}>`
   CFuture(elemOpt, k)
 }
 
@@ -302,7 +293,7 @@ pub fn resolveWitTyToCanon(reg: WitRegistry, curIface: WitInterface, wt: WitTy) 
     },
     WTTuple(els) => {
       let rfs = arrMapIdx(els, fn(idx, el) => {
-          { witName: intToStr(idx), rowaName: "_" ++ intToStr(idx), ty: resolveWitTyToCanon(reg, curIface, el) }
+          { witName: `${idx}`, rowaName: `_${idx}`, ty: resolveWitTyToCanon(reg, curIface, el) }
       })
       mkCanonRecord(rfs, true)
     },
@@ -322,7 +313,7 @@ pub fn resolveWitTyToCanon(reg: WitRegistry, curIface: WitInterface, wt: WitTy) 
 
 pub fn resolveResHandleCanon(reg: WitRegistry, curIface: WitInterface, rPascal: String, isOwn: Bool) -> CanonTy {
   match findWitTypeDefByRowaName(curIface, rPascal) {
-    NoneVal => fail("component error: unknown WIT resource '" ++ rPascal ++ "' in '" ++ curIface.canonId ++ "'"),
+    NoneVal => fail(`component error: unknown WIT resource '${rPascal}' in '${curIface.canonId}'`),
     SomeVal(td) => {
       match td.kind {
         WTDResource(res) => {
@@ -332,11 +323,11 @@ pub fn resolveResHandleCanon(reg: WitRegistry, curIface: WitInterface, rPascal: 
         WTDUse(srcSpec, remoteRowaName) => {
           match lookupWitInterface(reg, srcSpec) {
             SomeVal(srcIfc) => resolveResHandleCanon(reg, srcIfc, remoteRowaName, isOwn),
-            NoneVal => fail("component error: unknown WIT use target '" ++ srcSpec ++ "'")
+            NoneVal => fail(`component error: unknown WIT use target '${srcSpec}'`)
           }
         },
         WTDAlias(rhs) => resolveWitTyToCanon(reg, curIface, rhs),
-        _ => fail("component error: WIT type '" ++ rPascal ++ "' is not a resource")
+        _ => fail(`component error: WIT type '${rPascal}' is not a resource`)
       }
     }
   }
@@ -344,14 +335,14 @@ pub fn resolveResHandleCanon(reg: WitRegistry, curIface: WitInterface, rPascal: 
 
 pub fn resolveNamedWitTyToCanon(reg: WitRegistry, curIface: WitInterface, rPascal: String) -> CanonTy {
   match findWitTypeDefByRowaName(curIface, rPascal) {
-    NoneVal => fail("component error: unknown WIT type '" ++ rPascal ++ "' in '" ++ curIface.canonId ++ "'"),
+    NoneVal => fail(`component error: unknown WIT type '${rPascal}' in '${curIface.canonId}'`),
     SomeVal(td) => {
       let rowaTypeNm = canonWitTypeName(curIface.canonId, td.rowaName)
       match td.kind {
         WTDUse(srcSpec, remoteRowaName) => {
           match lookupWitInterface(reg, srcSpec) {
             SomeVal(srcIfc) => resolveNamedWitTyToCanon(reg, srcIfc, remoteRowaName),
-            NoneVal => fail("component error: unknown WIT use target '" ++ srcSpec ++ "'")
+            NoneVal => fail(`component error: unknown WIT use target '${srcSpec}'`)
           }
         },
         WTDRecord(fs) => {
@@ -368,28 +359,30 @@ pub fn resolveNamedWitTyToCanon(reg: WitRegistry, curIface: WitInterface, rPasca
         },
         WTDVariant(cases) => {
           let dsz = discByteSize(arrLen(cases))
-          let mut maxPA = 1
-          let mut maxPS = 0
-          let mut csOut: Array<CanonVariantCase> = []
-          let mut ci = 0
-          while ci < arrLen(cases) {
-            let c = cases[ci]
-            let pOpt = match c.payload {
-              SomeVal(wt) => {
-                let ct = resolveWitTyToCanon(reg, curIface, wt)
-                maxPA = maxInt(maxPA, canonTyAlign(ct))
-                maxPS = maxInt(maxPS, canonTySize(ct))
-                SomeVal(ct)
-              },
-              NoneVal => NoneVal
-            }
-            csOut = arrPush(csOut, { witName: c.witName, rowaCtor: c.rowaName, payload: pOpt })
-            ci = ci + 1
-          }
-          let payOff = alignUp(dsz, maxPA)
-          let al = maxInt(dsz, maxPA)
-          let sz = alignUp(payOff + maxPS, al)
-          CVariant(curIface.canonId, td.witName, rowaTypeNm, csOut, payOff, sz, al)
+          let initSt: { maxPA: Int, maxPS: Int, csOut: Array<CanonVariantCase> } = { maxPA: 1, maxPS: 0, csOut: [] }
+          let folded = arrFold(cases, initSt, fn(st, c) => {
+              match c.payload {
+                SomeVal(wt) => {
+                  let ct = resolveWitTyToCanon(reg, curIface, wt)
+                  {
+                    maxPA: maxInt(st.maxPA, canonTyAlign(ct)),
+                    maxPS: maxInt(st.maxPS, canonTySize(ct)),
+                    csOut: arrPush(st.csOut, { witName: c.witName, rowaCtor: c.rowaName, payload: SomeVal(ct) })
+                  }
+                },
+                NoneVal => {
+                  {
+                    maxPA: st.maxPA,
+                    maxPS: st.maxPS,
+                    csOut: arrPush(st.csOut, { witName: c.witName, rowaCtor: c.rowaName, payload: NoneVal })
+                  }
+                }
+              }
+          })
+          let payOff = alignUp(dsz, folded.maxPA)
+          let al = maxInt(dsz, folded.maxPA)
+          let sz = alignUp(payOff + folded.maxPS, al)
+          CVariant(curIface.canonId, td.witName, rowaTypeNm, folded.csOut, payOff, sz, al)
         },
         WTDAlias(rhs) => resolveWitTyToCanon(reg, curIface, rhs),
         WTDResource(res) => COwn(curIface.canonId, res.witName, rowaTypeNm)
@@ -405,28 +398,19 @@ pub type WitTypeLookupEntry = {
 
 pub fn buildWitTypeLookup(reg: WitRegistry) -> StrMap<WitTypeLookupEntry> {
   let mut m: StrMap<WitTypeLookupEntry> = smapEmpty()
-  let mut pi = 0
-  while pi < arrLen(reg.packages) {
-    let pkg = reg.packages[pi]
-    let mut ii = 0
-    while ii < arrLen(pkg.interfaces) {
-      let ifc = pkg.interfaces[ii]
-      let mut ti = 0
-      while ti < arrLen(ifc.types) {
-        let td = ifc.types[ti]
-        match td.kind {
-          WTDUse(_, _) => (),
-          _ => {
-            let canonNm = canonWitTypeName(ifc.canonId, td.rowaName)
-            m = smapSet(m, canonNm, { iface: ifc, rowaName: td.rowaName })
-          }
-        }
-        ti = ti + 1
-      }
-      ii = ii + 1
-    }
-    pi = pi + 1
-  }
+  reg.packages.each(fn(pkg) => {
+      pkg.interfaces.each(fn(ifc) => {
+          ifc.types.each(fn(td) => {
+              match td.kind {
+                WTDUse(_, _) => (),
+                _ => {
+                  let canonNm = canonWitTypeName(ifc.canonId, td.rowaName)
+                  m = smapSet(m, canonNm, { iface: ifc, rowaName: td.rowaName })
+                }
+              }
+          })
+      })
+  })
   m
 }
 
@@ -467,7 +451,7 @@ pub fn rowaTyToCanonTy(reg: WitRegistry, lookup: StrMap<WitTypeLookupEntry>, t: 
       } else {
         match smapGet(lookup, nm) {
           SomeVal(ent) => resolveNamedWitTyToCanon(reg, ent.iface, ent.rowaName),
-          NoneVal => fail("component error: cannot map non-WIT Rowa enum '" ++ nm ++ "' across Canonical ABI")
+          NoneVal => fail(`component error: cannot map non-WIT Rowa enum '${nm}' across Canonical ABI`)
         }
       }
     },
@@ -475,7 +459,7 @@ pub fn rowaTyToCanonTy(reg: WitRegistry, lookup: StrMap<WitTypeLookupEntry>, t: 
       let items = flattenRow(row).items
       let isTup = arrLen(items) > 0 && strStartsWith(items[0].label, "_")
       let rfs = arrMapIdx(items, fn(idx, it) => {
-          let wn = if isTup { intToStr(idx) } else { it.label }
+          let wn = if isTup { `${idx}` } else { it.label }
           { witName: wn, rowaName: it.label, ty: rowaTyToCanonTy(reg, lookup, it.ty) }
       })
       mkCanonRecord(rfs, isTup)
@@ -514,16 +498,14 @@ pub fn computeCanonFuncSig(paramTys: Array<CanonTy>, retOpt: Opt<CanonTy>, isAsy
   let mut curOff = 0
   let mut pAlign = 1
   let mut pOffsets: Array<Int> = []
-  let mut pi = 0
-  while pi < arrLen(paramTys) {
-    let al = canonTyAlign(paramTys[pi])
-    let sz = canonTySize(paramTys[pi])
-    let off = alignUp(curOff, al)
-    curOff = off + sz
-    pAlign = maxInt(pAlign, al)
-    pOffsets = arrPush(pOffsets, off)
-    pi = pi + 1
-  }
+  paramTys.each(fn(pt) => {
+      let al = canonTyAlign(pt)
+      let sz = canonTySize(pt)
+      let off = alignUp(curOff, al)
+      curOff = off + sz
+      pAlign = maxInt(pAlign, al)
+      pOffsets = arrPush(pOffsets, off)
+  })
   let pSize = alignUp(curOff, pAlign)
 
   let rSize = match retOpt { SomeVal(rt) => canonTySize(rt), NoneVal => 0 }
@@ -640,9 +622,9 @@ pub fn witExportFuncName(ifc: WitInterface, wf: WitFunc) -> String {
   }
   match wf.kind {
     WFPlain => wf.witName,
-    WFConstructor(rNm) => "[constructor]" ++ resWitNameOf(rNm),
-    WFStatic(rNm) => "[static]" ++ resWitNameOf(rNm) ++ "." ++ wf.witName,
-    WFMethod(rNm) => "[method]" ++ resWitNameOf(rNm) ++ "." ++ wf.witName
+    WFConstructor(rNm) => `[constructor]${resWitNameOf(rNm)}`,
+    WFStatic(rNm) => `[static]${resWitNameOf(rNm)}.${wf.witName}`,
+    WFMethod(rNm) => `[method]${resWitNameOf(rNm)}.${wf.witName}`
   }
 }
 
@@ -652,11 +634,9 @@ pub fn resolveWitFuncCanon(reg: WitRegistry, ifc: WitInterface, wf: WitFunc, isL
     WFMethod(rNm) => { ps = arrPush(ps, resolveResHandleCanon(reg, ifc, rNm, false)) },
     _ => ()
   }
-  let mut i = 0
-  while i < arrLen(wf.params) {
-    ps = arrPush(ps, resolveWitTyToCanon(reg, ifc, wf.params[i].ty))
-    i = i + 1
-  }
+  wf.params.each(fn(p) => {
+      ps = arrPush(ps, resolveWitTyToCanon(reg, ifc, p.ty))
+  })
   let retOpt = match wf.retTy {
     SomeVal(rt) => SomeVal(resolveWitTyToCanon(reg, ifc, rt)),
     NoneVal => NoneVal
@@ -796,67 +776,78 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
     }
   }
 
-  let mut i = 0
-  while i < arrLen(spec.usedWitImports) {
-    match spec.usedWitImports[i] {
-      UWIFunc(ifc, _, _) => { seeds = addSeedIfaceId(ifc.canonId, seeds) },
-      UWIResDrop(ifc, _, _) => { seeds = addSeedIfaceId(ifc.canonId, seeds) }
-    }
-    i = i + 1
-  }
+  spec.usedWitImports.each(fn(uwi) => {
+      match uwi {
+        UWIFunc(ifc, _, _) => { seeds = addSeedIfaceId(ifc.canonId, seeds) },
+        UWIResDrop(ifc, _, _) => { seeds = addSeedIfaceId(ifc.canonId, seeds) }
+      }
+  })
 
   let collectCanonIfaces = fn(ct: CanonTy, acc0: Array<WitInterface>) => {
-    let mut work = [ct]
-    let mut wi = 0
-    let mut acc = acc0
-    while wi < arrLen(work) {
-      match work[wi] {
-        CList(el) => { work = arrPush(work, el) },
-        CTuple(fs, _, _) => { arrEach(fs, fn(f) => { work = arrPush(work, f.ty) }) },
-        CRecord(fs, _, _) => { arrEach(fs, fn(f) => { work = arrPush(work, f.ty) }) },
-        COption(inn, _, _, _) => { work = arrPush(work, inn) },
-        CResult(okO, erO, _, _, _) => {
-          match okO { SomeVal(t) => { work = arrPush(work, t) }, NoneVal => () }
-          match erO { SomeVal(t) => { work = arrPush(work, t) }, NoneVal => () }
-        },
-        CStream(elO, _) => { match elO { SomeVal(t) => { work = arrPush(work, t) }, NoneVal => () } },
-        CFuture(elO, _) => { match elO { SomeVal(t) => { work = arrPush(work, t) }, NoneVal => () } },
-        CEnum(ifcId, _, _, _, _, _) => { acc = addSeedIfaceId(ifcId, acc) },
-        CVariant(ifcId, _, _, cs, _, _, _) => {
-          acc = addSeedIfaceId(ifcId, acc)
-          arrEach(cs, fn(c) => { match c.payload { SomeVal(t) => { work = arrPush(work, t) }, NoneVal => () } })
-        },
-        COwn(ifcId, _, _) => { acc = addSeedIfaceId(ifcId, acc) },
-        CBorrow(ifcId, _, _) => { acc = addSeedIfaceId(ifcId, acc) },
-        _ => ()
-      }
-      wi = wi + 1
-    }
-    acc
+    loop({ work: [ct], wi: 0, acc: acc0 }, fn(st) => {
+        if st.wi >= arrLen(st.work) {
+          Done(st.acc)
+        } else {
+          let nextSt = match st.work[st.wi] {
+            CList(el) => { work: arrPush(st.work, el), wi: st.wi + 1, acc: st.acc },
+            CTuple(fs, _, _) => {
+              let w1 = arrFold(fs, st.work, fn(w, f) => arrPush(w, f.ty))
+              { work: w1, wi: st.wi + 1, acc: st.acc }
+            },
+            CRecord(fs, _, _) => {
+              let w1 = arrFold(fs, st.work, fn(w, f) => arrPush(w, f.ty))
+              { work: w1, wi: st.wi + 1, acc: st.acc }
+            },
+            COption(inn, _, _, _) => { work: arrPush(st.work, inn), wi: st.wi + 1, acc: st.acc },
+            CResult(okO, erO, _, _, _) => {
+              let w1 = match okO { SomeVal(t) => arrPush(st.work, t), NoneVal => st.work }
+              let w2 = match erO { SomeVal(t) => arrPush(w1, t), NoneVal => w1 }
+              { work: w2, wi: st.wi + 1, acc: st.acc }
+            },
+            CStream(elO, _) => {
+              let w1 = match elO { SomeVal(t) => arrPush(st.work, t), NoneVal => st.work }
+              { work: w1, wi: st.wi + 1, acc: st.acc }
+            },
+            CFuture(elO, _) => {
+              let w1 = match elO { SomeVal(t) => arrPush(st.work, t), NoneVal => st.work }
+              { work: w1, wi: st.wi + 1, acc: st.acc }
+            },
+            CEnum(ifcId, _, _, _, _, _) => {
+              { work: st.work, wi: st.wi + 1, acc: addSeedIfaceId(ifcId, st.acc) }
+            },
+            CVariant(ifcId, _, _, cs, _, _, _) => {
+              let acc1 = addSeedIfaceId(ifcId, st.acc)
+              let w1 = arrFold(cs, st.work, fn(w, c) => match c.payload { SomeVal(t) => arrPush(w, t), NoneVal => w })
+              { work: w1, wi: st.wi + 1, acc: acc1 }
+            },
+            COwn(ifcId, _, _) => {
+              { work: st.work, wi: st.wi + 1, acc: addSeedIfaceId(ifcId, st.acc) }
+            },
+            CBorrow(ifcId, _, _) => {
+              { work: st.work, wi: st.wi + 1, acc: addSeedIfaceId(ifcId, st.acc) }
+            },
+            _ => { work: st.work, wi: st.wi + 1, acc: st.acc }
+          }
+          Next(nextSt)
+        }
+    })
   }
 
-  let mut fi = 0
-  while fi < arrLen(spec.usedFutures) {
-    match spec.usedFutures[fi].elemOpt {
-      SomeVal(ct) => { seeds = collectCanonIfaces(ct, seeds) },
-      NoneVal => ()
-    }
-    fi = fi + 1
-  }
-
-  let mut ei = 0
-  while ei < arrLen(spec.witExports) {
-    let expIfc = spec.witExports[ei].iface
-    let mut ti = 0
-    while ti < arrLen(expIfc.types) {
-      match expIfc.types[ti].kind {
-        WTDUse(srcSpec, _) => { seeds = addSeedIfaceId(srcSpec, seeds) },
-        _ => ()
+  spec.usedFutures.each(fn(uf) => {
+      match uf.elemOpt {
+        SomeVal(ct) => { seeds = collectCanonIfaces(ct, seeds) },
+        NoneVal => ()
       }
-      ti = ti + 1
-    }
-    ei = ei + 1
-  }
+  })
+
+  spec.witExports.each(fn(expSpec) => {
+      expSpec.iface.types.each(fn(td) => {
+          match td.kind {
+            WTDUse(srcSpec, _) => { seeds = addSeedIfaceId(srcSpec, seeds) },
+            _ => ()
+          }
+      })
+  })
 
   topoSortWitIfaces(reg, seeds, false)
 }
@@ -865,49 +856,54 @@ pub fn topoSortWitIfaces(reg: WitRegistry, seeds: Array<WitInterface>, strictDep
   let mut order: Array<WitInterface> = []
   let mut seen: StrMap<Bool> = smapEmpty()
   let mut stack: Array<{ ifc: WitInterface, expanded: Bool }> = []
-  let mut si = arrLen(seeds) - 1
-  while si >= 0 {
-    stack = arrPush(stack, { ifc: seeds[si], expanded: false })
-    si = si - 1
-  }
-  while arrLen(stack) > 0 {
-    let topIdx = arrLen(stack) - 1
-    let top = stack[topIdx]
-    let mut popped: Array<{ ifc: WitInterface, expanded: Bool }> = []
-    let mut k = 0
-    while k < topIdx {
-      popped = arrPush(popped, stack[k])
-      k = k + 1
-    }
-    stack = popped
-    if smapHas(seen, top.ifc.canonId) {
-      ()
-    } else if top.expanded {
-      seen = smapSet(seen, top.ifc.canonId, true)
-      order = arrPush(order, top.ifc)
-    } else {
-      stack = arrPush(stack, { ifc: top.ifc, expanded: true })
-      let mut ti = arrLen(top.ifc.types) - 1
-      while ti >= 0 {
-        match top.ifc.types[ti].kind {
-          WTDUse(srcSpec, _) => {
-            if !smapHas(seen, srcSpec) {
-              match lookupWitInterface(reg, srcSpec) {
-                SomeVal(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
-                NoneVal => {
-                  if strictDeps {
-                    fail("compose error: unknown transitive WIT interface '" ++ srcSpec ++ "'")
-                  } else { () }
-                }
-              }
-            } else { () }
-          },
-          _ => ()
-        }
-        ti = ti - 1
+  loop(arrLen(seeds) - 1, fn(si) => {
+      if si < 0 {
+        Done(())
+      } else {
+        stack = arrPush(stack, { ifc: seeds[si], expanded: false })
+        Next(si - 1)
       }
-    }
-  }
+  })
+  repeat(fn() => {
+      if arrLen(stack) == 0 {
+        Done(())
+      } else {
+        let topIdx = arrLen(stack) - 1
+        let top = stack[topIdx]
+        stack = stack.take(topIdx)
+        if smapHas(seen, top.ifc.canonId) {
+          ()
+        } else if top.expanded {
+          seen = smapSet(seen, top.ifc.canonId, true)
+          order = arrPush(order, top.ifc)
+        } else {
+          stack = arrPush(stack, { ifc: top.ifc, expanded: true })
+          loop(arrLen(top.ifc.types) - 1, fn(ti) => {
+              if ti < 0 {
+                Done(())
+              } else {
+                match top.ifc.types[ti].kind {
+                  WTDUse(srcSpec, _) => {
+                    if !smapHas(seen, srcSpec) {
+                      match lookupWitInterface(reg, srcSpec) {
+                        SomeVal(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
+                        NoneVal => {
+                          if strictDeps {
+                            fail(`compose error: unknown transitive WIT interface '${srcSpec}'`)
+                          } else { () }
+                        }
+                      }
+                    } else { () }
+                  },
+                  _ => ()
+                }
+                Next(ti - 1)
+              }
+          })
+        }
+        Next(())
+      }
+  })
   order
 }
 
@@ -1004,26 +1000,23 @@ pub type WitOuterTypeRef = {
 
 pub fn collectWitIfaceOuterTypeRefs(reg: WitRegistry, ifc: WitInterface) -> Array<WitOuterTypeRef> / { Diag } {
   let mut refs: Array<WitOuterTypeRef> = []
-  let mut ti0 = 0
-  while ti0 < arrLen(ifc.types) {
-    let td0 = ifc.types[ti0]
-    match td0.kind {
-      WTDUse(srcSpec, remoteRowaName) => {
-        let srcWitName = match lookupWitInterface(reg, srcSpec) {
-          SomeVal(srcIfc) => {
-            match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
-              SomeVal(srcTd) => srcTd.witName,
-              NoneVal => fail("component encoder error: missing remote type '" ++ remoteRowaName ++ "' in '" ++ srcSpec ++ "'")
-            }
-          },
-          NoneVal => fail("component encoder error: unknown WIT interface '" ++ srcSpec ++ "'")
-        }
-        refs = arrPush(refs, { rowaName: td0.rowaName, srcSpec: srcSpec, srcWitName: srcWitName })
-      },
-      _ => ()
-    }
-    ti0 = ti0 + 1
-  }
+  ifc.types.each(fn(td0) => {
+      match td0.kind {
+        WTDUse(srcSpec, remoteRowaName) => {
+          let srcWitName = match lookupWitInterface(reg, srcSpec) {
+            SomeVal(srcIfc) => {
+              match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
+                SomeVal(srcTd) => srcTd.witName,
+                NoneVal => fail(`component encoder error: missing remote type '${remoteRowaName}' in '${srcSpec}'`)
+              }
+            },
+            NoneVal => fail(`component encoder error: unknown WIT interface '${srcSpec}'`)
+          }
+          refs = arrPush(refs, { rowaName: td0.rowaName, srcSpec: srcSpec, srcWitName: srcWitName })
+        },
+        _ => ()
+      }
+  })
   refs
 }
 
@@ -1052,110 +1045,100 @@ pub fn encodeWitIfaceInstanceType(
         idx
       }
 
-      let mut ti = 0
-      while ti < arrLen(ifc.types) {
-        let td = ifc.types[ti]
-        match td.kind {
-          WTDUse(_, _) => {
-            let outerIdx = match smapGet(outerAliases, td.rowaName) {
-              SomeVal(oi) => oi,
-              NoneVal => fail("component encoder error: missing outer alias for '" ++ td.rowaName ++ "'")
+      ifc.types.each(fn(td) => {
+          match td.kind {
+            WTDUse(_, _) => {
+              let outerIdx = match smapGet(outerAliases, td.rowaName) {
+                SomeVal(oi) => oi,
+                NoneVal => fail(`component encoder error: missing outer alias for '${td.rowaName}'`)
+              }
+              let aliasLocalIdx = refGet(localNextRef)
+              refSet(localNextRef, aliasLocalIdx + 1)
+              refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(2), bone(3), bone(2), uleb128(1), uleb128(outerIdx)])))
+              let expLocalIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(aliasLocalIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
+              match resolveNamedWitTyToCanon(reg, ifc, td.rowaName) {
+                COwn(_, _, _) | CBorrow(_, _, _) => { localResByRowaName = smapSet(localResByRowaName, td.rowaName, true) },
+                _ => ()
+              }
+            },
+            WTDResource(res) => {
+              let expLocalIdx = pushLocalTypeExport(res.witName, bmany([3, 1]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
+              localResByRowaName = smapSet(localResByRowaName, td.rowaName, true)
+            },
+            WTDRecord(fs) => {
+              let fBytes = arrMap(fs, fn(f) => {
+                  let fv = emitWitTyInInstance(f.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+                  bcat(encodeName(f.witName), encodeCompValRef(fv))
+              })
+              let defIdx = pushLocalDef(bcat(bone(114), encodeVec(fBytes, fn(x) => x)))
+              let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+            },
+            WTDFlags(items) => {
+              let defIdx = pushLocalDef(bcat(bone(110), encodeVec(arrMap(items, fn(it) => it.witName), encodeName)))
+              let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+            },
+            WTDEnum(cases) => {
+              let defIdx = pushLocalDef(bcat(bone(109), encodeVec(arrMap(cases, fn(c) => c.witName), encodeName)))
+              let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+            },
+            WTDVariant(cases) => {
+              let cBytes = arrMap(cases, fn(c) => {
+                  let pvOpt = match c.payload {
+                    SomeVal(pt) => SomeVal(emitWitTyInInstance(pt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
+                    NoneVal => NoneVal
+                  }
+                  bcatAll([encodeName(c.witName), encodeOptCompValRef(pvOpt), bone(0)])
+              })
+              let defIdx = pushLocalDef(bcat(bone(113), encodeVec(cBytes, fn(x) => x)))
+              let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
+            },
+            WTDAlias(rhs) => {
+              let rv = emitWitTyInInstance(rhs, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+              let defIdx = match rv {
+                CVTypeIdx(existingIdx) => existingIdx,
+                CVPrim(pb) => pushLocalDef(bone(pb))
+              }
+              let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
+              localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
             }
-            let aliasLocalIdx = refGet(localNextRef)
-            refSet(localNextRef, aliasLocalIdx + 1)
-            refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(2), bone(3), bone(2), uleb128(1), uleb128(outerIdx)])))
-            let expLocalIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(aliasLocalIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
-            match resolveNamedWitTyToCanon(reg, ifc, td.rowaName) {
-              COwn(_, _, _) | CBorrow(_, _, _) => { localResByRowaName = smapSet(localResByRowaName, td.rowaName, true) },
-              _ => ()
-            }
-          },
-          WTDResource(res) => {
-            let expLocalIdx = pushLocalTypeExport(res.witName, bmany([3, 1]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expLocalIdx)
-            localResByRowaName = smapSet(localResByRowaName, td.rowaName, true)
-          },
-          WTDRecord(fs) => {
-            let fBytes = arrMap(fs, fn(f) => {
-                let fv = emitWitTyInInstance(f.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
-                bcat(encodeName(f.witName), encodeCompValRef(fv))
-            })
-            let defIdx = pushLocalDef(bcat(bone(114), encodeVec(fBytes, fn(x) => x)))
-            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
-          },
-          WTDFlags(items) => {
-            let defIdx = pushLocalDef(bcat(bone(110), encodeVec(arrMap(items, fn(it) => it.witName), encodeName)))
-            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
-          },
-          WTDEnum(cases) => {
-            let defIdx = pushLocalDef(bcat(bone(109), encodeVec(arrMap(cases, fn(c) => c.witName), encodeName)))
-            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
-          },
-          WTDVariant(cases) => {
-            let cBytes = arrMap(cases, fn(c) => {
-                let pvOpt = match c.payload {
-                  SomeVal(pt) => SomeVal(emitWitTyInInstance(pt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
-                  NoneVal => NoneVal
-                }
-                bcatAll([encodeName(c.witName), encodeOptCompValRef(pvOpt), bone(0)])
-            })
-            let defIdx = pushLocalDef(bcat(bone(113), encodeVec(cBytes, fn(x) => x)))
-            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
-          },
-          WTDAlias(rhs) => {
-            let rv = emitWitTyInInstance(rhs, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
-            let defIdx = match rv {
-              CVTypeIdx(existingIdx) => existingIdx,
-              CVPrim(pb) => pushLocalDef(bone(pb))
-            }
-            let expIdx = pushLocalTypeExport(td.witName, bcatAll([bone(3), bone(0), uleb128(defIdx)]))
-            localTyByRowaName = smapSet(localTyByRowaName, td.rowaName, expIdx)
           }
-        }
-        ti = ti + 1
-      }
+      })
 
-      let mut fi = 0
-      while fi < arrLen(funcsToExport) {
-        let wf = funcsToExport[fi]
-        let mut pEntries: Array<ByteSeq> = []
-        match wf.kind {
-          WFMethod(rNm) => {
-            let rIdx = match smapGet(localTyByRowaName, rNm) {
-              SomeVal(idx) => idx,
-              NoneVal => fail("component encoder error: missing resource '" ++ rNm ++ "'")
-            }
-            let borrowIdx = pushLocalDef(bcat(bone(104), uleb128(rIdx)))
-            pEntries = arrPush(pEntries, bcat(encodeName("self"), sleb128(borrowIdx)))
-          },
-          _ => ()
-        }
-        let mut pi2 = 0
-        while pi2 < arrLen(wf.params) {
-          let p = wf.params[pi2]
-          let pv = emitWitTyInInstance(p.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
-          pEntries = arrPush(pEntries, bcat(encodeName(p.witName), encodeCompValRef(pv)))
-          pi2 = pi2 + 1
-        }
-        let retVOpt = match wf.retTy {
-          SomeVal(rt) => SomeVal(emitWitTyInInstance(rt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
-          NoneVal => NoneVal
-        }
-        let fnTag = if wf.isAsync { 67 } else { 64 }
-        let fnTypeIdx = pushLocalDef(bcatAll([
-              bone(fnTag),
-              encodeVec(pEntries, fn(x) => x),
-              encodeCompResultList(retVOpt)
-        ]))
-        let expFnName = witExportFuncName(ifc, wf)
-        refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(4), bone(0), encodeName(expFnName), bone(1), uleb128(fnTypeIdx)])))
-        fi = fi + 1
-      }
+      funcsToExport.each(fn(wf) => {
+          let initPEntries: Array<ByteSeq> = match wf.kind {
+            WFMethod(rNm) => {
+              let rIdx = match smapGet(localTyByRowaName, rNm) {
+                SomeVal(idx) => idx,
+                NoneVal => fail(`component encoder error: missing resource '${rNm}'`)
+              }
+              let borrowIdx = pushLocalDef(bcat(bone(104), uleb128(rIdx)))
+              [bcat(encodeName("self"), sleb128(borrowIdx))]
+            },
+            _ => []
+          }
+          let pEntries = arrFold(wf.params, initPEntries, fn(acc, p) => {
+              let pv = emitWitTyInInstance(p.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
+              arrPush(acc, bcat(encodeName(p.witName), encodeCompValRef(pv)))
+          })
+          let retVOpt = match wf.retTy {
+            SomeVal(rt) => SomeVal(emitWitTyInInstance(rt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
+            NoneVal => NoneVal
+          }
+          let fnTag = if wf.isAsync { 67 } else { 64 }
+          let fnTypeIdx = pushLocalDef(bcatAll([
+                bone(fnTag),
+                encodeVec(pEntries, fn(x) => x),
+                encodeCompResultList(retVOpt)
+          ]))
+          let expFnName = witExportFuncName(ifc, wf)
+          refSet(declsRef, arrPush(refGet(declsRef), bcatAll([bone(4), bone(0), encodeName(expFnName), bone(1), uleb128(fnTypeIdx)])))
+      })
 
       bcat(bone(66), encodeVec(refGet(declsRef), fn(x) => x))
   })
@@ -1186,13 +1169,13 @@ pub fn encodeHostWitImportSections(
       }
 
       let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
-        let key = ifcId ++ "#" ++ witTypeName
+        let key = `${ifcId}#${witTypeName}`
         match smapGet(refGet(aliasedTypeCacheRef), key) {
           SomeVal(tIdx) => tIdx,
           NoneVal => {
             let instIdx = match smapGet(refGet(instByIfaceRef), ifcId) {
               SomeVal(ii) => ii,
-              NoneVal => fail("component encoder error: WIT interface '" ++ ifcId ++ "' was not imported before aliasing '" ++ witTypeName ++ "'")
+              NoneVal => fail(`component encoder error: WIT interface '${ifcId}' was not imported before aliasing '${witTypeName}'`)
             }
             let aliasBytes = bcatAll([bone(3), bone(0), uleb128(instIdx), encodeName(witTypeName)])
             pushSection(6, encodeVec([aliasBytes], fn(x) => x))
@@ -1204,33 +1187,26 @@ pub fn encodeHostWitImportSections(
         }
       }
 
-      let mut ii = 0
-      while ii < arrLen(ifaces) {
-        let ifc = ifaces[ii]
-        let outerRefs = collectWitIfaceOuterTypeRefs(reg, ifc)
-        let mut outerAliases: StrMap<Int> = smapEmpty()
-        let mut oi = 0
-        while oi < arrLen(outerRefs) {
-          let r = outerRefs[oi]
-          let outIdx = ensureAliasedIfaceType(r.srcSpec, r.srcWitName)
-          outerAliases = smapSet(outerAliases, r.rowaName, outIdx)
-          oi = oi + 1
-        }
+      ifaces.each(fn(ifc) => {
+          let outerRefs = collectWitIfaceOuterTypeRefs(reg, ifc)
+          let initAliases: StrMap<Int> = smapEmpty()
+          let outerAliases = arrFold(outerRefs, initAliases, fn(acc, r) => {
+              let outIdx = ensureAliasedIfaceType(r.srcSpec, r.srcWitName)
+              smapSet(acc, r.rowaName, outIdx)
+          })
 
-        let funcsToExport = funcsForIface(ifc)
-        let instTypeBytes = encodeWitIfaceInstanceType(reg, ifc, outerAliases, funcsToExport)
-        pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
-        let instTypeIdx = refGet(nextCompTypeIdx)
-        refSet(nextCompTypeIdx, instTypeIdx + 1)
+          let funcsToExport = funcsForIface(ifc)
+          let instTypeBytes = encodeWitIfaceInstanceType(reg, ifc, outerAliases, funcsToExport)
+          pushSection(7, encodeVec([instTypeBytes], fn(x) => x))
+          let instTypeIdx = refGet(nextCompTypeIdx)
+          refSet(nextCompTypeIdx, instTypeIdx + 1)
 
-        let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
-        pushSection(10, encodeVec([impBytes], fn(x) => x))
-        let compInstIdx = refGet(nextCompInstIdx)
-        refSet(nextCompInstIdx, compInstIdx + 1)
-        refSet(instByIfaceRef, smapSet(refGet(instByIfaceRef), ifc.canonId, compInstIdx))
-
-        ii = ii + 1
-      }
+          let impBytes = bcatAll([bone(0), encodeName(ifc.canonId), bone(5), uleb128(instTypeIdx)])
+          pushSection(10, encodeVec([impBytes], fn(x) => x))
+          let compInstIdx = refGet(nextCompInstIdx)
+          refSet(nextCompInstIdx, compInstIdx + 1)
+          refSet(instByIfaceRef, smapSet(refGet(instByIfaceRef), ifc.canonId, compInstIdx))
+      })
 
       {
         sections: refGet(sectionsRef),
@@ -1270,13 +1246,13 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       }
 
       let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
-        let key = ifcId ++ "#" ++ witTypeName
+        let key = `${ifcId}#${witTypeName}`
         match smapGet(refGet(aliasedTypeCacheRef), key) {
           SomeVal(tIdx) => tIdx,
           NoneVal => {
             let instIdx = match smapGet(refGet(compInstByIfaceRef), ifcId) {
               SomeVal(ii) => ii,
-              NoneVal => fail("component encoder error: WIT interface '" ++ ifcId ++ "' was not imported before aliasing '" ++ witTypeName ++ "'")
+              NoneVal => fail(`component encoder error: WIT interface '${ifcId}' was not imported before aliasing '${witTypeName}'`)
             }
             let aliasBytes = bcatAll([bone(3), bone(0), uleb128(instIdx), encodeName(witTypeName)])
             pushSection(6, encodeVec([aliasBytes], fn(x) => x))
@@ -1397,54 +1373,51 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       refSet(nextCoreFuncIdx, reallocFuncIdx + 1)
 
       // 3. Lower all used WIT imports (`"wasi"` core instance)!
-      let mut wasiCoreExports: Array<{ name: String, funcIdx: Int }> = []
-      let mut ui = 0
-      while ui < arrLen(spec.usedWitImports) {
-        match spec.usedWitImports[ui] {
-          UWIFunc(ifc, wf, coreImpName) => {
-            let compInstIdx = match smapGet(refGet(compInstByIfaceRef), ifc.canonId) {
-              SomeVal(idx) => idx,
-              NoneVal => fail("component encoder error: missing component instance for '" ++ ifc.canonId ++ "'")
-            }
-            let expFnName = witExportFuncName(ifc, wf)
-            pushSection(6, encodeVec([bcatAll([bone(1), bone(0), uleb128(compInstIdx), encodeName(expFnName)])], fn(x) => x))
-            let compFnIdx = refGet(nextCompFuncIdx)
-            refSet(nextCompFuncIdx, compFnIdx + 1)
+      let wasiCoreExports = arrMap(spec.usedWitImports, fn(uwi) => {
+          match uwi {
+            UWIFunc(ifc, wf, coreImpName) => {
+              let compInstIdx = match smapGet(refGet(compInstByIfaceRef), ifc.canonId) {
+                SomeVal(idx) => idx,
+                NoneVal => fail(`component encoder error: missing component instance for '${ifc.canonId}'`)
+              }
+              let expFnName = witExportFuncName(ifc, wf)
+              pushSection(6, encodeVec([bcatAll([bone(1), bone(0), uleb128(compInstIdx), encodeName(expFnName)])], fn(x) => x))
+              let compFnIdx = refGet(nextCompFuncIdx)
+              refSet(nextCompFuncIdx, compFnIdx + 1)
 
-            let cSig = resolveWitFuncCanon(spec.reg, ifc, wf, true)
-            let pNeeds = arrFold(cSig.paramTys, { mem: false, realloc: false }, fn(acc, pt) => {
-                let sub = canonTyNeedsMemOrRealloc(pt)
-                { mem: acc.mem || sub.mem, realloc: acc.realloc || sub.realloc }
-            })
-            let rNeeds = match cSig.retOpt {
-              SomeVal(rt) => canonTyNeedsMemOrRealloc(rt),
-              NoneVal => { mem: false, realloc: false }
+              let cSig = resolveWitFuncCanon(spec.reg, ifc, wf, true)
+              let pNeeds = arrFold(cSig.paramTys, { mem: false, realloc: false }, fn(acc, pt) => {
+                  let sub = canonTyNeedsMemOrRealloc(pt)
+                  { mem: acc.mem || sub.mem, realloc: acc.realloc || sub.realloc }
+              })
+              let rNeeds = match cSig.retOpt {
+                SomeVal(rt) => canonTyNeedsMemOrRealloc(rt),
+                NoneVal => { mem: false, realloc: false }
+              }
+              let needsMem = cSig.indirectParams || cSig.usesRetPtr || pNeeds.mem || rNeeds.mem
+              let needsRealloc = rNeeds.realloc
+              let hasUtf8 = pNeeds.mem || rNeeds.mem
+              let optsBytes = encodeCanonOpts(
+                hasUtf8,
+                if needsMem { SomeVal(coreMemIdx) } else { NoneVal },
+                if needsRealloc { SomeVal(reallocFuncIdx) } else { NoneVal },
+                wf.isAsync,
+                NoneVal
+              )
+              pushSection(8, encodeVec([bcatAll([bone(1), bone(0), uleb128(compFnIdx), optsBytes])], fn(x) => x))
+              let loweredCoreIdx = refGet(nextCoreFuncIdx)
+              refSet(nextCoreFuncIdx, loweredCoreIdx + 1)
+              { name: coreImpName, funcIdx: loweredCoreIdx }
+            },
+            UWIResDrop(ifc, resWitName, coreImpName) => {
+              let resCompTyIdx = ensureAliasedIfaceType(ifc.canonId, resWitName)
+              pushSection(8, encodeVec([bcat(bone(3), uleb128(resCompTyIdx))], fn(x) => x))
+              let dropCoreIdx = refGet(nextCoreFuncIdx)
+              refSet(nextCoreFuncIdx, dropCoreIdx + 1)
+              { name: coreImpName, funcIdx: dropCoreIdx }
             }
-            let needsMem = cSig.indirectParams || cSig.usesRetPtr || pNeeds.mem || rNeeds.mem
-            let needsRealloc = rNeeds.realloc
-            let hasUtf8 = pNeeds.mem || rNeeds.mem
-            let optsBytes = encodeCanonOpts(
-              hasUtf8,
-              if needsMem { SomeVal(coreMemIdx) } else { NoneVal },
-              if needsRealloc { SomeVal(reallocFuncIdx) } else { NoneVal },
-              wf.isAsync,
-              NoneVal
-            )
-            pushSection(8, encodeVec([bcatAll([bone(1), bone(0), uleb128(compFnIdx), optsBytes])], fn(x) => x))
-            let loweredCoreIdx = refGet(nextCoreFuncIdx)
-            refSet(nextCoreFuncIdx, loweredCoreIdx + 1)
-            wasiCoreExports = arrPush(wasiCoreExports, { name: coreImpName, funcIdx: loweredCoreIdx })
-          },
-          UWIResDrop(ifc, resWitName, coreImpName) => {
-            let resCompTyIdx = ensureAliasedIfaceType(ifc.canonId, resWitName)
-            pushSection(8, encodeVec([bcat(bone(3), uleb128(resCompTyIdx))], fn(x) => x))
-            let dropCoreIdx = refGet(nextCoreFuncIdx)
-            refSet(nextCoreFuncIdx, dropCoreIdx + 1)
-            wasiCoreExports = arrPush(wasiCoreExports, { name: coreImpName, funcIdx: dropCoreIdx })
           }
-        }
-        ui = ui + 1
-      }
+      })
 
       // 4. Emit `"cm"` Component Model concurrency intrinsics!
       let cmCoreExportsRef: Ref<Array<{ name: String, funcIdx: Int }>> = refNew([])
@@ -1478,94 +1451,85 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
         pushCanonIntrinsic("stream_u8_drop_w", bcat(bone(20), uleb128(streamU8TyIdx)))
       } else { () }
 
-      let mut fsi = 0
-      while fsi < arrLen(spec.usedFutures) {
-        let fs = spec.usedFutures[fsi]
-        let futTyIdx = match emitTopCanonRefRec(mkCanonFuture(fs.elemOpt)) {
-          CVTypeIdx(idx) => idx,
-          CVPrim(_) => 0
-        }
-        let elemNeeds = match fs.elemOpt {
-          SomeVal(et) => canonTyNeedsMemOrRealloc(et),
-          NoneVal => { mem: false, realloc: false }
-        }
-        match fs.newImportOpt {
-          SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(21), uleb128(futTyIdx))),
-          NoneVal => ()
-        }
-        match fs.readImportOpt {
-          SomeVal(nm) => {
-            let rOpts = encodeCanonOpts(
-              elemNeeds.mem,
-              SomeVal(coreMemIdx),
-              if elemNeeds.realloc { SomeVal(reallocFuncIdx) } else { NoneVal },
-              true,
-              NoneVal
-            )
-            pushCanonIntrinsic(nm, bcatAll([bone(22), uleb128(futTyIdx), rOpts]))
-          },
-          NoneVal => ()
-        }
-        match fs.writeImportOpt {
-          SomeVal(nm) => {
-            let wOpts = encodeCanonOpts(
-              elemNeeds.mem,
-              SomeVal(coreMemIdx),
-              NoneVal,
-              true,
-              NoneVal
-            )
-            pushCanonIntrinsic(nm, bcatAll([bone(23), uleb128(futTyIdx), wOpts]))
-          },
-          NoneVal => ()
-        }
-        match fs.dropRImportOpt {
-          SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(26), uleb128(futTyIdx))),
-          NoneVal => ()
-        }
-        match fs.dropWImportOpt {
-          SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(27), uleb128(futTyIdx))),
-          NoneVal => ()
-        }
-        fsi = fsi + 1
-      }
-
-      let mut exi = 0
-      while exi < arrLen(spec.witExports) {
-        let expSpec = spec.witExports[exi]
-        let mut efi = 0
-        while efi < arrLen(expSpec.funcs) {
-          let ef = expSpec.funcs[efi]
-          match ef.taskReturnImportOpt {
-            SomeVal(trName) => {
-              let retCanonOpt = match ef.wf.retTy {
-                SomeVal(rt) => SomeVal(resolveWitTyToCanon(spec.reg, expSpec.iface, rt)),
-                NoneVal => NoneVal
-              }
-              let retValRefOpt = match retCanonOpt {
-                SomeVal(ct) => SomeVal(emitTopCanonRefRec(ct)),
-                NoneVal => NoneVal
-              }
-              let trSig = computeTaskReturnSig(retCanonOpt)
-              let rNeeds = match retCanonOpt {
-                SomeVal(ct) => canonTyNeedsMemOrRealloc(ct),
-                NoneVal => { mem: false, realloc: false }
-              }
-              let trOpts = encodeCanonOpts(
-                rNeeds.mem,
-                if trSig.indirectParams || rNeeds.mem { SomeVal(coreMemIdx) } else { NoneVal },
-                NoneVal,
-                false,
+      spec.usedFutures.each(fn(fs) => {
+          let futTyIdx = match emitTopCanonRefRec(mkCanonFuture(fs.elemOpt)) {
+            CVTypeIdx(idx) => idx,
+            CVPrim(_) => 0
+          }
+          let elemNeeds = match fs.elemOpt {
+            SomeVal(et) => canonTyNeedsMemOrRealloc(et),
+            NoneVal => { mem: false, realloc: false }
+          }
+          match fs.newImportOpt {
+            SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(21), uleb128(futTyIdx))),
+            NoneVal => ()
+          }
+          match fs.readImportOpt {
+            SomeVal(nm) => {
+              let rOpts = encodeCanonOpts(
+                elemNeeds.mem,
+                SomeVal(coreMemIdx),
+                if elemNeeds.realloc { SomeVal(reallocFuncIdx) } else { NoneVal },
+                true,
                 NoneVal
               )
-              pushCanonIntrinsic(trName, bcatAll([bone(9), encodeCompResultList(retValRefOpt), trOpts]))
+              pushCanonIntrinsic(nm, bcatAll([bone(22), uleb128(futTyIdx), rOpts]))
             },
             NoneVal => ()
           }
-          efi = efi + 1
-        }
-        exi = exi + 1
-      }
+          match fs.writeImportOpt {
+            SomeVal(nm) => {
+              let wOpts = encodeCanonOpts(
+                elemNeeds.mem,
+                SomeVal(coreMemIdx),
+                NoneVal,
+                true,
+                NoneVal
+              )
+              pushCanonIntrinsic(nm, bcatAll([bone(23), uleb128(futTyIdx), wOpts]))
+            },
+            NoneVal => ()
+          }
+          match fs.dropRImportOpt {
+            SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(26), uleb128(futTyIdx))),
+            NoneVal => ()
+          }
+          match fs.dropWImportOpt {
+            SomeVal(nm) => pushCanonIntrinsic(nm, bcat(bone(27), uleb128(futTyIdx))),
+            NoneVal => ()
+          }
+      })
+
+      spec.witExports.each(fn(expSpec) => {
+          expSpec.funcs.each(fn(ef) => {
+              match ef.taskReturnImportOpt {
+                SomeVal(trName) => {
+                  let retCanonOpt = match ef.wf.retTy {
+                    SomeVal(rt) => SomeVal(resolveWitTyToCanon(spec.reg, expSpec.iface, rt)),
+                    NoneVal => NoneVal
+                  }
+                  let retValRefOpt = match retCanonOpt {
+                    SomeVal(ct) => SomeVal(emitTopCanonRefRec(ct)),
+                    NoneVal => NoneVal
+                  }
+                  let trSig = computeTaskReturnSig(retCanonOpt)
+                  let rNeeds = match retCanonOpt {
+                    SomeVal(ct) => canonTyNeedsMemOrRealloc(ct),
+                    NoneVal => { mem: false, realloc: false }
+                  }
+                  let trOpts = encodeCanonOpts(
+                    rNeeds.mem,
+                    if trSig.indirectParams || rNeeds.mem { SomeVal(coreMemIdx) } else { NoneVal },
+                    NoneVal,
+                    false,
+                    NoneVal
+                  )
+                  pushCanonIntrinsic(trName, bcatAll([bone(9), encodeCompResultList(retValRefOpt), trOpts]))
+                },
+                NoneVal => ()
+              }
+          })
+      })
 
       // 5. Embed & Instantiate Core Module 1 (`spec.mainCoreBytes`)!
       pushSection(1, bytesToByteSeq(spec.mainCoreBytes))
@@ -1607,141 +1571,127 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       refSet(nextCoreInstIdx, mainCoreInstIdx + 1)
 
       // 6. Lift & Export all WIT interfaces in `spec.witExports`!
-      let mut exIdx = 0
-      while exIdx < arrLen(spec.witExports) {
-        let expSpec = spec.witExports[exIdx]
-        let mut compInstExports: Array<ByteSeq> = []
-
-        if !expSpec.isRootWorld {
-          let mut eti = 0
-          while eti < arrLen(expSpec.iface.types) {
-            let td = expSpec.iface.types[eti]
-            let tIdx = match td.kind {
-              WTDUse(srcSpec, remoteRowaName) => {
-                let srcWitName = match lookupWitInterface(spec.reg, srcSpec) {
-                  SomeVal(srcIfc) => {
-                    match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
-                      SomeVal(srcTd) => srcTd.witName,
-                      NoneVal => fail("component encoder error: missing remote type '" ++ remoteRowaName ++ "' in '" ++ srcSpec ++ "'")
+      spec.witExports.each(fn(expSpec) => {
+          let typeExports: Array<ByteSeq> = if !expSpec.isRootWorld {
+            arrMap(expSpec.iface.types, fn(td) => {
+                let tIdx = match td.kind {
+                  WTDUse(srcSpec, remoteRowaName) => {
+                    let srcWitName = match lookupWitInterface(spec.reg, srcSpec) {
+                      SomeVal(srcIfc) => {
+                        match findWitTypeDefByRowaName(srcIfc, remoteRowaName) {
+                          SomeVal(srcTd) => srcTd.witName,
+                          NoneVal => fail(`component encoder error: missing remote type '${remoteRowaName}' in '${srcSpec}'`)
+                        }
+                      },
+                      NoneVal => fail(`component encoder error: unknown WIT interface '${srcSpec}'`)
                     }
+                    ensureAliasedIfaceType(srcSpec, srcWitName)
                   },
-                  NoneVal => fail("component encoder error: unknown WIT interface '" ++ srcSpec ++ "'")
+                  WTDResource(_) => fail(`component encoder error: exporting newly defined WIT resources is not yet supported ('${td.witName}')`),
+                  _ => {
+                    let ct = resolveNamedWitTyToCanon(spec.reg, expSpec.iface, td.rowaName)
+                    match emitTopCanonRefRec(ct) {
+                      CVTypeIdx(idx) => idx,
+                      CVPrim(pb) => pushCompDefType(`exp_alias:${expSpec.iface.canonId}#${td.witName}`, bone(pb))
+                    }
+                  }
                 }
-                ensureAliasedIfaceType(srcSpec, srcWitName)
-              },
-              WTDResource(_) => fail("component encoder error: exporting newly defined WIT resources is not yet supported ('" ++ td.witName ++ "')"),
-              _ => {
-                let ct = resolveNamedWitTyToCanon(spec.reg, expSpec.iface, td.rowaName)
-                match emitTopCanonRefRec(ct) {
-                  CVTypeIdx(idx) => idx,
-                  CVPrim(pb) => pushCompDefType("exp_alias:" ++ expSpec.iface.canonId ++ "#" ++ td.witName, bone(pb))
-                }
-              }
-            }
-            compInstExports = arrPush(compInstExports, bcatAll([
-                  bone(0), encodeName(td.witName), bone(3), uleb128(tIdx)
-            ]))
-            eti = eti + 1
+                bcatAll([bone(0), encodeName(td.witName), bone(3), uleb128(tIdx)])
+            })
+          } else {
+            []
           }
-        } else { () }
 
-        let mut efi = 0
-        while efi < arrLen(expSpec.funcs) {
-          let ef = expSpec.funcs[efi]
-          pushSection(6, encodeVec([
-                bcatAll([bone(0), bone(0), bone(1), uleb128(mainCoreInstIdx), encodeName(ef.coreEntryExport)])
-              ], fn(x) => x))
-          let entryCoreIdx = refGet(nextCoreFuncIdx)
-          refSet(nextCoreFuncIdx, entryCoreIdx + 1)
-
-          let cbIdxOpt = match ef.coreCallbackExportOpt {
-            SomeVal(cbName) => {
+          let funcExports = arrMap(expSpec.funcs, fn(ef) => {
               pushSection(6, encodeVec([
-                    bcatAll([bone(0), bone(0), bone(1), uleb128(mainCoreInstIdx), encodeName(cbName)])
+                    bcatAll([bone(0), bone(0), bone(1), uleb128(mainCoreInstIdx), encodeName(ef.coreEntryExport)])
                   ], fn(x) => x))
-              let cbIdx = refGet(nextCoreFuncIdx)
-              refSet(nextCoreFuncIdx, cbIdx + 1)
-              SomeVal(cbIdx)
-            },
-            NoneVal => NoneVal
-          }
+              let entryCoreIdx = refGet(nextCoreFuncIdx)
+              refSet(nextCoreFuncIdx, entryCoreIdx + 1)
 
-          let mut pRefs: Array<ByteSeq> = []
-          let mut pNeeds = { mem: false, realloc: false }
-          let mut pi3 = 0
-          while pi3 < arrLen(ef.wf.params) {
-            let p = ef.wf.params[pi3]
-            let ct = resolveWitTyToCanon(spec.reg, expSpec.iface, p.ty)
-            let sub = canonTyNeedsMemOrRealloc(ct)
-            pNeeds = { mem: pNeeds.mem || sub.mem, realloc: pNeeds.realloc || sub.realloc }
-            let vr = emitTopCanonRefRec(ct)
-            pRefs = arrPush(pRefs, bcat(encodeName(p.witName), encodeCompValRef(vr)))
-            pi3 = pi3 + 1
-          }
-          let retCanonOpt = match ef.wf.retTy {
-            SomeVal(rt) => SomeVal(resolveWitTyToCanon(spec.reg, expSpec.iface, rt)),
-            NoneVal => NoneVal
-          }
-          let rNeeds = match retCanonOpt {
-            SomeVal(ct) => canonTyNeedsMemOrRealloc(ct),
-            NoneVal => { mem: false, realloc: false }
-          }
-          let retRefOpt = match retCanonOpt {
-            SomeVal(ct) => SomeVal(emitTopCanonRefRec(ct)),
-            NoneVal => NoneVal
-          }
+              let cbIdxOpt = match ef.coreCallbackExportOpt {
+                SomeVal(cbName) => {
+                  pushSection(6, encodeVec([
+                        bcatAll([bone(0), bone(0), bone(1), uleb128(mainCoreInstIdx), encodeName(cbName)])
+                      ], fn(x) => x))
+                  let cbIdx = refGet(nextCoreFuncIdx)
+                  refSet(nextCoreFuncIdx, cbIdx + 1)
+                  SomeVal(cbIdx)
+                },
+                NoneVal => NoneVal
+              }
 
-          let liftSig = resolveWitFuncCanon(spec.reg, expSpec.iface, ef.wf, false)
-          let fnTag = if ef.wf.isAsync { 67 } else { 64 }
-          let compFnTypeBytes = bcatAll([
-              bone(fnTag),
-              encodeVec(pRefs, fn(x) => x),
-              encodeCompResultList(retRefOpt)
-          ])
-          pushSection(7, encodeVec([compFnTypeBytes], fn(x) => x))
-          let compFnTypeIdx = refGet(nextCompTypeIdx)
-          refSet(nextCompTypeIdx, compFnTypeIdx + 1)
+              let initPAcc: { refs: Array<ByteSeq>, mem: Bool, realloc: Bool } = { refs: [], mem: false, realloc: false }
+              let pNeeds = arrFold(ef.wf.params, initPAcc, fn(acc, p) => {
+                  let ct = resolveWitTyToCanon(spec.reg, expSpec.iface, p.ty)
+                  let sub = canonTyNeedsMemOrRealloc(ct)
+                  let vr = emitTopCanonRefRec(ct)
+                  {
+                    refs: arrPush(acc.refs, bcat(encodeName(p.witName), encodeCompValRef(vr))),
+                    mem: acc.mem || sub.mem,
+                    realloc: acc.realloc || sub.realloc
+                  }
+              })
+              let retCanonOpt = match ef.wf.retTy {
+                SomeVal(rt) => SomeVal(resolveWitTyToCanon(spec.reg, expSpec.iface, rt)),
+                NoneVal => NoneVal
+              }
+              let rNeeds = match retCanonOpt {
+                SomeVal(ct) => canonTyNeedsMemOrRealloc(ct),
+                NoneVal => { mem: false, realloc: false }
+              }
+              let retRefOpt = match retCanonOpt {
+                SomeVal(ct) => SomeVal(emitTopCanonRefRec(ct)),
+                NoneVal => NoneVal
+              }
 
-          let needsMem = liftSig.indirectParams || (!ef.wf.isAsync && liftSig.usesRetPtr) || pNeeds.mem || rNeeds.mem
-          let needsRealloc = pNeeds.realloc
-          let hasUtf8 = pNeeds.mem || rNeeds.mem
-          let liftOpts = encodeCanonOpts(
-            hasUtf8,
-            if needsMem { SomeVal(coreMemIdx) } else { NoneVal },
-            if needsRealloc { SomeVal(reallocFuncIdx) } else { NoneVal },
-            ef.wf.isAsync,
-            cbIdxOpt
-          )
-          pushSection(8, encodeVec([
-                bcatAll([bone(0), bone(0), uleb128(entryCoreIdx), liftOpts, uleb128(compFnTypeIdx)])
-              ], fn(x) => x))
-          let liftedCompFnIdx = refGet(nextCompFuncIdx)
-          refSet(nextCompFuncIdx, liftedCompFnIdx + 1)
+              let liftSig = resolveWitFuncCanon(spec.reg, expSpec.iface, ef.wf, false)
+              let fnTag = if ef.wf.isAsync { 67 } else { 64 }
+              let compFnTypeBytes = bcatAll([
+                  bone(fnTag),
+                  encodeVec(pNeeds.refs, fn(x) => x),
+                  encodeCompResultList(retRefOpt)
+              ])
+              pushSection(7, encodeVec([compFnTypeBytes], fn(x) => x))
+              let compFnTypeIdx = refGet(nextCompTypeIdx)
+              refSet(nextCompTypeIdx, compFnTypeIdx + 1)
 
-          compInstExports = arrPush(compInstExports, bcatAll([
-                bone(0), encodeName(witExportFuncName(expSpec.iface, ef.wf)), bone(1), uleb128(liftedCompFnIdx)
-          ]))
-          efi = efi + 1
-        }
+              let needsMem = liftSig.indirectParams || (!ef.wf.isAsync && liftSig.usesRetPtr) || pNeeds.mem || rNeeds.mem
+              let needsRealloc = pNeeds.realloc
+              let hasUtf8 = pNeeds.mem || rNeeds.mem
+              let liftOpts = encodeCanonOpts(
+                hasUtf8,
+                if needsMem { SomeVal(coreMemIdx) } else { NoneVal },
+                if needsRealloc { SomeVal(reallocFuncIdx) } else { NoneVal },
+                ef.wf.isAsync,
+                cbIdxOpt
+              )
+              pushSection(8, encodeVec([
+                    bcatAll([bone(0), bone(0), uleb128(entryCoreIdx), liftOpts, uleb128(compFnTypeIdx)])
+                  ], fn(x) => x))
+              let liftedCompFnIdx = refGet(nextCompFuncIdx)
+              refSet(nextCompFuncIdx, liftedCompFnIdx + 1)
 
-        if expSpec.isRootWorld {
-          let mut wi = 0
-          while wi < arrLen(compInstExports) {
-            pushSection(11, encodeVec([bcat(compInstExports[wi], bone(0))], fn(x) => x))
-            wi = wi + 1
+              bcatAll([
+                  bone(0), encodeName(witExportFuncName(expSpec.iface, ef.wf)), bone(1), uleb128(liftedCompFnIdx)
+              ])
+          })
+          let compInstExports = arrConcat(typeExports, funcExports)
+
+          if expSpec.isRootWorld {
+            compInstExports.each(fn(cie) => {
+                pushSection(11, encodeVec([bcat(cie, bone(0))], fn(x) => x))
+            })
+          } else {
+            pushSection(5, encodeVec([bcat(bone(1), encodeVec(compInstExports, fn(x) => x))], fn(x) => x))
+            let expCompInstIdx = refGet(nextCompInstIdx)
+            refSet(nextCompInstIdx, expCompInstIdx + 1)
+            pushSection(11, encodeVec([
+                  bcatAll([bone(0), encodeName(expSpec.iface.canonId), bone(5), uleb128(expCompInstIdx), bone(0)])
+                ], fn(x) => x))
+            refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
           }
-        } else {
-          pushSection(5, encodeVec([bcat(bone(1), encodeVec(compInstExports, fn(x) => x))], fn(x) => x))
-          let expCompInstIdx = refGet(nextCompInstIdx)
-          refSet(nextCompInstIdx, expCompInstIdx + 1)
-          pushSection(11, encodeVec([
-                bcatAll([bone(0), encodeName(expSpec.iface.canonId), bone(5), uleb128(expCompInstIdx), bone(0)])
-              ], fn(x) => x))
-          refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
-        }
-
-        exIdx = exIdx + 1
-      }
+      })
 
       let compHeader = bmany([0, 97, 115, 109, 13, 0, 1, 0])
       byteSeqToBytes(bcat(compHeader, bcatAll(refGet(sectionsRef))))

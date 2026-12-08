@@ -1,4 +1,4 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
 import { minInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
 import { strJoin, strStartsWith, strSplit } from "std/string"
@@ -7,14 +7,12 @@ import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, map
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
-  WorldDecl, Program, BinOp, TyExpr, Pattern, PatWild, PatVar, PatLitInt, PatLitBool,
-  PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, HandlerClause
+  WorldDecl, Program, BinOp, TyExpr, Pattern(..), Expr, HandlerClause
 } from "../frontend/syntax.rowa"
 import {
-  Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum,
-  TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend,
+  Ty(..), Row(..),
   TraitConstraint, ForbidSpawnArg, Scheme,
-  TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr,
+  TPat(..),
   TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl,
   TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface,
   EnvEntry, WantedConstraint, InferSt, InferCtx,
@@ -30,7 +28,7 @@ fn mergeDisjointBinds(
 ) -> Array<{ name: String, ty: Ty }> {
   arrFold(b2, b1, fn(acc, kv) => {
       if arrAny(acc, fn(ex) => ex.name == kv.name) {
-        fail("duplicate pattern variable '" ++ kv.name ++ "' in the same pattern")
+        fail(`duplicate pattern variable '${kv.name}' in the same pattern`)
       } else {
         arrPush(acc, kv)
       }
@@ -97,7 +95,7 @@ pub fn inferPat(
     PatRecord(fields) => {
       let _ = arrFold(fields, [], fn(seen, f) => {
           if arrContainsStr(seen, f.label) {
-            fail("duplicate field '" ++ f.label ++ "' in record pattern")
+            fail(`duplicate field '${f.label}' in record pattern`)
           } else {
             arrPush(seen, f.label)
           }
@@ -130,10 +128,10 @@ pub fn inferPat(
         SomeVal(eInfo) => {
           let ctorEntry = match arrFind(eInfo.ctors, fn(c) => c.name == ctorName) {
             SomeVal(c) => c,
-            NoneVal => fail("enum '" ++ eInfo.name ++ "' has no constructor '" ++ ctorName ++ "'")
+            NoneVal => fail(`enum '${eInfo.name}' has no constructor '${ctorName}'`)
           }
           if arrLen(subPats) != arrLen(ctorEntry.fields) {
-            fail("pattern '" ++ ctorName ++ "' expects " ++ intToStr(arrLen(ctorEntry.fields)) ++ " binding(s), got " ++ intToStr(arrLen(subPats)))
+            fail(`pattern '${ctorName}' expects ${arrLen(ctorEntry.fields)} binding(s), got ${arrLen(subPats)}`)
           } else {
             let inst = arrFold(eInfo.tyVars, { tm: [], instArgs: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
@@ -148,7 +146,7 @@ pub fn inferPat(
         },
         NoneVal => {
           if arrLen(subPats) > 1 {
-            fail("structural variant pattern '" ++ ctorName ++ "' takes at most 1 payload pattern, got " ++ intToStr(arrLen(subPats)))
+            fail(`structural variant pattern '${ctorName}' takes at most 1 payload pattern, got ${arrLen(subPats)}`)
           } else if arrLen(subPats) == 0 {
             let restRow = freshRowVar(st)
             unifyTy(st, expectedTy, TVariant(RExtend(ctorName, TUnit, restRow)))
@@ -182,7 +180,7 @@ pub fn inferPat(
                 unifyTy(st, b1.ty, b2.ty)
                 { name: b1.name, ty: zonkTy(st, b1.ty) }
               },
-              NoneVal => fail("OR-pattern variable '" ++ b1.name ++ "' is not bound in all alternatives")
+              NoneVal => fail(`OR-pattern variable '${b1.name}' is not bound in all alternatives`)
             }
         })
         { tpat: TPOr(r1.tpat, r2.tpat, zonkTy(st, expectedTy)), binds: unifiedBinds }
@@ -285,7 +283,7 @@ fn checkIntLiteralsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, restTys) {
-      SomeVal(w) => SomeVal(intToStr(target) ++ " (" ++ w ++ ")"),
+      SomeVal(w) => SomeVal(`${target} (${w})`),
       NoneVal => checkIntLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
     }
   }
@@ -316,7 +314,7 @@ fn checkStrLiteralsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, restTys) {
-      SomeVal(w) => SomeVal("\"" ++ target ++ "\" (" ++ w ++ ")"),
+      SomeVal(w) => SomeVal(`"${target}" (${w})`),
       NoneVal => checkStrLiteralsLoop(st, enums, matrix, restTys, lits, i + 1)
     }
   }
@@ -365,7 +363,7 @@ fn checkEnumCtorsLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, arrConcat(instFields, restTys)) {
-      SomeVal(_) => SomeVal("missing enum case '" ++ enumName ++ "." ++ c.name ++ "' in match"),
+      SomeVal(_) => SomeVal(`missing enum case '${enumName}.${c.name}' in match`),
       NoneVal => checkEnumCtorsLoop(st, enums, enumName, tm, ctors, matrix, restTys, i + 1)
     }
   }
@@ -403,7 +401,7 @@ fn checkVariantCasesLoop(
         }
     })
     match checkExhaustiveMatrix(st, enums, spec, arrConcat([pTy], restTys)) {
-      SomeVal(_) => SomeVal("missing variant case '" ++ c.label ++ "'"),
+      SomeVal(_) => SomeVal(`missing variant case '${c.label}'`),
       NoneVal => checkVariantCasesLoop(st, enums, cases, matrix, restTys, i + 1)
     }
   }
@@ -439,10 +437,10 @@ pub fn checkExhaustiveMatrix(
         },
         TBool => {
           match checkBoolCases(st, enums, matrix, restTys, true) {
-            SomeVal(m) => SomeVal("missing boolean case '" ++ m ++ "'"),
+            SomeVal(m) => SomeVal(`missing boolean case '${m}'`),
             NoneVal => {
               match checkBoolCases(st, enums, matrix, restTys, false) {
-                SomeVal(m) => SomeVal("missing boolean case '" ++ m ++ "'"),
+                SomeVal(m) => SomeVal(`missing boolean case '${m}'`),
                 NoneVal => NoneVal
               }
             }
@@ -497,7 +495,7 @@ pub fn checkExhaustiveMatrix(
         TEnum(enumName, tyArgs) => {
           let eInfo = match smapGet(enums, enumName) {
             SomeVal(info) => info,
-            NoneVal => fail("unknown enum '" ++ enumName ++ "'")
+            NoneVal => fail(`unknown enum '${enumName}'`)
           }
           let usedNames = arrFold(matrix, [], fn(acc, row) => {
               match row[0] {
@@ -513,7 +511,7 @@ pub fn checkExhaustiveMatrix(
                   SomeVal(mc) => mc.name,
                   NoneVal => "_"
                 }
-                SomeVal("missing enum case '" ++ enumName ++ "." ++ missingCtor ++ "' in match")
+                SomeVal(`missing enum case '${enumName}.${missingCtor}' in match`)
               },
               NoneVal => {
                 let usedCtors = arrFilter(eInfo.ctors, fn(c) => arrContainsStr(usedNames, c.name))

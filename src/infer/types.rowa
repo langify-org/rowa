@@ -1,10 +1,16 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
+import { Step(..), loop } from "std/loop"
 import { minInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
 import { strJoin, strStartsWith, strSplit } from "std/string"
 import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapRemove, smapFold, smapValues, StrMap, Map } from "std/map"
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
-import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "../frontend/syntax.rowa"
+import {
+  EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
+  TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
+  WorldDecl, Program,
+  BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
+} from "../frontend/syntax.rowa"
 
 // src/infer/types.rowa — Core Typed AST, Scoped Row Polymorphism & O(1) Union-Find Unifier
 //
@@ -94,9 +100,6 @@ pub enum TExpr {
   TELetMut(String, TExpr, Ty, TExpr, Ty),
   TEMutVarGet(String, Ty),
   TEMutAssign(String, TExpr, Ty),
-  TEWhile(TExpr, TExpr),
-  TEBreak(Ty),
-  TEContinue(Ty),
   TEIf(TExpr, TExpr, TExpr, Ty),
   TELam(Array<{ name: String, ty: Ty }>, TExpr, Row, Ty),
   TEApp(TExpr, Array<TExpr>, Row, Ty),
@@ -237,9 +240,6 @@ pub fn texprTy(e: TExpr) -> Ty {
     TELetMut(_, _, _, _, t) => t,
     TEMutVarGet(_, t) => t,
     TEMutAssign(_, _, _) => TUnit,
-    TEWhile(_, _) => TUnit,
-    TEBreak(t) => t,
-    TEContinue(t) => t,
     TEIf(_, _, _, t) => t,
     TELam(_, _, _, t) => t,
     TEApp(_, _, _, t) => t,
@@ -279,24 +279,24 @@ pub fn ppEffRow(r: Row) -> String {
         TUnit => it.label,
         TEnum(en, as) => {
           if en == "$args" {
-            it.label ++ "<" ++ strJoin(arrMap(as, ppTy), ", ") ++ ">"
+            `${it.label}<${strJoin(arrMap(as, ppTy), ", ")}>`
           } else {
-            it.label ++ "<" ++ ppTy(it.ty) ++ ">"
+            `${it.label}<${ppTy(it.ty)}>`
           }
         },
-        t => it.label ++ "<" ++ ppTy(t) ++ ">"
+        t => `${it.label}<${ppTy(t)}>`
       }
   })
   let empty = arrLen(names) == 0
   match flat.tail {
     NoneVal => {
-      if empty { "" } else { " / { " ++ strJoin(names, ", ") ++ " }" }
+      if empty { "" } else { ` / { ${strJoin(names, ", ")} }` }
     },
     SomeVal(rv) => {
       if empty {
-        " / {r" ++ intToStr(rv) ++ "}"
+        ` / {r${rv}}`
       } else {
-        " / { " ++ strJoin(names, ", ") ++ " | r" ++ intToStr(rv) ++ " }"
+        ` / { ${strJoin(names, ", ")} | r${rv} }`
       }
     }
   }
@@ -311,21 +311,21 @@ pub fn ppTy(t: Ty) -> String {
     TStr => "String",
     TBytes => "Bytes",
     TUnit => "Unit",
-    TRegion(id) => "h" ++ intToStr(id),
-    TArray(elem) => "Array<" ++ ppTy(elem) ++ ">",
-    TRef(h, inner) => "Ref<" ++ ppTy(h) ++ ", " ++ ppTy(inner) ++ ">",
+    TRegion(id) => `h${id}`,
+    TArray(elem) => `Array<${ppTy(elem)}>`,
+    TRef(h, inner) => `Ref<${ppTy(h)}, ${ppTy(inner)}>`,
     TEnum(name, args) => {
       if name == "$args" {
-        "<" ++ strJoin(arrMap(args, ppTy), ", ") ++ ">"
+        `<${strJoin(arrMap(args, ppTy), ", ")}>`
       } else if arrLen(args) == 0 {
         name
       } else {
-        name ++ "<" ++ strJoin(arrMap(args, ppTy), ", ") ++ ">"
+        `${name}<${strJoin(arrMap(args, ppTy), ", ")}>`
       }
     },
-    TVar(id) => "t" ++ intToStr(id),
+    TVar(id) => `t${id}`,
     TArrow(ps, ret, eff) => {
-      "(" ++ strJoin(arrMap(ps, ppTy), ", ") ++ ") -> " ++ ppTy(ret) ++ ppEffRow(eff)
+      `(${strJoin(arrMap(ps, ppTy), ", ")}) -> ${ppTy(ret)}${ppEffRow(eff)}`
     },
     TRecord(r) => {
       let flat = flattenRow(r)
@@ -336,42 +336,46 @@ pub fn ppTy(t: Ty) -> String {
           if n == 0 {
             false
           } else {
-            let mut idx = 0
-            let mut ok = true
-            while idx < n && ok {
-              let want = "_" ++ intToStr(idx)
-              if !arrAny(flat.items, fn(it) => it.label == want) {
-                ok = false
-              }
-              idx = idx + 1
-            }
-            ok
+            loop(0, fn(idx) => {
+                if idx >= n {
+                  Done(true)
+                } else {
+                  let want = `_${idx}`
+                  if arrAny(flat.items, fn(it) => it.label == want) {
+                    Next(idx + 1)
+                  } else {
+                    Done(false)
+                  }
+                }
+            })
           }
         }
       }
       if isTuple {
-        let mut idx = 0
-        let mut elemStrs = []
-        while idx < n {
-          let want = "_" ++ intToStr(idx)
-          match arrFind(flat.items, fn(it) => it.label == want) {
-            SomeVal(it) => { elemStrs = arrPush(elemStrs, ppTy(it.ty)) },
-            NoneVal => ()
-          }
-          idx = idx + 1
-        }
+        let elemStrs = loop({ idx: 0, acc: [] }, fn(s) => {
+            if s.idx >= n {
+              Done(s.acc)
+            } else {
+              let want = `_${s.idx}`
+              let nextAcc = match arrFind(flat.items, fn(it) => it.label == want) {
+                SomeVal(it) => arrPush(s.acc, ppTy(it.ty)),
+                NoneVal => s.acc
+              }
+              Next({ idx: s.idx + 1, acc: nextAcc })
+            }
+        })
         if n == 1 {
-          "(" ++ elemStrs[0] ++ ",)"
+          `(${elemStrs[0]},)`
         } else {
-          "(" ++ strJoin(elemStrs, ", ") ++ ")"
+          `(${strJoin(elemStrs, ", ")})`
         }
       } else {
-        let fs = arrMap(flat.items, fn(it) => it.label ++ ": " ++ ppTy(it.ty))
+        let fs = arrMap(flat.items, fn(it) => `${it.label}: ${ppTy(it.ty)}`)
         let tailStr = match flat.tail {
           NoneVal => "",
-          SomeVal(rv) => if arrLen(fs) == 0 { "r" ++ intToStr(rv) } else { " | r" ++ intToStr(rv) }
+          SomeVal(rv) => if arrLen(fs) == 0 { `r${rv}` } else { ` | r${rv}` }
         }
-        "{ " ++ strJoin(fs, ", ") ++ tailStr ++ " }"
+        `{ ${strJoin(fs, ", ")}${tailStr} }`
       }
     },
     TVariant(r) => {
@@ -379,14 +383,14 @@ pub fn ppTy(t: Ty) -> String {
       let cs = arrMap(flat.items, fn(it) => {
           match it.ty {
             TUnit => it.label,
-            _ => it.label ++ "(" ++ ppTy(it.ty) ++ ")"
+            _ => `${it.label}(${ppTy(it.ty)})`
           }
       })
       let tailStr = match flat.tail {
         NoneVal => "",
-        SomeVal(rv) => if arrLen(cs) == 0 { "r" ++ intToStr(rv) } else { " | r" ++ intToStr(rv) }
+        SomeVal(rv) => if arrLen(cs) == 0 { `r${rv}` } else { ` | r${rv}` }
       }
-      "[ " ++ strJoin(cs, " | ") ++ tailStr ++ " ]"
+      `[ ${strJoin(cs, " | ")}${tailStr} ]`
     }
   }
 }
@@ -409,11 +413,10 @@ pub fn collectTPatNames(pat: TPat, acc: Array<String>) -> Array<String> / {} {
 pub fn containsTResume(e: TExpr) -> Bool / {} {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => false,
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => false,
     TEResume(_, _) => true,
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) => containsTResume(x),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => containsTResume(l) || containsTResume(r),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => containsTResume(l) || containsTResume(r),
     TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => containsTResume(v) || containsTResume(b),
     TEIf(c, tb, eb, _) => containsTResume(c) || containsTResume(tb) || containsTResume(eb),
     TELam(_, b, _, _) => containsTResume(b),
@@ -516,9 +519,6 @@ pub fn mapChildrenTExpr(
     TELetMut(x, v, vt, b, t) => TELetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
     TEMutVarGet(x, t) => TEMutVarGet(x, fTy(t)),
     TEMutAssign(x, r, vt) => TEMutAssign(x, fExpr(r), fTy(vt)),
-    TEWhile(c, b) => TEWhile(fExpr(c), fExpr(b)),
-    TEBreak(t) => TEBreak(fTy(t)),
-    TEContinue(t) => TEContinue(fTy(t)),
     TEIf(c, tb, eb, t) => TEIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),
     TELam(ps, b, eff, t) => {
       let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: fTy(p.ty) })
@@ -606,8 +606,7 @@ pub type InferCtx = {
   activeLocals: Array<String>,
   frameId: Int,
   resumeCtx: Opt<{ opRet: Ty, handleRes: Ty, outerEff: Row, clauseFrame: Int }>,
-  lamRowTails: Opt<Ref<Array<Int>>>,
-  inLoop: Bool
+  lamRowTails: Opt<Ref<Array<Int>>>
 }
 
 pub fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {

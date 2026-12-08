@@ -1,25 +1,24 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
+import { Step(..), loop, repeat, range } from "std/loop"
 import { minInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
 import { strJoin, strStartsWith, strSplit } from "std/string"
 import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapRemove, smapFold, smapValues, StrMap, Map } from "std/map"
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
-import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "../frontend/syntax.rowa"
+import {
+  collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl,
+  EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl,
+  ImportItem, ImportDecl, WorldDecl, Program,
+  BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
+} from "../frontend/syntax.rowa"
 
 import {
-  Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum,
-  TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend,
+  Ty(..), Row(..),
   TraitConstraint, ForbidSpawnArg, Scheme,
-  TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr,
-  TExpr, TELitInt, TELitInt64, TELitFloat, TELitBool, TELitStr, TELitUnit,
-  TELocalVar, TESccFnRef, TETopFnRef, TEBuiltin, TEUnaryNeg, TEUnaryNot, TEBinOp,
-  TELetIn, TELetMut, TEMutVarGet, TEMutAssign, TEWhile, TEBreak, TEContinue,
-  TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField,
-  TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume,
-  THandlerClause, THClause,
+  TPat(..), TExpr(..), THandlerClause(..),
   TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo,
   TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface,
-  EnvEntry, EnvLocal, EnvMutLocal, EnvScc, EnvPoly, EnvBuiltin,
+  EnvEntry(..),
   WantedConstraint, InferSt, InferCtx, TyNameEnv,
   texprTy, flattenRow, ppEffRow, ppTy, tyHeadKeyOpt,
   mkInferStWithSpans, mkInferSt, addWanted, pushUniqueConstraint,
@@ -56,7 +55,7 @@ fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkEx
     },
     ELam(params, body) => {
       if arrLen(params) == 0 {
-        let tBody = inferExpr(st, { ...ctx, currEff: innerEff, inLoop: false }, body)
+        let tBody = inferExpr(st, { ...ctx, currEff: innerEff }, body)
         unifyTy(st, resTy, texprTy(tBody))
         let zEff = zonkRow(st, innerEff)
         let zRes = zonkTy(st, resTy)
@@ -117,8 +116,7 @@ fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, res
         let innerCtx = {
           ...ctx,
           env: smapSet(ctx.env, pName, EnvLocal(scopeTy)),
-          currEff: innerEff,
-          inLoop: false
+          currEff: innerEff
         }
         let tBody = inferExpr(st, innerCtx, body)
         unifyTy(st, resTy, texprTy(tBody))
@@ -144,7 +142,7 @@ fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, res
 
 fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args: Array<Expr>) -> TExpr {
   if arrLen(args) != arity {
-    fail("builtin '" ++ bName ++ "' expects " ++ intToStr(arity) ++ " argument(s), got " ++ intToStr(arrLen(args)))
+    fail(`builtin '${bName}' expects ${arity} argument(s), got ${arrLen(args)}`)
   } else if bName == "runSt" {
     let regId = freshId(st)
     let regTy = TRegion(regId)
@@ -422,7 +420,7 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
             let env1 = arrFold(indexed, ctx.env, fn(e, it) => smapSet(e, it.name, EnvLocal(it.ty)))
             let lamEff = freshRowVar(st)
             let reqTails = refNew([])
-            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails), inLoop: false }, body)
+            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails) }, body)
             finalizeLamRowTails(st, lamEff, refGet(reqTails))
             let retTy = zonkTy(st, texprTy(tBody))
             let effRow = zonkRow(st, lamEff)
@@ -533,7 +531,7 @@ fn inferTraitMethodCall(
   let totalGot = hasRecv + arrLen(rawArgs)
   let totalExp = arrLen(mInfo.paramTys)
   if totalGot != totalExp {
-    fail("trait method '" ++ trInfo.name ++ "." ++ mInfo.name ++ "' expects " ++ intToStr(totalExp) ++ " argument(s), got " ++ intToStr(totalGot))
+    fail(`trait method '${trInfo.name}.${mInfo.name}' expects ${totalExp} argument(s), got ${totalGot}`)
   } else {
     let selfTy = freshTyVar(st)
     let exBuild = arrFold(mInfo.extraTyVars, { tm: mapSetInt([], mInfo.selfTyVar, selfTy), exArgs: [] }, fn(acc, tv) => {
@@ -583,6 +581,32 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     ELitFloat(s) => TELitFloat(s),
     ELitBool(b) => TELitBool(b),
     ELitStr(s) => TELitStr(s),
+    ETemplate(head, parts) => {
+      let initOpt = if strLen(head) > 0 { SomeVal(TELitStr(head)) } else { NoneVal }
+      let builtOpt = arrFold(parts, initOpt, fn(accOpt, p) => {
+          let tSub = inferExpr(st, ctx, p.expr)
+          let subTy = zonkTy(st, texprTy(tSub))
+          addWanted(st, "Display", subTy)
+          let dispCall = TETraitCall("Display", "display", subTy, [], [], [tSub], REmpty, TStr)
+          let withExpr = match accOpt {
+            SomeVal(prev) => SomeVal(TEBinOp(OpStrConcat, prev, dispCall, TStr)),
+            NoneVal => SomeVal(dispCall)
+          }
+          if strLen(p.suffix) > 0 {
+            let sufLit = TELitStr(p.suffix)
+            match withExpr {
+              SomeVal(prev2) => SomeVal(TEBinOp(OpStrConcat, prev2, sufLit, TStr)),
+              NoneVal => SomeVal(sufLit)
+            }
+          } else {
+            withExpr
+          }
+      })
+      match builtOpt {
+        SomeVal(res) => res,
+        NoneVal => TELitStr("")
+      }
+    },
     ELitUnit => TELitUnit,
 
     EVar(name) => {
@@ -741,30 +765,6 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
-    EWhile(cond, body) => {
-      let tCond = inferExpr(st, ctx, cond)
-      unifyTy(st, texprTy(tCond), TBool)
-      let tBody = inferExpr(st, { ...ctx, inLoop: true }, body)
-      unifyTy(st, texprTy(tBody), TUnit)
-      TEWhile(tCond, tBody)
-    },
-
-    EBreak => {
-      if !ctx.inLoop {
-        fail("type error: 'break' can only be used inside a 'while' loop")
-      } else {
-        TEBreak(freshTyVar(st))
-      }
-    },
-
-    EContinue => {
-      if !ctx.inLoop {
-        fail("type error: 'continue' can only be used inside a 'while' loop")
-      } else {
-        TEContinue(freshTyVar(st))
-      }
-    },
-
     EIf(cond, thenBr, elseBr) => {
       let tCond = inferExpr(st, ctx, cond)
       unifyTy(st, texprTy(tCond), TBool)
@@ -781,7 +781,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       })
       let lamEff = freshRowVar(st)
       let reqTails = refNew([])
-      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails), inLoop: false }, body)
+      let tBody = inferExpr(st, { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: SomeVal(reqTails) }, body)
       finalizeLamRowTails(st, lamEff, refGet(reqTails))
       let retTy = zonkTy(st, texprTy(tBody))
       let effRow = zonkRow(st, lamEff)
@@ -981,7 +981,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   { pairs: arrPush(acc.pairs, { name: nm, ty: pt }), env: smapSet(acc.env, nm, EnvLocal(pt)) }
               })
               let lamEff = freshRowVar(st)
-              let lamCtx = { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st), inLoop: false }
+              let lamCtx = { ...ctx, env: built.env, currEff: lamEff, activeLocals: [], frameId: freshId(st) }
               let tCall = inferTraitMethodCall(st, lamCtx, trInfo, mInfo, NoneVal, pExprs)
               let retTy = zonkTy(st, texprTy(tCall))
               let effRow = zonkRow(st, lamEff)
@@ -1192,8 +1192,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     ...ctx,
                     env: pBuild.env,
                     currEff: outerEff,
-                    resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId }),
-                    inLoop: false
+                    resumeCtx: SomeVal({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId })
                   }
                   let tClauseBody = inferExpr(st, clCtx, cb)
                   unifyTy(st, texprTy(tClauseBody), resTy)
@@ -1282,9 +1281,8 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     ELitFloat(_) => acc,
     ELitBool(_) => acc,
     ELitStr(_) => acc,
+    ETemplate(_, parts) => arrFold(parts, pushUniqueStr(acc, "__dot$display"), fn(a, p) => collectCallsExpr(bound, p.expr, a)),
     ELitUnit => acc,
-    EBreak => acc,
-    EContinue => acc,
     EQualVar(_, _) => acc,
     EVar(x) => if arrContainsStr(bound, x) || arrContainsStr(acc, x) { acc } else { arrPush(acc, x) },
     EUnaryNeg(x) => collectCallsExpr(bound, x, acc),
@@ -1298,7 +1296,6 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     EResume(x) => collectCallsExpr(bound, x, acc),
     EBinOp(_, l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
     EArrIndex(l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
-    EWhile(c, b) => collectCallsExpr(bound, b, collectCallsExpr(bound, c, acc)),
     ELetIn(x, v, b) => collectCallsExpr(arrPush(bound, x), b, collectCallsExpr(bound, v, acc)),
     ELetMut(x, _, v, b) => collectCallsExpr(arrPush(bound, x), b, collectCallsExpr(bound, v, acc)),
     EIf(c, tb, eb) => collectCallsExpr(bound, eb, collectCallsExpr(bound, tb, collectCallsExpr(bound, c, acc))),
@@ -1347,37 +1344,33 @@ fn strongConnect(tj: TarjanSt, adj: Array<Array<Int>>, v: Int) -> Unit {
   refSet(tj.stack, arrPush(refGet(tj.stack), v))
   refSet(tj.onStack, arrSet(refGet(tj.onStack), v, true))
 
-  let neighbors = adj[v]
-  let mut ei = 0
-  while ei < arrLen(neighbors) {
-    let w = neighbors[ei]
-    let wIdx = refGet(tj.indices)[w]
-    if wIdx < 0 {
-      strongConnect(tj, adj, w)
-      let lv = refGet(tj.lowlink)[v]
-      let lw = refGet(tj.lowlink)[w]
-      refSet(tj.lowlink, arrSet(refGet(tj.lowlink), v, minInt(lv, lw)))
-    } else if refGet(tj.onStack)[w] {
-      let lv = refGet(tj.lowlink)[v]
-      refSet(tj.lowlink, arrSet(refGet(tj.lowlink), v, minInt(lv, wIdx)))
-    }
-    ei = ei + 1
-  }
+  adj[v].each(fn(w) => {
+      let wIdx = refGet(tj.indices)[w]
+      if wIdx < 0 {
+        strongConnect(tj, adj, w)
+        let lv = refGet(tj.lowlink)[v]
+        let lw = refGet(tj.lowlink)[w]
+        refSet(tj.lowlink, arrSet(refGet(tj.lowlink), v, minInt(lv, lw)))
+      } else if refGet(tj.onStack)[w] {
+        let lv = refGet(tj.lowlink)[v]
+        refSet(tj.lowlink, arrSet(refGet(tj.lowlink), v, minInt(lv, wIdx)))
+      }
+  })
 
   if refGet(tj.lowlink)[v] == refGet(tj.indices)[v] {
-    let mut comp = []
-    let mut done = false
-    while !done {
-      let stk = refGet(tj.stack)
-      let topPos = arrLen(stk) - 1
-      let w = stk[topPos]
-      refSet(tj.stack, arrTake(stk, topPos))
-      refSet(tj.onStack, arrSet(refGet(tj.onStack), w, false))
-      comp = arrPush(comp, w)
-      if w == v {
-        done = true
-      }
-    }
+    let comp = loop([], fn(acc) => {
+        let stk = refGet(tj.stack)
+        let topPos = arrLen(stk) - 1
+        let w = stk[topPos]
+        refSet(tj.stack, arrTake(stk, topPos))
+        refSet(tj.onStack, arrSet(refGet(tj.onStack), w, false))
+        let nextAcc = arrPush(acc, w)
+        if w == v {
+          Done(nextAcc)
+        } else {
+          Next(nextAcc)
+        }
+    })
     refSet(tj.sccs, arrPush(refGet(tj.sccs), comp))
   }
 }
@@ -1385,11 +1378,9 @@ fn strongConnect(tj: TarjanSt, adj: Array<Array<Int>>, v: Int) -> Unit {
 fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: StrMap<Array<String>>) -> Array<Array<FnDecl>> {
   let n = arrLen(fns)
   let mut nameToIdx = smapEmpty()
-  let mut ni = 0
-  while ni < n {
-    nameToIdx = smapSet(nameToIdx, fns[ni].name, ni)
-    ni = ni + 1
-  }
+  fns.eachIdx(fn(ni, f) => {
+      nameToIdx = smapSet(nameToIdx, f.name, ni)
+  })
   let adj = arrMap(fns, fn(f) => {
       let pNames = arrMap(f.params, fn(p) => p.name)
       let refs = collectCallsExpr(pNames, f.body, [])
@@ -1418,12 +1409,10 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: StrMap<Array<String>>) -> Array<
   runSt(fn() => {
       let mut initNeg = []
       let mut initFalse = []
-      let mut k = 0
-      while k < n {
-        initNeg = arrPush(initNeg, -1)
-        initFalse = arrPush(initFalse, false)
-        k = k + 1
-      }
+      range(0, n, fn(_) => {
+          initNeg = arrPush(initNeg, -1)
+          initFalse = arrPush(initFalse, false)
+      })
       let tj = {
         index: refNew(0),
         indices: refNew(initNeg),
@@ -1432,13 +1421,11 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: StrMap<Array<String>>) -> Array<
         onStack: refNew(initFalse),
         sccs: refNew([])
       }
-      let mut i = 0
-      while i < n {
-        if refGet(tj.indices)[i] < 0 {
-          strongConnect(tj, adj, i)
-        }
-        i = i + 1
-      }
+      range(0, n, fn(i) => {
+          if refGet(tj.indices)[i] < 0 {
+            strongConnect(tj, adj, i)
+          }
+      })
       arrMap(refGet(tj.sccs), fn(comp) => arrMap(comp, fn(idx) => fns[idx]))
   })
 }
@@ -2297,8 +2284,7 @@ fn inferModuleBody(
             activeLocals: [],
             frameId: freshId(st),
             resumeCtx: NoneVal,
-            lamRowTails: NoneVal,
-            inLoop: false
+            lamRowTails: NoneVal
           }
           let tBody = inferExpr(st, ctx, sp.fnDecl.body)
           refSet(st.currSpan, sp.fnDecl.span)
@@ -2417,30 +2403,30 @@ fn inferModuleBody(
       })
 
       // Fixed-point 1-shot vs multi-shot/non-tail-resumptive `spawn` soundness analysis over this SCC!
-      let mut sccChanged = true
-      while sccChanged {
-        sccChanged = false
-        arrEach(finalizedBodies, fn(fb) => {
-            let curSchemes = refGet(canonSchemeRef)
-            let pNames = arrMap(fb.finalParams, fn(p) => p.name)
-            let pRowVars = arrMap(fb.finalParams, fn(p) => collectVarsTy(p.ty, { tvs: [], rvs: [] }).rvs)
-            let prevSch = smapGetOr(curSchemes, fb.fnDecl.name, {
-                tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
-                spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: []
-            })
-            let res = analyzeSpawnSoundnessExpr(curSchemes, pNames, pRowVars, smapEmpty(), [], fb.finalBody)
-            let nextSch = {
-              ...prevSch,
-              spawnEffs: res.effs,
-              spawnParamIdxs: res.paramIdxs,
-              forbidSpawnArgs: res.forbidArgs
-            }
-            if !spawnSchemeMetaEq(prevSch, nextSch) {
-              sccChanged = true
-              refSet(canonSchemeRef, smapSet(curSchemes, fb.fnDecl.name, nextSch))
-            }
-        })
-      }
+      repeat(fn() => {
+          let mut sccChanged = false
+          finalizedBodies.each(fn(fb) => {
+              let curSchemes = refGet(canonSchemeRef)
+              let pNames = arrMap(fb.finalParams, fn(p) => p.name)
+              let pRowVars = arrMap(fb.finalParams, fn(p) => collectVarsTy(p.ty, { tvs: [], rvs: [] }).rvs)
+              let prevSch = smapGetOr(curSchemes, fb.fnDecl.name, {
+                  tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
+                  spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: []
+              })
+              let res = analyzeSpawnSoundnessExpr(curSchemes, pNames, pRowVars, smapEmpty(), [], fb.finalBody)
+              let nextSch = {
+                ...prevSch,
+                spawnEffs: res.effs,
+                spawnParamIdxs: res.paramIdxs,
+                forbidSpawnArgs: res.forbidArgs
+              }
+              if !spawnSchemeMetaEq(prevSch, nextSch) {
+                sccChanged = true
+                refSet(canonSchemeRef, smapSet(curSchemes, fb.fnDecl.name, nextSch))
+              }
+          })
+          if sccChanged { Next(()) } else { Done(()) }
+      })
 
       arrEach(finalizedBodies, fn(fb) => {
           refSet(st.currSpan, fb.fnDecl.span)

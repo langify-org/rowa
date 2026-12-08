@@ -1,4 +1,4 @@
-// std/traits.rowa — Core ad-hoc polymorphism traits (`Eq`, `Ord`, `Show`) & primitive impls!
+// std/traits.rowa — Core ad-hoc polymorphism traits (`Eq`, `Ord`, `Display`, `Debug`) & primitive impls!
 
 pub trait Eq<a> {
   fn eq(self, other: a) -> Bool
@@ -8,41 +8,36 @@ pub trait Ord<a> {
   fn cmp(self, other: a) -> Int
 }
 
-pub trait Show<a> {
-  fn show(self) -> String
+pub trait Display<a> {
+  fn display(self) -> String
+}
+
+pub trait Debug<a> {
+  fn debug(self) -> String
+}
+
+fn cmpStrBytesAt(a: String, b: String, la: Int, lb: Int, i: Int) -> Int {
+  if i >= la && i >= lb {
+    0
+  } else if i >= la {
+    -1
+  } else if i >= lb {
+    1
+  } else {
+    let ba = strByteAt(a, i)
+    let bb = strByteAt(b, i)
+    if ba < bb {
+      -1
+    } else if ba > bb {
+      1
+    } else {
+      cmpStrBytesAt(a, b, la, lb, i + 1)
+    }
+  }
 }
 
 fn cmpStrBytes(a: String, b: String) -> Int {
-  let la = strLen(a)
-  let lb = strLen(b)
-  let mut i = 0
-  let mut res = 0
-  let mut done = false
-  while !done {
-    if i >= la && i >= lb {
-      res = 0
-      done = true
-    } else if i >= la {
-      res = -1
-      done = true
-    } else if i >= lb {
-      res = 1
-      done = true
-    } else {
-      let ba = strByteAt(a, i)
-      let bb = strByteAt(b, i)
-      if ba < bb {
-        res = -1
-        done = true
-      } else if ba > bb {
-        res = 1
-        done = true
-      } else {
-        i = i + 1
-      }
-    }
-  }
-  res
+  cmpStrBytesAt(a, b, strLen(a), strLen(b), 0)
 }
 
 pub impl Eq for Int {
@@ -55,8 +50,12 @@ pub impl Ord for Int {
   }
 }
 
-pub impl Show for Int {
-  fn show(self) -> String { intToStr(self) }
+pub impl Display for Int {
+  fn display(self) -> String { intToStr(self) }
+}
+
+pub impl Debug for Int {
+  fn debug(self) -> String { intToStr(self) }
 }
 
 pub impl Int {
@@ -75,8 +74,12 @@ pub impl Ord for Int64 {
   }
 }
 
-pub impl Show for Int64 {
-  fn show(self) -> String { int64ToStr(self) }
+pub impl Display for Int64 {
+  fn display(self) -> String { int64ToStr(self) }
+}
+
+pub impl Debug for Int64 {
+  fn debug(self) -> String { int64ToStr(self) }
 }
 
 pub impl Int64 {
@@ -85,38 +88,55 @@ pub impl Int64 {
   pub fn abs(self) -> Int64 { if self < 0L { 0L - self } else { self } }
 }
 
-fn pow10Float(exp: Int) -> Float {
-  let mut res = 1.0
-  let mut base = 10.0
-  let mut e = exp
-  while e > 0 {
-    if (e & 1) != 0 {
-      res = res * base
-    }
-    e = e >> 1
-    if e > 0 {
-      base = base * base
-    }
+fn pow10FloatLoop(e: Int, base: Float, res: Float) -> Float {
+  if e <= 0 {
+    res
+  } else {
+    let nextRes = if (e & 1) != 0 { res * base } else { res }
+    let nextE = e >> 1
+    let nextBase = if nextE > 0 { base * base } else { base }
+    pow10FloatLoop(nextE, nextBase, nextRes)
   }
-  res
+}
+
+fn pow10Float(exp: Int) -> Float {
+  pow10FloatLoop(exp, 10.0, 1.0)
+}
+
+fn repeatZerosLoop(rem: Int, acc: String) -> String {
+  if rem <= 0 { acc } else { repeatZerosLoop(rem - 1, acc ++ "0") }
 }
 
 fn repeatZeros(count: Int) -> String {
-  let mut i = 0
-  let mut out = ""
-  while i < count {
-    out = out ++ "0"
-    i = i + 1
+  repeatZerosLoop(count, "")
+}
+
+fn stripTrailingZerosEnd(s: String, minLen: Int, end: Int) -> Int {
+  if end > minLen && strByteAt(s, end - 1) == 48 {
+    stripTrailingZerosEnd(s, minLen, end - 1)
+  } else {
+    end
   }
-  out
 }
 
 fn stripTrailingZerosFrom(s: String, minLen: Int) -> String {
-  let mut end = strLen(s)
-  while end > minLen && strByteAt(s, end - 1) == 48 {
-    end = end - 1
-  }
-  strSlice(s, 0, end)
+  strSlice(s, 0, stripTrailingZerosEnd(s, minLen, strLen(s)))
+}
+
+fn normExp10Down16(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
+  if probe >= 1.0e16 { normExp10Down16(probe / 1.0e16, e10 + 16) } else { { probe: probe, e10: e10 } }
+}
+
+fn normExp10Down1(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
+  if probe >= 10.0 { normExp10Down1(probe / 10.0, e10 + 1) } else { { probe: probe, e10: e10 } }
+}
+
+fn normExp10Up16(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
+  if probe < 1.0e-15 { normExp10Up16(probe * 1.0e16, e10 - 16) } else { { probe: probe, e10: e10 } }
+}
+
+fn normExp10Up1(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
+  if probe < 1.0 { normExp10Up1(probe * 10.0, e10 - 1) } else { { probe: probe, e10: e10 } }
 }
 
 pub fn floatToStr(x: Float) -> String {
@@ -140,12 +160,11 @@ pub fn floatToStr(x: Float) -> String {
     if ax >= 1.0 && ax < 1.0e15 && floatFloor(ax) == ax {
       pfx ++ int64ToStr(floatToInt64(ax)) ++ ".0"
     } else {
-      let mut e10 = 0
-      let mut probe = ax
-      while probe >= 1.0e16 { probe = probe / 1.0e16; e10 = e10 + 16 }
-      while probe >= 10.0 { probe = probe / 10.0; e10 = e10 + 1 }
-      while probe < 1.0e-15 { probe = probe * 1.0e16; e10 = e10 - 16 }
-      while probe < 1.0 { probe = probe * 10.0; e10 = e10 - 1 }
+      let n1 = normExp10Down16(ax, 0)
+      let n2 = normExp10Down1(n1.probe, n1.e10)
+      let n3 = normExp10Up16(n2.probe, n2.e10)
+      let n4 = normExp10Up1(n3.probe, n3.e10)
+      let mut e10 = n4.e10
 
       let sigShift = 14 - e10
       let scaled = if sigShift >= 0 {
@@ -191,8 +210,12 @@ pub impl Ord for Float {
   }
 }
 
-pub impl Show for Float {
-  fn show(self) -> String { floatToStr(self) }
+pub impl Display for Float {
+  fn display(self) -> String { floatToStr(self) }
+}
+
+pub impl Debug for Float {
+  fn debug(self) -> String { floatToStr(self) }
 }
 
 pub impl Float {
@@ -221,8 +244,12 @@ pub impl Ord for Bool {
   }
 }
 
-pub impl Show for Bool {
-  fn show(self) -> String { if self { "true" } else { "false" } }
+pub impl Display for Bool {
+  fn display(self) -> String { if self { "true" } else { "false" } }
+}
+
+pub impl Debug for Bool {
+  fn debug(self) -> String { if self { "true" } else { "false" } }
 }
 
 pub impl Eq for String {
@@ -233,8 +260,12 @@ pub impl Ord for String {
   fn cmp(self, other: String) -> Int { cmpStrBytes(self, other) }
 }
 
-pub impl Show for String {
-  fn show(self) -> String { "\"" ++ self ++ "\"" }
+pub impl Display for String {
+  fn display(self) -> String { self }
+}
+
+pub impl Debug for String {
+  fn debug(self) -> String { "\"" ++ self ++ "\"" }
 }
 
 pub impl Eq for Unit {
@@ -245,6 +276,10 @@ pub impl Ord for Unit {
   fn cmp(self, other: Unit) -> Int { 0 }
 }
 
-pub impl Show for Unit {
-  fn show(self) -> String { "()" }
+pub impl Display for Unit {
+  fn display(self) -> String { "()" }
+}
+
+pub impl Debug for Unit {
+  fn debug(self) -> String { "()" }
 }

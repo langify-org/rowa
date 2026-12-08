@@ -39,12 +39,13 @@ echo "$OUT2C"
 grep -q 'testAvlMapsAndSets() => 198|19900|apple,banana,pear|10:20,20:40,30:60,40:80,50:100' <<<"$OUT2C"
 grep -q 'testStringsArraysAndResult() => alpha/beta/gamma|42:-1|Hi! Wasm' <<<"$OUT2C"
 
-echo "=== 2d. Scoped-Effect let mut & while / break / continue E2E ==="
+echo "=== 2d. Scoped-Effect let mut, Coinductive Loop Combinators & Template Strings E2E ==="
 OUT2D="$($ROWA run tests/unit/local_mut_loops.rowa)"
 echo "$OUT2D"
-grep -q 'testWhileBreakContinue() => 49:15|332' <<<"$OUT2D"
+grep -q 'testLoopCombinatorsAndBreak() => 49:15|332' <<<"$OUT2D"
 grep -q 'testScopedMutInClosures() => 45#9|105:10,25' <<<"$OUT2D"
 grep -q 'testRunStRegions() => 35:230' <<<"$OUT2D"
+grep -q 'testBreakEffectAndTemplates() => v=5,hit=1:-7,r=14..16,inner=\[OkVal("ok")\]' <<<"$OUT2D"
 
 echo "=== 2e. Rust-Style Traits, Impls, Dot Method Chains & Unified Map/Set E2E ==="
 OUT2E="$($ROWA run tests/unit/traits_and_methods.rowa)"
@@ -271,54 +272,83 @@ if $ROWA check "$TMPDIR_TEST/bad_mut_pure_cb.rowa" 2>"$TMPDIR_TEST/err15.txt"; t
 grep -q "Local(x)" "$TMPDIR_TEST/err15.txt"
 echo "✓ Caught stateful closure passed to pure '/ {}' callback: $(cat "$TMPDIR_TEST/err15.txt")"
 
-# 4p. `break` across closure boundary inside `while` rejected!
-cat > "$TMPDIR_TEST/bad_break_lam.rowa" <<'EOF'
-pub fn main() -> Unit {
-  while true {
-    let _ = fn() => { break }
-    break
-  }
+# 4p. `breakWith` across `spawn` fiber boundary rejected by static `SpawnSafe` linearity check!
+cat > "$TMPDIR_TEST/bad_break_spawn.rowa" <<'EOF'
+import { withBreak, breakWith } from "std/loop"
+pub fn main() -> Int {
+  withBreak(fn() => {
+    asyncScope(fn(s) => {
+      let t = s.spawn(fn() => breakWith(42))
+      t.await()
+    })
+  })
 }
 EOF
-if $ROWA check "$TMPDIR_TEST/bad_break_lam.rowa" 2>"$TMPDIR_TEST/err16.txt"; then exit 1; fi
-grep -q "'break' can only be used inside a 'while' loop" "$TMPDIR_TEST/err16.txt"
-echo "✓ Caught 'break' across lambda boundary: $(cat "$TMPDIR_TEST/err16.txt")"
+if $ROWA check "$TMPDIR_TEST/bad_break_spawn.rowa" 2>"$TMPDIR_TEST/err16.txt"; then exit 1; fi
+grep -q "Break" "$TMPDIR_TEST/err16.txt"
+echo "✓ Caught 'breakWith' across 'spawn' fiber boundary: $(cat "$TMPDIR_TEST/err16.txt")"
+
+# 4p2. Module-wide wildcard `import { .. }` rejected (constructor bulk import must be scoped to an enum)!
+cat > "$TMPDIR_TEST/bad_wildcard_imp.rowa" <<'EOF'
+import { .. } from "std/option"
+pub fn main() -> Int { 0 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_wildcard_imp.rowa" 2>"$TMPDIR_TEST/err16b.txt"; then exit 1; fi
+grep -q "scope constructor imports to an enum" "$TMPDIR_TEST/err16b.txt"
+echo "✓ Caught module-wide wildcard import: $(cat "$TMPDIR_TEST/err16b.txt")"
+
+# 4p3. Template string `${expr}` on type without `Display` rejected with trait diagnostic!
+cat > "$TMPDIR_TEST/bad_tmpl_display.rowa" <<'EOF'
+enum Secret { MkSecret }
+pub fn main() -> String { `secret=${MkSecret}` }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_tmpl_display.rowa" 2>"$TMPDIR_TEST/err16c.txt"; then exit 1; fi
+grep -q "type 'Secret' does not implement trait 'Display'" "$TMPDIR_TEST/err16c.txt"
+echo "✓ Caught missing 'Display' on template interpolation: $(cat "$TMPDIR_TEST/err16c.txt")"
+
+# 4p4. Legacy `while` loop syntax rejected (no `while` keyword in Rowa)!
+cat > "$TMPDIR_TEST/bad_while_loop.rowa" <<'EOF'
+pub fn main() -> () { while true { () } }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_while_loop.rowa" 2>"$TMPDIR_TEST/err16d.txt"; then exit 1; fi
+grep -q "unbound variable 'while'" "$TMPDIR_TEST/err16d.txt"
+echo "✓ Caught legacy 'while' loop syntax: $(cat "$TMPDIR_TEST/err16d.txt")"
 
 # 4q. Missing trait implementation rejected with call-site span caret!
 cat > "$TMPDIR_TEST/bad_missing_trait.rowa" <<'EOF'
-import { Show } from "std/traits"
+import { Debug } from "std/traits"
 enum Opaque { MkOpaque }
-pub fn main() -> String { MkOpaque.show() }
+pub fn main() -> String { MkOpaque.debug() }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_missing_trait.rowa" 2>"$TMPDIR_TEST/err17.txt"; then exit 1; fi
-grep -q "type 'Opaque' does not implement trait 'Show'" "$TMPDIR_TEST/err17.txt"
+grep -q "type 'Opaque' does not implement trait 'Debug'" "$TMPDIR_TEST/err17.txt"
 echo "✓ Caught missing trait implementation: $(cat "$TMPDIR_TEST/err17.txt")"
 
 # 4r. Duplicate conflicting trait impl rejected by coherence check!
 cat > "$TMPDIR_TEST/bad_dup_impl.rowa" <<'EOF'
-import { Show } from "std/traits"
+import { Debug } from "std/traits"
 enum Color { Red }
-impl Show for Color { fn show(self) -> String { "r1" } }
-impl Show for Color { fn show(self) -> String { "r2" } }
-pub fn main() -> String { Red.show() }
+impl Debug for Color { fn debug(self) -> String { "r1" } }
+impl Debug for Color { fn debug(self) -> String { "r2" } }
+pub fn main() -> String { Red.debug() }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_dup_impl.rowa" 2>"$TMPDIR_TEST/err18.txt"; then exit 1; fi
-grep -q "duplicate impl of trait 'Show' for type 'Color'" "$TMPDIR_TEST/err18.txt"
+grep -q "duplicate impl of trait 'Debug' for type 'Color'" "$TMPDIR_TEST/err18.txt"
 echo "✓ Caught duplicate conflicting trait impl: $(cat "$TMPDIR_TEST/err18.txt")"
 
 # 4s. Undeclared trait bound inside generic `impl` rejected!
 cat > "$TMPDIR_TEST/bad_impl_bound.rowa" <<'EOF'
-import { Show } from "std/traits"
+import { Debug } from "std/traits"
 enum Wrap<a> { MkWrap(a) }
-impl<a> Show for Wrap<a> {
-  fn show(self) -> String {
-    match self { MkWrap(x) => x.show() }
+impl<a> Debug for Wrap<a> {
+  fn debug(self) -> String {
+    match self { MkWrap(x) => x.debug() }
   }
 }
 pub fn main() -> Int { 0 }
 EOF
 if $ROWA check "$TMPDIR_TEST/bad_impl_bound.rowa" 2>"$TMPDIR_TEST/err19.txt"; then exit 1; fi
-grep -q "impl of 'Show' for 'Wrap' requires bound 'Show' in impl header" "$TMPDIR_TEST/err19.txt"
+grep -q "impl of 'Debug' for 'Wrap' requires bound 'Debug' in impl header" "$TMPDIR_TEST/err19.txt"
 echo "✓ Caught missing bound on generic impl header: $(cat "$TMPDIR_TEST/err19.txt")"
 
 # 4t. Unhandled heap `St` effect on exported `pub fn` without `runSt` rejected!

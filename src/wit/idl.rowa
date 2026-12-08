@@ -1,9 +1,10 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
-import { arrMap, arrMapIdx, arrAny, arrFind, arrContainsStr } from "std/array"
+import { Opt(..) } from "std/option"
+import { Step(..), loop, repeat, range } from "std/loop"
+import { arrMap, arrMapIdx, arrFold, arrAny, arrFind, arrContainsStr } from "std/array"
 import { isDigit, isAlpha } from "std/string"
 import { smapEmpty, smapGet, smapHas, smapSet, StrMap, Map } from "std/map"
 import { formatDiagnostic, fail, Span } from "../std.rowa"
-import { TyExpr, TyCon, TyApp, TyRecord } from "../frontend/syntax.rowa"
+import { TyExpr(..) } from "../frontend/syntax.rowa"
 
 // src/wit/idl.rowa — Pure Rowa WIT (WebAssembly Interface Types) Lexer, Parser & WASI 0.3 Resolver
 //
@@ -143,13 +144,10 @@ fn toUpperAsciiByte(b: Int) -> Int {
 }
 
 fn lowerAsciiStr(s: String) -> String {
-  let n = s.len()
-  let mut i = 0
   let mut out = ""
-  while i < n {
-    out = out ++ strFromByte(toLowerAsciiByte(strByteAt(s, i)))
-    i = i + 1
-  }
+  range(0, s.len(), fn(i) => {
+      out = out ++ strFromByte(toLowerAsciiByte(strByteAt(s, i)))
+  })
   out
 }
 
@@ -164,7 +162,7 @@ fn capitalizeSegment(seg: String) -> String {
 
 fn isRowaKeyword(w: String) -> Bool {
   match w {
-    "fn" | "pub" | "let" | "mut" | "if" | "else" | "while" | "break" | "continue" |
+    "fn" | "pub" | "let" | "mut" | "if" | "else" |
     "match" | "enum" | "type" | "trait" | "impl" | "effect" | "extern" | "handle" |
     "with" | "resume" | "import" | "from" | "as" | "world" | "true" | "false" => true,
     _ => false
@@ -187,18 +185,16 @@ pub fn witToCamel(kebab: String) -> String {
     "unnamed"
   } else {
     let mut out = lowerAsciiStr(segs[0])
-    let mut i = 1
-    while i < n {
-      out = out ++ capitalizeSegment(segs[i])
-      i = i + 1
-    }
-    if isRowaKeyword(out) { out ++ "_" } else { out }
+    range(1, n, fn(i) => {
+        out = out ++ capitalizeSegment(segs[i])
+    })
+    if isRowaKeyword(out) { `${out}_` } else { out }
   }
 }
 
 pub fn formatPkgId(pkgName: String, verOpt: Opt<String>) -> String {
   match verOpt {
-    SomeVal(v) => pkgName ++ "@" ++ v,
+    SomeVal(v) => `${pkgName}@${v}`,
     NoneVal => pkgName
   }
 }
@@ -208,8 +204,8 @@ pub fn formatIfaceId(pkgName: String, ifaceName: String, verOpt: Opt<String>) ->
     ifaceName
   } else {
     match verOpt {
-      SomeVal(v) => pkgName ++ "/" ++ ifaceName ++ "@" ++ v,
-      NoneVal => pkgName ++ "/" ++ ifaceName
+      SomeVal(v) => `${pkgName}/${ifaceName}@${v}`,
+      NoneVal => `${pkgName}/${ifaceName}`
     }
   }
 }
@@ -242,126 +238,158 @@ fn tokenizeWit(filePath: String, src: String) -> Array<WitTok> {
   let mut col = 1
   let mut toks: Array<WitTok> = []
 
-  while i < n {
-    let b = strByteAt(src, i)
-    if b == 10 {
-      i = i + 1
-      line = line + 1
-      col = 1
-    } else if b == 32 || b == 9 || b == 13 {
-      i = i + 1
-      col = col + 1
-    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
-      // Line comment `// ...`
-      i = i + 2
-      col = col + 2
-      while i < n && strByteAt(src, i) != 10 {
-        i = i + 1
-        col = col + 1
-      }
-    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
-      // Block comment `/* ... */` (supports nesting)
-      i = i + 2
-      col = col + 2
-      let mut depth = 1
-      while i < n && depth > 0 {
-        let c0 = strByteAt(src, i)
-        if c0 == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
-          depth = depth + 1
-          i = i + 2
-          col = col + 2
-        } else if c0 == 42 && i + 1 < n && strByteAt(src, i + 1) == 47 {
-          depth = depth - 1
-          i = i + 2
-          col = col + 2
-        } else if c0 == 10 {
+  repeat(fn() => {
+      if i >= n {
+        Done(())
+      } else {
+        let b = strByteAt(src, i)
+        if b == 10 {
           i = i + 1
           line = line + 1
           col = 1
-        } else {
+        } else if b == 32 || b == 9 || b == 13 {
           i = i + 1
           col = col + 1
-        }
-      }
-    } else if b == 64 {
-      // `@`: either `@0.3.0` semver or `@since(...)` annotation
-      let startCol = col
-      i = i + 1
-      col = col + 1
-      if i < n && isDigit(strByteAt(src, i)) {
-        let vStart = i
-        while i < n {
-          let vc = strByteAt(src, i)
-          if isVerChar(vc) {
-            i = i + 1
-            col = col + 1
-          } else if vc == 46 && i + 1 < n && isVerChar(strByteAt(src, i + 1)) {
-            i = i + 1
-            col = col + 1
+        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+          // Line comment `// ...`
+          i = i + 2
+          col = col + 2
+          repeat(fn() => {
+              if i < n && strByteAt(src, i) != 10 {
+                i = i + 1
+                col = col + 1
+                Next(())
+              } else {
+                Done(())
+              }
+          })
+        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+          // Block comment `/* ... */` (supports nesting)
+          i = i + 2
+          col = col + 2
+          let mut depth = 1
+          repeat(fn() => {
+              if i >= n || depth <= 0 {
+                Done(())
+              } else {
+                let c0 = strByteAt(src, i)
+                if c0 == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+                  depth = depth + 1
+                  i = i + 2
+                  col = col + 2
+                } else if c0 == 42 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+                  depth = depth - 1
+                  i = i + 2
+                  col = col + 2
+                } else if c0 == 10 {
+                  i = i + 1
+                  line = line + 1
+                  col = 1
+                } else {
+                  i = i + 1
+                  col = col + 1
+                }
+                Next(())
+              }
+          })
+        } else if b == 64 {
+          // `@`: either `@0.3.0` semver or `@since(...)` annotation
+          let startCol = col
+          i = i + 1
+          col = col + 1
+          if i < n && isDigit(strByteAt(src, i)) {
+            let vStart = i
+            repeat(fn() => {
+                if i >= n {
+                  Done(())
+                } else {
+                  let vc = strByteAt(src, i)
+                  if isVerChar(vc) || (vc == 46 && i + 1 < n && isVerChar(strByteAt(src, i + 1))) {
+                    i = i + 1
+                    col = col + 1
+                    Next(())
+                  } else {
+                    Done(())
+                  }
+                }
+            })
+            toks = toks.push({ tag: "ver", text: src.slice(vStart, i), line: line, col: startCol })
           } else {
-            break
+            toks = toks.push({ tag: "@", text: "@", line: line, col: startCol })
+          }
+        } else if b == 37 {
+          // Escaped identifier `%type`, `%flags`
+          let startCol = col
+          i = i + 1
+          col = col + 1
+          let idStart = i
+          repeat(fn() => {
+              if i < n && isWitIdentCont(strByteAt(src, i)) {
+                i = i + 1
+                col = col + 1
+                Next(())
+              } else {
+                Done(())
+              }
+          })
+          let txt = src.slice(idStart, i)
+          if txt.isEmpty() {
+            fail(formatDiagnostic(filePath, src, { line: line, col: startCol, endCol: startCol + 1 }, "expected identifier after '%' in WIT"))
+          }
+          toks = toks.push({ tag: "ident", text: txt, line: line, col: startCol })
+        } else if b == 45 && i + 1 < n && strByteAt(src, i + 1) == 62 {
+          toks = toks.push({ tag: "->", text: "->", line: line, col: col })
+          i = i + 2
+          col = col + 2
+        } else if isWitIdentStart(b) {
+          let startCol = col
+          let idStart = i
+          repeat(fn() => {
+              if i < n && isWitIdentCont(strByteAt(src, i)) {
+                i = i + 1
+                col = col + 1
+                Next(())
+              } else {
+                Done(())
+              }
+          })
+          let w = src.slice(idStart, i)
+          let kwTag = match w {
+            "package" | "interface" | "world" | "import" | "export" | "include" | "use" | "as" |
+            "type" | "record" | "flags" | "enum" | "variant" | "resource" | "func" | "async" |
+            "static" | "constructor" => w,
+            _ => "ident"
+          }
+          toks = toks.push({ tag: kwTag, text: w, line: line, col: startCol })
+        } else if isDigit(b) {
+          let startCol = col
+          let numStart = i
+          repeat(fn() => {
+              if i < n && (isDigit(strByteAt(src, i)) || strByteAt(src, i) == 46 || isAlpha(strByteAt(src, i)) || strByteAt(src, i) == 45) {
+                i = i + 1
+                col = col + 1
+                Next(())
+              } else {
+                Done(())
+              }
+          })
+          toks = toks.push({ tag: "num", text: src.slice(numStart, i), line: line, col: startCol })
+        } else {
+          let ch = src.slice(i, i + 1)
+          match ch {
+            "{" | "}" | "(" | ")" | "<" | ">" | ":" | ";" | "," | "." | "=" | "/" | "*" | "_" => {
+              toks = toks.push({ tag: ch, text: ch, line: line, col: col })
+              i = i + 1
+              col = col + 1
+            },
+            _ => {
+              fail(formatDiagnostic(filePath, src, { line: line, col: col, endCol: col + 1 }, `unexpected character '${ch}' in WIT`))
+            }
           }
         }
-        toks = toks.push({ tag: "ver", text: src.slice(vStart, i), line: line, col: startCol })
-      } else {
-        toks = toks.push({ tag: "@", text: "@", line: line, col: startCol })
+        Next(())
       }
-    } else if b == 37 {
-      // Escaped identifier `%type`, `%flags`
-      let startCol = col
-      i = i + 1
-      col = col + 1
-      let idStart = i
-      while i < n && isWitIdentCont(strByteAt(src, i)) {
-        i = i + 1
-        col = col + 1
-      }
-      let txt = src.slice(idStart, i)
-      if txt.isEmpty() {
-        fail(formatDiagnostic(filePath, src, { line: line, col: startCol, endCol: startCol + 1 }, "expected identifier after '%' in WIT"))
-      }
-      toks = toks.push({ tag: "ident", text: txt, line: line, col: startCol })
-    } else if b == 45 && i + 1 < n && strByteAt(src, i + 1) == 62 {
-      toks = toks.push({ tag: "->", text: "->", line: line, col: col })
-      i = i + 2
-      col = col + 2
-    } else if isWitIdentStart(b) {
-      let startCol = col
-      let idStart = i
-      while i < n && isWitIdentCont(strByteAt(src, i)) {
-        i = i + 1
-        col = col + 1
-      }
-      let w = src.slice(idStart, i)
-      let kwTag = match w {
-        "package" | "interface" | "world" | "import" | "export" | "include" | "use" | "as" |
-        "type" | "record" | "flags" | "enum" | "variant" | "resource" | "func" | "async" |
-        "static" | "constructor" => w,
-        _ => "ident"
-      }
-      toks = toks.push({ tag: kwTag, text: w, line: line, col: startCol })
-    } else if isDigit(b) {
-      let startCol = col
-      let numStart = i
-      while i < n && (isDigit(strByteAt(src, i)) || strByteAt(src, i) == 46 || isAlpha(strByteAt(src, i)) || strByteAt(src, i) == 45) {
-        i = i + 1
-        col = col + 1
-      }
-      toks = toks.push({ tag: "num", text: src.slice(numStart, i), line: line, col: startCol })
-    } else {
-      let ch = src.slice(i, i + 1)
-      match ch {
-        "{" | "}" | "(" | ")" | "<" | ">" | ":" | ";" | "," | "." | "=" | "/" | "*" | "_" => {
-          toks = toks.push({ tag: ch, text: ch, line: line, col: col })
-          i = i + 1
-          col = col + 1
-        },
-        _ => {
-          fail(formatDiagnostic(filePath, src, { line: line, col: col, endCol: col + 1 }, "unexpected character '" ++ ch ++ "' in WIT"))
-        }
-      }
-    }
-  }
+  })
 
   toks.push({ tag: "eof", text: "", line: line, col: col })
 }
@@ -393,7 +421,7 @@ fn wExpect(tag: String, desc: String) -> WitTok {
   if tok.tag == tag {
     WitParse.bump()
   } else {
-    WitParse.failTok(tok, "expected " ++ desc ++ " in WIT, got '" ++ tok.text ++ "'")
+    WitParse.failTok(tok, `expected ${desc} in WIT, got '${tok.text}'`)
     tok
   }
 }
@@ -407,43 +435,56 @@ fn wExpectIdent(desc: String) -> WitTok {
   || tok.tag == "export" || tok.tag == "world" || tok.tag == "interface" || tok.tag == "package" {
     WitParse.bump()
   } else {
-    WitParse.failTok(tok, "expected " ++ desc ++ " in WIT, got '" ++ tok.text ++ "'")
+    WitParse.failTok(tok, `expected ${desc} in WIT, got '${tok.text}'`)
     tok
   }
 }
 
 fn skipBalancedParens() -> Unit {
   let _ = wExpect("(", "'('")
-  let mut depth = 1
-  while depth > 0 && WitParse.peek(0).tag != "eof" {
-    let t = WitParse.bump()
-    if t.tag == "(" {
-      depth = depth + 1
-    } else if t.tag == ")" {
-      depth = depth - 1
-    } else { () }
-  }
+  loop(1, fn(depth) => {
+      if depth <= 0 || WitParse.peek(0).tag == "eof" {
+        Done(())
+      } else {
+        let t = WitParse.bump()
+        if t.tag == "(" {
+          Next(depth + 1)
+        } else if t.tag == ")" {
+          Next(depth - 1)
+        } else {
+          Next(depth)
+        }
+      }
+  })
 }
 
 fn skipWitAttrs() -> Unit {
-  while WitParse.peek(0).tag == "@" {
-    let _ = WitParse.bump()
-    let _ = wExpectIdent("attribute name")
-    if WitParse.peek(0).tag == "(" {
-      skipBalancedParens()
-    } else { () }
-  }
+  repeat(fn() => {
+      if WitParse.peek(0).tag == "@" {
+        let _ = WitParse.bump()
+        let _ = wExpectIdent("attribute name")
+        if WitParse.peek(0).tag == "(" {
+          skipBalancedParens()
+        } else { () }
+        Next(())
+      } else {
+        Done(())
+      }
+  })
 }
 
 // Parse `<ns>:<pkg>/<iface>@<ver>` or local `<iface>`
 fn parseWitPathRef(curPkgName: String, curVerOpt: Opt<String>) -> { fullId: String, shortName: String } {
   let first = wExpectIdent("interface or package name")
   if wEat(":") {
-    let mut pkgPart = wExpectIdent("package name").text
-    while wEat(":") {
-      pkgPart = pkgPart ++ ":" ++ wExpectIdent("package segment").text
-    }
-    let fullPkg = first.text ++ ":" ++ pkgPart
+    let pkgPart = loop(wExpectIdent("package name").text, fn(acc) => {
+        if wEat(":") {
+          Next(`${acc}:${wExpectIdent("package segment").text}`)
+        } else {
+          Done(acc)
+        }
+    })
+    let fullPkg = `${first.text}:${pkgPart}`
     if wEat("/") {
       let item = wExpectIdent("interface or world name").text
       let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
@@ -560,15 +601,18 @@ fn parseWitTy() -> WitTy {
 
 fn parseWitParams() -> Array<{ witName: String, rowaName: String, ty: WitTy }> {
   let _ = wExpect("(", "'('")
-  let mut ps: Array<{ witName: String, rowaName: String, ty: WitTy }> = []
-  while WitParse.peek(0).tag != ")" && WitParse.peek(0).tag != "eof" {
-    skipWitAttrs()
-    let pTok = wExpectIdent("parameter name")
-    let _ = wExpect(":", "':'")
-    let pTy = parseWitTy()
-    ps = ps.push({ witName: pTok.text, rowaName: witToCamel(pTok.text), ty: pTy })
-    let _ = wEat(",")
-  }
+  let ps = loop([], fn(acc) => {
+      if WitParse.peek(0).tag == ")" || WitParse.peek(0).tag == "eof" {
+        Done(acc)
+      } else {
+        skipWitAttrs()
+        let pTok = wExpectIdent("parameter name")
+        let _ = wExpect(":", "':'")
+        let pTy = parseWitTy()
+        let _ = wEat(",")
+        Next(acc.push({ witName: pTok.text, rowaName: witToCamel(pTok.text), ty: pTy }))
+      }
+  })
   let _ = wExpect(")", "')'")
   ps
 }
@@ -608,33 +652,39 @@ fn parseWitFuncAfterColon(fnTok: WitTok, resOwnerOpt: Opt<String>) -> WitFunc {
 fn parseWitResource(startTok: WitTok) -> WitTypeDef {
   let nameTok = wExpectIdent("resource name")
   let rPascal = witToPascal(nameTok.text)
-  let mut methods: Array<WitFunc> = []
-  if wEat("{") {
-    while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-      skipWitAttrs()
-      if WitParse.peek(0).tag == "}" { break } else { () }
-      if WitParse.peek(0).tag == "constructor" {
-        let cTok = WitParse.bump()
-        let ps = parseWitParams()
-        let _ = wEat(";")
-        methods = methods.push({
-            witName: "constructor",
-            rowaName: "create",
-            isAsync: false,
-            kind: WFConstructor(rPascal),
-            params: ps,
-            retTy: SomeVal(WTOwn(rPascal)),
-            span: wSpan(cTok)
-        })
-      } else {
-        let mTok = wExpectIdent("resource method name")
-        let _ = wExpect(":", "':'")
-        methods = methods.push(parseWitFuncAfterColon(mTok, SomeVal(rPascal)))
-      }
-    }
+  let methods = if wEat("{") {
+    let ms = loop([], fn(acc) => {
+        if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+          Done(acc)
+        } else {
+          skipWitAttrs()
+          if WitParse.peek(0).tag == "}" {
+            Done(acc)
+          } else if WitParse.peek(0).tag == "constructor" {
+            let cTok = WitParse.bump()
+            let ps = parseWitParams()
+            let _ = wEat(";")
+            Next(acc.push({
+                  witName: "constructor",
+                  rowaName: "create",
+                  isAsync: false,
+                  kind: WFConstructor(rPascal),
+                  params: ps,
+                  retTy: SomeVal(WTOwn(rPascal)),
+                  span: wSpan(cTok)
+            }))
+          } else {
+            let mTok = wExpectIdent("resource method name")
+            let _ = wExpect(":", "':'")
+            Next(acc.push(parseWitFuncAfterColon(mTok, SomeVal(rPascal))))
+          }
+        }
+    })
     let _ = wExpect("}", "'}'")
+    ms
   } else {
     let _ = wEat(";")
+    []
   }
   {
     witName: nameTok.text,
@@ -648,19 +698,22 @@ fn parseWitUseItems(curPkgName: String, curVerOpt: Opt<String>) -> Array<WitType
   let target = parseWitPathRef(curPkgName, curVerOpt)
   let _ = wExpect(".", "'.' in use declaration")
   let _ = wExpect("{", "'{' in use declaration")
-  let mut defs: Array<WitTypeDef> = []
-  while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-    skipWitAttrs()
-    let origTok = wExpectIdent("imported type name")
-    let localTok = if wEat("as") { wExpectIdent("alias name") } else { origTok }
-    defs = defs.push({
-        witName: localTok.text,
-        rowaName: witToPascal(localTok.text),
-        kind: WTDUse(target.fullId, witToPascal(origTok.text)),
-        span: wSpan(localTok)
-    })
-    let _ = wEat(",")
-  }
+  let defs = loop([], fn(acc) => {
+      if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+        Done(acc)
+      } else {
+        skipWitAttrs()
+        let origTok = wExpectIdent("imported type name")
+        let localTok = if wEat("as") { wExpectIdent("alias name") } else { origTok }
+        let _ = wEat(",")
+        Next(acc.push({
+              witName: localTok.text,
+              rowaName: witToPascal(localTok.text),
+              kind: WTDUse(target.fullId, witToPascal(origTok.text)),
+              span: wSpan(localTok)
+        }))
+      }
+  })
   let _ = wExpect("}", "'}'")
   let _ = wEat(";")
   defs
@@ -676,62 +729,86 @@ fn parseWitTypeItem(curPkgName: String, curVerOpt: Opt<String>, tag: String, sta
   } else if tag == "record" {
     let nmTok = wExpectIdent("record name")
     let _ = wExpect("{", "'{'")
-    let mut fs: Array<{ witName: String, rowaName: String, ty: WitTy }> = []
-    while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-      skipWitAttrs()
-      if WitParse.peek(0).tag == "}" { break } else { () }
-      let fTok = wExpectIdent("record field name")
-      let _ = wExpect(":", "':'")
-      let fTy = parseWitTy()
-      fs = fs.push({ witName: fTok.text, rowaName: witToCamel(fTok.text), ty: fTy })
-      let _ = wEat(",")
-    }
+    let fs = loop([], fn(acc) => {
+        if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+          Done(acc)
+        } else {
+          skipWitAttrs()
+          if WitParse.peek(0).tag == "}" {
+            Done(acc)
+          } else {
+            let fTok = wExpectIdent("record field name")
+            let _ = wExpect(":", "':'")
+            let fTy = parseWitTy()
+            let _ = wEat(",")
+            Next(acc.push({ witName: fTok.text, rowaName: witToCamel(fTok.text), ty: fTy }))
+          }
+        }
+    })
     let _ = wExpect("}", "'}'")
     { witName: nmTok.text, rowaName: witToPascal(nmTok.text), kind: WTDRecord(fs), span: wSpan(nmTok) }
   } else if tag == "flags" {
     let nmTok = wExpectIdent("flags name")
     let _ = wExpect("{", "'{'")
-    let mut fls: Array<{ witName: String, rowaName: String }> = []
-    while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-      skipWitAttrs()
-      if WitParse.peek(0).tag == "}" { break } else { () }
-      let fTok = wExpectIdent("flag name")
-      fls = fls.push({ witName: fTok.text, rowaName: witToCamel(fTok.text) })
-      let _ = wEat(",")
-    }
+    let fls = loop([], fn(acc) => {
+        if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+          Done(acc)
+        } else {
+          skipWitAttrs()
+          if WitParse.peek(0).tag == "}" {
+            Done(acc)
+          } else {
+            let fTok = wExpectIdent("flag name")
+            let _ = wEat(",")
+            Next(acc.push({ witName: fTok.text, rowaName: witToCamel(fTok.text) }))
+          }
+        }
+    })
     let _ = wExpect("}", "'}'")
     { witName: nmTok.text, rowaName: witToPascal(nmTok.text), kind: WTDFlags(fls), span: wSpan(nmTok) }
   } else if tag == "enum" {
     let nmTok = wExpectIdent("enum name")
     let _ = wExpect("{", "'{'")
-    let mut cs: Array<{ witName: String, rowaName: String }> = []
-    while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-      skipWitAttrs()
-      if WitParse.peek(0).tag == "}" { break } else { () }
-      let cTok = wExpectIdent("enum case")
-      cs = cs.push({ witName: cTok.text, rowaName: witToPascal(cTok.text) })
-      let _ = wEat(",")
-    }
+    let cs = loop([], fn(acc) => {
+        if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+          Done(acc)
+        } else {
+          skipWitAttrs()
+          if WitParse.peek(0).tag == "}" {
+            Done(acc)
+          } else {
+            let cTok = wExpectIdent("enum case")
+            let _ = wEat(",")
+            Next(acc.push({ witName: cTok.text, rowaName: witToPascal(cTok.text) }))
+          }
+        }
+    })
     let _ = wExpect("}", "'}'")
     { witName: nmTok.text, rowaName: witToPascal(nmTok.text), kind: WTDEnum(cs), span: wSpan(nmTok) }
   } else if tag == "variant" {
     let nmTok = wExpectIdent("variant name")
     let _ = wExpect("{", "'{'")
-    let mut vcs: Array<{ witName: String, rowaName: String, payload: Opt<WitTy> }> = []
-    while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-      skipWitAttrs()
-      if WitParse.peek(0).tag == "}" { break } else { () }
-      let cTok = wExpectIdent("variant case")
-      let payOpt = if wEat("(") {
-        let pt = parseWitTy()
-        let _ = wExpect(")", "')'")
-        SomeVal(pt)
-      } else {
-        NoneVal
-      }
-      vcs = vcs.push({ witName: cTok.text, rowaName: witToPascal(cTok.text), payload: payOpt })
-      let _ = wEat(",")
-    }
+    let vcs = loop([], fn(acc) => {
+        if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+          Done(acc)
+        } else {
+          skipWitAttrs()
+          if WitParse.peek(0).tag == "}" {
+            Done(acc)
+          } else {
+            let cTok = wExpectIdent("variant case")
+            let payOpt = if wEat("(") {
+              let pt = parseWitTy()
+              let _ = wExpect(")", "')'")
+              SomeVal(pt)
+            } else {
+              NoneVal
+            }
+            let _ = wEat(",")
+            Next(acc.push({ witName: cTok.text, rowaName: witToPascal(cTok.text), payload: payOpt }))
+          }
+        }
+    })
     let _ = wExpect("}", "'}'")
     { witName: nmTok.text, rowaName: witToPascal(nmTok.text), kind: WTDVariant(vcs), span: wSpan(nmTok) }
   } else {
@@ -751,23 +828,30 @@ fn parseWitInterfaceBody(
   let _ = wExpect("{", "'{'")
   let mut types: Array<WitTypeDef> = []
   let mut funcs: Array<WitFunc> = []
-  while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-    skipWitAttrs()
-    let tok = WitParse.peek(0)
-    if tok.tag == "}" {
-      break
-    } else if tok.tag == "use" {
-      let _ = WitParse.bump()
-      types = types.concat(parseWitUseItems(pkgName, verOpt))
-    } else if tok.tag == "type" || tok.tag == "record" || tok.tag == "flags" || tok.tag == "enum" || tok.tag == "variant" || tok.tag == "resource" {
-      let kw = WitParse.bump()
-      types = types.push(parseWitTypeItem(pkgName, verOpt, kw.tag, kw))
-    } else {
-      let fnTok = wExpectIdent("function name")
-      let _ = wExpect(":", "':'")
-      funcs = funcs.push(parseWitFuncAfterColon(fnTok, NoneVal))
-    }
-  }
+  repeat(fn() => {
+      if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+        Done(())
+      } else {
+        skipWitAttrs()
+        let tok = WitParse.peek(0)
+        if tok.tag == "}" {
+          Done(())
+        } else if tok.tag == "use" {
+          let _ = WitParse.bump()
+          types = types.concat(parseWitUseItems(pkgName, verOpt))
+          Next(())
+        } else if tok.tag == "type" || tok.tag == "record" || tok.tag == "flags" || tok.tag == "enum" || tok.tag == "variant" || tok.tag == "resource" {
+          let kw = WitParse.bump()
+          types = types.push(parseWitTypeItem(pkgName, verOpt, kw.tag, kw))
+          Next(())
+        } else {
+          let fnTok = wExpectIdent("function name")
+          let _ = wExpect(":", "':'")
+          funcs = funcs.push(parseWitFuncAfterColon(fnTok, NoneVal))
+          Next(())
+        }
+      }
+  })
   let _ = wExpect("}", "'}'")
   {
     pkgId: formatPkgId(pkgName, verOpt),
@@ -785,13 +869,16 @@ fn skipOptionalIncludeWithClause() -> Unit {
   if WitParse.peek(0).tag == "ident" && WitParse.peek(0).text == "with" {
     let _ = WitParse.bump()
     let _ = wExpect("{", "'{'")
-    let mut depth = 1
-    while depth > 0 && WitParse.peek(0).tag != "eof" {
-      let t = WitParse.bump()
-      if t.tag == "{" { depth = depth + 1 }
-      else if t.tag == "}" { depth = depth - 1 }
-      else { () }
-    }
+    loop(1, fn(depth) => {
+        if depth <= 0 || WitParse.peek(0).tag == "eof" {
+          Done(())
+        } else {
+          let t = WitParse.bump()
+          if t.tag == "{" { Next(depth + 1) }
+          else if t.tag == "}" { Next(depth - 1) }
+          else { Next(depth) }
+        }
+    })
   } else { () }
 }
 
@@ -799,49 +886,58 @@ fn parseWitWorld(filePath: String, pkgName: String, verOpt: Opt<String>, startTo
   let nmTok = wExpectIdent("world name")
   let _ = wExpect("{", "'{'")
   let mut items: Array<WitWorldItem> = []
-  while WitParse.peek(0).tag != "}" && WitParse.peek(0).tag != "eof" {
-    skipWitAttrs()
-    let tok = WitParse.peek(0)
-    if tok.tag == "}" {
-      break
-    } else if tok.tag == "import" || tok.tag == "export" {
-      let isImp = WitParse.bump().tag == "import"
-      // Either `import foo: func(...)` / `import foo: interface { ... }` OR `import pkg:ns/iface@ver;`
-      if WitParse.peek(1).tag == ":" && (WitParse.peek(2).tag == "func" || WitParse.peek(2).tag == "async" || WitParse.peek(2).tag == "interface") {
-        let itemTok = wExpectIdent("import/export name")
-        let _ = wExpect(":", "':'")
-        if WitParse.peek(0).tag == "interface" {
-          let _ = WitParse.bump()
-          let inl = parseWitInterfaceBody(filePath, pkgName, verOpt, itemTok.text, wSpan(itemTok))
-          let _ = wEat(";")
-          items = items.push(if isImp { WWImportInlineIface(itemTok.text, inl) } else { WWExportInlineIface(itemTok.text, inl) })
-        } else {
-          let fnDef = parseWitFuncAfterColon(itemTok, NoneVal)
-          items = items.push(if isImp { WWImportFunc(fnDef) } else { WWExportFunc(fnDef) })
-        }
+  repeat(fn() => {
+      if WitParse.peek(0).tag == "}" || WitParse.peek(0).tag == "eof" {
+        Done(())
       } else {
-        let ref = parseWitPathRef(pkgName, verOpt)
-        let _ = wEat(";")
-        items = items.push(if isImp { WWImportIface(ref.fullId) } else { WWExportIface(ref.fullId) })
+        skipWitAttrs()
+        let tok = WitParse.peek(0)
+        if tok.tag == "}" {
+          Done(())
+        } else if tok.tag == "import" || tok.tag == "export" {
+          let isImp = WitParse.bump().tag == "import"
+          // Either `import foo: func(...)` / `import foo: interface { ... }` OR `import pkg:ns/iface@ver;`
+          if WitParse.peek(1).tag == ":" && (WitParse.peek(2).tag == "func" || WitParse.peek(2).tag == "async" || WitParse.peek(2).tag == "interface") {
+            let itemTok = wExpectIdent("import/export name")
+            let _ = wExpect(":", "':'")
+            if WitParse.peek(0).tag == "interface" {
+              let _ = WitParse.bump()
+              let inl = parseWitInterfaceBody(filePath, pkgName, verOpt, itemTok.text, wSpan(itemTok))
+              let _ = wEat(";")
+              items = items.push(if isImp { WWImportInlineIface(itemTok.text, inl) } else { WWExportInlineIface(itemTok.text, inl) })
+            } else {
+              let fnDef = parseWitFuncAfterColon(itemTok, NoneVal)
+              items = items.push(if isImp { WWImportFunc(fnDef) } else { WWExportFunc(fnDef) })
+            }
+          } else {
+            let ref = parseWitPathRef(pkgName, verOpt)
+            let _ = wEat(";")
+            items = items.push(if isImp { WWImportIface(ref.fullId) } else { WWExportIface(ref.fullId) })
+          }
+          Next(())
+        } else if tok.tag == "include" {
+          let _ = WitParse.bump()
+          let ref = parseWitPathRef(pkgName, verOpt)
+          skipOptionalIncludeWithClause()
+          let _ = wEat(";")
+          items = items.push(WWInclude(ref.fullId))
+          Next(())
+        } else if tok.tag == "use" {
+          let _ = WitParse.bump()
+          let us = parseWitUseItems(pkgName, verOpt)
+          us.each(fn(u) => { items = items.push(WWType(u)) })
+          Next(())
+        } else if tok.tag == "type" || tok.tag == "record" || tok.tag == "flags" || tok.tag == "enum" || tok.tag == "variant" || tok.tag == "resource" {
+          let kw = WitParse.bump()
+          items = items.push(WWType(parseWitTypeItem(pkgName, verOpt, kw.tag, kw)))
+          Next(())
+        } else {
+          WitParse.failTok(tok, `unexpected token '${tok.text}' inside WIT world`)
+          let _ = WitParse.bump()
+          Next(())
+        }
       }
-    } else if tok.tag == "include" {
-      let _ = WitParse.bump()
-      let ref = parseWitPathRef(pkgName, verOpt)
-      skipOptionalIncludeWithClause()
-      let _ = wEat(";")
-      items = items.push(WWInclude(ref.fullId))
-    } else if tok.tag == "use" {
-      let _ = WitParse.bump()
-      let us = parseWitUseItems(pkgName, verOpt)
-      us.each(fn(u) => { items = items.push(WWType(u)) })
-    } else if tok.tag == "type" || tok.tag == "record" || tok.tag == "flags" || tok.tag == "enum" || tok.tag == "variant" || tok.tag == "resource" {
-      let kw = WitParse.bump()
-      items = items.push(WWType(parseWitTypeItem(pkgName, verOpt, kw.tag, kw)))
-    } else {
-      WitParse.failTok(tok, "unexpected token '" ++ tok.text ++ "' inside WIT world")
-      let _ = WitParse.bump()
-    }
-  }
+  })
   let _ = wExpect("}", "'}'")
   {
     pkgId: formatPkgId(pkgName, verOpt),
@@ -862,23 +958,30 @@ fn parseWitPkgItemsInto(
 ) -> WitPackage {
   let mut ifaces: Array<WitInterface> = []
   let mut worlds: Array<WitWorld> = []
-  while WitParse.peek(0).tag != "eof" && !(stopAtRBrace && WitParse.peek(0).tag == "}") {
-    skipWitAttrs()
-    let tok = WitParse.peek(0)
-    if tok.tag == "eof" || (stopAtRBrace && tok.tag == "}") {
-      break
-    } else if tok.tag == "interface" {
-      let iTok = WitParse.bump()
-      let nmTok = wExpectIdent("interface name")
-      ifaces = ifaces.push(parseWitInterfaceBody(filePath, pkgName, verOpt, nmTok.text, wSpan(iTok)))
-    } else if tok.tag == "world" {
-      let wTok = WitParse.bump()
-      worlds = worlds.push(parseWitWorld(filePath, pkgName, verOpt, wTok))
-    } else {
-      WitParse.failTok(tok, "expected 'interface' or 'world' in WIT package, got '" ++ tok.text ++ "'")
-      let _ = WitParse.bump()
-    }
-  }
+  repeat(fn() => {
+      if WitParse.peek(0).tag == "eof" || (stopAtRBrace && WitParse.peek(0).tag == "}") {
+        Done(())
+      } else {
+        skipWitAttrs()
+        let tok = WitParse.peek(0)
+        if tok.tag == "eof" || (stopAtRBrace && tok.tag == "}") {
+          Done(())
+        } else if tok.tag == "interface" {
+          let iTok = WitParse.bump()
+          let nmTok = wExpectIdent("interface name")
+          ifaces = ifaces.push(parseWitInterfaceBody(filePath, pkgName, verOpt, nmTok.text, wSpan(iTok)))
+          Next(())
+        } else if tok.tag == "world" {
+          let wTok = WitParse.bump()
+          worlds = worlds.push(parseWitWorld(filePath, pkgName, verOpt, wTok))
+          Next(())
+        } else {
+          WitParse.failTok(tok, `expected 'interface' or 'world' in WIT package, got '${tok.text}'`)
+          let _ = WitParse.bump()
+          Next(())
+        }
+      }
+  })
   {
     pkgName: pkgName,
     versionOpt: verOpt,
@@ -896,27 +999,38 @@ pub fn parseWitFile(filePath: String, src: String) -> Array<WitPackage> {
     let mut pkgs: Array<WitPackage> = []
     skipWitAttrs()
     if WitParse.peek(0).tag == "package" {
-      while WitParse.peek(0).tag != "eof" {
-        skipWitAttrs()
-        if WitParse.peek(0).tag == "eof" { break } else { () }
-        let _ = wExpect("package", "'package'")
-        let nsTok = wExpectIdent("package namespace")
-        let _ = wExpect(":", "':'")
-        let mut pName = wExpectIdent("package name").text
-        while wEat(":") {
-          pName = pName ++ ":" ++ wExpectIdent("package segment").text
-        }
-        let fullPkgName = nsTok.text ++ ":" ++ pName
-        let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
-        if wEat("{") {
-          pkgs = pkgs.push(parseWitPkgItemsInto(filePath, fullPkgName, verOpt, true))
-          let _ = wExpect("}", "'}'")
-          let _ = wEat(";")
-        } else {
-          let _ = wExpect(";", "';' after package header")
-          pkgs = pkgs.push(parseWitPkgItemsInto(filePath, fullPkgName, verOpt, false))
-        }
-      }
+      repeat(fn() => {
+          if WitParse.peek(0).tag == "eof" {
+            Done(())
+          } else {
+            skipWitAttrs()
+            if WitParse.peek(0).tag == "eof" {
+              Done(())
+            } else {
+              let _ = wExpect("package", "'package'")
+              let nsTok = wExpectIdent("package namespace")
+              let _ = wExpect(":", "':'")
+              let pName = loop(wExpectIdent("package name").text, fn(acc) => {
+                  if wEat(":") {
+                    Next(`${acc}:${wExpectIdent("package segment").text}`)
+                  } else {
+                    Done(acc)
+                  }
+              })
+              let fullPkgName = `${nsTok.text}:${pName}`
+              let verOpt = if WitParse.peek(0).tag == "ver" { SomeVal(WitParse.bump().text) } else { NoneVal }
+              if wEat("{") {
+                pkgs = pkgs.push(parseWitPkgItemsInto(filePath, fullPkgName, verOpt, true))
+                let _ = wExpect("}", "'}'")
+                let _ = wEat(";")
+              } else {
+                let _ = wExpect(";", "';' after package header")
+                pkgs = pkgs.push(parseWitPkgItemsInto(filePath, fullPkgName, verOpt, false))
+              }
+              Next(())
+            }
+          }
+      })
     } else {
       pkgs = pkgs.push(parseWitPkgItemsInto(filePath, "", NoneVal, false))
     }
@@ -1008,66 +1122,60 @@ fn pushUniqueIface(xs: Array<WitInterface>, ifc: WitInterface) -> Array<WitInter
 }
 
 pub fn resolveWitWorld(reg: WitRegistry, w: WitWorld) -> WitResolvedWorld {
-  let mut imports: Array<WitInterface> = []
-  let mut exports: Array<WitInterface> = []
-  let mut importFuncs: Array<WitFunc> = []
-  let mut exportFuncs: Array<WitFunc> = []
-  let mut types: Array<WitTypeDef> = []
-
-  let mut k = 0
-  while k < arrLen(w.items) {
-    let item = w.items[k]
-    match item {
-      WWImportIface(id) => {
-        match lookupWitInterface(reg, id) {
-          SomeVal(ifc) => { imports = pushUniqueIface(imports, ifc) },
-          NoneVal => fail("WIT world '" ++ w.canonId ++ "' imports unknown interface '" ++ id ++ "'")
-        }
-      },
-      WWExportIface(id) => {
-        match lookupWitInterface(reg, id) {
-          SomeVal(ifc) => { exports = pushUniqueIface(exports, ifc) },
-          NoneVal => fail("WIT world '" ++ w.canonId ++ "' exports unknown interface '" ++ id ++ "'")
-        }
-      },
-      WWImportInlineIface(_, ifc) => { imports = pushUniqueIface(imports, ifc) },
-      WWExportInlineIface(_, ifc) => { exports = pushUniqueIface(exports, ifc) },
-      WWImportFunc(f) => { importFuncs = importFuncs.push(f) },
-      WWExportFunc(f) => { exportFuncs = exportFuncs.push(f) },
-      WWType(td) => { types = types.push(td) },
-      WWInclude(incId) => {
-        match lookupWitWorld(reg, incId) {
-          NoneVal => fail("WIT world '" ++ w.canonId ++ "' includes unknown world '" ++ incId ++ "'"),
-          SomeVal(subW) => {
-            let subRes = resolveWitWorld(reg, subW)
-            let mut si = 0
-            while si < arrLen(subRes.imports) {
-              imports = pushUniqueIface(imports, subRes.imports[si])
-              si = si + 1
+  let acc0 = {
+    imports: [],
+    exports: [],
+    importFuncs: [],
+    exportFuncs: [],
+    types: []
+  }
+  let res = arrFold(w.items, acc0, fn(acc, item) => {
+      match item {
+        WWImportIface(id) => {
+          match lookupWitInterface(reg, id) {
+            SomeVal(ifc) => { ...acc, imports: pushUniqueIface(acc.imports, ifc) },
+            NoneVal => fail(`WIT world '${w.canonId}' imports unknown interface '${id}'`)
+          }
+        },
+        WWExportIface(id) => {
+          match lookupWitInterface(reg, id) {
+            SomeVal(ifc) => { ...acc, exports: pushUniqueIface(acc.exports, ifc) },
+            NoneVal => fail(`WIT world '${w.canonId}' exports unknown interface '${id}'`)
+          }
+        },
+        WWImportInlineIface(_, ifc) => { ...acc, imports: pushUniqueIface(acc.imports, ifc) },
+        WWExportInlineIface(_, ifc) => { ...acc, exports: pushUniqueIface(acc.exports, ifc) },
+        WWImportFunc(f) => { ...acc, importFuncs: acc.importFuncs.push(f) },
+        WWExportFunc(f) => { ...acc, exportFuncs: acc.exportFuncs.push(f) },
+        WWType(td) => { ...acc, types: acc.types.push(td) },
+        WWInclude(incId) => {
+          match lookupWitWorld(reg, incId) {
+            NoneVal => fail(`WIT world '${w.canonId}' includes unknown world '${incId}'`),
+            SomeVal(subW) => {
+              let subRes = resolveWitWorld(reg, subW)
+              let imps1 = arrFold(subRes.imports, acc.imports, pushUniqueIface)
+              let exps1 = arrFold(subRes.exports, acc.exports, pushUniqueIface)
+              {
+                imports: imps1,
+                exports: exps1,
+                importFuncs: acc.importFuncs.concat(subRes.importFuncs),
+                exportFuncs: acc.exportFuncs.concat(subRes.exportFuncs),
+                types: acc.types.concat(subRes.types)
+              }
             }
-            let mut se = 0
-            while se < arrLen(subRes.exports) {
-              exports = pushUniqueIface(exports, subRes.exports[se])
-              se = se + 1
-            }
-            importFuncs = importFuncs.concat(subRes.importFuncs)
-            exportFuncs = exportFuncs.concat(subRes.exportFuncs)
-            types = types.concat(subRes.types)
           }
         }
       }
-    }
-    k = k + 1
-  }
+  })
 
   {
     canonId: w.canonId,
     witName: w.witName,
-    imports: imports,
-    exports: exports,
-    importFuncs: importFuncs,
-    exportFuncs: exportFuncs,
-    types: types,
+    imports: res.imports,
+    exports: res.exports,
+    importFuncs: res.importFuncs,
+    exportFuncs: res.exportFuncs,
+    types: res.types,
     filePath: w.filePath,
     span: w.span
   }
@@ -1076,7 +1184,7 @@ pub fn resolveWitWorld(reg: WitRegistry, w: WitWorld) -> WitResolvedWorld {
 // --- WIT -> Rowa Type & Interface Elaboration ---
 
 pub fn canonWitTypeName(ifaceCanonId: String, rowaTypeName: String) -> String {
-  ifaceCanonId ++ "#" ++ rowaTypeName
+  `${ifaceCanonId}#${rowaTypeName}`
 }
 
 pub fn canonWitResEffectName(ifaceCanonId: String, rowaResName: String) -> String {

@@ -10,8 +10,9 @@ Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming lan
 
 Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
 
-- Introduces no single-purpose control keywords (`async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring.
-- Expresses error propagation, dependency injection, generators, and async suspension uniformly via direct-style calls and `handle ... with`.
+- Introduces no single-purpose control keywords (`while`/`for`/`break`/`continue`, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring.
+- Expresses iteration solely through functions: coinductive `std/loop` combinators (`Step<s, a> { Next(s), Done(a) }`) and `Array` methods compile to zero-allocation Wasm loops and tail calls.
+- Expresses error propagation, cross-closure early exit (0-shot `Break<a>`), dependency injection, generators, and async suspension uniformly via direct-style calls and `handle ... with`.
 - Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic call-site sub-effecting.
 
 ### WIT External Boundaries
@@ -37,6 +38,6 @@ Guarantees type and effect safety through machine-checked proofs and determinist
 
 ## Evolving Surface
 
-- **Surface and module ergonomics**: `import` syntax, visibility rules, entrypoint and package conventions
-- **WIT mapping and stdlib APIs**: Primitive/resource representation details and `std/` combinators
-- **Compilation and runtime representation**: CPS, exception, and WasmGC memory layouts and optimization passes
+- **Surface and module ergonomics**: Enum-scoped constructor imports (`import { Enum(..), Enum(C1, C2) } from "..."`) with module-wide wildcards forbidden, visibility rules, and backtick template strings (`` `...${expr}...` ``) resolved uniformly via `Display`
+- **WIT mapping and stdlib APIs**: Primitive/resource representation details, `std/loop` (`Step<s, a>`, `Break<a>`) and `Array` iteration combinators, and `Display` / `Debug` traits (using `${x.debug()}` for quoted structural inspection)
+- **Compilation and runtime representation**: CPS, exception (`try_table`), WasmGC memory layouts, and zero-allocation loop and tail-call lowering

@@ -1,0 +1,109 @@
+import { Eq, Debug } from "./traits.rowa"
+import { Opt, NoneVal, SomeVal } from "./option.rowa"
+
+// std/loop.rowa — Coinductive iteration combinators (`Step`, `loop`, `repeat`, `range`) & 0-shot `Break` effect
+
+pub enum Step<s, a> {
+  Next(s),
+  Done(a)
+}
+
+pub impl<s: Eq, a: Eq> Eq for Step<s, a> {
+  fn eq(self, other: Step<s, a>) -> Bool {
+    match (self, other) {
+      (Next(s1), Next(s2)) => s1.eq(s2),
+      (Done(a1), Done(a2)) => a1.eq(a2),
+      _ => false
+    }
+  }
+}
+
+pub impl<s: Debug, a: Debug> Debug for Step<s, a> {
+  fn debug(self) -> String {
+    match self {
+      Next(s) => "Next(" ++ s.debug() ++ ")",
+      Done(a) => "Done(" ++ a.debug() ++ ")"
+    }
+  }
+}
+
+pub fn loop(state: s, step: (s) -> Step<s, a>) -> a {
+  match step(state) {
+    Next(nextState) => loop(nextState, step),
+    Done(res) => res
+  }
+}
+
+pub fn repeat(step: () -> Step<Unit, a>) -> a {
+  match step() {
+    Next(_) => repeat(step),
+    Done(res) => res
+  }
+}
+
+pub fn whileDo(cond: () -> Bool, body: () -> Unit) -> Unit {
+  if cond() {
+    body()
+    whileDo(cond, body)
+  } else {
+    ()
+  }
+}
+
+fn rangeStep(i: Int, endIdx: Int, body: (Int) -> Unit) -> Unit {
+  if i >= endIdx {
+    ()
+  } else {
+    body(i)
+    rangeStep(i + 1, endIdx, body)
+  }
+}
+
+pub fn range(startIdx: Int, endIdx: Int, body: (Int) -> Unit) -> Unit {
+  rangeStep(startIdx, endIdx, body)
+}
+
+fn findRangeStep(i: Int, endIdx: Int, pred: (Int) -> Bool) -> Opt<Int> {
+  if i >= endIdx {
+    NoneVal
+  } else if pred(i) {
+    SomeVal(i)
+  } else {
+    findRangeStep(i + 1, endIdx, pred)
+  }
+}
+
+pub fn findRange(startIdx: Int, endIdx: Int, pred: (Int) -> Bool) -> Opt<Int> {
+  findRangeStep(startIdx, endIdx, pred)
+}
+
+fn findRangeRevStep(i: Int, startIdx: Int, pred: (Int) -> Bool) -> Opt<Int> {
+  if i < startIdx {
+    NoneVal
+  } else if pred(i) {
+    SomeVal(i)
+  } else {
+    findRangeRevStep(i - 1, startIdx, pred)
+  }
+}
+
+pub fn findRangeRev(startIdx: Int, endIdx: Int, pred: (Int) -> Bool) -> Opt<Int> {
+  findRangeRevStep(endIdx - 1, startIdx, pred)
+}
+
+pub effect Break<a> {
+  fn exit(val: a) -> Unit
+}
+
+pub fn breakWith(val: a) -> b / { Break<a> } {
+  let _ = Break.exit(val)
+  breakWith(val)
+}
+
+pub fn withBreak(body: () -> a) -> a {
+  handle {
+    body()
+  } with {
+    Break.exit(val) => val
+  }
+}

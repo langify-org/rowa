@@ -1,8 +1,15 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
-import { arrMap, arrMapIdx } from "std/array"
+import { Opt(..) } from "std/option"
+import { Step(..), loop, repeat } from "std/loop"
+import { arrMap, arrMapIdx, arrTake } from "std/array"
 import { isDigit, isUpper, isIdentStart, isIdentCont, parseDecimalInt } from "std/string"
 import { formatDiagnostic, fail, Span, Diag } from "../std.rowa"
-import { matchRowaTwoSym, isRowaSingleSym, scanRowaNumberLiteral, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat, TyExpr, TyCon, TyApp, TyVar, TyRecord, TyVariant, TyArrow, Pattern, PatWild, PatVar, PatLitInt, PatLitBool, PatLitStr, PatLitUnit, PatRecord, PatCtor, PatOr, Expr, ELitInt, ELitInt64, ELitFloat, ELitBool, ELitStr, ELitUnit, EVar, EUnaryNeg, EUnaryNot, EBinOp, ELetIn, ELetMut, EAssign, EWhile, EBreak, EContinue, EIf, ELam, EApp, EArrLit, EArrIndex, ERecLit, ERecUpdate, EField, EMethodCall, EQualVar, ECtor, EMatch, EPerform, EHandle, EResume, ESpan, HandlerClause, HClause } from "./syntax.rowa"
+import {
+  matchRowaTwoSym, isRowaSingleSym, scanRowaNumberLiteral,
+  EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
+  TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
+  WorldDecl, Program,
+  BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
+} from "./syntax.rowa"
 
 // src/frontend/parser.rowa — Complete Rowa Lexer & Recursive-Descent Parser written in Rowa!
 
@@ -20,80 +27,53 @@ fn mkTok(tag: String, text: String, intVal: Int, line: Int, col: Int) -> Token {
 
 fn isKeyword(s: String) -> Bool {
   match s {
-    "pub" | "fn" | "let" | "mut" | "while" | "break" | "continue" |
+    "pub" | "fn" | "let" | "mut" |
     "trait" | "impl" | "if" | "else" | "match" | "effect" | "extern" |
     "import" | "enum" | "handle" | "with" | "resume" | "type" | "true" | "false" => true,
     _ => false
   }
 }
 
-pub fn tokenize(src: String) -> Array<Token> {
+fn scanTemplateChunk(
+  src: String,
+  startIdx: Int,
+  sLine: Int,
+  sCol: Int,
+  initLine: Int,
+  initCol: Int
+) -> { text: String, endedWithSub: Bool, nextIdx: Int, line: Int, col: Int } {
   let n = strLen(src)
-  let mut i = 0
-  let mut line = 1
-  let mut col = 1
-  let mut acc = []
-  while i < n {
-    let b = strByteAt(src, i)
-    if b == 10 {
-      i = i + 1
-      line = line + 1
-      col = 1
-    } else if b == 32 || b == 9 || b == 13 {
-      i = i + 1
-      col = col + 1
-    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
-      i = i + 2
-      col = col + 2
-      while i < n && strByteAt(src, i) != 10 {
-        i = i + 1
-        col = col + 1
-      }
-    } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
-      let sLine = line
-      let sCol = col
-      i = i + 2
-      col = col + 2
-      let mut closed = false
-      while i + 1 < n && !closed {
-        if strByteAt(src, i) == 42 && strByteAt(src, i + 1) == 47 {
+  let mut i = startIdx
+  let mut line = initLine
+  let mut col = initCol
+  let mut text = ""
+  let mut closed = false
+  let mut isSub = false
+  repeat(fn() => {
+      if i >= n || closed {
+        Done(())
+      } else {
+        let cb = strByteAt(src, i)
+        if cb == 96 {
+          i = i + 1
+          col = col + 1
+          closed = true
+        } else if cb == 36 && i + 1 < n && strByteAt(src, i + 1) == 123 {
           i = i + 2
           col = col + 2
           closed = true
-        } else if strByteAt(src, i) == 10 {
-          i = i + 1
-          line = line + 1
-          col = 1
-        } else {
-          i = i + 1
-          col = col + 1
-        }
-      }
-      if !closed {
-        fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated block comment")
-      }
-    } else if b == 34 {
-      let sLine = line
-      let sCol = col
-      i = i + 1
-      col = col + 1
-      let mut text = ""
-      let mut closed = false
-      while i < n && !closed {
-        let cb = strByteAt(src, i)
-        if cb == 34 {
-          i = i + 1
-          col = col + 1
-          closed = true
+          isSub = true
         } else if cb == 92 {
           if i + 1 >= n {
-            fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unfinished escape sequence")
+            fail(`${line}:${col}: unfinished escape sequence in template string`)
           }
           let nb = strByteAt(src, i + 1)
           let esc =
           if nb == 110 { 10 }
           else if nb == 116 { 9 }
           else if nb == 114 { 13 }
+          else if nb == 96 { 96 }
+          else if nb == 36 { 36 }
           else if nb == 34 { 34 }
           else if nb == 92 { 92 }
           else { nb }
@@ -106,67 +86,212 @@ pub fn tokenize(src: String) -> Array<Token> {
           line = line + 1
           col = 1
         } else {
-          let runStart = i
-          while i < n && strByteAt(src, i) != 34 && strByteAt(src, i) != 92 && strByteAt(src, i) != 10 {
+          text = text ++ strFromByte(cb)
+          i = i + 1
+          col = col + 1
+        }
+        Next(())
+      }
+  })
+  if !closed {
+    fail(`${sLine}:${sCol}: unterminated template string literal`)
+  }
+  { text: text, endedWithSub: isSub, nextIdx: i, line: line, col: col }
+}
+
+pub fn tokenize(src: String) -> Array<Token> {
+  let n = strLen(src)
+  let mut i = 0
+  let mut line = 1
+  let mut col = 1
+  let mut acc = []
+  let mut tmplStack: Array<Int> = []
+  repeat(fn() => {
+      if i >= n {
+        Done(())
+      } else {
+        let b = strByteAt(src, i)
+        if b == 10 {
+          i = i + 1
+          line = line + 1
+          col = 1
+        } else if b == 32 || b == 9 || b == 13 {
+          i = i + 1
+          col = col + 1
+        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 47 {
+          let endLine = loop(i + 2, fn(k) => if k < n && strByteAt(src, k) != 10 { Next(k + 1) } else { Done(k) })
+          col = col + (endLine - i)
+          i = endLine
+        } else if b == 47 && i + 1 < n && strByteAt(src, i + 1) == 42 {
+          let sLine = line
+          let sCol = col
+          i = i + 2
+          col = col + 2
+          let closed = repeat(fn() => {
+              if i + 1 >= n {
+                Done(false)
+              } else if strByteAt(src, i) == 42 && strByteAt(src, i + 1) == 47 {
+                i = i + 2
+                col = col + 2
+                Done(true)
+              } else if strByteAt(src, i) == 10 {
+                i = i + 1
+                line = line + 1
+                col = 1
+                Next(())
+              } else {
+                i = i + 1
+                col = col + 1
+                Next(())
+              }
+          })
+          if !closed {
+            fail(`${sLine}:${sCol}: unterminated block comment`)
+          }
+        } else if b == 34 {
+          let sLine = line
+          let sCol = col
+          i = i + 1
+          col = col + 1
+          let mut text = ""
+          let closed = repeat(fn() => {
+              if i >= n {
+                Done(false)
+              } else {
+                let cb = strByteAt(src, i)
+                if cb == 34 {
+                  i = i + 1
+                  col = col + 1
+                  Done(true)
+                } else if cb == 92 {
+                  if i + 1 >= n {
+                    fail(`${line}:${col}: unfinished escape sequence`)
+                  }
+                  let nb = strByteAt(src, i + 1)
+                  let esc =
+                  if nb == 110 { 10 }
+                  else if nb == 116 { 9 }
+                  else if nb == 114 { 13 }
+                  else if nb == 34 { 34 }
+                  else if nb == 92 { 92 }
+                  else { nb }
+                  text = text ++ strFromByte(esc)
+                  i = i + 2
+                  col = col + 2
+                  Next(())
+                } else if cb == 10 {
+                  text = text ++ strFromByte(10)
+                  i = i + 1
+                  line = line + 1
+                  col = 1
+                  Next(())
+                } else {
+                  let runEnd = loop(i, fn(k) => {
+                      if k < n && strByteAt(src, k) != 34 && strByteAt(src, k) != 92 && strByteAt(src, k) != 10 {
+                        Next(k + 1)
+                      } else {
+                        Done(k)
+                      }
+                  })
+                  text = text ++ strSlice(src, i, runEnd)
+                  col = col + (runEnd - i)
+                  i = runEnd
+                  Next(())
+                }
+              }
+          })
+          if !closed {
+            fail(`${sLine}:${sCol}: unterminated string literal`)
+          }
+          acc = arrPush(acc, mkTok("str", text, 0, sLine, sCol))
+        } else if b == 96 {
+          let sLine = line
+          let sCol = col
+          let chunk = scanTemplateChunk(src, i + 1, sLine, sCol, line, col + 1)
+          if chunk.endedWithSub {
+            acc = arrPush(acc, mkTok("tmpl_head", chunk.text, 0, sLine, sCol))
+            tmplStack = arrPush(tmplStack, 0)
+          } else {
+            acc = arrPush(acc, mkTok("tmpl_no_sub", chunk.text, 0, sLine, sCol))
+          }
+          i = chunk.nextIdx
+          line = chunk.line
+          col = chunk.col
+        } else if b == 123 && arrLen(tmplStack) > 0 {
+          let topIdx = arrLen(tmplStack) - 1
+          tmplStack = arrSet(tmplStack, topIdx, tmplStack[topIdx] + 1)
+          acc = arrPush(acc, mkTok("{", "{", 0, line, col))
+          i = i + 1
+          col = col + 1
+        } else if b == 125 && arrLen(tmplStack) > 0 {
+          let topIdx = arrLen(tmplStack) - 1
+          if tmplStack[topIdx] > 0 {
+            tmplStack = arrSet(tmplStack, topIdx, tmplStack[topIdx] - 1)
+            acc = arrPush(acc, mkTok("}", "}", 0, line, col))
             i = i + 1
             col = col + 1
+          } else {
+            let sLine = line
+            let sCol = col
+            let chunk = scanTemplateChunk(src, i + 1, sLine, sCol, line, col + 1)
+            if chunk.endedWithSub {
+              acc = arrPush(acc, mkTok("tmpl_mid", chunk.text, 0, sLine, sCol))
+            } else {
+              acc = arrPush(acc, mkTok("tmpl_tail", chunk.text, 0, sLine, sCol))
+              tmplStack = arrTake(tmplStack, topIdx)
+            }
+            i = chunk.nextIdx
+            line = chunk.line
+            col = chunk.col
           }
-          text = text ++ strSlice(src, runStart, i)
+        } else if isDigit(b) {
+          let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].tag == "."
+          let numRes = scanRowaNumberLiteral(src, i, prevIsDot)
+          if numRes.kind == "int64" {
+            let numStr = strSlice(src, i, numRes.endIdx - 1)
+            acc = arrPush(acc, mkTok("int64", numStr, 0, line, col))
+          } else if numRes.kind == "float" {
+            let fltStr = strSlice(src, i, numRes.endIdx)
+            acc = arrPush(acc, mkTok("float", fltStr, 0, line, col))
+          } else {
+            let numStr = strSlice(src, i, numRes.endIdx)
+            let numVal = parseDecimalInt(numStr)
+            acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
+          }
+          col = col + (numRes.endIdx - i)
+          i = numRes.endIdx
+        } else if isIdentStart(b) {
+          let j = loop(i + 1, fn(k) => if k < n && isIdentCont(strByteAt(src, k)) { Next(k + 1) } else { Done(k) })
+          let idStr = strSlice(src, i, j)
+          let kindTag =
+          if isKeyword(idStr) { idStr }
+          else if isUpper(b) { "upper" }
+          else { "lower" }
+          acc = arrPush(acc, mkTok(kindTag, idStr, 0, line, col))
+          col = col + (j - i)
+          i = j
+        } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
+          acc = arrPush(acc, mkTok("...", "...", 0, line, col))
+          i = i + 3
+          col = col + 3
+        } else {
+          let twoSym = if i + 1 < n { matchRowaTwoSym(b, strByteAt(src, i + 1)) } else { "" }
+          if twoSym != "" {
+            acc = arrPush(acc, mkTok(twoSym, twoSym, 0, line, col))
+            i = i + 2
+            col = col + 2
+          } else if isRowaSingleSym(b) {
+            let sym = strFromByte(b)
+            acc = arrPush(acc, mkTok(sym, sym, 0, line, col))
+            i = i + 1
+            col = col + 1
+          } else {
+            fail(`${line}:${col}: unexpected character byte ${b}`)
+          }
         }
+        Next(())
       }
-      if !closed {
-        fail(intToStr(sLine) ++ ":" ++ intToStr(sCol) ++ ": unterminated string literal")
-      }
-      acc = arrPush(acc, mkTok("str", text, 0, sLine, sCol))
-    } else if isDigit(b) {
-      let prevIsDot = arrLen(acc) > 0 && acc[arrLen(acc) - 1].tag == "."
-      let numRes = scanRowaNumberLiteral(src, i, prevIsDot)
-      if numRes.kind == "int64" {
-        let numStr = strSlice(src, i, numRes.endIdx - 1)
-        acc = arrPush(acc, mkTok("int64", numStr, 0, line, col))
-      } else if numRes.kind == "float" {
-        let fltStr = strSlice(src, i, numRes.endIdx)
-        acc = arrPush(acc, mkTok("float", fltStr, 0, line, col))
-      } else {
-        let numStr = strSlice(src, i, numRes.endIdx)
-        let numVal = parseDecimalInt(numStr)
-        acc = arrPush(acc, mkTok("int", numStr, numVal, line, col))
-      }
-      col = col + (numRes.endIdx - i)
-      i = numRes.endIdx
-    } else if isIdentStart(b) {
-      let mut j = i + 1
-      while j < n && isIdentCont(strByteAt(src, j)) {
-        j = j + 1
-      }
-      let idStr = strSlice(src, i, j)
-      let kindTag =
-      if isKeyword(idStr) { idStr }
-      else if isUpper(b) { "upper" }
-      else { "lower" }
-      acc = arrPush(acc, mkTok(kindTag, idStr, 0, line, col))
-      col = col + (j - i)
-      i = j
-    } else if b == 46 && i + 2 < n && strByteAt(src, i + 1) == 46 && strByteAt(src, i + 2) == 46 {
-      acc = arrPush(acc, mkTok("...", "...", 0, line, col))
-      i = i + 3
-      col = col + 3
-    } else {
-      let twoSym = if i + 1 < n { matchRowaTwoSym(b, strByteAt(src, i + 1)) } else { "" }
-      if twoSym != "" {
-        acc = arrPush(acc, mkTok(twoSym, twoSym, 0, line, col))
-        i = i + 2
-        col = col + 2
-      } else if isRowaSingleSym(b) {
-        let sym = strFromByte(b)
-        acc = arrPush(acc, mkTok(sym, sym, 0, line, col))
-        i = i + 1
-        col = col + 1
-      } else {
-        fail(intToStr(line) ++ ":" ++ intToStr(col) ++ ": unexpected character byte " ++ intToStr(b))
-      }
-    }
-  }
+  })
   arrPush(acc, mkTok("eof", "", 0, line, col))
 }
 
@@ -183,8 +308,10 @@ effect Parse {
 
 fn tokDisplayLen(tok: Token) -> Int {
   let raw = strLen(tok.text)
-  if tok.tag == "str" {
+  if tok.tag == "str" || tok.tag == "tmpl_no_sub" || tok.tag == "tmpl_tail" {
     raw + 2
+  } else if tok.tag == "tmpl_head" || tok.tag == "tmpl_mid" {
+    raw + 3
   } else if tok.tag == "int64" {
     raw + 1
   } else if raw > 0 {
@@ -641,6 +768,18 @@ fn parseArrElemsRest(acc: Array<Expr>) -> Array<Expr> {
   }
 }
 
+fn parseTemplateRest(head: String, acc: Array<{ expr: Expr, suffix: String }>) -> Expr {
+  let subExpr = parseExpr()
+  let nxt = Parse.peek(0)
+  if nxt.tag == "tmpl_mid" {
+    let _ = Parse.bump()
+    parseTemplateRest(head, arrPush(acc, { expr: subExpr, suffix: nxt.text }))
+  } else {
+    let tailTok = expect("tmpl_tail", "closing '`' of template string")
+    ETemplate(head, arrPush(acc, { expr: subExpr, suffix: tailTok.text }))
+  }
+}
+
 fn parseAtom() -> Expr {
   let tok = Parse.peek(0)
   let raw = parseAtomRaw()
@@ -661,9 +800,12 @@ fn parseAtomRaw() -> Expr {
   } else if tok.tag == "float" {
     let _ = Parse.bump()
     ELitFloat(tok.text)
-  } else if tok.tag == "str" {
+  } else if tok.tag == "str" || tok.tag == "tmpl_no_sub" {
     let _ = Parse.bump()
     ELitStr(tok.text)
+  } else if tok.tag == "tmpl_head" {
+    let _ = Parse.bump()
+    parseTemplateRest(tok.text, [])
   } else if tok.tag == "true" {
     let _ = Parse.bump()
     ELitBool(true)
@@ -682,17 +824,6 @@ fn parseAtomRaw() -> Expr {
     }
   } else if tok.tag == "if" {
     parseIf()
-  } else if tok.tag == "while" {
-    let _ = Parse.bump()
-    let cond = parseExpr()
-    let body = parseBlock()
-    EWhile(cond, body)
-  } else if tok.tag == "break" {
-    let _ = Parse.bump()
-    EBreak
-  } else if tok.tag == "continue" {
-    let _ = Parse.bump()
-    EContinue
   } else if tok.tag == "match" {
     parseMatch()
   } else if tok.tag == "handle" {
@@ -1458,18 +1589,56 @@ fn expectAnyIdent(desc: String) -> Token {
   }
 }
 
-fn parseImportItemsLoop(acc: Array<ImportItem>) -> Array<ImportItem> {
-  if Parse.peek(0).tag == "}" || Parse.peek(0).tag == "eof" {
+fn parseImportCtorNamesLoop(acc: Array<String>) -> Array<String> {
+  if Parse.peek(0).tag == ")" {
     acc
   } else {
+    let cNm = expectUpper("enum constructor name")
+    let nextAcc = arrPush(acc, cNm)
+    if eat(",") {
+      parseImportCtorNamesLoop(nextAcc)
+    } else {
+      nextAcc
+    }
+  }
+}
+
+fn parseImportItemsLoop(acc: Array<ImportItem>) -> Array<ImportItem> {
+  let cur = Parse.peek(0)
+  if cur.tag == "}" || cur.tag == "eof" {
+    acc
+  } else if cur.tag == ".." || cur.tag == "*" {
+    failAt(cur, "module-wide wildcard imports are forbidden; scope constructor imports to an enum with 'import { Enum(..) }'")
+  } else {
     let remTok = expectAnyIdent("imported symbol name")
+    let ctorSpec = if eat("(") {
+      if eat("..") {
+        let _ = expect(")", "')' after '..' in constructor import")
+        { allCtors: true, ctors: [] }
+      } else if eat(")") {
+        failAt(remTok, "constructor import list '" ++ remTok.text ++ "(...)' cannot be empty; use '" ++ remTok.text ++ "' or '" ++ remTok.text ++ "(..)'")
+      } else {
+        let c0 = expectUpper("enum constructor name or '..'")
+        let cs = if eat(",") { parseImportCtorNamesLoop([c0]) } else { [c0] }
+        let _ = expect(")", "')' after constructor import list")
+        { allCtors: false, ctors: cs }
+      }
+    } else {
+      { allCtors: false, ctors: [] }
+    }
     let locTok = if Parse.peek(0).tag == "lower" && Parse.peek(0).text == "as" {
       let _ = Parse.bump()
       expectAnyIdent("local alias name after 'as'")
     } else {
       remTok
     }
-    let nextAcc = arrPush(acc, { remote: remTok.text, local: locTok.text, span: tokSpan(locTok) })
+    let nextAcc = arrPush(acc, {
+        remote: remTok.text,
+        local: locTok.text,
+        allCtors: ctorSpec.allCtors,
+        ctors: ctorSpec.ctors,
+        span: tokSpan(locTok)
+    })
     if eat(",") {
       parseImportItemsLoop(nextAcc)
     } else {

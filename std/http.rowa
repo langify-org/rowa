@@ -1,5 +1,6 @@
-import { Opt, NoneVal, SomeVal } from "./option.rowa"
-import { Result, OkVal, ErrVal } from "./result.rowa"
+import { Opt(..) } from "./option.rowa"
+import { Result(..) } from "./result.rowa"
+import { Step(..), loop } from "./loop.rowa"
 import { arrMap, arrConcat } from "./array.rowa"
 import { strIndexOf } from "./string.rowa"
 import { bcat, brawStr, byteSeqToBytes, ByteSeq, BEmpty } from "./bytes.rowa"
@@ -146,15 +147,14 @@ pub fn requestHeader(req: Request, name: String) -> Opt<String> {
 pub fn readRequestBodyBytes(req: Request) -> Result<Bytes, ErrorCode> {
   let (resRx, resTx) = futureNew()
   let (bodyRx, trailersFut) = Request.consumeBody(req, resRx)
-  let mut buf: ByteSeq = BEmpty
-  while true {
-    let chunk = streamReadBytes(bodyRx, 16384)
-    if bytesLen(chunk) == 0 {
-      break
-    } else {
-      buf = bcat(buf, brawStr(bytesToStr(chunk)))
-    }
-  }
+  let buf = loop(BEmpty, fn(acc) => {
+      let chunk = streamReadBytes(bodyRx, 16384)
+      if bytesLen(chunk) == 0 {
+        Done(acc)
+      } else {
+        Next(bcat(acc, brawStr(bytesToStr(chunk))))
+      }
+  })
   streamDropReadable(bodyRx)
   let trRes = futureAwait(trailersFut)
   futureDropReadable(trailersFut)
@@ -300,15 +300,14 @@ pub fn readWasiResponse(resp: Response) -> Result<HttpResponseSpec, ErrorCode> /
   let headers = arrMap(rawPairs, fn(kv) => (kv.0, bytesToStr(kv.1)))
   let (resRx, resTx) = futureNew()
   let (bodyRx, trailersFut) = Response.consumeBody(resp, resRx)
-  let mut buf: ByteSeq = BEmpty
-  while true {
-    let chunk = streamReadBytes(bodyRx, 16384)
-    if bytesLen(chunk) == 0 {
-      break
-    } else {
-      buf = bcat(buf, brawStr(bytesToStr(chunk)))
-    }
-  }
+  let buf = loop(BEmpty, fn(acc) => {
+      let chunk = streamReadBytes(bodyRx, 16384)
+      if bytesLen(chunk) == 0 {
+        Done(acc)
+      } else {
+        Next(bcat(acc, brawStr(bytesToStr(chunk))))
+      }
+  })
   streamDropReadable(bodyRx)
   let trRes = futureAwait(trailersFut)
   futureDropReadable(trailersFut)
@@ -348,12 +347,9 @@ pub fn withResponseHeaders(
   let origHdrs = resp.getHeaders()
   let mutHdrs = origHdrs.clone()
   origHdrs.drop()
-  let mut i = 0
-  while i < arrLen(extraHeaders) {
-    let kv = extraHeaders[i]
-    let _ = mutHdrs.set(kv.0, [strToBytes(kv.1)])
-    i = i + 1
-  }
+  extraHeaders.each(fn(kv) => {
+      let _ = mutHdrs.set(kv.0, [strToBytes(kv.1)])
+  })
   let (resRx, resTx) = futureNew()
   let (bodyStream, trailersFut) = Response.consumeBody(resp, resRx)
   let (newResp, newTxFut) = Response.new(mutHdrs, SomeVal(bodyStream), trailersFut)

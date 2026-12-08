@@ -143,8 +143,8 @@ send_lsp "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/completion\",\
 wait_for_match '"id":[[:space:]]*9' "completion Emit."
 assert_contains '"label":"emit"' "completion Emit.emit"
 
-# 7b. Inherent/trait dot-completion on `xs.` (`Array<Int>`, with `Show` imported!)
-COMP_SRC2='import { Show } from \"std/traits\"\nimport { Opt } from \"std/option\"\nimport { Result, tryResult } from \"std/result\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.emit(1)\n  let _ = xs.\n  \"ok\"\n}'
+# 7b. Inherent/trait dot-completion on `xs.` (`Array<Int>`, with `Debug` imported!)
+COMP_SRC2='import { Debug } from \"std/traits\"\nimport { Opt } from \"std/option\"\nimport { Result, tryResult } from \"std/result\"\neffect Emit {\n  fn emit(v: Int) -> Unit\n}\npub fn compDemo(u: { name: String, score: Int }, xs: Array<Int>) -> String {\n  Emit.emit(1)\n  let _ = xs.\n  \"ok\"\n}'
 send_lsp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${VIRTUAL_URI}\",\"version\":4},\"contentChanges\":[{\"text\":\"${COMP_SRC2}\"}]}}"
 wait_for_match '"method":[[:space:]]*"textDocument/publishDiagnostics"' "didChange xs. completion buffer"
 
@@ -152,7 +152,7 @@ send_lsp "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/completion\",
 wait_for_match '"id":[[:space:]]*10' "completion xs."
 assert_contains '"label":"map"' "completion xs.map"
 assert_contains '"label":"filter"' "completion xs.filter"
-assert_contains '"label":"show"' "completion xs.show (Show trait)"
+assert_contains '"label":"debug"' "completion xs.debug (Debug trait)"
 
 # 7c. Record field dot-completion on `u.` at tail of `-> String` fn — exercises best-effort partial spans!
 COMP_SRC3='import { tryResult } from \"std/result\"\npub fn recDemo(u: { name: String, score: Int }) -> String {\n  u.\n}'

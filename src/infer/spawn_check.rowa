@@ -1,20 +1,13 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
 import { minInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrReverse, arrTake, arrDrop, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueInt, pushUniqueStr, arrEach } from "std/array"
 import { strJoin, strStartsWith, strSplit } from "std/string"
 import { smapEmpty, smapGet, smapGetOr, smapHas, smapSet, smapRemove, smapFold, smapValues, StrMap, Map } from "std/map"
 import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
 import {
-  Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum,
-  TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend,
+  Ty(..), Row(..),
   TraitConstraint, ForbidSpawnArg, Scheme,
-  TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr,
-  TExpr, TELitInt, TELitInt64, TELitFloat, TELitBool, TELitStr, TELitUnit,
-  TELocalVar, TESccFnRef, TETopFnRef, TEBuiltin, TEUnaryNeg, TEUnaryNot, TEBinOp,
-  TELetIn, TELetMut, TEMutVarGet, TEMutAssign, TEWhile, TEBreak, TEContinue,
-  TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField,
-  TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume,
-  THandlerClause, THClause,
+  TPat(..), TExpr(..), THandlerClause(..),
   flattenRow, collectVarsTy,
   containsTResume, isStrictlyTailResumptiveClause, collectTPatNames
 } from "./types.rowa"
@@ -154,13 +147,11 @@ fn matchingParamIdxsByRowVars(paramRowVars: Array<Array<Int>>, ty: Ty) -> Array<
     []
   } else {
     let mut out: Array<Int> = []
-    let mut i = 0
-    while i < arrLen(paramRowVars) {
-      if arrAny(paramRowVars[i], fn(prv) => arrContainsInt(rvs, prv)) {
-        out = pushUniqueInt(out, i)
-      }
-      i = i + 1
-    }
+    paramRowVars.eachIdx(fn(i, prvs) => {
+        if arrAny(prvs, fn(prv) => arrContainsInt(rvs, prv)) {
+          out = pushUniqueInt(out, i)
+        }
+    })
     out
   }
 }
@@ -176,8 +167,7 @@ fn collectMutAssignedCallables(
 ) -> CallableSummary {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => acc,
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => acc,
     TEMutAssign(x, rhs, _) => {
       let a1 = if x == varName {
         mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, rhs))
@@ -189,7 +179,7 @@ fn collectMutAssignedCallables(
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) => {
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, acc)
     },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => {
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
       let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, l, acc)
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, r, a1)
     },
@@ -273,8 +263,7 @@ fn callableEffectsOfExpr(
 ) -> CallableSummary {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TEBreak(_) | TEContinue(_) | TEUnaryNeg(_) | TEUnaryNot(_) | TEBinOp(_, _, _, _) |
-    TEMutAssign(_, _, _) | TEWhile(_, _) => emptyCallableSummary(),
+    TEUnaryNeg(_) | TEUnaryNot(_) | TEBinOp(_, _, _, _) | TEMutAssign(_, _, _) => emptyCallableSummary(),
     TELam(ps, body, _, _) => {
       let lm1 = dropShadowedLocals(localMap, arrMap(ps, fn(p) => p.name))
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, body)
@@ -368,7 +357,7 @@ fn directEffectsOfBody(
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) | TELam(_, _, _, _) => emptyCallableSummary(),
+    TELam(_, _, _, _) => emptyCallableSummary(),
     TEPerform(en, _, args, _) => {
       let base = if isIntrinsicFiberSafeEff(en) { emptyCallableSummary() } else { { effs: [en], paramIdxs: [] } }
       arrFold(args, base, fn(acc, a) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a)))
@@ -377,7 +366,7 @@ fn directEffectsOfBody(
     TEMutAssign(_, x, _) | TEResume(x, _) => {
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, x)
     },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => {
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
       mergeCallableSummary(
         directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, l),
         directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, r)
@@ -495,7 +484,7 @@ fn checkCrossedAgainstActive(crossedEffs: Array<String>, activeNonTail: Array<St
   match arrFind(crossedEffs, fn(en) => arrContainsStr(activeNonTail, en)) {
     SomeVal(en) => {
       let disp = displayEffNameForDiag(en)
-      SomeVal("effect error: non-tail-resumptive or multi-shot handler for '" ++ disp ++ "' cannot intercept operations across 'spawn' fiber boundary (handle '" ++ disp ++ "' inside the spawned task instead)")
+      SomeVal(`effect error: non-tail-resumptive or multi-shot handler for '${disp}' cannot intercept operations across 'spawn' fiber boundary (handle '${disp}' inside the spawned task instead)`)
     },
     NoneVal => NoneVal
   }
@@ -511,7 +500,7 @@ pub fn analyzeSpawnSoundnessExpr(
 ) -> SpawnSoundnessRes {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TEBreak(_) | TEContinue(_) => emptySpawnRes(),
+    TELocalVar(_, _) | TEMutVarGet(_, _) => emptySpawnRes(),
     TETopFnRef(fnName, _, _, _) | TESccFnRef(fnName, _) => {
       match smapGet(canonSchemes, fnName) {
         SomeVal(sch) => {
@@ -531,7 +520,7 @@ pub fn analyzeSpawnSoundnessExpr(
       let lm1 = dropShadowedLocals(localMap, arrMap(ps, fn(p) => p.name))
       analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, lm1, activeNonTail, body)
     },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) => {
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
       mergeSpawnRes(
         analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, localMap, activeNonTail, l),
         analyzeSpawnSoundnessExpr(canonSchemes, fnParams, paramRowVars, localMap, activeNonTail, r)

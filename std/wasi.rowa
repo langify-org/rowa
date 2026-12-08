@@ -1,5 +1,7 @@
-import { Opt, NoneVal, SomeVal, tryOpt } from "./option.rowa"
-import { Result, OkVal, ErrVal } from "./result.rowa"
+import { Opt(..), tryOpt } from "./option.rowa"
+import { Result(..) } from "./result.rowa"
+import { Step(..), loop, repeat, range, findRange } from "./loop.rowa"
+import { arrFind, arrFindIdx } from "./array.rowa"
 import { strStartsWith, parseDecimalInt } from "./string.rowa"
 import { brawStr, bcat, byteSeqToBytes, byteSeqToStr, ByteSeq, BEmpty } from "./bytes.rowa"
 import { Environment, Stdin, Stdout, Stderr, Exit } from "wasi:cli@0.3.0"
@@ -57,17 +59,10 @@ pub fn getEnv() -> Array<(String, String)> {
 }
 
 pub fn getEnvVar(key: String) -> Opt<String> {
-  let pairs = Environment.getEnvironment()
-  let mut i = 0
-  let mut found: Opt<String> = NoneVal
-  while i < arrLen(pairs) {
-    if strEq(pairs[i].0, key) {
-      found = SomeVal(pairs[i].1)
-      break
-    } else { () }
-    i = i + 1
+  match arrFind(Environment.getEnvironment(), fn(kv) => strEq(kv.0, key)) {
+    SomeVal(kv) => SomeVal(kv.1),
+    NoneVal => NoneVal
   }
-  found
 }
 
 pub fn getInitialCwd() -> Opt<String> {
@@ -123,16 +118,14 @@ pub fn eprintln(msg: String) -> Unit {
 // --- Stdin & LSP JSON-RPC `Content-Length` Framing ---
 
 pub fn readAllBytesFromStream(rx: Stream<Int>) -> ByteSeq {
-  let mut acc = BEmpty
-  while true {
-    let chunk = streamReadBytes(rx, 65536)
-    if bytesLen(chunk) == 0 {
-      break
-    } else {
-      acc = bcat(acc, brawStr(bytesToStr(chunk)))
-    }
-  }
-  acc
+  loop(BEmpty, fn(acc) => {
+      let chunk = streamReadBytes(rx, 65536)
+      if bytesLen(chunk) == 0 {
+        Done(acc)
+      } else {
+        Next(bcat(acc, brawStr(bytesToStr(chunk))))
+      }
+  })
 }
 
 pub fn openStdin() -> (Stream<Int>, Future<Result<Unit, CliError>>) {
@@ -146,17 +139,9 @@ pub fn closeStdin(rx: Stream<Int>, fut: Future<Result<Unit, CliError>>) -> Unit 
 }
 
 fn findCrlfCrlf(s: String) -> Int {
-  let n = strLen(s)
-  let mut i = 0
-  let mut hit = -1
-  while i + 3 < n {
-    if strByteAt(s, i) == 13 && strByteAt(s, i + 1) == 10 && strByteAt(s, i + 2) == 13 && strByteAt(s, i + 3) == 10 {
-      hit = i
-      break
-    } else { () }
-    i = i + 1
-  }
-  hit
+  findRange(0, strLen(s) - 3, fn(i) => {
+      strByteAt(s, i) == 13 && strByteAt(s, i + 1) == 10 && strByteAt(s, i + 2) == 13 && strByteAt(s, i + 3) == 10
+  }).unwrapOr(-1)
 }
 
 fn parseContentLengthHeader(hdr: String) -> Opt<Int> {
@@ -164,62 +149,74 @@ fn parseContentLengthHeader(hdr: String) -> Opt<Int> {
   let mut lineStart = 0
   let mut i = 0
   let mut found: Opt<Int> = NoneVal
-  while i <= n {
-    let isEnd = i == n || (i + 1 < n && strByteAt(hdr, i) == 13 && strByteAt(hdr, i + 1) == 10)
-    if isEnd {
-      let line = strSlice(hdr, lineStart, i)
-      if strStartsWith(line, "Content-Length:") || strStartsWith(line, "content-length:") {
-        let mut p = 15
-        while p < strLen(line) && (strByteAt(line, p) == 32 || strByteAt(line, p) == 9) {
-          p = p + 1
+  repeat(fn() => {
+      if i > n {
+        Done(())
+      } else {
+        let isEnd = i == n || (i + 1 < n && strByteAt(hdr, i) == 13 && strByteAt(hdr, i + 1) == 10)
+        if isEnd {
+          let line = strSlice(hdr, lineStart, i)
+          if strStartsWith(line, "Content-Length:") || strStartsWith(line, "content-length:") {
+            let p = loop(15, fn(cur) => {
+                if cur < strLen(line) && (strByteAt(line, cur) == 32 || strByteAt(line, cur) == 9) {
+                  Next(cur + 1)
+                } else {
+                  Done(cur)
+                }
+            })
+            found = tryOpt(fn() => parseDecimalInt(strSlice(line, p, strLen(line))))
+          } else { () }
+          i = i + 2
+          lineStart = i
+        } else {
+          i = i + 1
         }
-        found = tryOpt(fn() => parseDecimalInt(strSlice(line, p, strLen(line))))
-      } else { () }
-      i = i + 2
-      lineStart = i
-    } else {
-      i = i + 1
-    }
-  }
+        Next(())
+      }
+  })
   found
 }
 
 pub fn readLspFrameFromStream(rx: Stream<Int>, bufInit: String) -> Opt<(String, String)> {
-  let mut buf = bufInit
-  let mut eof = false
-  while findCrlfCrlf(buf) < 0 {
-    let chunk = streamReadBytes(rx, 16384)
-    if bytesLen(chunk) == 0 {
-      eof = true
-      break
-    } else {
-      buf = buf ++ bytesToStr(chunk)
-    }
-  }
-  let sep = findCrlfCrlf(buf)
-  if eof || sep < 0 {
+  let hdrRead = loop(bufInit, fn(curBuf) => {
+      let sIdx = findCrlfCrlf(curBuf)
+      if sIdx >= 0 {
+        Done({ buf: curBuf, sep: sIdx, eof: false })
+      } else {
+        let chunk = streamReadBytes(rx, 16384)
+        if bytesLen(chunk) == 0 {
+          Done({ buf: curBuf, sep: -1, eof: true })
+        } else {
+          Next(curBuf ++ bytesToStr(chunk))
+        }
+      }
+  })
+  if hdrRead.eof || hdrRead.sep < 0 {
     NoneVal
   } else {
-    let hdr = strSlice(buf, 0, sep)
+    let hdr = strSlice(hdrRead.buf, 0, hdrRead.sep)
     match parseContentLengthHeader(hdr) {
       NoneVal => NoneVal,
       SomeVal(bodyLen) => {
-        let bodyStart = sep + 4
+        let bodyStart = hdrRead.sep + 4
         let needed = bodyStart + bodyLen
-        while strLen(buf) < needed {
-          let chunk = streamReadBytes(rx, needed - strLen(buf))
-          if bytesLen(chunk) == 0 {
-            eof = true
-            break
-          } else {
-            buf = buf ++ bytesToStr(chunk)
-          }
-        }
-        if strLen(buf) < needed {
+        let fullBuf = loop(hdrRead.buf, fn(curBuf) => {
+            if strLen(curBuf) >= needed {
+              Done(curBuf)
+            } else {
+              let chunk = streamReadBytes(rx, needed - strLen(curBuf))
+              if bytesLen(chunk) == 0 {
+                Done(curBuf)
+              } else {
+                Next(curBuf ++ bytesToStr(chunk))
+              }
+            }
+        })
+        if strLen(fullBuf) < needed {
           NoneVal
         } else {
-          let frame = strSlice(buf, bodyStart, needed)
-          let rest = strSlice(buf, needed, strLen(buf))
+          let frame = strSlice(fullBuf, bodyStart, needed)
+          let rest = strSlice(fullBuf, needed, strLen(fullBuf))
           SomeVal((frame, rest))
         }
       }
@@ -236,11 +233,13 @@ pub fn writeLspFrameToStdout(payload: String) -> Result<Unit, CliError> {
 // --- Filesystem Preopen Resolution & Async Streaming File I/O ---
 
 fn stripLeadingDotSlash(p: String) -> String {
-  let mut cur = p
-  while strStartsWith(cur, "./") {
-    cur = strSlice(cur, 2, strLen(cur))
-  }
-  if strLen(cur) == 0 { "." } else { cur }
+  loop(p, fn(cur) => {
+      if strStartsWith(cur, "./") {
+        Next(strSlice(cur, 2, strLen(cur)))
+      } else {
+        Done(if strLen(cur) == 0 { "." } else { cur })
+      }
+  })
 }
 
 fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
@@ -255,42 +254,37 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
     let mut bestScore = -1
 
     if isAbs {
-      let mut i = 0
-      while i < n {
-        let gp = dirs[i].1
-        if strEq(gp, "/") {
-          let rel = strSlice(path, 1, strLen(path))
-          let relClean = if strLen(rel) == 0 { "." } else { rel }
-          if 1 > bestScore {
+      range(0, n, fn(i) => {
+          let gp = dirs[i].1
+          if strEq(gp, "/") {
+            let rel = strSlice(path, 1, strLen(path))
+            let relClean = if strLen(rel) == 0 { "." } else { rel }
+            if 1 > bestScore {
+              bestIdx = i
+              bestRel = relClean
+              bestScore = 1
+            } else { () }
+          } else if strEq(path, gp) {
+            if strLen(gp) > bestScore {
+              bestIdx = i
+              bestRel = "."
+              bestScore = strLen(gp)
+            } else { () }
+          } else if strStartsWith(path, gp ++ "/") && strLen(gp) > bestScore {
             bestIdx = i
-            bestRel = relClean
-            bestScore = 1
-          } else { () }
-        } else if strEq(path, gp) {
-          if strLen(gp) > bestScore {
-            bestIdx = i
-            bestRel = "."
+            bestRel = strSlice(path, strLen(gp) + 1, strLen(path))
             bestScore = strLen(gp)
           } else { () }
-        } else if strStartsWith(path, gp ++ "/") && strLen(gp) > bestScore {
-          bestIdx = i
-          bestRel = strSlice(path, strLen(gp) + 1, strLen(path))
-          bestScore = strLen(gp)
-        } else { () }
-        i = i + 1
-      }
+      })
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
           SomeVal(cwd) => {
             if strStartsWith(path, cwd ++ "/") {
-              let mut j = 0
-              while j < n {
-                if strEq(dirs[j].1, ".") {
-                  bestIdx = j
-                  bestRel = strSlice(path, strLen(cwd) + 1, strLen(path))
-                } else { () }
-                j = j + 1
-              }
+              let dotIdx = arrFindIdx(dirs, fn(d) => strEq(d.1, "."))
+              if dotIdx >= 0 {
+                bestIdx = dotIdx
+                bestRel = strSlice(path, strLen(cwd) + 1, strLen(path))
+              } else { () }
             } else { () }
           },
           NoneVal => ()
@@ -298,28 +292,20 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
       } else { () }
     } else {
       let cleanRel = stripLeadingDotSlash(path)
-      let mut i = 0
-      while i < n {
-        if strEq(dirs[i].1, ".") {
-          bestIdx = i
-          bestRel = cleanRel
-          break
-        } else { () }
-        i = i + 1
-      }
+      let dotIdx = arrFindIdx(dirs, fn(d) => strEq(d.1, "."))
+      if dotIdx >= 0 {
+        bestIdx = dotIdx
+        bestRel = cleanRel
+      } else { () }
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
           SomeVal(cwd) => {
             let full = if strEq(cwd, "/") { "/" ++ cleanRel } else { cwd ++ "/" ++ cleanRel }
-            let mut j = 0
-            while j < n {
-              if strEq(dirs[j].1, "/") {
-                bestIdx = j
-                bestRel = strSlice(full, 1, strLen(full))
-                break
-              } else { () }
-              j = j + 1
-            }
+            let rootIdx = arrFindIdx(dirs, fn(d) => strEq(d.1, "/"))
+            if rootIdx >= 0 {
+              bestIdx = rootIdx
+              bestRel = strSlice(full, 1, strLen(full))
+            } else { () }
           },
           NoneVal => ()
         }
@@ -331,13 +317,11 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
     }
 
     // Drop all unselected preopen handles so the resource table never leaks!
-    let mut k = 0
-    while k < n {
-      if k != bestIdx {
-        dirs[k].0.drop()
-      } else { () }
-      k = k + 1
-    }
+    range(0, n, fn(k) => {
+        if k != bestIdx {
+          dirs[k].0.drop()
+        } else { () }
+    })
 
     if bestIdx < 0 {
       NoneVal

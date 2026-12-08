@@ -70,7 +70,7 @@ lake build Rowa.Soundness
 │   │   ├── fmt.rowa              #   Comment-preserving, idempotent formatter (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` entrypoint
-├── std/                          # Standard library (traits, cmp, option, result, array, string, bytes, map, set, json, async, wasi, http)
+├── std/                          # Standard library (traits, cmp, option, result, loop, array, string, bytes, map, set, json, async, wasi, http)
 ├── wit/deps/                     # Vendored WASI 0.3 (`@0.3.0`) WIT package definitions
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`) and 3-stage fixed-point scripts
 ├── scripts/sync_wasi_wit.sh      # Upstream WASI 0.3 WIT synchronization script

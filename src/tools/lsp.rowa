@@ -1,12 +1,13 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
-import { tryResult, Result, OkVal, ErrVal } from "std/result"
+import { Opt(..) } from "std/option"
+import { tryResult, Result(..) } from "std/result"
+import { Step(..), loop, repeat, range, findRange } from "std/loop"
 import { arrMap, arrFilter, arrFold, arrConcat, arrTake, arrDrop, arrAny, arrFindIdx, arrFind, arrContainsInt, arrContainsStr, pushUniqueStr } from "std/array"
 import { strJoin, strStartsWith, repeatChar, isDigit, isUpper, isIdentStart, isIdentCont, parseDecimalInt, getSourceLine } from "std/string"
-import { jsonStringify, jsonParse, Json, JNull, JBool, JInt, JStr, JArr, JObj } from "std/json"
+import { jsonStringify, jsonParse, Json(..) } from "std/json"
 import { Span, Diag } from "../std.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
-import { occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature, ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row, TArrow, TRecord, REmpty, RVar } from "../infer/types.rowa"
+import { occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature, ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..) } from "../infer/types.rowa"
 import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
 import { normalizePath, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "../wit/loader.rowa"
 
@@ -50,40 +51,42 @@ pub fn uriToPath(uri: String) -> String {
   let n = raw.len()
   let mut i = 0
   let mut out = ""
-  while i < n {
-    let b = strByteAt(raw, i)
-    if b == 37 && i + 2 < n {
-      let hi = hexVal(strByteAt(raw, i + 1))
-      let lo = hexVal(strByteAt(raw, i + 2))
-      if hi >= 0 && lo >= 0 {
-        out = out ++ strFromByte(hi * 16 + lo)
-        i = i + 3
+  repeat(fn() => {
+      if i >= n {
+        Done(())
       } else {
-        out = out ++ strFromByte(b)
-        i = i + 1
+        let b = strByteAt(raw, i)
+        if b == 37 && i + 2 < n {
+          let hi = hexVal(strByteAt(raw, i + 1))
+          let lo = hexVal(strByteAt(raw, i + 2))
+          if hi >= 0 && lo >= 0 {
+            out = out ++ strFromByte(hi * 16 + lo)
+            i = i + 3
+          } else {
+            out = out ++ strFromByte(b)
+            i = i + 1
+          }
+        } else {
+          out = out ++ strFromByte(b)
+          i = i + 1
+        }
+        Next(())
       }
-    } else {
-      out = out ++ strFromByte(b)
-      i = i + 1
-    }
-  }
+  })
   normalizePath(out)
 }
 
 pub fn pathToUri(p: String) -> String {
   let canon = normalizePath(p)
-  let n = canon.len()
-  let mut i = 0
   let mut out = "file://"
-  while i < n {
-    let b = strByteAt(canon, i)
-    if b == 32 {
-      out = out ++ "%20"
-    } else {
-      out = out ++ strFromByte(b)
-    }
-    i = i + 1
-  }
+  range(0, canon.len(), fn(i) => {
+      let b = strByteAt(canon, i)
+      if b == 32 {
+        out = out ++ "%20"
+      } else {
+        out = out ++ strFromByte(b)
+      }
+  })
   out
 }
 
@@ -228,17 +231,7 @@ fn spanToLspRange(sp: Span) -> Json {
 }
 
 fn isAllDigits(s: String) -> Bool {
-  if s.isEmpty() {
-    false
-  } else {
-    let mut i = 0
-    let mut ok = true
-    while i < s.len() && ok {
-      if !isDigit(strByteAt(s, i)) { ok = false }
-      i = i + 1
-    }
-    ok
-  }
+  !s.isEmpty() && findRange(0, s.len(), fn(i) => !isDigit(strByteAt(s, i))).isNone()
 }
 
 fn countCaretsInSnippet(lines: Array<String>) -> Int {
@@ -246,19 +239,17 @@ fn countCaretsInSnippet(lines: Array<String>) -> Int {
     1
   } else {
     let caretLine = lines[2]
-    let n = caretLine.len()
-    let mut i = n - 1
-    let mut cnt = 0
-    while i >= 0 {
-      if strByteAt(caretLine, i) == 94 {
-        cnt = cnt + 1
-        i = i - 1
-      } else if cnt > 0 {
-        break
-      } else {
-        i = i - 1
-      }
-    }
+    let cnt = loop({ i: caretLine.len() - 1, c: 0 }, fn(st) => {
+        if st.i < 0 {
+          Done(st.c)
+        } else if strByteAt(caretLine, st.i) == 94 {
+          Next({ i: st.i - 1, c: st.c + 1 })
+        } else if st.c > 0 {
+          Done(st.c)
+        } else {
+          Next({ i: st.i - 1, c: 0 })
+        }
+    })
     if cnt > 0 { cnt } else { 1 }
   }
 }
@@ -292,7 +283,7 @@ fn parseDiagnosticToLsp(targetPath: String, rawDiag: String) -> Json {
         let c0 = if col1 > 0 { col1 - 1 } else { 0 }
         (lspRange(l0, c0, l0, c0 + caretLen), msgPart)
       } else {
-        (lspRange(0, 0, 0, 1), "in imported '" ++ diagFile ++ "' (" ++ intToStr(ln1) ++ ":" ++ intToStr(col1) ++ "): " ++ msgPart)
+        (lspRange(0, 0, 0, 1), `in imported '${diagFile}' (${ln1}:${col1}): ${msgPart}`)
       }
     },
     NoneVal => {
@@ -355,23 +346,20 @@ fn extractWordAt(src: String, line1: Int, col1: Int) -> Opt<CursorWord> {
     if probe < 0 {
       NoneVal
     } else {
-      let mut s = probe
-      while s > 0 && isIdentCont(strByteAt(lineText, s - 1)) {
-        s = s - 1
-      }
+      let s = loop(probe, fn(p) => {
+          if p > 0 && isIdentCont(strByteAt(lineText, p - 1)) { Next(p - 1) } else { Done(p) }
+      })
       if !isIdentStart(strByteAt(lineText, s)) {
         NoneVal
       } else {
-        let mut e = probe + 1
-        while e < n && isIdentCont(strByteAt(lineText, e)) {
-          e = e + 1
-        }
+        let e = loop(probe + 1, fn(p) => {
+            if p < n && isIdentCont(strByteAt(lineText, p)) { Next(p + 1) } else { Done(p) }
+        })
         let w = lineText.slice(s, e)
         let qualOpt = if s >= 2 && strByteAt(lineText, s - 1) == 46 && isIdentCont(strByteAt(lineText, s - 2)) {
-          let mut qs = s - 2
-          while qs > 0 && isIdentCont(strByteAt(lineText, qs - 1)) {
-            qs = qs - 1
-          }
+          let qs = loop(s - 2, fn(p) => {
+              if p > 0 && isIdentCont(strByteAt(lineText, p - 1)) { Next(p - 1) } else { Done(p) }
+          })
           if isUpper(strByteAt(lineText, qs)) {
             SomeVal(lineText.slice(qs, s - 1))
           } else {
@@ -411,8 +399,8 @@ fn extractImportOnLine(src: String, line1: Int, col1: Int) -> Opt<String> {
 // --- Pretty-Printing Signatures for Hover ---
 
 fn formatSchemeSignature(name: String, sc: Scheme) -> String {
-  let cParts = arrMap(sc.constraints, fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
-  let cPfx = if arrLen(cParts) > 0 { "<" ++ strJoin(cParts, ", ") ++ ">" } else { "" }
+  let cParts = arrMap(sc.constraints, fn(c) => `t${c.tyVar}: ${c.traitName}`)
+  let cPfx = if arrLen(cParts) > 0 { `<${strJoin(cParts, ", ")}>` } else { "" }
   match sc.ty {
     TArrow(ps, ret, eff) => {
       let displayEff = match eff {
@@ -426,9 +414,9 @@ fn formatSchemeSignature(name: String, sc: Scheme) -> String {
         REmpty => " / {}",
         r => ppEffRow(r)
       }
-      "pub fn " ++ name ++ cPfx ++ "(" ++ strJoin(arrMap(ps, ppTy), ", ") ++ ") -> " ++ ppTy(ret) ++ effSuffix
+      `pub fn ${name}${cPfx}(${strJoin(arrMap(ps, ppTy), ", ")}) -> ${ppTy(ret)}${effSuffix}`
     },
-    other => "pub fn " ++ name ++ cPfx ++ ": " ++ ppTy(other)
+    other => `pub fn ${name}${cPfx}: ${ppTy(other)}`
   }
 }
 
@@ -439,9 +427,9 @@ fn formatTraitSignature(tr: TTraitInfo) -> String {
         REmpty => "",
         r => ppEffRow(r)
       }
-      "  fn " ++ m.name ++ "(" ++ strJoin(arrMap(m.paramTys, ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy) ++ effSuf
+      `  fn ${m.name}(${strJoin(arrMap(m.paramTys, ppTy), ", ")}) -> ${ppTy(m.retTy)}${effSuf}`
   })
-  pfx ++ "trait " ++ tr.name ++ "<t" ++ intToStr(tr.paramVar) ++ "> {\n" ++ strJoin(ms, "\n") ++ "\n}"
+  `${pfx}trait ${tr.name}<t${tr.paramVar}> {\n${strJoin(ms, "\n")}\n}`
 }
 
 fn findNarrowestSpanAt(spans: Array<{ span: Span, ty: Ty }>, line1: Int, col1: Int) -> Opt<{ span: Span, ty: Ty }> {
@@ -593,23 +581,18 @@ fn findIdentColOnLine(src: String, line1: Int, ident: String) -> Span {
   let lt = getSourceLine(src, line1)
   let n = lt.len()
   let wLen = ident.len()
-  let mut i = 0
-  let mut hitCol = -1
-  while i + wLen <= n {
-    if lt.slice(i, i + wLen) == ident {
-      let leftOk = i == 0 || !isIdentCont(strByteAt(lt, i - 1))
-      let rightOk = i + wLen == n || !isIdentCont(strByteAt(lt, i + wLen))
-      if leftOk && rightOk {
-        hitCol = i + 1
-        break
-      } else { () }
-    } else { () }
-    i = i + 1
-  }
-  if hitCol > 0 {
-    { line: line1, col: hitCol, endCol: hitCol + wLen }
-  } else {
-    { line: line1, col: 1, endCol: 1 + wLen }
+  let hitOpt = findRange(0, n - wLen + 1, fn(i) => {
+      if lt.slice(i, i + wLen) == ident {
+        let leftOk = i == 0 || !isIdentCont(strByteAt(lt, i - 1))
+        let rightOk = i + wLen == n || !isIdentCont(strByteAt(lt, i + wLen))
+        leftOk && rightOk
+      } else {
+        false
+      }
+  })
+  match hitOpt {
+    SomeVal(idx) => { line: line1, col: idx + 1, endCol: idx + 1 + wLen },
+    NoneVal => { line: line1, col: 1, endCol: 1 + wLen }
   }
 }
 
@@ -670,20 +653,18 @@ fn findLocalBindingInFn(m: LoadedModule, cursorLine1: Int, ident: String) -> Opt
       if arrAny(fd.params, fn(p) => p.name == ident) {
         SomeVal((m.canonPath, findIdentColOnLine(m.src, fd.span.line, ident)))
       } else {
-        let mut ln = fd.span.line
         let mut foundLine = -1
-        while ln <= cursorLine1 {
-          let lt = getSourceLine(m.src, ln).trim()
-          if lt.startsWith("let " ++ ident ++ " ")
-          || lt.startsWith("let " ++ ident ++ ":")
-          || lt.startsWith("let " ++ ident ++ "=")
-          || lt.startsWith("let mut " ++ ident ++ " ")
-          || lt.startsWith("let mut " ++ ident ++ ":")
-          || lt.startsWith("let mut " ++ ident ++ "=") {
-            foundLine = ln
-          } else { () }
-          ln = ln + 1
-        }
+        range(fd.span.line, cursorLine1 + 1, fn(ln) => {
+            let lt = getSourceLine(m.src, ln).trim()
+            if lt.startsWith(`let ${ident} `)
+            || lt.startsWith(`let ${ident}:`)
+            || lt.startsWith(`let ${ident}=`)
+            || lt.startsWith(`let mut ${ident} `)
+            || lt.startsWith(`let mut ${ident}:`)
+            || lt.startsWith(`let mut ${ident}=`) {
+              foundLine = ln
+            } else { () }
+        })
         if foundLine > 0 {
           SomeVal((m.canonPath, findIdentColOnLine(m.src, foundLine, ident)))
         } else {
@@ -762,13 +743,14 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                   if rootHit.isSome() {
                     rootHit
                   } else {
-                    let mut i = n - 2
-                    let mut depHit: Opt<(String, Span)> = NoneVal
-                    while i >= 0 && depHit.isNone() {
-                      depHit = findDeclInModule(mods[i], true, cw)
-                      i = i - 1
-                    }
-                    depHit
+                    loop(n - 2, fn(i) => {
+                        if i < 0 {
+                          Done(NoneVal)
+                        } else {
+                          let hit = findDeclInModule(mods[i], true, cw)
+                          if hit.isSome() { Done(hit) } else { Next(i - 1) }
+                        }
+                    })
                   }
                 }
 
@@ -936,25 +918,22 @@ fn collectLocalNamesBeforeLine(src: String, line1: Int) -> Array<String> / {} {
     },
     NoneVal => ()
   }
-  let mut ln = 1
-  while ln <= line1 {
-    let lt = getSourceLine(src, ln).trim()
-    let afterLet = if strStartsWith(lt, "let mut ") {
-      strSlice(lt, 8, strLen(lt)).trim()
-    } else if strStartsWith(lt, "let ") {
-      strSlice(lt, 4, strLen(lt)).trim()
-    } else {
-      ""
-    }
-    if strLen(afterLet) > 0 && isIdentStart(strByteAt(afterLet, 0)) {
-      let mut j = 1
-      while j < strLen(afterLet) && isIdentCont(strByteAt(afterLet, j)) {
-        j = j + 1
+  range(1, line1 + 1, fn(ln) => {
+      let lt = getSourceLine(src, ln).trim()
+      let afterLet = if strStartsWith(lt, "let mut ") {
+        strSlice(lt, 8, strLen(lt)).trim()
+      } else if strStartsWith(lt, "let ") {
+        strSlice(lt, 4, strLen(lt)).trim()
+      } else {
+        ""
       }
-      names = pushUniqueStr(names, strSlice(afterLet, 0, j))
-    } else { () }
-    ln = ln + 1
-  }
+      if strLen(afterLet) > 0 && isIdentStart(strByteAt(afterLet, 0)) {
+        let j = loop(1, fn(p) => {
+            if p < strLen(afterLet) && isIdentCont(strByteAt(afterLet, p)) { Next(p + 1) } else { Done(p) }
+        })
+        names = pushUniqueStr(names, strSlice(afterLet, 0, j))
+      } else { () }
+  })
   names
 }
 
@@ -966,23 +945,20 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
     SomeVal(rawSrc) => {
       let lineText = getSourceLine(rawSrc, line1)
       let colEnd = if char0 < 0 { 0 } else if char0 > strLen(lineText) { strLen(lineText) } else { char0 }
-      let mut identStart = colEnd
-      while identStart > 0 && isIdentCont(strByteAt(lineText, identStart - 1)) {
-        identStart = identStart - 1
-      }
+      let identStart = loop(colEnd, fn(p) => {
+          if p > 0 && isIdentCont(strByteAt(lineText, p - 1)) { Next(p - 1) } else { Done(p) }
+      })
       let prefix = strSlice(lineText, identStart, colEnd)
       let hasDot = identStart > 0 && strByteAt(lineText, identStart - 1) == 46
 
       if hasDot {
         let dotIdx = identStart - 1
-        let mut recvEnd = dotIdx
-        while recvEnd > 0 && strByteAt(lineText, recvEnd - 1) == 32 {
-          recvEnd = recvEnd - 1
-        }
-        let mut recvStart = recvEnd
-        while recvStart > 0 && isIdentCont(strByteAt(lineText, recvStart - 1)) {
-          recvStart = recvStart - 1
-        }
+        let recvEnd = loop(dotIdx, fn(p) => {
+            if p > 0 && strByteAt(lineText, p - 1) == 32 { Next(p - 1) } else { Done(p) }
+        })
+        let recvStart = loop(recvEnd, fn(p) => {
+            if p > 0 && isIdentCont(strByteAt(lineText, p - 1)) { Next(p - 1) } else { Done(p) }
+        })
         let qualWord = strSlice(lineText, recvStart, recvEnd)
         let isUpperQual = strLen(qualWord) > 0 && isUpper(strByteAt(qualWord, 0))
 
@@ -1141,7 +1117,7 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
           },
           NoneVal => ()
         }
-        let keywords = ["fn", "pub", "let", "mut", "match", "handle", "with", "resume", "effect", "enum", "type", "trait", "impl", "import", "world", "if", "else", "while", "break", "continue", "true", "false", "asyncScope"]
+        let keywords = ["fn", "pub", "let", "mut", "match", "handle", "with", "resume", "effect", "enum", "type", "trait", "impl", "import", "world", "if", "else", "true", "false", "asyncScope"]
         keywords.each(fn(kw) => {
             stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, kw, 14, "keyword")
         })

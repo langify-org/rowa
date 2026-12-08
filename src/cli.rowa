@@ -1,7 +1,8 @@
 world "wasi:cli/command@0.3.0"
 
-import { Opt, NoneVal, SomeVal } from "std/option"
-import { Result, OkVal, ErrVal, tryResult } from "std/result"
+import { Opt(..) } from "std/option"
+import { Result(..), tryResult } from "std/result"
+import { Step(..), loop, repeat, range } from "std/loop"
 import { arrMap, arrFilter, arrFold, arrConcat, arrAny, arrFind, arrContainsInt, arrContainsStr } from "std/array"
 import { strJoin, strStartsWith, strContains, strEndsWith, strIndexOf } from "std/string"
 import { smapEmpty, smapGet, smapHas, smapSet, StrMap, Map } from "std/map"
@@ -24,7 +25,7 @@ import {
   ppEffRow, ppTy, collectVarsTy, substVarsRow,
   TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo,
   TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram,
-  ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, Row, REmpty, RVar
+  ModuleInterface, Ty(..), Row(..)
 } from "./infer/types.rowa"
 import { WitResolvedWorld, WitRegistry } from "./wit/idl.rowa"
 import { composeComponentBytes } from "./codegen/compose.rowa"
@@ -66,27 +67,23 @@ fn preloadFilesForEntry(
   let mut queued: StrMap<Bool> = smapEmpty()
 
   // Seed prelude `std/*` & vendored `wit/deps/*.wit`
-  let stdMods = ["traits", "cmp", "option", "result", "array", "string", "bytes", "map", "set", "json", "async", "http", "wasi"]
-  let mut si = 0
-  while si < arrLen(stdMods) {
-    let p = resolveImportPathWithStd(stdRoot, entryPath, "std/" ++ stdMods[si])
-    if !smapHas(queued, p) {
-      queued = smapSet(queued, p, true)
-      queue = arrPush(queue, p)
-    } else { () }
-    si = si + 1
-  }
+  let stdMods = ["traits", "cmp", "option", "result", "loop", "array", "string", "bytes", "map", "set", "json", "async", "http", "wasi"]
+  stdMods.each(fn(m) => {
+      let p = resolveImportPathWithStd(stdRoot, entryPath, `std/${m}`)
+      if !smapHas(queued, p) {
+        queued = smapSet(queued, p, true)
+        queue = arrPush(queue, p)
+      } else { () }
+  })
 
   let depsDir = witDepsDirForStd(stdRoot)
   let witFiles = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
-  let mut wi = 0
-  while wi < arrLen(witFiles) {
-    let wp = normalizePath(depsDir ++ "/" ++ witFiles[wi])
-    if !smapHas(cache, wp) {
-      cache = smapSet(cache, wp, fsReadFile(wp))
-    } else { () }
-    wi = wi + 1
-  }
+  witFiles.each(fn(wf) => {
+      let wp = normalizePath(`${depsDir}/${wf}`)
+      if !smapHas(cache, wp) {
+        cache = smapSet(cache, wp, fsReadFile(wp))
+      } else { () }
+  })
 
   let entryCanon = normalizePath(entryPath)
   if !smapHas(queued, entryCanon) {
@@ -95,76 +92,77 @@ fn preloadFilesForEntry(
   } else { () }
 
   let mut qHead = 0
-  while qHead < arrLen(queue) {
-    let curPath = queue[qHead]
-    qHead = qHead + 1
+  repeat(fn() => {
+      if qHead >= arrLen(queue) {
+        Done(())
+      } else {
+        let curPath = queue[qHead]
+        qHead = qHead + 1
 
-    let srcOpt = match arrFind(overlayDocs, fn(d) => d.path == curPath) {
-      SomeVal(doc) => SomeVal(doc.src),
-      NoneVal => {
-        match smapGet(cache, curPath) {
-          SomeVal(OkVal(s)) => SomeVal(s),
-          SomeVal(ErrVal(_)) => NoneVal,
+        let srcOpt = match arrFind(overlayDocs, fn(d) => d.path == curPath) {
+          SomeVal(doc) => SomeVal(doc.src),
           NoneVal => {
-            let r = fsReadFile(curPath)
-            cache = smapSet(cache, curPath, r)
-            match r {
-              OkVal(s) => SomeVal(s),
-              ErrVal(_) => NoneVal
+            match smapGet(cache, curPath) {
+              SomeVal(OkVal(s)) => SomeVal(s),
+              SomeVal(ErrVal(_)) => NoneVal,
+              NoneVal => {
+                let r = fsReadFile(curPath)
+                cache = smapSet(cache, curPath, r)
+                match r {
+                  OkVal(s) => SomeVal(s),
+                  ErrVal(_) => NoneVal
+                }
+              }
             }
           }
         }
-      }
-    }
 
-    match srcOpt {
-      NoneVal => (),
-      SomeVal(src) => {
-        if strEndsWith(curPath, ".rowa") {
-          match parseRowaAstQuiet(curPath, src) {
-            NoneVal => (),
-            SomeVal(ast) => {
-              let mut ii = 0
-              while ii < arrLen(ast.imports) {
-                let dep = resolveImportPathWithStd(stdRoot, curPath, ast.imports[ii])
-                if !smapHas(queued, dep) {
-                  queued = smapSet(queued, dep, true)
-                  queue = arrPush(queue, dep)
-                } else { () }
-                ii = ii + 1
+        match srcOpt {
+          NoneVal => (),
+          SomeVal(src) => {
+            if strEndsWith(curPath, ".rowa") {
+              match parseRowaAstQuiet(curPath, src) {
+                NoneVal => (),
+                SomeVal(ast) => {
+                  ast.imports.each(fn(imp) => {
+                      let dep = resolveImportPathWithStd(stdRoot, curPath, imp)
+                      if !smapHas(queued, dep) {
+                        queued = smapSet(queued, dep, true)
+                        queue = arrPush(queue, dep)
+                      } else { () }
+                  })
+                  ast.importDecls.each(fn(id) => {
+                      let spec = id.fromSpec
+                      if isWitSpec(spec) {
+                        let base = stripWitFragment(spec)
+                        if strEndsWith(base, ".wit") {
+                          let wp = resolveWitFilePath(curPath, base)
+                          if !smapHas(cache, wp) {
+                            cache = smapSet(cache, wp, fsReadFile(wp))
+                          } else { () }
+                        } else { () }
+                      } else { () }
+                  })
+                  match ast.worldOpt {
+                    SomeVal(wd) => {
+                      let base = stripWitFragment(wd.spec)
+                      if strEndsWith(base, ".wit") {
+                        let wp = resolveWitFilePath(curPath, base)
+                        if !smapHas(cache, wp) {
+                          cache = smapSet(cache, wp, fsReadFile(wp))
+                        } else { () }
+                      } else { () }
+                    },
+                    NoneVal => ()
+                  }
+                }
               }
-              let mut idi = 0
-              while idi < arrLen(ast.importDecls) {
-                let spec = ast.importDecls[idi].fromSpec
-                if isWitSpec(spec) {
-                  let base = stripWitFragment(spec)
-                  if strEndsWith(base, ".wit") {
-                    let wp = resolveWitFilePath(curPath, base)
-                    if !smapHas(cache, wp) {
-                      cache = smapSet(cache, wp, fsReadFile(wp))
-                    } else { () }
-                  } else { () }
-                } else { () }
-                idi = idi + 1
-              }
-              match ast.worldOpt {
-                SomeVal(wd) => {
-                  let base = stripWitFragment(wd.spec)
-                  if strEndsWith(base, ".wit") {
-                    let wp = resolveWitFilePath(curPath, base)
-                    if !smapHas(cache, wp) {
-                      cache = smapSet(cache, wp, fsReadFile(wp))
-                    } else { () }
-                  } else { () }
-                },
-                NoneVal => ()
-              }
-            }
+            } else { () }
           }
-        } else { () }
+        }
+        Next(())
       }
-    }
-  }
+  })
   cache
 }
 
@@ -172,7 +170,7 @@ fn cacheLookupRead(cache: StrMap<Result<String, String>>, rawPath: String) -> Re
   let canon = normalizePath(rawPath)
   match smapGet(cache, canon) {
     SomeVal(r) => r,
-    NoneVal => ErrVal("cannot read '" ++ rawPath ++ "': no such file or directory")
+    NoneVal => ErrVal(`cannot read '${rawPath}': no such file or directory`)
   }
 }
 
@@ -209,7 +207,7 @@ fn pureBuildWithCache(stdRoot: String, inPath: String, cache: StrMap<Result<Stri
         SomeVal(world) => {
           let compBytes = compileComponentToWasm(res.witReg, world, res.linked)
           let expNames = arrMap(world.exports, fn(ifc) => ifc.canonId)
-          { bytes: compBytes, exports: "component(" ++ world.canonId ++ ": " ++ strJoin(expNames, ", ") ++ ")" }
+          { bytes: compBytes, exports: `component(${world.canonId}: ${strJoin(expNames, ", ")})` }
         },
         NoneVal => {
           let coreBytes = compileProgramToWasm(res.linked)
@@ -236,22 +234,19 @@ fn formatHarnessImportPath(inPath: String) -> String {
 }
 
 fn escapeRowaStr(s: String) -> String {
-  let n = strLen(s)
-  let mut i = 0
   let mut acc = ""
-  while i < n {
-    let b = strByteAt(s, i)
-    if b == 34 {
-      acc = acc ++ "\\\""
-    } else if b == 92 {
-      acc = acc ++ "\\\\"
-    } else if b == 10 {
-      acc = acc ++ "\\n"
-    } else {
-      acc = acc ++ strFromByte(b)
-    }
-    i = i + 1
-  }
+  range(0, strLen(s), fn(i) => {
+      let b = strByteAt(s, i)
+      if b == 34 {
+        acc = acc ++ "\\\""
+      } else if b == 92 {
+        acc = acc ++ "\\\\"
+      } else if b == 10 {
+        acc = acc ++ "\\n"
+      } else {
+        acc = acc ++ strFromByte(b)
+      }
+  })
   acc
 }
 
@@ -259,7 +254,7 @@ fn formatValExprForTy(callExpr: String, retTy: Ty) -> String {
   match closeTy(retTy) {
     TInt => "intToStr(" ++ callExpr ++ ")",
     TInt64 => "(int64ToStr(" ++ callExpr ++ ") ++ \"L\")",
-    TFloat => "(" ++ callExpr ++ ").show()",
+    TFloat => "floatToStr(" ++ callExpr ++ ")",
     TBool => "(if " ++ callExpr ++ " { \"true\" } else { \"false\" })",
     TStr => callExpr,
     TBytes => "(\"<Bytes \" ++ intToStr(bytesLen(" ++ callExpr ++ ")) ++ \"B>\")",
@@ -277,8 +272,8 @@ fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String {
   })
   strJoin([
       "world \"wasi:cli/command@0.3.0\"",
-      "import { Show } from \"std/traits\"",
-      "import { Result, OkVal } from \"std/result\"",
+      "import { floatToStr } from \"std/traits\"",
+      "import { Result(..) } from \"std/result\"",
       "import { println } from \"std/wasi\"",
       "import { Run } from \"wasi:cli@0.3.0\"",
       "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
@@ -330,8 +325,8 @@ fn buildTestHarnessSource(inPath: String, displayRel: String, fns: Array<TFnDecl
   })
   strJoin([
       "world \"wasi:cli/command@0.3.0\"",
-      "import { Show } from \"std/traits\"",
-      "import { Result, OkVal, ErrVal } from \"std/result\"",
+      "import { floatToStr } from \"std/traits\"",
+      "import { Result(..) } from \"std/result\"",
       "import { strStartsWith } from \"std/string\"",
       "import { println, eprintln } from \"std/wasi\"",
       "import { Run } from \"wasi:cli@0.3.0\"",
@@ -506,40 +501,40 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
   let mut st = lspInitialState()
   let mut cache: StrMap<Result<String, String>> = smapEmpty()
   let mut buf = ""
-  while true {
-    match readLspFrameFromStream(rx, buf) {
-      NoneVal => break,
-      SomeVal((frame, rest)) => {
-        buf = rest
-        match extractLspTargetPathOpt(frame) {
-          NoneVal => (),
-          SomeVal(info) => {
-            if info.isSave {
-              cache = smapEmpty()
-            } else { () }
-            let previewDocs = match info.openTextOpt {
-              NoneVal => st.docs,
-              SomeVal(ot) => {
-                let filtered = arrFilter(st.docs, fn(d) => d.path != info.path)
-                arrPush(filtered, { path: info.path, uri: ot.uri, src: ot.text })
+  repeat(fn() => {
+      match readLspFrameFromStream(rx, buf) {
+        NoneVal => Done(()),
+        SomeVal((frame, rest)) => {
+          buf = rest
+          match extractLspTargetPathOpt(frame) {
+            NoneVal => (),
+            SomeVal(info) => {
+              if info.isSave {
+                cache = smapEmpty()
+              } else { () }
+              let previewDocs = match info.openTextOpt {
+                NoneVal => st.docs,
+                SomeVal(ot) => {
+                  let filtered = arrFilter(st.docs, fn(d) => d.path != info.path)
+                  arrPush(filtered, { path: info.path, uri: ot.uri, src: ot.text })
+                }
               }
+              cache = preloadFilesForEntry(stdRoot, info.path, previewDocs, cache)
             }
-            cache = preloadFilesForEntry(stdRoot, info.path, previewDocs, cache)
+          }
+          let step = pureLspStepWithCache(stdRoot, st, frame, cache)
+          st = step.state
+          step.out.each(fn(msg) => {
+              let _ = writeLspFrameToStdout(jsonStringify(msg))
+          })
+          if step.exit {
+            Done(())
+          } else {
+            Next(())
           }
         }
-        let step = pureLspStepWithCache(stdRoot, st, frame, cache)
-        st = step.state
-        let mut oi = 0
-        while oi < arrLen(step.out) {
-          let _ = writeLspFrameToStdout(jsonStringify(step.out[oi]))
-          oi = oi + 1
-        }
-        if step.exit {
-          break
-        } else { () }
       }
-    }
-  }
+  })
   closeStdin(rx, fut)
   OkVal(())
 }
@@ -575,32 +570,31 @@ fn pureComposeComponents(
 ) -> Result<{ bytes: Bytes, wired: Array<String>, exports: Array<String> }, String> / {} {
   handle {
     let mut reg = loadWasiWitRegistry(stdRoot)
-    let mut wi = 0
-    while wi < arrLen(extraWitFiles) {
-      reg = ensureWitFileInRegistry(reg, extraWitFiles[wi]).reg
-      wi = wi + 1
-    }
+    extraWitFiles.each(fn(wf) => {
+        reg = ensureWitFileInRegistry(reg, wf).reg
+    })
     let n = arrLen(compItems)
     let mut curBytes = compItems[n - 1].bytes
     let mut curLabel = compItems[n - 1].label
     let mut allWired: Array<String> = []
     let mut finalExports: Array<String> = []
-    let mut idx = n - 2
-    while idx >= 0 {
-      let up = compItems[idx]
-      let r = composeComponentBytes(reg, up.label, up.bytes, curLabel, curBytes)
-      curBytes = r.bytes
-      curLabel = up.label ++ "+" ++ curLabel
-      let mut k = 0
-      while k < arrLen(r.wired) {
-        if !arrContainsStr(allWired, r.wired[k]) {
-          allWired = arrPush(allWired, r.wired[k])
-        } else { () }
-        k = k + 1
-      }
-      finalExports = r.exports
-      idx = idx - 1
-    }
+    loop(n - 2, fn(idx) => {
+        if idx < 0 {
+          Done(())
+        } else {
+          let up = compItems[idx]
+          let r = composeComponentBytes(reg, up.label, up.bytes, curLabel, curBytes)
+          curBytes = r.bytes
+          curLabel = `${up.label}+${curLabel}`
+          r.wired.each(fn(w) => {
+              if !arrContainsStr(allWired, w) {
+                allWired = arrPush(allWired, w)
+              } else { () }
+          })
+          finalExports = r.exports
+          Next(idx - 1)
+        }
+    })
     OkVal({ bytes: curBytes, wired: allWired, exports: finalExports })
   } with {
     Fs.tryReadFile(p) => resume(cacheLookupRead(witCache, p)),
@@ -620,15 +614,19 @@ pub impl Run {
     let mut stdRoot = envStd
     let mut args: Array<String> = []
     let mut i = 1
-    while i < arrLen(rawArgs) {
-      if rawArgs[i] == "--std" && i + 1 < arrLen(rawArgs) {
-        stdRoot = rawArgs[i + 1]
-        i = i + 2
-      } else {
-        args = arrPush(args, rawArgs[i])
-        i = i + 1
-      }
-    }
+    repeat(fn() => {
+        if i >= arrLen(rawArgs) {
+          Done(())
+        } else if rawArgs[i] == "--std" && i + 1 < arrLen(rawArgs) {
+          stdRoot = rawArgs[i + 1]
+          i = i + 2
+          Next(())
+        } else {
+          args = arrPush(args, rawArgs[i])
+          i = i + 1
+          Next(())
+        }
+    })
 
     if arrLen(args) == 0 {
       printUsage()
@@ -640,66 +638,61 @@ pub impl Run {
       } else if cmd == "fmt" {
         let mut checkOnly = false
         let mut targets: Array<String> = []
-        let mut fi = 1
-        while fi < arrLen(args) {
-          if args[fi] == "--check" {
-            checkOnly = true
-          } else {
-            targets = arrPush(targets, args[fi])
-          }
-          fi = fi + 1
-        }
+        range(1, arrLen(args), fn(fi) => {
+            if args[fi] == "--check" {
+              checkOnly = true
+            } else {
+              targets = arrPush(targets, args[fi])
+            }
+        })
         if arrLen(targets) == 0 {
           eprintln("✗ 'rowac fmt' requires at least one .rowa file")
           ErrVal(())
         } else {
           let mut badCount = 0
           let mut changedCount = 0
-          let mut k = 0
-          while k < arrLen(targets) {
-            let fp = targets[k]
-            match fsReadFile(fp) {
-              ErrVal(re) => {
-                eprintln("✗ " ++ re)
-                badCount = badCount + 1
-              },
-              OkVal(src) => {
-                match formatRowaSource(fp, src) {
-                  ErrVal(fe) => {
-                    eprintln("✗ " ++ fe)
-                    badCount = badCount + 1
-                  },
-                  OkVal(formatted) => {
-                    if formatted != src {
-                      if checkOnly {
-                        eprintln("✗ " ++ fp ++ " is not formatted (run 'rowac fmt' to fix)")
-                        badCount = badCount + 1
-                      } else {
-                        match fsWriteBytes(fp, strToBytes(formatted)) {
-                          OkVal(_) => {
-                            changedCount = changedCount + 1
-                            println("✓ Formatted " ++ fp)
-                          },
-                          ErrVal(we) => {
-                            eprintln("✗ " ++ we)
-                            badCount = badCount + 1
+          targets.each(fn(fp) => {
+              match fsReadFile(fp) {
+                ErrVal(re) => {
+                  eprintln(`✗ ${re}`)
+                  badCount = badCount + 1
+                },
+                OkVal(src) => {
+                  match formatRowaSource(fp, src) {
+                    ErrVal(fe) => {
+                      eprintln(`✗ ${fe}`)
+                      badCount = badCount + 1
+                    },
+                    OkVal(formatted) => {
+                      if formatted != src {
+                        if checkOnly {
+                          eprintln(`✗ ${fp} is not formatted (run 'rowac fmt' to fix)`)
+                          badCount = badCount + 1
+                        } else {
+                          match fsWriteBytes(fp, strToBytes(formatted)) {
+                            OkVal(_) => {
+                              changedCount = changedCount + 1
+                              println(`✓ Formatted ${fp}`)
+                            },
+                            ErrVal(we) => {
+                              eprintln(`✗ ${we}`)
+                              badCount = badCount + 1
+                            }
                           }
                         }
-                      }
-                    } else { () }
+                      } else { () }
+                    }
                   }
                 }
               }
-            }
-            k = k + 1
-          }
+          })
           if badCount > 0 {
             ErrVal(())
           } else {
             if checkOnly {
-              println("✓ All " ++ intToStr(arrLen(targets)) ++ " file(s) are properly formatted")
+              println(`✓ All ${arrLen(targets)} file(s) are properly formatted`)
             } else if changedCount == 0 {
-              println("✓ All " ++ intToStr(arrLen(targets)) ++ " file(s) already formatted")
+              println(`✓ All ${arrLen(targets)} file(s) already formatted`)
             } else { () }
             OkVal(())
           }
@@ -717,7 +710,7 @@ pub impl Run {
               OkVal(())
             },
             ErrVal(err) => {
-              eprintln("✗ " ++ err)
+              eprintln(`✗ ${err}`)
               ErrVal(())
             }
           }
@@ -730,28 +723,32 @@ pub impl Run {
           let inPath = args[1]
           let mut outPath = defaultWasmOutPath(inPath)
           let mut j = 2
-          while j < arrLen(args) {
-            if args[j] == "-o" && j + 1 < arrLen(args) {
-              outPath = args[j + 1]
-              j = j + 2
-            } else {
-              j = j + 1
-            }
-          }
+          repeat(fn() => {
+              if j >= arrLen(args) {
+                Done(())
+              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+                outPath = args[j + 1]
+                j = j + 2
+                Next(())
+              } else {
+                j = j + 1
+                Next(())
+              }
+          })
           let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
           match pureBuildWithCache(stdRoot, inPath, cache) {
             ErrVal(err) => {
-              eprintln("✗ " ++ err)
+              eprintln(`✗ ${err}`)
               ErrVal(())
             },
             OkVal(built) => {
               match fsWriteBytes(outPath, built.bytes) {
                 OkVal(_) => {
-                  println("✓ Built " ++ outPath ++ " (" ++ intToStr(bytesLen(built.bytes)) ++ " bytes) — exports: " ++ built.exports)
+                  println(`✓ Built ${outPath} (${bytesLen(built.bytes)} bytes) — exports: ${built.exports}`)
                   OkVal(())
                 },
                 ErrVal(ioErr) => {
-                  eprintln("✗ " ++ ioErr)
+                  eprintln(`✗ ${ioErr}`)
                   ErrVal(())
                 }
               }
@@ -763,18 +760,23 @@ pub impl Run {
         let mut extraWits: Array<String> = []
         let mut outPath = "composed.wasm"
         let mut j = 1
-        while j < arrLen(args) {
-          if args[j] == "-o" && j + 1 < arrLen(args) {
-            outPath = args[j + 1]
-            j = j + 2
-          } else if args[j] == "--wit" && j + 1 < arrLen(args) {
-            extraWits = arrPush(extraWits, args[j + 1])
-            j = j + 2
-          } else {
-            compPaths = arrPush(compPaths, args[j])
-            j = j + 1
-          }
-        }
+        repeat(fn() => {
+            if j >= arrLen(args) {
+              Done(())
+            } else if args[j] == "-o" && j + 1 < arrLen(args) {
+              outPath = args[j + 1]
+              j = j + 2
+              Next(())
+            } else if args[j] == "--wit" && j + 1 < arrLen(args) {
+              extraWits = arrPush(extraWits, args[j + 1])
+              j = j + 2
+              Next(())
+            } else {
+              compPaths = arrPush(compPaths, args[j])
+              j = j + 1
+              Next(())
+            }
+        })
         if arrLen(compPaths) < 2 {
           eprintln("✗ 'rowac compose' requires at least 2 component .wasm files (<upstream.wasm> <downstream.wasm>)")
           printUsage()
@@ -783,47 +785,46 @@ pub impl Run {
           let mut witCache: StrMap<Result<String, String>> = smapEmpty()
           let depsDir = witDepsDirForStd(stdRoot)
           let baseWits = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
-          let mut bwi = 0
-          while bwi < arrLen(baseWits) {
-            let wp = normalizePath(depsDir ++ "/" ++ baseWits[bwi])
-            witCache = smapSet(witCache, wp, fsReadFile(wp))
-            bwi = bwi + 1
-          }
-          let mut ewi = 0
-          while ewi < arrLen(extraWits) {
-            let wp = normalizePath(extraWits[ewi])
-            witCache = smapSet(witCache, wp, fsReadFile(wp))
-            ewi = ewi + 1
-          }
+          baseWits.each(fn(bw) => {
+              let wp = normalizePath(`${depsDir}/${bw}`)
+              witCache = smapSet(witCache, wp, fsReadFile(wp))
+          })
+          extraWits.each(fn(ew) => {
+              let wp = normalizePath(ew)
+              witCache = smapSet(witCache, wp, fsReadFile(wp))
+          })
           let mut loadedComps: Array<{ label: String, bytes: Bytes }> = []
           let mut readErrOpt: Opt<String> = NoneVal
-          let mut cpi = 0
-          while cpi < arrLen(compPaths) && readErrOpt.isNone() {
-            match fsReadBytes(compPaths[cpi]) {
-              OkVal(bs) => { loadedComps = arrPush(loadedComps, { label: compPaths[cpi], bytes: bs }) },
-              ErrVal(e) => { readErrOpt = SomeVal(e) }
-            }
-            cpi = cpi + 1
-          }
+          loop(0, fn(cpi) => {
+              if cpi >= arrLen(compPaths) || readErrOpt.isSome() {
+                Done(())
+              } else {
+                match fsReadBytes(compPaths[cpi]) {
+                  OkVal(bs) => { loadedComps = arrPush(loadedComps, { label: compPaths[cpi], bytes: bs }) },
+                  ErrVal(e) => { readErrOpt = SomeVal(e) }
+                }
+                Next(cpi + 1)
+              }
+          })
           match readErrOpt {
             SomeVal(re) => {
-              eprintln("✗ " ++ re)
+              eprintln(`✗ ${re}`)
               ErrVal(())
             },
             NoneVal => {
               match pureComposeComponents(stdRoot, extraWits, witCache, loadedComps) {
                 ErrVal(err) => {
-                  eprintln("✗ " ++ err)
+                  eprintln(`✗ ${err}`)
                   ErrVal(())
                 },
                 OkVal(composed) => {
                   match fsWriteBytes(outPath, composed.bytes) {
                     OkVal(_) => {
-                      println("✓ Composed " ++ outPath ++ " (" ++ intToStr(bytesLen(composed.bytes)) ++ " bytes) — wired: [" ++ strJoin(composed.wired, ", ") ++ "] — exports: [" ++ strJoin(composed.exports, ", ") ++ "]")
+                      println(`✓ Composed ${outPath} (${bytesLen(composed.bytes)} bytes) — wired: [${strJoin(composed.wired, ", ")}] — exports: [${strJoin(composed.exports, ", ")}]`)
                       OkVal(())
                     },
                     ErrVal(ioErr) => {
-                      eprintln("✗ " ++ ioErr)
+                      eprintln(`✗ ${ioErr}`)
                       ErrVal(())
                     }
                   }
@@ -841,21 +842,26 @@ pub impl Run {
           let mut outPath = defaultWasmOutPath(inPath)
           let mut targetFn = ""
           let mut j = 2
-          while j < arrLen(args) {
-            if args[j] == "-o" && j + 1 < arrLen(args) {
-              outPath = args[j + 1]
-              j = j + 2
-            } else if args[j] == "--fn" && j + 1 < arrLen(args) {
-              targetFn = args[j + 1]
-              j = j + 2
-            } else {
-              j = j + 1
-            }
-          }
+          repeat(fn() => {
+              if j >= arrLen(args) {
+                Done(())
+              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+                outPath = args[j + 1]
+                j = j + 2
+                Next(())
+              } else if args[j] == "--fn" && j + 1 < arrLen(args) {
+                targetFn = args[j + 1]
+                j = j + 2
+                Next(())
+              } else {
+                j = j + 1
+                Next(())
+              }
+          })
           let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
           match pureCompileRunWithCache(stdRoot, inPath, targetFn, cache) {
             ErrVal(err) => {
-              eprintln("✗ " ++ err)
+              eprintln(`✗ ${err}`)
               ErrVal(())
             },
             OkVal(built) => {
@@ -865,7 +871,7 @@ pub impl Run {
                   OkVal(())
                 },
                 ErrVal(ioErr) => {
-                  eprintln("✗ " ++ ioErr)
+                  eprintln(`✗ ${ioErr}`)
                   ErrVal(())
                 }
               }
@@ -882,24 +888,30 @@ pub impl Run {
           let mut displayRel = inPath
           let mut filterStr = ""
           let mut j = 2
-          while j < arrLen(args) {
-            if args[j] == "-o" && j + 1 < arrLen(args) {
-              outPath = args[j + 1]
-              j = j + 2
-            } else if args[j] == "--label" && j + 1 < arrLen(args) {
-              displayRel = args[j + 1]
-              j = j + 2
-            } else if args[j] == "--filter" && j + 1 < arrLen(args) {
-              filterStr = args[j + 1]
-              j = j + 2
-            } else {
-              j = j + 1
-            }
-          }
+          repeat(fn() => {
+              if j >= arrLen(args) {
+                Done(())
+              } else if args[j] == "-o" && j + 1 < arrLen(args) {
+                outPath = args[j + 1]
+                j = j + 2
+                Next(())
+              } else if args[j] == "--label" && j + 1 < arrLen(args) {
+                displayRel = args[j + 1]
+                j = j + 2
+                Next(())
+              } else if args[j] == "--filter" && j + 1 < arrLen(args) {
+                filterStr = args[j + 1]
+                j = j + 2
+                Next(())
+              } else {
+                j = j + 1
+                Next(())
+              }
+          })
           let cache = preloadFilesForEntry(stdRoot, inPath, [], smapEmpty())
           match pureCompileTestWithCache(stdRoot, inPath, displayRel, filterStr, cache) {
             ErrVal(err) => {
-              eprintln("✗ " ++ err)
+              eprintln(`✗ ${err}`)
               ErrVal(())
             },
             OkVal(built) => {
@@ -913,7 +925,7 @@ pub impl Run {
                     OkVal(())
                   },
                   ErrVal(ioErr) => {
-                    eprintln("✗ " ++ ioErr)
+                    eprintln(`✗ ${ioErr}`)
                     ErrVal(())
                   }
                 }
@@ -922,7 +934,7 @@ pub impl Run {
           }
         }
       } else {
-        eprintln("✗ unknown command '" ++ cmd ++ "'")
+        eprintln(`✗ unknown command '${cmd}'`)
         printUsage()
         ErrVal(())
       }

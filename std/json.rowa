@@ -1,6 +1,7 @@
-import { floatToStr, Eq, Show } from "./traits.rowa"
-import { Fail, Opt, NoneVal, SomeVal } from "./option.rowa"
-import { Result, OkVal, ErrVal } from "./result.rowa"
+import { floatToStr, Eq, Display, Debug } from "./traits.rowa"
+import { Fail, Opt(..) } from "./option.rowa"
+import { Result(..) } from "./result.rowa"
+import { Step(..), loop, repeat, range, findRangeRev } from "./loop.rowa"
 import { arrMap } from "./array.rowa"
 import { strJoin, repeatChar, isDigit } from "./string.rowa"
 
@@ -60,32 +61,28 @@ fn encodeUtf8Codepoint(cp: Int) -> String {
 
 pub fn jsonEscapeStr(s: String) -> String {
   let n = strLen(s)
-  let mut i = 0
   let mut start = 0
   let mut out = "\""
-  while i < n {
-    let b = strByteAt(s, i)
-    let esc =
-    if b == 34 { "\\\"" }
-    else if b == 92 { "\\\\" }
-    else if b == 8 { "\\b" }
-    else if b == 12 { "\\f" }
-    else if b == 10 { "\\n" }
-    else if b == 13 { "\\r" }
-    else if b == 9 { "\\t" }
-    else if b < 32 { "\\u00" ++ hexByte2(b) }
-    else { "" }
-    if esc != "" {
-      if i > start {
-        out = out ++ strSlice(s, start, i)
-      }
-      out = out ++ esc
-      i = i + 1
-      start = i
-    } else {
-      i = i + 1
-    }
-  }
+  range(0, n, fn(i) => {
+      let b = strByteAt(s, i)
+      let esc =
+      if b == 34 { "\\\"" }
+      else if b == 92 { "\\\\" }
+      else if b == 8 { "\\b" }
+      else if b == 12 { "\\f" }
+      else if b == 10 { "\\n" }
+      else if b == 13 { "\\r" }
+      else if b == 9 { "\\t" }
+      else if b < 32 { "\\u00" ++ hexByte2(b) }
+      else { "" }
+      if esc != "" {
+        if i > start {
+          out = out ++ strSlice(s, start, i)
+        }
+        out = out ++ esc
+        start = i + 1
+      } else { () }
+  })
   if n > start {
     out = out ++ strSlice(s, start, n)
   }
@@ -148,11 +145,9 @@ fn isJsonWs(b: Int) -> Bool {
 }
 
 fn skipJsonWs(src: String, n: Int, startIdx: Int) -> Int {
-  let mut i = startIdx
-  while i < n && isJsonWs(strByteAt(src, i)) {
-    i = i + 1
-  }
-  i
+  loop(startIdx, fn(i) => {
+      if i < n && isJsonWs(strByteAt(src, i)) { Next(i + 1) } else { Done(i) }
+  })
 }
 
 fn parseHex4(src: String, n: Int, pos: Int) -> Int {
@@ -160,16 +155,14 @@ fn parseHex4(src: String, n: Int, pos: Int) -> Int {
     jsonParseErr(pos, "incomplete \\uXXXX escape")
   } else {
     let mut acc = 0
-    let mut k = 0
-    while k < 4 {
-      let hv = hexDigitVal(strByteAt(src, pos + k))
-      if hv < 0 {
-        let _ = jsonParseErr(pos + k, "invalid hex digit in \\uXXXX escape")
-        ()
-      }
-      acc = (acc << 4) | hv
-      k = k + 1
-    }
+    range(0, 4, fn(k) => {
+        let hv = hexDigitVal(strByteAt(src, pos + k))
+        if hv < 0 {
+          let _ = jsonParseErr(pos + k, "invalid hex digit in \\uXXXX escape")
+          ()
+        }
+        acc = (acc << 4) | hv
+    })
     acc
   }
 }
@@ -178,58 +171,66 @@ fn parseJsonStringAt(src: String, n: Int, openQuotePos: Int) -> { val: String, n
   let mut i = openQuotePos + 1
   let mut chunkStart = i
   let mut out = ""
-  let mut done = false
-  while i < n && !done {
-    let b = strByteAt(src, i)
-    if b == 34 {
-      if i > chunkStart {
-        out = out ++ strSlice(src, chunkStart, i)
-      }
-      i = i + 1
-      done = true
-    } else if b < 32 {
-      jsonParseErr(i, "unescaped control character in JSON string")
-    } else if b == 92 {
-      if i > chunkStart {
-        out = out ++ strSlice(src, chunkStart, i)
-      }
-      if i + 1 >= n {
-        jsonParseErr(i, "unterminated escape sequence in JSON string")
-      }
-      let esc = strByteAt(src, i + 1)
-      if esc == 34 { out = out ++ "\""; i = i + 2 }
-      else if esc == 92 { out = out ++ "\\"; i = i + 2 }
-      else if esc == 47 { out = out ++ "/"; i = i + 2 }
-      else if esc == 98 { out = out ++ strFromByte(8); i = i + 2 }
-      else if esc == 102 { out = out ++ strFromByte(12); i = i + 2 }
-      else if esc == 110 { out = out ++ "\n"; i = i + 2 }
-      else if esc == 114 { out = out ++ "\r"; i = i + 2 }
-      else if esc == 116 { out = out ++ "\t"; i = i + 2 }
-      else if esc == 117 {
-        let cp1 = parseHex4(src, n, i + 2)
-        if cp1 >= 55296 && cp1 <= 56319 && i + 12 <= n &&
-        strByteAt(src, i + 6) == 92 && strByteAt(src, i + 7) == 117 {
-          let cp2 = parseHex4(src, n, i + 8)
-          if cp2 >= 56320 && cp2 <= 57343 {
-            let fullCp = 65536 + ((cp1 - 55296) << 10) + (cp2 - 56320)
-            out = out ++ encodeUtf8Codepoint(fullCp)
-            i = i + 12
-          } else {
-            out = out ++ encodeUtf8Codepoint(cp1)
-            i = i + 6
-          }
-        } else {
-          out = out ++ encodeUtf8Codepoint(cp1)
-          i = i + 6
-        }
+  let done = repeat(fn() => {
+      if i >= n {
+        Done(false)
       } else {
-        jsonParseErr(i + 1, "invalid escape character in JSON string")
+        let b = strByteAt(src, i)
+        if b == 34 {
+          if i > chunkStart {
+            out = out ++ strSlice(src, chunkStart, i)
+          }
+          i = i + 1
+          Done(true)
+        } else if b < 32 {
+          let _ = jsonParseErr(i, "unescaped control character in JSON string")
+          Done(false)
+        } else if b == 92 {
+          if i > chunkStart {
+            out = out ++ strSlice(src, chunkStart, i)
+          }
+          if i + 1 >= n {
+            let _ = jsonParseErr(i, "unterminated escape sequence in JSON string")
+            ()
+          }
+          let esc = strByteAt(src, i + 1)
+          if esc == 34 { out = out ++ "\""; i = i + 2 }
+          else if esc == 92 { out = out ++ "\\"; i = i + 2 }
+          else if esc == 47 { out = out ++ "/"; i = i + 2 }
+          else if esc == 98 { out = out ++ strFromByte(8); i = i + 2 }
+          else if esc == 102 { out = out ++ strFromByte(12); i = i + 2 }
+          else if esc == 110 { out = out ++ "\n"; i = i + 2 }
+          else if esc == 114 { out = out ++ "\r"; i = i + 2 }
+          else if esc == 116 { out = out ++ "\t"; i = i + 2 }
+          else if esc == 117 {
+            let cp1 = parseHex4(src, n, i + 2)
+            if cp1 >= 55296 && cp1 <= 56319 && i + 12 <= n &&
+            strByteAt(src, i + 6) == 92 && strByteAt(src, i + 7) == 117 {
+              let cp2 = parseHex4(src, n, i + 8)
+              if cp2 >= 56320 && cp2 <= 57343 {
+                let fullCp = 65536 + ((cp1 - 55296) << 10) + (cp2 - 56320)
+                out = out ++ encodeUtf8Codepoint(fullCp)
+                i = i + 12
+              } else {
+                out = out ++ encodeUtf8Codepoint(cp1)
+                i = i + 6
+              }
+            } else {
+              out = out ++ encodeUtf8Codepoint(cp1)
+              i = i + 6
+            }
+          } else {
+            let _ = jsonParseErr(i + 1, "invalid escape character in JSON string")
+            ()
+          }
+          chunkStart = i
+          Next(())
+        } else {
+          i = i + 1
+          Next(())
+        }
       }
-      chunkStart = i
-    } else {
-      i = i + 1
-    }
-  }
+  })
   if !done {
     jsonParseErr(openQuotePos, "unterminated JSON string")
   }
@@ -240,16 +241,27 @@ fn pow10Json(exp: Int) -> Float {
   let mut res = 1.0
   let mut base = 10.0
   let mut e = exp
-  while e > 0 {
-    if (e & 1) != 0 {
-      res = res * base
-    }
-    e = e >> 1
-    if e > 0 {
-      base = base * base
-    }
-  }
+  repeat(fn() => {
+      if e <= 0 {
+        Done(())
+      } else {
+        if (e & 1) != 0 {
+          res = res * base
+        }
+        e = e >> 1
+        if e > 0 {
+          base = base * base
+        }
+        Next(())
+      }
+  })
   res
+}
+
+fn skipJsonDigits(src: String, n: Int, startIdx: Int) -> Int {
+  loop(startIdx, fn(i) => {
+      if i < n && isDigit(strByteAt(src, i)) { Next(i + 1) } else { Done(i) }
+  })
 }
 
 fn parseJsonNumberAt(src: String, n: Int, startPos: Int) -> { val: Json, next: Int } {
@@ -269,9 +281,7 @@ fn parseJsonNumberAt(src: String, n: Int, startPos: Int) -> { val: Json, next: I
       jsonParseErr(i, "leading zeros are not allowed in JSON numbers")
     }
   } else {
-    while i < n && isDigit(strByteAt(src, i)) {
-      i = i + 1
-    }
+    i = skipJsonDigits(src, n, i)
   }
   let intDigitsLen = i - intStart
 
@@ -282,9 +292,7 @@ fn parseJsonNumberAt(src: String, n: Int, startPos: Int) -> { val: Json, next: I
     if i >= n || !isDigit(strByteAt(src, i)) {
       jsonParseErr(i, "expected digit after '.' in JSON number")
     }
-    while i < n && isDigit(strByteAt(src, i)) {
-      i = i + 1
-    }
+    i = skipJsonDigits(src, n, i)
   }
 
   if i < n && (strByteAt(src, i) == 101 || strByteAt(src, i) == 69) {
@@ -296,18 +304,14 @@ fn parseJsonNumberAt(src: String, n: Int, startPos: Int) -> { val: Json, next: I
     if i >= n || !isDigit(strByteAt(src, i)) {
       jsonParseErr(i, "expected digit in JSON exponent")
     }
-    while i < n && isDigit(strByteAt(src, i)) {
-      i = i + 1
-    }
+    i = skipJsonDigits(src, n, i)
   }
 
   if !isFloat && intDigitsLen <= 10 {
     let mut mag = 0L
-    let mut p = intStart
-    while p < i {
-      mag = mag * 10L + (strByteAt(src, p) - 48).toInt64()
-      p = p + 1
-    }
+    range(intStart, i, fn(p) => {
+        mag = mag * 10L + (strByteAt(src, p) - 48).toInt64()
+    })
     let signed64 = if isNeg { 0L - mag } else { mag }
     if signed64 >= -2147483648L && signed64 <= 2147483647L {
       { val: JInt(signed64.toInt()), next: i }
@@ -321,38 +325,43 @@ fn parseJsonNumberAt(src: String, n: Int, startPos: Int) -> { val: Json, next: I
     let mut exp10 = 0
     let mut seenDot = false
     let mut p = intStart
-    while p < i {
-      let b = strByteAt(src, p)
-      if b == 46 {
-        seenDot = true
-        p = p + 1
-      } else if b == 101 || b == 69 {
-        p = p + 1
-        let mut expNeg = false
-        if p < i && (strByteAt(src, p) == 43 || strByteAt(src, p) == 45) {
-          expNeg = strByteAt(src, p) == 45
-          p = p + 1
-        }
-        let mut ev = 0
-        while p < i {
-          ev = ev * 10 + (strByteAt(src, p) - 48)
-          p = p + 1
-        }
-        exp10 = exp10 + (if expNeg { 0 - ev } else { ev })
-      } else {
-        let d = b - 48
-        if sig == 0L && d == 0 {
-          if seenDot { exp10 = exp10 - 1 }
-        } else if sigCount < 18 {
-          sig = sig * 10L + d.toInt64()
-          sigCount = sigCount + 1
-          if seenDot { exp10 = exp10 - 1 }
+    repeat(fn() => {
+        if p >= i {
+          Done(())
         } else {
-          if !seenDot { exp10 = exp10 + 1 }
+          let b = strByteAt(src, p)
+          if b == 46 {
+            seenDot = true
+            p = p + 1
+          } else if b == 101 || b == 69 {
+            p = p + 1
+            let mut expNeg = false
+            if p < i && (strByteAt(src, p) == 43 || strByteAt(src, p) == 45) {
+              expNeg = strByteAt(src, p) == 45
+              p = p + 1
+            }
+            let mut ev = 0
+            range(p, i, fn(ep) => {
+                ev = ev * 10 + (strByteAt(src, ep) - 48)
+            })
+            p = i
+            exp10 = exp10 + (if expNeg { 0 - ev } else { ev })
+          } else {
+            let d = b - 48
+            if sig == 0L && d == 0 {
+              if seenDot { exp10 = exp10 - 1 }
+            } else if sigCount < 18 {
+              sig = sig * 10L + d.toInt64()
+              sigCount = sigCount + 1
+              if seenDot { exp10 = exp10 - 1 }
+            } else {
+              if !seenDot { exp10 = exp10 + 1 }
+            }
+            p = p + 1
+          }
+          Next(())
         }
-        p = p + 1
-      }
-    }
+    })
     let baseF = sig.toFloat()
     let magF = if exp10 == 0 {
       baseF
@@ -402,71 +411,71 @@ fn parseJsonValueAt(src: String, n: Int, rawPos: Int) -> { val: Json, next: Int 
     let sr = parseJsonStringAt(src, n, i)
     { val: JStr(sr.val), next: sr.next }
   } else if b == 91 {
-    let mut p = skipJsonWs(src, n, i + 1)
-    if p >= n {
+    let p0 = skipJsonWs(src, n, i + 1)
+    if p0 >= n {
       jsonParseErr(i, "unterminated JSON array")
     }
-    if strByteAt(src, p) == 93 {
-      { val: JArr([]), next: p + 1 }
+    if strByteAt(src, p0) == 93 {
+      { val: JArr([]), next: p0 + 1 }
     } else {
-      let mut items = []
-      let mut done = false
-      while !done {
-        let elem = parseJsonValueAt(src, n, p)
-        items = arrPush(items, elem.val)
-        p = skipJsonWs(src, n, elem.next)
-        if p >= n {
-          jsonParseErr(p, "unterminated JSON array")
-        }
-        let sep = strByteAt(src, p)
-        if sep == 44 {
-          p = skipJsonWs(src, n, p + 1)
-        } else if sep == 93 {
-          p = p + 1
-          done = true
-        } else {
-          jsonParseErr(p, "expected ',' or ']' in JSON array")
-        }
-      }
-      { val: JArr(items), next: p }
+      let arrRes = loop({ p: p0, items: [] }, fn(st) => {
+          let elem = parseJsonValueAt(src, n, st.p)
+          let nextItems = arrPush(st.items, elem.val)
+          let p1 = skipJsonWs(src, n, elem.next)
+          if p1 >= n {
+            let _ = jsonParseErr(p1, "unterminated JSON array")
+            ()
+          }
+          let sep = strByteAt(src, p1)
+          if sep == 44 {
+            Next({ p: skipJsonWs(src, n, p1 + 1), items: nextItems })
+          } else if sep == 93 {
+            Done({ items: nextItems, next: p1 + 1 })
+          } else {
+            let _ = jsonParseErr(p1, "expected ',' or ']' in JSON array")
+            Done({ items: nextItems, next: p1 })
+          }
+      })
+      { val: JArr(arrRes.items), next: arrRes.next }
     }
   } else if b == 123 {
-    let mut p = skipJsonWs(src, n, i + 1)
-    if p >= n {
+    let p0 = skipJsonWs(src, n, i + 1)
+    if p0 >= n {
       jsonParseErr(i, "unterminated JSON object")
     }
-    if strByteAt(src, p) == 125 {
-      { val: JObj([]), next: p + 1 }
+    if strByteAt(src, p0) == 125 {
+      { val: JObj([]), next: p0 + 1 }
     } else {
-      let mut entries = []
-      let mut done = false
-      while !done {
-        p = skipJsonWs(src, n, p)
-        if p >= n || strByteAt(src, p) != 34 {
-          jsonParseErr(p, "expected string key in JSON object")
-        }
-        let kr = parseJsonStringAt(src, n, p)
-        p = skipJsonWs(src, n, kr.next)
-        if p >= n || strByteAt(src, p) != 58 {
-          jsonParseErr(p, "expected ':' after key in JSON object")
-        }
-        let vr = parseJsonValueAt(src, n, p + 1)
-        entries = arrPush(entries, { key: kr.val, val: vr.val })
-        p = skipJsonWs(src, n, vr.next)
-        if p >= n {
-          jsonParseErr(p, "unterminated JSON object")
-        }
-        let sep = strByteAt(src, p)
-        if sep == 44 {
-          p = p + 1
-        } else if sep == 125 {
-          p = p + 1
-          done = true
-        } else {
-          jsonParseErr(p, "expected ',' or '}' in JSON object")
-        }
-      }
-      { val: JObj(entries), next: p }
+      let objRes = loop({ p: p0, entries: [] }, fn(st) => {
+          let pk = skipJsonWs(src, n, st.p)
+          if pk >= n || strByteAt(src, pk) != 34 {
+            let _ = jsonParseErr(pk, "expected string key in JSON object")
+            ()
+          }
+          let kr = parseJsonStringAt(src, n, pk)
+          let pc = skipJsonWs(src, n, kr.next)
+          if pc >= n || strByteAt(src, pc) != 58 {
+            let _ = jsonParseErr(pc, "expected ':' after key in JSON object")
+            ()
+          }
+          let vr = parseJsonValueAt(src, n, pc + 1)
+          let nextEntries = arrPush(st.entries, { key: kr.val, val: vr.val })
+          let ps = skipJsonWs(src, n, vr.next)
+          if ps >= n {
+            let _ = jsonParseErr(ps, "unterminated JSON object")
+            ()
+          }
+          let sep = strByteAt(src, ps)
+          if sep == 44 {
+            Next({ p: ps + 1, entries: nextEntries })
+          } else if sep == 125 {
+            Done({ entries: nextEntries, next: ps + 1 })
+          } else {
+            let _ = jsonParseErr(ps, "expected ',' or '}' in JSON object")
+            Done({ entries: nextEntries, next: ps })
+          }
+      })
+      { val: JObj(objRes.entries), next: objRes.next }
     }
   } else if b == 45 || isDigit(b) {
     parseJsonNumberAt(src, n, i)
@@ -477,19 +486,17 @@ fn parseJsonValueAt(src: String, n: Int, rawPos: Int) -> { val: Json, next: Int 
 
 fn offsetToLineCol(src: String, pos: Int) -> String {
   let limit = if pos < strLen(src) { pos } else { strLen(src) }
-  let mut i = 0
   let mut line = 1
   let mut col = 1
-  while i < limit {
-    if strByteAt(src, i) == 10 {
-      line = line + 1
-      col = 1
-    } else {
-      col = col + 1
-    }
-    i = i + 1
-  }
-  intToStr(line) ++ ":" ++ intToStr(col)
+  range(0, limit, fn(i) => {
+      if strByteAt(src, i) == 10 {
+        line = line + 1
+        col = 1
+      } else {
+        col = col + 1
+      }
+  })
+  `${line}:${col}`
 }
 
 pub fn jsonParse(src: String) -> Result<Json, String> {
@@ -545,16 +552,10 @@ pub impl Json {
   pub fn get(self, key: String) -> Opt<Json> {
     match self {
       JObj(kvs) => {
-        let mut i = arrLen(kvs) - 1
-        let mut found = NoneVal
-        while i >= 0 {
-          if kvs[i].key == key {
-            found = SomeVal(kvs[i].val)
-            break
-          }
-          i = i - 1
+        match findRangeRev(0, arrLen(kvs), fn(i) => kvs[i].key == key) {
+          SomeVal(idx) => SomeVal(kvs[idx].val),
+          NoneVal => NoneVal
         }
-        found
       },
       _ => NoneVal
     }
@@ -607,18 +608,16 @@ pub impl Json {
   pub fn setField(self, key: String, val: Json) -> Json {
     match self {
       JObj(kvs) => {
-        let mut i = 0
         let mut replaced = false
         let mut out = []
-        while i < arrLen(kvs) {
-          if kvs[i].key == key && !replaced {
-            out = arrPush(out, { key: key, val: val })
-            replaced = true
-          } else {
-            out = arrPush(out, kvs[i])
-          }
-          i = i + 1
-        }
+        kvs.each(fn(kv) => {
+            if kv.key == key && !replaced {
+              out = arrPush(out, { key: key, val: val })
+              replaced = true
+            } else {
+              out = arrPush(out, kv)
+            }
+        })
         if !replaced {
           out = arrPush(out, { key: key, val: val })
         }
@@ -633,15 +632,15 @@ fn jsonEqEntries(a: Array<JsonEntry>, b: Array<JsonEntry>) -> Bool {
   if arrLen(a) != arrLen(b) {
     false
   } else {
-    let mut i = 0
-    let mut ok = true
-    while i < arrLen(a) && ok {
-      if a[i].key != b[i].key || !jsonEq(a[i].val, b[i].val) {
-        ok = false
-      }
-      i = i + 1
-    }
-    ok
+    loop(0, fn(i) => {
+        if i >= arrLen(a) {
+          Done(true)
+        } else if a[i].key != b[i].key || !jsonEq(a[i].val, b[i].val) {
+          Done(false)
+        } else {
+          Next(i + 1)
+        }
+    })
   }
 }
 
@@ -653,13 +652,15 @@ pub fn jsonEq(a: Json, b: Json) -> Bool {
     (JFloat(x), JFloat(y)) => x == y,
     (JStr(x), JStr(y)) => x == y,
     (JArr(xs), JArr(ys)) if arrLen(xs) == arrLen(ys) => {
-      let mut i = 0
-      let mut ok = true
-      while i < arrLen(xs) && ok {
-        if !jsonEq(xs[i], ys[i]) { ok = false }
-        i = i + 1
-      }
-      ok
+      loop(0, fn(i) => {
+          if i >= arrLen(xs) {
+            Done(true)
+          } else if !jsonEq(xs[i], ys[i]) {
+            Done(false)
+          } else {
+            Next(i + 1)
+          }
+      })
     },
     (JObj(ka), JObj(kb)) if arrLen(ka) == arrLen(kb) => jsonEqEntries(ka, kb),
     _ => false
@@ -670,6 +671,10 @@ pub impl Eq for Json {
   fn eq(self, other: Json) -> Bool { jsonEq(self, other) }
 }
 
-pub impl Show for Json {
-  fn show(self) -> String { jsonStringify(self) }
+pub impl Display for Json {
+  fn display(self) -> String { jsonStringify(self) }
+}
+
+pub impl Debug for Json {
+  fn debug(self) -> String { jsonStringify(self) }
 }

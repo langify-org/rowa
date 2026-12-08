@@ -1,12 +1,13 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
+import { Step(..), loop } from "std/loop"
 import { strLt, maxInt } from "std/cmp"
 import { arrMap, arrMapIdx, arrFilter, arrFold, arrConcat, arrAny, arrAll, arrFindIdx, arrFind, arrContainsStr, arrContainsInt, pushUniqueStr, arrSortBy, arrEach } from "std/array"
 import { strJoin, strStartsWith } from "std/string"
-import { bcat, bcatAll, ByteSeq, BEmpty } from "std/bytes"
+import { bcat, bcatAll, ByteSeq(..) } from "std/bytes"
 import { smapEmpty, smapGet, smapHas, smapSet, smapValues, imapEmpty, imapGet, imapSet, StrMap, IntMap, Map } from "std/map"
 import { formatDiagnostic, fail, mapGetStr, mapGetStrOr, mapHasStr, mapSetStr, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
-import { TyExpr, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShrU, OpEq, OpNeq, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpStrConcat } from "../frontend/syntax.rowa"
-import { containsTResume, isTailResumptiveClause, mapTypesTPat, mapChildrenTExpr, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, TInt, TInt64, TFloat, TBool, TStr, TBytes, TUnit, TRegion, TArray, TRef, TEnum, TVar, TArrow, TRecord, TVariant, Row, REmpty, RVar, RExtend, TPat, TPWild, TPVar, TPLitInt, TPLitBool, TPLitStr, TPLitUnit, TPRecord, TPVariantTag, TPEnumCtor, TPOr, TExpr, TELitInt, TELitInt64, TELitFloat, TELitBool, TELitStr, TELitUnit, TELocalVar, TESccFnRef, TETopFnRef, TEBuiltin, TEUnaryNeg, TEUnaryNot, TEBinOp, TELetIn, TELetMut, TEMutVarGet, TEMutAssign, TEWhile, TEBreak, TEContinue, TEIf, TELam, TEApp, TEArrLit, TEArrIndex, TERecLit, TERecUpdate, TEField, TETag, TEMatch, TEEnumCtor, TETraitCall, TEPerform, TEHandle, TEResume, THandlerClause, THClause } from "../infer/types.rowa"
+import { TyExpr, BinOp(..) } from "../frontend/syntax.rowa"
+import { containsTResume, isTailResumptiveClause, mapTypesTPat, mapChildrenTExpr, texprTy, flattenRow, ppTy, tyHeadKeyOpt, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, Scheme, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..) } from "../infer/types.rowa"
 
 // src/codegen/cps.rowa — Leijen Slack Elimination & Three-Tier Selective CPS / Prompt Lowering
 //
@@ -102,8 +103,7 @@ type FnSlackInfo = {
 fn collectSccIoRowVars(e: TExpr, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => acc,
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TETopFnRef(_, _, _, _) => acc,
     TESccFnRef(_, t) => {
       match t {
         TArrow(ps, ret, _) => collectVarsTy(TArrow(ps, ret, REmpty), acc),
@@ -112,7 +112,7 @@ fn collectSccIoRowVars(e: TExpr, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> {
     },
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => collectSccIoRowVars(x, acc),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) |
     TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => collectSccIoRowVars(r, collectSccIoRowVars(l, acc)),
     TEIf(c, tb, eb, _) => collectSccIoRowVars(eb, collectSccIoRowVars(tb, collectSccIoRowVars(c, acc))),
     TEApp(f, args, _, _) => arrFold(args, collectSccIoRowVars(f, acc), fn(a, x) => collectSccIoRowVars(x, a)),
@@ -167,11 +167,9 @@ fn rewriteDirectTopFnRef(
     SomeVal(inf) => {
       if arrLen(rs1) == arrLen(inf.keepMask) {
         let mut keptRs: Array<Row> = []
-        let mut ki = 0
-        while ki < arrLen(rs1) {
-          if inf.keepMask[ki] { keptRs = arrPush(keptRs, rs1[ki]) } else { () }
-          ki = ki + 1
-        }
+        rs1.eachIdx(fn(ki, r) => {
+            if inf.keepMask[ki] { keptRs = arrPush(keptRs, r) } else { () }
+        })
         let t2 = match t1 {
           TArrow(ps, ret, _) => {
             let tmCall = zipSubstTyLoop(inf.origTyVars, ts1, 0, [])
@@ -193,7 +191,7 @@ fn etaWrapIfEffChanged(innerRef: TExpr, outerArrow: Ty) -> TExpr {
   let innerTy = texprTy(innerRef)
   match (innerTy, outerArrow) {
     (TArrow(ps, ret, innerEff), TArrow(_, _, outerEff)) => {
-      let paramPairs = arrMapIdx(ps, fn(i, pt) => { name: "__eta" ++ intToStr(i), ty: pt })
+      let paramPairs = arrMapIdx(ps, fn(i, pt) => { name: `__eta${i}`, ty: pt })
       let argRefs = arrMap(paramPairs, fn(p) => TELocalVar(p.name, p.ty))
       TELam(paramPairs, TEApp(innerRef, argRefs, innerEff, ret), outerEff, outerArrow)
     },
@@ -309,28 +307,28 @@ pub fn tyKey(t: Ty) -> String {
     TStr => "s",
     TBytes => "bs",
     TUnit => "u",
-    TRegion(id) => "rgn" ++ intToStr(id),
-    TArray(el) => "arr<" ++ tyKey(el) ++ ">",
-    TRef(_, inn) => "ref<" ++ tyKey(inn) ++ ">",
-    TEnum(n, as) => "enum:" ++ n ++ "<" ++ strJoin(arrMap(as, tyKey), ",") ++ ">",
-    TVar(id) => "?" ++ intToStr(id),
+    TRegion(id) => `rgn${id}`,
+    TArray(el) => `arr<${tyKey(el)}>`,
+    TRef(_, inn) => `ref<${tyKey(inn)}>`,
+    TEnum(n, as) => `enum:${n}<${strJoin(arrMap(as, tyKey), ",")}>`,
+    TVar(id) => `?${id}`,
     TArrow(ps, ret, eff) => {
-      "fn(" ++ strJoin(arrMap(ps, tyKey), ",") ++ ")->" ++ tyKey(ret) ++ "/[" ++ strJoin(canonEffNames(eff), ",") ++ "]"
+      `fn(${strJoin(arrMap(ps, tyKey), ",")})->${tyKey(ret)}/[${strJoin(canonEffNames(eff), ",")}]`
     },
     TRecord(r) => {
-      let fs = arrMap(canonRowFields(r), fn(f) => f.label ++ ":" ++ tyKey(f.ty))
-      "rec{" ++ strJoin(fs, ",") ++ "}"
+      let fs = arrMap(canonRowFields(r), fn(f) => `${f.label}:${tyKey(f.ty)}`)
+      `rec{${strJoin(fs, ",")}}`
     },
     TVariant(r) => {
-      let cs = arrMap(canonRowFields(r), fn(f) => f.label ++ ":" ++ tyKey(f.ty))
-      "var[" ++ strJoin(cs, "|") ++ "]"
+      let cs = arrMap(canonRowFields(r), fn(f) => `${f.label}:${tyKey(f.ty)}`)
+      `var[${strJoin(cs, "|")}]`
     }
   }
 }
 
 pub fn rowKey(r: Row) -> String {
-  let fs = arrMap(canonRowFields(r), fn(f) => f.label ++ ":" ++ tyKey(f.ty))
-  "{" ++ strJoin(fs, ",") ++ "}"
+  let fs = arrMap(canonRowFields(r), fn(f) => `${f.label}:${tyKey(f.ty)}`)
+  `{${strJoin(fs, ",")}}`
 }
 
 // --- Codegen State & Layout Types ---
@@ -354,11 +352,10 @@ pub fn zipSubstRowLoop(vars: Array<Int>, args: Array<Row>, i: Int, acc: Array<{ 
 fn collectDeepSeedExpr(e: TExpr, acc: Array<String>) -> Array<String> {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => acc,
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => acc,
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => collectDeepSeedExpr(x, acc),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) |
     TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => collectDeepSeedExpr(r, collectDeepSeedExpr(l, acc)),
     TEIf(c, tb, eb, _) => collectDeepSeedExpr(eb, collectDeepSeedExpr(tb, collectDeepSeedExpr(c, acc))),
     TEApp(f, args, _, _) => arrFold(args, collectDeepSeedExpr(f, acc), fn(a, x) => collectDeepSeedExpr(x, a)),
@@ -391,10 +388,10 @@ fn exprHasOpenClosureCall(e: TExpr) -> Bool {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) | TELam(_, _, _, _) => false,
+    TELam(_, _, _, _) => false,
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) => exprHasOpenClosureCall(x),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) |
     TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => exprHasOpenClosureCall(l) || exprHasOpenClosureCall(r),
     TEIf(c, tb, eb, _) => exprHasOpenClosureCall(c) || exprHasOpenClosureCall(tb) || exprHasOpenClosureCall(eb),
     TEApp(f, args, callEff, _) => {
@@ -403,7 +400,12 @@ fn exprHasOpenClosureCall(e: TExpr) -> Bool {
         _ => false
       }
       let callHasOpen = match flattenRow(callEff).tail { SomeVal(_) => true, NoneVal => false }
-      (!isStaticFn && callHasOpen) || exprHasOpenClosureCall(f) || arrAny(args, exprHasOpenClosureCall)
+      (!isStaticFn && callHasOpen) || exprHasOpenClosureCall(f) || arrAny(args, fn(a) => {
+          match a {
+            TELam(_, b, _, _) => exprHasOpenClosureCall(b),
+            other => exprHasOpenClosureCall(other)
+          }
+      })
     },
     TEBuiltin(bNm, args, _) => {
       if (bNm == "runSt" || bNm == "asyncScope") && arrLen(args) == 1 {
@@ -444,11 +446,10 @@ fn handleNeedsDeepPromotion(deep: Array<String>, body: TExpr, cs: Array<THandler
 fn expandDeepHandlesExpr(e: TExpr, deep: Array<String>) -> Array<String> {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TEBreak(_) | TEContinue(_) => deep,
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => deep,
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => expandDeepHandlesExpr(x, deep),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TEWhile(l, r) |
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) |
     TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => expandDeepHandlesExpr(r, expandDeepHandlesExpr(l, deep)),
     TEIf(c, tb, eb, _) => expandDeepHandlesExpr(eb, expandDeepHandlesExpr(tb, expandDeepHandlesExpr(c, deep))),
     TEApp(f, args, _, _) => arrFold(args, expandDeepHandlesExpr(f, deep), fn(a, x) => expandDeepHandlesExpr(x, a)),
@@ -479,17 +480,14 @@ pub fn computeDeepEffsOverExprs(exprs: Array<TExpr>, extraSeeds: Array<String>) 
   if arrLen(seed0) == 0 {
     []
   } else {
-    let mut cur = seed0
-    let mut changed = true
-    while changed {
-      let next = arrFold(exprs, cur, fn(acc, e) => expandDeepHandlesExpr(e, acc))
-      if arrLen(next) == arrLen(cur) {
-        changed = false
-      } else {
-        cur = next
-      }
-    }
-    cur
+    loop(seed0, fn(cur) => {
+        let next = arrFold(exprs, cur, fn(acc, e) => expandDeepHandlesExpr(e, acc))
+        if arrLen(next) == arrLen(cur) {
+          Done(cur)
+        } else {
+          Next(next)
+        }
+    })
   }
 }
 
@@ -589,14 +587,8 @@ pub type DeepResumeInfo = {
   promptVar: String
 }
 
-pub type CpsLoopInfo = {
-  breakKVar: String,
-  contCellVar: String
-}
-
 pub type CpsCtx = {
-  resumeOpt: Opt<DeepResumeInfo>,
-  loopOpt: Opt<CpsLoopInfo>
+  resumeOpt: Opt<DeepResumeInfo>
 }
 
 pub enum CpsCont {
@@ -605,13 +597,13 @@ pub enum CpsCont {
 }
 
 pub fn emptyCpsCtx() -> CpsCtx {
-  { resumeOpt: NoneVal, loopOpt: NoneVal }
+  { resumeOpt: NoneVal }
 }
 
 pub fn freshCpsName(cg: CpsState, pfx: String) -> String {
   let id = refGet(cg.nextCpsId)
   refSet(cg.nextCpsId, id + 1)
-  pfx ++ intToStr(id)
+  `${pfx}${id}`
 }
 
 fn boxAnyExpr(e: TExpr) -> TExpr {
@@ -675,17 +667,12 @@ fn exprCanPerformDeep(cg: CpsState, ctx: CpsCtx, e: TExpr) -> Bool {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
     TELam(_, _, _, _) => false,
-    TEBreak(_) | TEContinue(_) => ctx.loopOpt.isSome(),
     TEResume(_, _) => ctx.resumeOpt.isSome(),
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) => {
       exprCanPerformDeep(cg, ctx, x)
     },
     TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => {
       exprCanPerformDeep(cg, ctx, l) || exprCanPerformDeep(cg, ctx, r)
-    },
-    TEWhile(c, b) => {
-      let innerCtx = { ...ctx, loopOpt: NoneVal }
-      exprCanPerformDeep(cg, innerCtx, c) || exprCanPerformDeep(cg, innerCtx, b)
     },
     TEIf(c, tb, eb, _) => {
       exprCanPerformDeep(cg, ctx, c) || exprCanPerformDeep(cg, ctx, tb) || exprCanPerformDeep(cg, ctx, eb)
@@ -801,8 +788,7 @@ fn cpsLowerHandle(
           let cpsPs = arrPush(arrMap(cParams, fn(p) => { name: p.name, ty: cpsTy(cg, p.ty) }), { name: kParam, ty: kTy })
           let savedExit = freshCpsName(cg, "__exitk")
           let clCtx = {
-            resumeOpt: SomeVal({ kVar: kParam, promptVar: promptVar }),
-            loopOpt: NoneVal
+            resumeOpt: SomeVal({ kVar: kParam, promptVar: promptVar })
           }
           let cpsClBody = TELetIn(
             savedExit,
@@ -874,8 +860,6 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
       TETopFnRef(f, arrMap(ts, fn(x) => cpsTy(cg, x)), arrMap(rs, fn(r) => cpsRow(cg, r)), cpsTy(cg, t))
     },
     TEMutAssign(x, rhs, vt) => TEMutAssign(x, directLowerExpr(cg, ctx, rhs), cpsTy(cg, vt)),
-    TEBreak(t) => TEBreak(cpsTy(cg, t)),
-    TEContinue(t) => TEContinue(cpsTy(cg, t)),
     TEUnaryNeg(x) => TEUnaryNeg(directLowerExpr(cg, ctx, x)),
     TEUnaryNot(x) => TEUnaryNot(directLowerExpr(cg, ctx, x)),
     TEBinOp(op, l, r, t) => TEBinOp(op, directLowerExpr(cg, ctx, l), directLowerExpr(cg, ctx, r), cpsTy(cg, t)),
@@ -885,7 +869,6 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
     TELetMut(x, v, vt, b, t) => {
       TELetMut(x, directLowerExpr(cg, ctx, v), cpsTy(cg, vt), directLowerExpr(cg, ctx, b), cpsTy(cg, t))
     },
-    TEWhile(c, b) => TEWhile(directLowerExpr(cg, ctx, c), directLowerExpr(cg, ctx, b)),
     TEIf(c, tb, eb, t) => {
       TEIf(directLowerExpr(cg, ctx, c), directLowerExpr(cg, ctx, tb), directLowerExpr(cg, ctx, eb), cpsTy(cg, t))
     },
@@ -895,12 +878,10 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
       if rowHasDeepEff(cg, eff1) {
         let kLam = freshCpsName(cg, "__klam")
         let psCps = arrPush(ps1, { name: kLam, ty: kClosureTy() })
-        let innerCtx = { ...ctx, loopOpt: NoneVal }
-        let bodyCps = cpsLowerExpr(cg, innerCtx, body, KCallClos(TELocalVar(kLam, kClosureTy())))
+        let bodyCps = cpsLowerExpr(cg, ctx, body, KCallClos(TELocalVar(kLam, kClosureTy())))
         TELam(psCps, bodyCps, eff1, cpsTy(cg, fnTy))
       } else {
-        let innerCtx = { ...ctx, loopOpt: NoneVal }
-        TELam(ps1, directLowerExpr(cg, innerCtx, body), eff1, cpsTy(cg, fnTy))
+        TELam(ps1, directLowerExpr(cg, ctx, body), eff1, cpsTy(cg, fnTy))
       }
     },
     TEApp(f, args, eff, t) => {
@@ -1030,7 +1011,7 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr) -> TExpr {
             match cl {
               THClause(en, on, ps, ort, cb) => {
                 let ps1 = arrMap(ps, fn(p) => { name: p.name, ty: cpsTy(cg, p.ty) })
-                let clCtx = { resumeOpt: NoneVal, loopOpt: NoneVal }
+                let clCtx = { resumeOpt: NoneVal }
                 THClause(en, on, ps1, cpsTy(cg, ort), directLowerExpr(cg, clCtx, cb))
               }
             }
@@ -1135,58 +1116,6 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
                 TEMatch(dScr, arms1, TVar(-1))
             })
         })
-      },
-      TEWhile(cond, loopBody) => {
-        let kTy = kClosureTy()
-        let refKTy = TRef(TUnit, kTy)
-        let breakKVar = freshCpsName(cg, "__kbrk")
-        let contCellVar = freshCpsName(cg, "__kloop")
-        let breakKClos = reifyCont(cg, k, TUnit)
-        let dummyK = mkIdentityKClosure(cg)
-        let loopCtx = {
-          ...ctx,
-          loopOpt: SomeVal({ breakKVar: breakKVar, contCellVar: contCellVar })
-        }
-        let nextIterCall = mkKContClosure(cg, TUnit, fn(_) => {
-            let stepFn = TEBuiltin("refGet", [TELocalVar(contCellVar, refKTy)], kTy)
-            TEApp(stepFn, [boxAnyExpr(TELitUnit)], REmpty, TVar(-1))
-        })
-        let stepClos = mkKContClosure(cg, TUnit, fn(_) => {
-            cpsEvalOne(cg, loopCtx, cond, fn(dCond) => {
-                TEIf(
-                  dCond,
-                  cpsLowerExpr(cg, loopCtx, loopBody, KCallClos(nextIterCall)),
-                  TEApp(TELocalVar(breakKVar, kTy), [boxAnyExpr(TELitUnit)], REmpty, TVar(-1)),
-                  TVar(-1)
-                )
-            })
-        })
-        TELetIn(breakKVar, breakKClos, kTy,
-          TELetIn(contCellVar, TEBuiltin("refNew", [dummyK], refKTy), refKTy,
-            TELetIn("_setl", TEBuiltin("refSet", [TELocalVar(contCellVar, refKTy), stepClos], TUnit), TUnit,
-              TEApp(stepClos, [boxAnyExpr(TELitUnit)], REmpty, TVar(-1)),
-              TVar(-1)
-            ),
-            TVar(-1)
-          ),
-          TVar(-1)
-        )
-      },
-      TEBreak(_) => {
-        match ctx.loopOpt {
-          SomeVal(li) => TEApp(TELocalVar(li.breakKVar, kClosureTy()), [boxAnyExpr(TELitUnit)], REmpty, TVar(-1)),
-          NoneVal => fail("codegen error: CPS break outside loop")
-        }
-      },
-      TEContinue(_) => {
-        match ctx.loopOpt {
-          SomeVal(li) => {
-            let kTy = kClosureTy()
-            let stepFn = TEBuiltin("refGet", [TELocalVar(li.contCellVar, TRef(TUnit, kTy))], kTy)
-            TEApp(stepFn, [boxAnyExpr(TELitUnit)], REmpty, TVar(-1))
-          },
-          NoneVal => fail("codegen error: CPS continue outside loop")
-        }
       },
       TEApp(fnExpr, args, callEff, retTy) => {
         cpsEvalOne(cg, ctx, fnExpr, fn(dFn) => {
@@ -1338,7 +1267,7 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, e: TExpr, k: CpsCont) -> TExpr {
           cpsEvalList(cg, ctx, args, 0, [], fn(dArgs) => {
               let ret1 = cpsTy(cg, resTy)
               let kClos = reifyCont(cg, k, ret1)
-              TEBuiltin(bName ++ "$cps", arrPush(dArgs, kClos), TVar(-1))
+              TEBuiltin(`${bName}$cps`, arrPush(dArgs, kClos), TVar(-1))
           })
         } else {
           cpsEvalList(cg, ctx, args, 0, [], fn(dArgs) => {

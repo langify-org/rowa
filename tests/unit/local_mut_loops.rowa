@@ -1,4 +1,7 @@
-import { NoneVal, SomeVal, Opt } from "std/option"
+import { Debug } from "std/traits"
+import { Opt(..) } from "std/option"
+import { Result(OkVal) } from "std/result"
+import { Step(..), loop, repeat, whileDo, range, findRange, findRangeRev, withBreak, breakWith } from "std/loop"
 import { arrFold } from "std/array"
 import { strJoin } from "std/string"
 
@@ -6,42 +9,45 @@ effect Tick {
   fn step(delta: Int) -> Int
 }
 
-// 1. Uncaptured `let mut`, `while`, `break`, and `continue` inside nested `if` and `match`!
-// Externally 100% pure (`/ {}`) and compiled directly to Wasm locals + `block`/`loop`/`br`!
-pub fn testWhileBreakContinue() -> String / {} {
+// 1. Coinductive `loop` / `repeat` (`Next` / `Done`) compiled directly to unboxed Wasm locals + `block`/`loop`/`br`!
+pub fn testLoopCombinatorsAndBreak() -> String / {} {
   let mut i = 0
-  let mut sum = 0
-  while i < 20 {
-    i = i + 1
-    if i % 2 == 0 {
-      continue
-    } else {
-      ()
-    }
-    match SomeVal(i) {
-      SomeVal(15) => break,
-      SomeVal(v) => { sum = sum + v },
-      NoneVal => ()
-    }
-  }
-  // Odd numbers < 15: 1 + 3 + 5 + 7 + 9 + 11 + 13 = 49, i stopped at 15!
+  let mut oddSum = 0
+  repeat(fn() => {
+      if i >= 20 {
+        Done(())
+      } else {
+        i = i + 1
+        if i % 2 == 0 {
+          Next(())
+        } else {
+          match SomeVal(i) {
+            SomeVal(15) => Done(()),
+            SomeVal(v) => {
+              oddSum = oddSum + v
+              Next(())
+            },
+            NoneVal => Next(())
+          }
+        }
+      }
+  })
 
-  // Nested while loops with inner break/continue
-  let mut outer = 0
-  let mut gridSum = 0
-  while outer < 4 {
-    outer = outer + 1
-    let mut inner = 0
-    while inner < 5 {
-      inner = inner + 1
-      if inner == 2 { continue } else { () }
-      if inner == 5 { break } else { () }
-      gridSum = gridSum + (outer * 10 + inner)
-    }
-  }
-  // For each outer in 1..4, inner visits 1, 3, 4 -> (10*outer+1)+(10*outer+3)+(10*outer+4) = 30*outer + 8
-  // Sum for outer=1..4: 30*(1+2+3+4) + 4*8 = 300 + 32 = 332
-  intToStr(sum) ++ ":" ++ intToStr(i) ++ "|" ++ intToStr(gridSum)
+  // Nested `range` + `loop` with inner early `Done` / `Next`
+  let mut totalGrid = 0
+  range(1, 5, fn(outer) => {
+      let rowSum = loop({ inner: 1, acc: 0 }, fn(st) => {
+          if st.inner == 2 {
+            Next({ inner: st.inner + 1, acc: st.acc })
+          } else if st.inner >= 5 {
+            Done(st.acc)
+          } else {
+            Next({ inner: st.inner + 1, acc: st.acc + (outer * 10 + st.inner) })
+          }
+      })
+      totalGrid = totalGrid + rowSum
+  })
+  `${oddSum}:${i}|${totalGrid}`
 }
 
 // 2. Scoped-effect `Local(x)$h` allowing safe mutation inside non-escaping closures & handlers,
@@ -50,16 +56,13 @@ pub fn testScopedMutInClosures() -> String / {} {
   let matrix = [[1, 2, 3], [4, 5], [6, 7, 8, 9]]
   let mut total = 0
   let mut count = 0
-  // 2-level nested closure mutating outer `let mut` bindings!
-  let _ = arrFold(matrix, (), fn(_, row) => {
-      arrFold(row, (), fn(_, v) => {
+  matrix.each(fn(row) => {
+      row.each(fn(v) => {
           total = total + v
           count = count + 1
       })
   })
-  // 1..9 sum = 45, count = 9
 
-  // Effect handler clause mutating enclosing `let mut` state!
   let mut log = []
   let res = handle {
     let a = Tick.step(10)
@@ -67,18 +70,17 @@ pub fn testScopedMutInClosures() -> String / {} {
     a + b
   } with {
     Tick.step(d) => {
-      log = arrPush(log, intToStr(d))
+      log = arrPush(log, `${d}`)
       let mut k = 0
       let mut acc = 0
-      while k < 3 {
-        k = k + 1
-        acc = acc + d
-      }
+      whileDo(fn() => k < 3, fn() => {
+          k = k + 1
+          acc = acc + d
+      })
       resume(acc)
     }
   }
-  // Tick.step(10) -> 30, Tick.step(25) -> 75, res = 105, log = ["10", "25"]
-  intToStr(total) ++ "#" ++ intToStr(count) ++ "|" ++ intToStr(res) ++ ":" ++ strJoin(log, ",")
+  `${total}#${count}|${res}:${strJoin(log, ",")}`
 }
 
 fn bumpCell(r: Ref<Int>, delta: Int) -> Int {
@@ -87,8 +89,7 @@ fn bumpCell(r: Ref<Int>, delta: Int) -> Int {
   next
 }
 
-// 3. Region-scoped heap `Ref<h, T>` + `St<h>` discharged cleanly to `/ {}` via Rank-2 `runSt`,
-// including nested `runSt` regions touching both outer and inner `Ref`s!
+// 3. Region-scoped heap `Ref<h, T>` + `St<h>` discharged cleanly to `/ {}` via Rank-2 `runSt`!
 pub fn testRunStRegions() -> String / {} {
   runSt(fn() => {
       let outer = refNew(10)
@@ -99,6 +100,28 @@ pub fn testRunStRegions() -> String / {} {
           refSet(outer, refGet(outer) + 20)
           a + refGet(inner)
       })
-      intToStr(refGet(outer)) ++ ":" ++ intToStr(innerRes)
+      `${refGet(outer)}:${innerRes}`
   })
+}
+
+// 4. 0-shot `withBreak` / `breakWith` across nested closures + `eachIdx` + `findRange`/`findRangeRev` + nested templates!
+pub fn testBreakEffectAndTemplates() -> String / {} {
+  let matrix = [[2, 4, 6], [8, -7, 99], [100, 200]]
+  let mut visited = 0
+  let negHit = withBreak(fn() => {
+      matrix.each(fn(row) => {
+          row.eachIdx(fn(idx, cell) => {
+              visited = visited + 1
+              if cell < 0 {
+                breakWith(SomeVal(`${idx}:${cell}`))
+              } else { () }
+          })
+      })
+      NoneVal
+  })
+  let fwd = findRange(10, 20, fn(n) => n % 7 == 0).unwrapOr(-1)
+  let rev = findRangeRev(10, 20, fn(n) => n % 4 == 0).unwrapOr(-1)
+  let ok = OkVal("ok")
+  let nestedTmpl = `v=${visited},hit=${negHit.unwrapOr("none")},r=${ { a: fwd, b: rev }.a }..${rev},inner=${`[${ok.debug()}]`}`
+  nestedTmpl
 }

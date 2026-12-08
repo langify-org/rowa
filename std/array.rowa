@@ -1,5 +1,5 @@
-import { Eq, Ord, Show } from "./traits.rowa"
-import { Opt, NoneVal, SomeVal } from "./option.rowa"
+import { Eq, Ord, Debug } from "./traits.rowa"
+import { Opt(..) } from "./option.rowa"
 
 // std/array.rowa — Effect-polymorphic immutable WasmGC Array combinators
 
@@ -209,13 +209,30 @@ pub fn arrRange(startIdx: Int, endIdx: Int) -> Array<Int> {
   rangeLoop(startIdx, endIdx, [])
 }
 
-pub fn arrEach(xs: Array<a>, f) -> Unit {
-  let mut i = 0
-  let n = arrLen(xs)
-  while i < n {
+fn eachLoop(xs: Array<a>, f, i: Int) -> Unit {
+  if i >= arrLen(xs) {
+    ()
+  } else {
     f(xs[i])
-    i = i + 1
+    eachLoop(xs, f, i + 1)
   }
+}
+
+pub fn arrEach(xs: Array<a>, f) -> Unit {
+  eachLoop(xs, f, 0)
+}
+
+fn eachIdxLoop(xs: Array<a>, f, i: Int) -> Unit {
+  if i >= arrLen(xs) {
+    ()
+  } else {
+    f(i, xs[i])
+    eachIdxLoop(xs, f, i + 1)
+  }
+}
+
+pub fn arrEachIdx(xs: Array<a>, f) -> Unit {
+  eachIdxLoop(xs, f, 0)
 }
 
 pub fn arrGetOpt(xs: Array<a>, idx: Int) -> Opt<a> {
@@ -241,6 +258,7 @@ pub impl<a> Array<a> {
   pub fn filter(self, pred) { arrFilter(self, pred) }
   pub fn fold(self, init, f) { arrFold(self, init, f) }
   pub fn each(self, f) -> Unit { arrEach(self, f) }
+  pub fn eachIdx(self, f) -> Unit { arrEachIdx(self, f) }
   pub fn any(self, pred) -> Bool { arrAny(self, pred) }
   pub fn all(self, pred) -> Bool { arrAll(self, pred) }
   pub fn find(self, pred) { arrFind(self, pred) }
@@ -254,64 +272,49 @@ pub impl<a> Array<a> {
   pub fn sort(self) -> Array<a> { arrSort(self) }
 }
 
+fn arrEqAt(a: Array<a>, b: Array<a>, n: Int, i: Int) -> Bool {
+  if i >= n {
+    true
+  } else if !a[i].eq(b[i]) {
+    false
+  } else {
+    arrEqAt(a, b, n, i + 1)
+  }
+}
+
 pub impl<a: Eq> Eq for Array<a> {
   fn eq(self, other: Array<a>) -> Bool {
     let n = arrLen(self)
     if n != arrLen(other) {
       false
     } else {
-      let mut i = 0
-      let mut same = true
-      while i < n {
-        if !self[i].eq(other[i]) {
-          same = false
-          break
-        } else { () }
-        i = i + 1
-      }
-      same
+      arrEqAt(self, other, n, 0)
     }
+  }
+}
+
+fn arrCmpAt(a: Array<a>, b: Array<a>, na: Int, nb: Int, i: Int) -> Int {
+  if i >= na && i >= nb {
+    0
+  } else if i >= na {
+    -1
+  } else if i >= nb {
+    1
+  } else {
+    let c = a[i].cmp(b[i])
+    if c != 0 { c } else { arrCmpAt(a, b, na, nb, i + 1) }
   }
 }
 
 pub impl<a: Ord> Ord for Array<a> {
   fn cmp(self, other: Array<a>) -> Int {
-    let na = arrLen(self)
-    let nb = arrLen(other)
-    let mut i = 0
-    let mut res = 0
-    let mut decided = false
-    while i < na && i < nb {
-      let c = self[i].cmp(other[i])
-      if c != 0 {
-        res = c
-        decided = true
-        break
-      } else { () }
-      i = i + 1
-    }
-    if decided {
-      res
-    } else if na < nb {
-      -1
-    } else if na > nb {
-      1
-    } else {
-      0
-    }
+    arrCmpAt(self, other, arrLen(self), arrLen(other), 0)
   }
 }
 
-pub impl<a: Show> Show for Array<a> {
-  fn show(self) -> String {
-    let mut out = "["
-    let n = arrLen(self)
-    let mut i = 0
-    while i < n {
-      if i > 0 { out = out ++ ", " } else { () }
-      out = out ++ self[i].show()
-      i = i + 1
-    }
-    out ++ "]"
+pub impl<a: Debug> Debug for Array<a> {
+  fn debug(self) -> String {
+    let parts = arrMap(self, fn(x) => x.debug())
+    `[${arrFold(parts, "", fn(acc, p) => if strLen(acc) == 0 { p } else { acc ++ ", " ++ p })}]`
   }
 }

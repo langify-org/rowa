@@ -1,6 +1,7 @@
-import { Opt, NoneVal, SomeVal } from "std/option"
+import { Opt(..) } from "std/option"
+import { Step(..), loop, repeat, range } from "std/loop"
 import { arrFold } from "std/array"
-import { bsize, bone, bmany, brawStr, bcat, bcatAll, byteSeqToBytes, ByteSeq, BEmpty } from "std/bytes"
+import { bsize, bone, bmany, brawStr, bcat, bcatAll, byteSeqToBytes, ByteSeq(..) } from "std/bytes"
 
 // src/codegen/wasm.rowa — Pure Core WebAssembly 3.0 (WasmGC + Exception Handling + Tail Calls) Binary Encoder!
 
@@ -281,28 +282,26 @@ pub fn sleb128Limbs64(w0Init: Int, w1Init: Int, w2Init: Int, w3Init: Int) -> Byt
   let mut w2 = w2Init
   let mut w3 = w3Init
   let mut acc = BEmpty
-  let mut done = false
-  while !done {
-    let b = w0 & 127
-    let signFill = if (w3 & 32768) != 0 { 65024 } else { 0 }
-    let nw0 = (w0 >> 7) | ((w1 & 127) << 9)
-    let nw1 = (w1 >> 7) | ((w2 & 127) << 9)
-    let nw2 = (w2 >> 7) | ((w3 & 127) << 9)
-    let nw3 = (w3 >> 7) | signFill
-    let signBit = (b & 64) != 0
-    if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
-    (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
-      acc = bcat(acc, bone(b))
-      done = true
-    } else {
-      acc = bcat(acc, bone(b | 128))
-      w0 = nw0
-      w1 = nw1
-      w2 = nw2
-      w3 = nw3
-    }
-  }
-  acc
+  repeat(fn() => {
+      let b = w0 & 127
+      let signFill = if (w3 & 32768) != 0 { 65024 } else { 0 }
+      let nw0 = (w0 >> 7) | ((w1 & 127) << 9)
+      let nw1 = (w1 >> 7) | ((w2 & 127) << 9)
+      let nw2 = (w2 >> 7) | ((w3 & 127) << 9)
+      let nw3 = (w3 >> 7) | signFill
+      let signBit = (b & 64) != 0
+      if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
+      (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
+        Done(bcat(acc, bone(b)))
+      } else {
+        acc = bcat(acc, bone(b | 128))
+        w0 = nw0
+        w1 = nw1
+        w2 = nw2
+        w3 = nw3
+        Next(())
+      }
+  })
 }
 
 pub fn insI64ConstSmall(n: Int) -> ByteSeq {
@@ -310,27 +309,24 @@ pub fn insI64ConstSmall(n: Int) -> ByteSeq {
 }
 
 pub fn insI64ConstDec(decStr: String) -> ByteSeq {
-  let n = strLen(decStr)
-  let mut i = 0
   let mut w0 = 0
   let mut w1 = 0
   let mut w2 = 0
   let mut w3 = 0
-  while i < n {
-    let d = strByteAt(decStr, i) - 48
-    let t0 = w0 * 10 + d
-    w0 = t0 & 65535
-    let c0 = t0 >> 16
-    let t1 = w1 * 10 + c0
-    w1 = t1 & 65535
-    let c1 = t1 >> 16
-    let t2 = w2 * 10 + c1
-    w2 = t2 & 65535
-    let c2 = t2 >> 16
-    let t3 = w3 * 10 + c2
-    w3 = t3 & 65535
-    i = i + 1
-  }
+  range(0, strLen(decStr), fn(i) => {
+      let d = strByteAt(decStr, i) - 48
+      let t0 = w0 * 10 + d
+      w0 = t0 & 65535
+      let c0 = t0 >> 16
+      let t1 = w1 * 10 + c0
+      w1 = t1 & 65535
+      let c1 = t1 >> 16
+      let t2 = w2 * 10 + c1
+      w2 = t2 & 65535
+      let c2 = t2 >> 16
+      let t3 = w3 * 10 + c2
+      w3 = t3 & 65535
+  })
   bcat(bone(66), sleb128Limbs64(w0, w1, w2, w3))
 }
 
@@ -344,48 +340,55 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
   let mut sigDigits = 0
   let mut exp10 = 0
   let mut seenDot = false
-  while i < n {
-    let b = strByteAt(s, i)
-    if b == 46 {
-      seenDot = true
-      i = i + 1
-    } else if b == 101 || b == 69 {
-      i = i + 1
-      let mut eNeg = false
-      if i < n && (strByteAt(s, i) == 45 || strByteAt(s, i) == 43) {
-        eNeg = strByteAt(s, i) == 45
-        i = i + 1
-      }
-      let mut ev = 0
-      while i < n {
-        ev = ev * 10 + (strByteAt(s, i) - 48)
-        i = i + 1
-      }
-      exp10 = exp10 + (if eNeg { 0 - ev } else { ev })
-    } else {
-      let d = b - 48
-      if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 && d == 0 {
-        if seenDot { exp10 = exp10 - 1 }
-      } else if sigDigits < 19 {
-        let t0 = w0 * 10 + d
-        w0 = t0 & 65535
-        let c0 = t0 >> 16
-        let t1 = w1 * 10 + c0
-        w1 = t1 & 65535
-        let c1 = t1 >> 16
-        let t2 = w2 * 10 + c1
-        w2 = t2 & 65535
-        let c2 = t2 >> 16
-        let t3 = w3 * 10 + c2
-        w3 = t3 & 65535
-        sigDigits = sigDigits + 1
-        if seenDot { exp10 = exp10 - 1 }
+  repeat(fn() => {
+      if i >= n {
+        Done(())
       } else {
-        if !seenDot { exp10 = exp10 + 1 }
+        let b = strByteAt(s, i)
+        if b == 46 {
+          seenDot = true
+          i = i + 1
+        } else if b == 101 || b == 69 {
+          i = i + 1
+          let mut eNeg = false
+          if i < n && (strByteAt(s, i) == 45 || strByteAt(s, i) == 43) {
+            eNeg = strByteAt(s, i) == 45
+            i = i + 1
+          }
+          let mut ev = 0
+          if i < n {
+            range(i, n, fn(ei) => {
+                ev = ev * 10 + (strByteAt(s, ei) - 48)
+            })
+            i = n
+          }
+          exp10 = exp10 + (if eNeg { 0 - ev } else { ev })
+        } else {
+          let d = b - 48
+          if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 && d == 0 {
+            if seenDot { exp10 = exp10 - 1 }
+          } else if sigDigits < 19 {
+            let t0 = w0 * 10 + d
+            w0 = t0 & 65535
+            let c0 = t0 >> 16
+            let t1 = w1 * 10 + c0
+            w1 = t1 & 65535
+            let c1 = t1 >> 16
+            let t2 = w2 * 10 + c1
+            w2 = t2 & 65535
+            let c2 = t2 >> 16
+            let t3 = w3 * 10 + c2
+            w3 = t3 & 65535
+            sigDigits = sigDigits + 1
+            if seenDot { exp10 = exp10 - 1 }
+          } else {
+            if !seenDot { exp10 = exp10 + 1 }
+          }
+          i = i + 1
+        }
+        Next(())
       }
-      i = i + 1
-    }
-  }
+  })
 
   if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 {
     [0, 0, 0, 0, 0, 0, 0, 0]
@@ -397,92 +400,123 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
     let mut u = [0, 0, 0, 0, w0, w1, w2, w3]
     let mut e2 = -64
 
-    while ((u[7] >> 15) & 1) == 0 {
-      let mut c = 0
-      let mut k = 0
-      while k < 8 {
-        let nxt = (u[k] << 1) | c
-        u = arrSet(u, k, nxt & 65535)
-        c = (nxt >> 16) & 1
-        k = k + 1
-      }
-      e2 = e2 - 1
-    }
+    repeat(fn() => {
+        if ((u[7] >> 15) & 1) != 0 {
+          Done(())
+        } else {
+          let mut c = 0
+          range(0, 8, fn(k) => {
+              let nxt = (u[k] << 1) | c
+              u = arrSet(u, k, nxt & 65535)
+              c = (nxt >> 16) & 1
+          })
+          e2 = e2 - 1
+          Next(())
+        }
+    })
 
-    while exp10 > 0 {
-      while (u[7] >> 13) != 0 {
-        let sticky = u[0] & 1
-        let mut c = 0
-        let mut k = 7
-        while k >= 0 {
-          let cur = u[k]
-          u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
-          c = cur & 1
-          k = k - 1
+    repeat(fn() => {
+        if exp10 <= 0 {
+          Done(())
+        } else {
+          repeat(fn() => {
+              if (u[7] >> 13) == 0 {
+                Done(())
+              } else {
+                let sticky = u[0] & 1
+                let mut c = 0
+                loop(7, fn(k) => {
+                    if k < 0 {
+                      Done(())
+                    } else {
+                      let cur = u[k]
+                      u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+                      c = cur & 1
+                      Next(k - 1)
+                    }
+                })
+                u = arrSet(u, 0, u[0] | sticky)
+                e2 = e2 + 1
+                Next(())
+              }
+          })
+          let mut c = 0
+          range(0, 8, fn(k) => {
+              let prod = u[k] * 5 + c
+              u = arrSet(u, k, prod & 65535)
+              c = prod >> 16
+          })
+          e2 = e2 + 1
+          repeat(fn() => {
+              if ((u[7] >> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c2 = 0
+                range(0, 8, fn(k2) => {
+                    let nxt = (u[k2] << 1) | c2
+                    u = arrSet(u, k2, nxt & 65535)
+                    c2 = (nxt >> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          exp10 = exp10 - 1
+          Next(())
         }
-        u = arrSet(u, 0, u[0] | sticky)
-        e2 = e2 + 1
-      }
-      let mut c = 0
-      let mut k = 0
-      while k < 8 {
-        let prod = u[k] * 5 + c
-        u = arrSet(u, k, prod & 65535)
-        c = prod >> 16
-        k = k + 1
-      }
-      e2 = e2 + 1
-      while ((u[7] >> 15) & 1) == 0 {
-        let mut c2 = 0
-        let mut k2 = 0
-        while k2 < 8 {
-          let nxt = (u[k2] << 1) | c2
-          u = arrSet(u, k2, nxt & 65535)
-          c2 = (nxt >> 16) & 1
-          k2 = k2 + 1
-        }
-        e2 = e2 - 1
-      }
-      exp10 = exp10 - 1
-    }
+    })
 
-    while exp10 < 0 {
-      while ((u[7] >> 15) & 1) == 0 {
-        let mut c = 0
-        let mut k = 0
-        while k < 8 {
-          let nxt = (u[k] << 1) | c
-          u = arrSet(u, k, nxt & 65535)
-          c = (nxt >> 16) & 1
-          k = k + 1
+    repeat(fn() => {
+        if exp10 >= 0 {
+          Done(())
+        } else {
+          repeat(fn() => {
+              if ((u[7] >> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c = 0
+                range(0, 8, fn(k) => {
+                    let nxt = (u[k] << 1) | c
+                    u = arrSet(u, k, nxt & 65535)
+                    c = (nxt >> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          let mut rem = 0
+          loop(7, fn(k) => {
+              if k < 0 {
+                Done(())
+              } else {
+                let cur = (rem << 16) | u[k]
+                u = arrSet(u, k, cur / 5)
+                rem = cur % 5
+                Next(k - 1)
+              }
+          })
+          if rem != 0 {
+            u = arrSet(u, 0, u[0] | 1)
+          }
+          e2 = e2 - 1
+          repeat(fn() => {
+              if ((u[7] >> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c2 = 0
+                range(0, 8, fn(k2) => {
+                    let nxt = (u[k2] << 1) | c2
+                    u = arrSet(u, k2, nxt & 65535)
+                    c2 = (nxt >> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          exp10 = exp10 + 1
+          Next(())
         }
-        e2 = e2 - 1
-      }
-      let mut rem = 0
-      let mut k = 7
-      while k >= 0 {
-        let cur = (rem << 16) | u[k]
-        u = arrSet(u, k, cur / 5)
-        rem = cur % 5
-        k = k - 1
-      }
-      if rem != 0 {
-        u = arrSet(u, 0, u[0] | 1)
-      }
-      e2 = e2 - 1
-      while ((u[7] >> 15) & 1) == 0 {
-        let mut c2 = 0
-        let mut k2 = 0
-        while k2 < 8 {
-          let nxt = (u[k2] << 1) | c2
-          u = arrSet(u, k2, nxt & 65535)
-          c2 = (nxt >> 16) & 1
-          k2 = k2 + 1
-        }
-        e2 = e2 - 1
-      }
-      exp10 = exp10 + 1
-    }
+    })
 
     let unbiasedExp = e2 + 127
     if unbiasedExp > 1023 {
@@ -499,38 +533,40 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
       } else {
         let mut roundBit = 0
         let mut stickyBit = 0
-        let mut sIdx = 0
-        while sIdx < shiftRight {
-          stickyBit = stickyBit | roundBit
-          roundBit = u[0] & 1
-          let mut c = 0
-          let mut k = 7
-          while k >= 0 {
-            let cur = u[k]
-            u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
-            c = cur & 1
-            k = k - 1
-          }
-          sIdx = sIdx + 1
-        }
+        range(0, shiftRight, fn(_) => {
+            stickyBit = stickyBit | roundBit
+            roundBit = u[0] & 1
+            let mut c = 0
+            loop(7, fn(k) => {
+                if k < 0 {
+                  Done(())
+                } else {
+                  let cur = u[k]
+                  u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+                  c = cur & 1
+                  Next(k - 1)
+                }
+            })
+        })
         if roundBit == 1 && (stickyBit == 1 || (u[0] & 1) == 1) {
           let mut c = 1
-          let mut k = 0
-          while k < 4 {
-            let s2 = u[k] + c
-            u = arrSet(u, k, s2 & 65535)
-            c = s2 >> 16
-            k = k + 1
-          }
+          range(0, 4, fn(k) => {
+              let s2 = u[k] + c
+              u = arrSet(u, k, s2 & 65535)
+              c = s2 >> 16
+          })
           if (u[3] >> 5) != 0 {
             let mut cc = 0
-            let mut k2 = 3
-            while k2 >= 0 {
-              let cur = u[k2]
-              u = arrSet(u, k2, ((cur >> 1) | (cc << 15)) & 65535)
-              cc = cur & 1
-              k2 = k2 - 1
-            }
+            loop(3, fn(k2) => {
+                if k2 < 0 {
+                  Done(())
+                } else {
+                  let cur = u[k2]
+                  u = arrSet(u, k2, ((cur >> 1) | (cc << 15)) & 65535)
+                  cc = cur & 1
+                  Next(k2 - 1)
+                }
+            })
             biasedExp = biasedExp + 1
           } else if biasedExp == 0 && (u[3] >> 4) != 0 {
             biasedExp = 1

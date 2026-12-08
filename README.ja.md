@@ -70,7 +70,7 @@ lake build Rowa.Soundness
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` エントリポイント
-├── std/                          # 標準ライブラリ (traits, cmp, option, result, array, string, bytes, map, set, json, async, wasi, http)
+├── std/                          # 標準ライブラリ (traits, cmp, option, result, loop, array, string, bytes, map, set, json, async, wasi, http)
 ├── wit/deps/                     # 同梱 WASI 0.3 (`@0.3.0`) WIT パッケージ定義
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`) と 3 ステージ不動点検証スクリプト
 ├── scripts/sync_wasi_wit.sh      # 上流 WASI 0.3 WIT 定義の同期スクリプト
