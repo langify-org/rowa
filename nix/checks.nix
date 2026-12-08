@@ -507,7 +507,7 @@ let
   # Upper bound on tier C: functions whose kernel `HasType` still relies on undischarged
   # core-semantics gap assumptions (`handleElim` / `effectOp` / `resumeCont` / `lexicalMutCap`).
   # Lower it whenever the lowering in `proof/Check.lean` discharges more.
-  certifyMaxGap = 675;
+  certifyMaxGap = 147;
 in
 {
   seed = seedTc.runComponent {

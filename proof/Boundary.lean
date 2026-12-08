@@ -17,7 +17,8 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
    declaration interfaces (`Δ`) from undischarged core-semantics gaps (`Ω`).
 3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
    compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, negative `TVar(-1)`
-   skolems, and non-exhaustive `match` expressions are rejected by `certifyDumpProgram`.
+   skolems, non-exhaustive `match` expressions, and ill-typed `resume` are rejected by
+   `certifyDumpProgram`.
 4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
    public declaration in this file and every `` `Boundary.<ident>` `` reference in both
    `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
@@ -348,6 +349,33 @@ private def fixtureGuardOnlyMatch : DumpProgram :=
     (.enumPat colorTy "Color" "Green" [(.var "n" .int, .int)], some (.lit (.bool true)), .var "n" .int)
   ]
 
+private def askEffect : DumpEffectInfo :=
+  { name := "Ask", tyParams := [], ops := [{ name := "ask", tyVars := [], rowVars := [], params := [], ret := .int }] }
+
+private def mkAskHandlerProg (resumeArg : DumpExpr) : DumpProgram :=
+  {
+    enums := []
+    effects := [askEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "askOne"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .handle ["Ask"] (.perform "Ask" "ask" [] .int)
+        [("Ask", "ask", [], .int, .resume resumeArg .int)] .empty .int
+    }]
+  }
+
+private def fixtureHandledAsk : DumpProgram := mkAskHandlerProg (.lit (.int 1))
+
+private def fixtureResumeWrongType : DumpProgram := mkAskHandlerProg (.lit (.str "one"))
+
 /-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
 theorem tamper_forged_coercion_rejected :
     (certifyDumpProgram fixtureForgedCoercion).isOk = false :=
@@ -386,6 +414,15 @@ theorem tamper_missing_ctor_match_rejected :
 /-- A constructor covered only by a guarded arm is not exhaustive and is rejected. -/
 theorem tamper_guard_only_match_rejected :
     (certifyDumpProgram fixtureGuardOnlyMatch).isOk = false :=
+  rfl
+
+/- Build-time evaluated positive control: a handler that performs and resumes one operation is
+   lowered to the kernel `perform` / `handle` constructs with no assumption at all (tier A). -/
+#guard (certifyDumpProgram fixtureHandledAsk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+
+/-- Resuming `Ask.ask() -> Int` with a `String` is rejected. -/
+theorem tamper_resume_wrong_type_rejected :
+    (certifyDumpProgram fixtureResumeWrongType).isOk = false :=
   rfl
 
 end Rowa.Boundary

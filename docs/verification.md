@@ -36,7 +36,7 @@ Bridges the declarative `HasType` judgment to a total, terminating executable ce
 Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalculusExpr` under an external context `Γ_ext`. The resulting `HasType` is relative to `Γ_ext`, whose entries are restricted to the closed 9-constructor `VerifiedAssumption` inductive. `Boundary.TrustClass` and `Boundary.classifyAssumption` partition them exhaustively into three classes.
 
 - **Declared interfaces** (`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`): References unified against `CoreProgram`'s `fns`, `enums`, and `traits` tables. A nominal `enum` is treated as an abstract data type with constructors `nominalIntro` and a one-step unfold `nominalElim` (`Enum<args> -> [C1(..) | ... | Cn(..)]`) whose type is determined by the declaration table alone. These remain inherently in a function-at-a-time check, and the referenced function bodies are checked in the same pass.
-- **Undischarged gaps** (`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering does not yet express in kernel syntax. Handler clause bodies are checked individually, but performing and discharging effects, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
+- **Undischarged gaps** (`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering could not express in kernel syntax. At those sites, performing and discharging effects, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
 - **Trusted backend primitive contracts** (`trustedBackendPrimitive`: `primIntrinsic`): Closed `PrimOp` typing rules with zero wildcard fallthrough
 
 `Boundary.certificationTier` classifies each function from `Γ_ext` alone into three tiers, and `rowa-certify check` reports the function count per tier.
@@ -46,6 +46,16 @@ Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalcul
 - **C** (`hasGap`): At least one undischarged gap. `Boundary.tier_hasGap_iff` pins this criterion, and `Boundary.gap_classification_agrees` pins the agreement between the reported criterion and `Boundary.classifyAssumption`.
 
 `certifyMaxGap` in `nix/checks.nix` pins an upper bound on the tier C function count; exceeding it fails `checks.certify`.
+
+### Lowering of Effects
+
+The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so effect rows are encoded into per-operation labels `E<args>::op` whose signatures are built from the declaration table.
+
+- `perform` is lowered to the kernel construct `perform`. An operation of the form `op<a>(..) -> a` is treated as returning the empty variant, and its perform site is wrapped in `absurdVar`.
+- `handle` is lowered to nested kernel `handle` constructs, one per operation. The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` required by the kernel rule, and `resume` is the lambda-bound continuation.
+- The clause of an inner operation is typed under a row containing the outer labels, and the core calculus has no weakening rule for rows with a variable tail. Whether a nest is kernel-typable is decided at lowering time by `checkCalculusExpr` itself; only an untypable nest falls back to `handleElim` / `resumeCont`.
+- Operations that are themselves type- or row-polymorphic (other than the empty-variant form above), and multi-label handlers whose outer row names a handled effect, are not lowered and remain undischarged gaps.
+- `Boundary.tamper_resume_wrong_type_rejected`: Kernel-computed proof that a `resume` with a value of a type other than the declared one is rejected
 
 ### Decision-Tree Lowering of `match`
 

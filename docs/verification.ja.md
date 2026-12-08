@@ -36,7 +36,7 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
 
 - **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。名目 `enum` は構築子 `nominalIntro` と、宣言表のみから型が決まる 1 段展開 `nominalElim`（`Enum<args> -> [C1(..) | ... | Cn(..)]`）を備えた抽象データ型として扱う。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
-- **未降下ギャップ**（`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がまだカーネル構文で表現していない制御・状態の意味論。ハンドラ節の本体は個別に検査されるが、エフェクトの送出と除去・継続の再開・可変セルの読み書きそのものは仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
+- **未降下ギャップ**（`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がカーネル構文で表現できなかった制御・状態の意味論。該当箇所では、エフェクトの送出と除去・継続の再開・可変セルの読み書きそのものが仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
 - **組み込みバックエンド契約**（`trustedBackendPrimitive`: `primIntrinsic`）: ワイルドカード抜け穴を持たない閉じた `PrimOp` 型規則
 
 `Boundary.certificationTier` は各関数を `Γ_ext` のみから次の 3 段階に分類し、`rowa-certify check` が段階別の関数数を報告する。
@@ -46,6 +46,16 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - **C**（`hasGap`）: 未降下ギャップを 1 つ以上含む。`Boundary.tier_hasGap_iff` がこの判定を固定し、`Boundary.gap_classification_agrees` が報告側の判定と `Boundary.classifyAssumption` の一致を固定する。
 
 `nix/checks.nix` の `certifyMaxGap` が C の関数数の上限を固定し、超過すると `checks.certify` が失敗する。
+
+### エフェクトの降下
+
+核計算はエフェクトラベル 1 個に `(paramTy, retTy)` を 1 組だけ与えるため、エフェクト行は操作単位のラベル `E<args>::op` へ符号化し、各ラベルのシグネチャを宣言表から構築する。
+
+- `perform` はカーネル構文 `perform` へ降下する。`op<a>(..) -> a` 形の操作は空バリアントを返す操作として扱い、送出箇所を `absurdVar` で包む。
+- `handle` は操作ごとのカーネル構文 `handle` の入れ子へ降下する。操作節はカーネル規則が要求するカリー化ラムダ `paramTy -> (retTy -> τ / ε) -> τ / ε` であり、`resume` はラムダ束縛された継続となる。
+- 入れ子の内側の操作節は外側のラベルを含む行の下で型付けされ、核計算は行変数を尾に持つ行の弱化規則を持たない。入れ子がカーネルで型付け可能かは降下時に `checkCalculusExpr` 自身が判定し、不可能な場合のみ `handleElim` / `resumeCont` に退避する。
+- 操作自体が型多相・行多相であるもの（上記の空バリアント形を除く）、および複数ラベルのハンドラで外側の行が被処理エフェクトを名指すものは降下せず、未降下ギャップに残る。
+- `Boundary.tamper_resume_wrong_type_rejected`: 宣言と異なる型の値による `resume` が拒否されることのカーネル計算証明
 
 ### `match` の決定木降下
 
