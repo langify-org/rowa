@@ -66,7 +66,7 @@ fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkEx
       let tThunk = inferExpr(st, ctx, thunkExpr)
       let thunkEff = freshRowVar(st)
       unifyTy(st, TArrow([], resTy, thunkEff), texprTy(tThunk))
-      dischargeLocalEffs(st, ctx.activeLocals, innerEff, thunkEff)
+      dischargeLocalEffs(st, ctx, innerEff, thunkEff)
       tThunk
     }
   }
@@ -109,13 +109,13 @@ fn inferStaticOrUfcsInherentCall(
       match zonkTy(st, monoTy) {
         TArrow(expPs, _, _) => {
           if expPs.len() != args.len() {
-            fail("associated function '" ++ headKey ++ "." ++ opName ++ "' expects " ++ intToStr(expPs.len()) ++ " argument(s), got " ++ intToStr(args.len()))
+            fail(`associated function '${headKey}.${opName}' expects ${expPs.len()} argument(s), got ${args.len()}`)
           } else {
             let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
             let retTy = freshTyVar(st)
             let callEff = freshRowVar(st)
             unifyTy(st, monoTy, TArrow(tArgs.map(texprTy), retTy, callEff))
-            dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+            dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
             Some(TEApp(tFn, tArgs, zonkRow(st, callEff), zonkTy(st, retTy)))
           }
         },
@@ -129,10 +129,10 @@ fn inferStaticOrUfcsInherentCall(
           match zonkTy(st, inst.ty) {
             TArrow(expPs, expRet, expEff) => {
               if expPs.len() != args.len() {
-                fail("associated function '" ++ headKey ++ "." ++ opName ++ "' expects " ++ intToStr(expPs.len()) ++ " argument(s), got " ++ intToStr(args.len()))
+                fail(`associated function '${headKey}.${opName}' expects ${expPs.len()} argument(s), got ${args.len()}`)
               } else {
                 let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
-                dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, expEff)
+                dischargeLocalEffs(st, ctx, ctx.currEff, expEff)
                 let zFnTy = zonkTy(st, inst.ty)
                 let tFn = TETopFnRef(
                   inh.implFnName,
@@ -152,7 +152,13 @@ fn inferStaticOrUfcsInherentCall(
   }
 }
 
-fn propagateSubRow(st: InferSt, activeLocals: Array<String>, currEff: Row, subEffRaw: Row) -> Unit {
+fn propagateSubRowWithTails(
+  st: InferSt,
+  activeLocals: Array<String>,
+  lamRowTailsOpt: Opt<Ref<Array<Int>>>,
+  currEff: Row,
+  subEffRaw: Row
+) -> Unit {
   let flatSub = flattenRow(zonkRow(st, subEffRaw))
   flatSub.items.each(fn(it) => {
       if !activeLocals.contains(it.label) {
@@ -162,18 +168,47 @@ fn propagateSubRow(st: InferSt, activeLocals: Array<String>, currEff: Row, subEf
   })
   match flatSub.tail {
     None => (),
-    Some(subTail) => {
-      let flatCurr = flattenRow(zonkRow(st, currEff))
-      match flatCurr.tail {
-        Some(currTail) => {
-          if currTail != subTail {
-            unifyRow(st, "effect", RVar(currTail), RVar(subTail))
+    Some(rawSubTail) => {
+      let reFlat = flattenRow(zonkRow(st, RVar(rawSubTail)))
+      reFlat.items.each(fn(it) => {
+          if !activeLocals.contains(it.label) {
+            let rest = freshRowVar(st)
+            unifyRow(st, "effect", currEff, RExtend(it.label, it.ty, rest))
           } else { () }
-        },
-        None => bindRowVar(st, subTail, REmpty)
+      })
+      match reFlat.tail {
+        None => (),
+        Some(subTail) => {
+          let flatCurr = flattenRow(zonkRow(st, currEff))
+          match flatCurr.tail {
+            Some(currTail) => {
+              if currTail != subTail {
+                let rigRows = refGet(st.rigidRowVars)
+                if rigRows.has(subTail) && !rigRows.has(currTail) {
+                  match lamRowTailsOpt {
+                    Some(rtRef) => {
+                      let cur = refGet(rtRef)
+                      if !cur.any(fn(x) => x == subTail) {
+                        refSet(rtRef, cur.push(subTail))
+                      } else { () }
+                    },
+                    None => unifyRow(st, "effect", RVar(currTail), RVar(subTail))
+                  }
+                } else {
+                  unifyRow(st, "effect", RVar(currTail), RVar(subTail))
+                }
+              } else { () }
+            },
+            None => bindRowVar(st, subTail, REmpty)
+          }
+        }
       }
     }
   }
+}
+
+fn propagateSubRow(st: InferSt, activeLocals: Array<String>, currEff: Row, subEffRaw: Row) -> Unit {
+  propagateSubRowWithTails(st, activeLocals, None, currEff, subEffRaw)
 }
 
 fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, resTy: Ty, fnExpr: Expr) -> TExpr {
@@ -215,6 +250,43 @@ fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, res
   }
 }
 
+type MonoIntrinsicSpec = {
+  name: String,
+  params: Array<Ty>,
+  ret: Ty
+}
+
+fn monoIntrinsicSpecs() -> Array<MonoIntrinsicSpec> {
+  [
+    { name: "strLen", params: [TStr], ret: TInt },
+    { name: "strEq", params: [TStr, TStr], ret: TBool },
+    { name: "strByteAt", params: [TStr, TInt], ret: TInt },
+    { name: "strSlice", params: [TStr, TInt, TInt], ret: TStr },
+    { name: "strFromByte", params: [TInt], ret: TStr },
+    { name: "intToStr", params: [TInt], ret: TStr },
+    { name: "int64ToStr", params: [TInt64], ret: TStr },
+    { name: "intToInt64", params: [TInt], ret: TInt64 },
+    { name: "int64ToInt", params: [TInt64], ret: TInt },
+    { name: "intToFloat", params: [TInt], ret: TFloat },
+    { name: "int64ToFloat", params: [TInt64], ret: TFloat },
+    { name: "floatToInt", params: [TFloat], ret: TInt },
+    { name: "floatToInt64", params: [TFloat], ret: TInt64 },
+    { name: "floatToBits", params: [TFloat], ret: TInt64 },
+    { name: "floatFromBits", params: [TInt64], ret: TFloat },
+    { name: "floatAbs", params: [TFloat], ret: TFloat },
+    { name: "floatSqrt", params: [TFloat], ret: TFloat },
+    { name: "floatFloor", params: [TFloat], ret: TFloat },
+    { name: "floatCeil", params: [TFloat], ret: TFloat },
+    { name: "floatTrunc", params: [TFloat], ret: TFloat },
+    { name: "bytesFromArray", params: [TArray(TInt)], ret: TBytes },
+    { name: "bytesToArray", params: [TBytes], ret: TArray(TInt) },
+    { name: "bytesLen", params: [TBytes], ret: TInt },
+    { name: "bytesGet", params: [TBytes, TInt], ret: TInt },
+    { name: "strToBytes", params: [TStr], ret: TBytes },
+    { name: "bytesToStr", params: [TBytes], ret: TStr }
+  ]
+}
+
 fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args: Array<Expr>) -> TExpr {
   if args.len() != arity {
     fail(`builtin '${bName}' expects ${arity} argument(s), got ${args.len()}`)
@@ -253,217 +325,154 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
     }
   } else {
     let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
-    if bName == "strLen" {
-      unifyTy(st, texprTy(tArgs[0]), TStr)
-      TEBuiltin("strLen", tArgs, TInt)
-    } else if bName == "strEq" {
-      unifyTy(st, texprTy(tArgs[0]), TStr)
-      unifyTy(st, texprTy(tArgs[1]), TStr)
-      TEBuiltin("strEq", tArgs, TBool)
-    } else if bName == "strByteAt" {
-      unifyTy(st, texprTy(tArgs[0]), TStr)
-      unifyTy(st, texprTy(tArgs[1]), TInt)
-      TEBuiltin("strByteAt", tArgs, TInt)
-    } else if bName == "strSlice" {
-      unifyTy(st, texprTy(tArgs[0]), TStr)
-      unifyTy(st, texprTy(tArgs[1]), TInt)
-      unifyTy(st, texprTy(tArgs[2]), TInt)
-      TEBuiltin("strSlice", tArgs, TStr)
-    } else if bName == "strFromByte" {
-      unifyTy(st, texprTy(tArgs[0]), TInt)
-      TEBuiltin("strFromByte", tArgs, TStr)
-    } else if bName == "intToStr" {
-      unifyTy(st, texprTy(tArgs[0]), TInt)
-      TEBuiltin("intToStr", tArgs, TStr)
-    } else if bName == "int64ToStr" {
-      unifyTy(st, texprTy(tArgs[0]), TInt64)
-      TEBuiltin("int64ToStr", tArgs, TStr)
-    } else if bName == "intToInt64" {
-      unifyTy(st, texprTy(tArgs[0]), TInt)
-      TEBuiltin("intToInt64", tArgs, TInt64)
-    } else if bName == "int64ToInt" {
-      unifyTy(st, texprTy(tArgs[0]), TInt64)
-      TEBuiltin("int64ToInt", tArgs, TInt)
-    } else if bName == "intToFloat" {
-      unifyTy(st, texprTy(tArgs[0]), TInt)
-      TEBuiltin("intToFloat", tArgs, TFloat)
-    } else if bName == "int64ToFloat" {
-      unifyTy(st, texprTy(tArgs[0]), TInt64)
-      TEBuiltin("int64ToFloat", tArgs, TFloat)
-    } else if bName == "floatToInt" {
-      unifyTy(st, texprTy(tArgs[0]), TFloat)
-      TEBuiltin("floatToInt", tArgs, TInt)
-    } else if bName == "floatToInt64" {
-      unifyTy(st, texprTy(tArgs[0]), TFloat)
-      TEBuiltin("floatToInt64", tArgs, TInt64)
-    } else if bName == "floatToBits" {
-      unifyTy(st, texprTy(tArgs[0]), TFloat)
-      TEBuiltin("floatToBits", tArgs, TInt64)
-    } else if bName == "floatFromBits" {
-      unifyTy(st, texprTy(tArgs[0]), TInt64)
-      TEBuiltin("floatFromBits", tArgs, TFloat)
-    } else if bName == "floatAbs" || bName == "floatSqrt" || bName == "floatFloor" || bName == "floatCeil" || bName == "floatTrunc" {
-      unifyTy(st, texprTy(tArgs[0]), TFloat)
-      TEBuiltin(bName, tArgs, TFloat)
-    } else if bName == "arrLen" {
-      let elemTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
-      TEBuiltin("arrLen", tArgs, TInt)
-    } else if bName == "arrPush" {
-      let elemTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
-      unifyTy(st, texprTy(tArgs[1]), elemTy)
-      TEBuiltin("arrPush", tArgs, TArray(zonkTy(st, elemTy)))
-    } else if bName == "arrSet" {
-      let elemTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
-      unifyTy(st, texprTy(tArgs[1]), TInt)
-      unifyTy(st, texprTy(tArgs[2]), elemTy)
-      TEBuiltin("arrSet", tArgs, TArray(zonkTy(st, elemTy)))
-    } else if bName == "bytesFromArray" {
-      unifyTy(st, texprTy(tArgs[0]), TArray(TInt))
-      TEBuiltin("bytesFromArray", tArgs, TBytes)
-    } else if bName == "bytesToArray" {
-      unifyTy(st, texprTy(tArgs[0]), TBytes)
-      TEBuiltin("bytesToArray", tArgs, TArray(TInt))
-    } else if bName == "bytesLen" {
-      unifyTy(st, texprTy(tArgs[0]), TBytes)
-      TEBuiltin("bytesLen", tArgs, TInt)
-    } else if bName == "bytesGet" {
-      unifyTy(st, texprTy(tArgs[0]), TBytes)
-      unifyTy(st, texprTy(tArgs[1]), TInt)
-      TEBuiltin("bytesGet", tArgs, TInt)
-    } else if bName == "strToBytes" {
-      unifyTy(st, texprTy(tArgs[0]), TStr)
-      TEBuiltin("strToBytes", tArgs, TBytes)
-    } else if bName == "bytesToStr" {
-      unifyTy(st, texprTy(tArgs[0]), TBytes)
-      TEBuiltin("bytesToStr", tArgs, TStr)
-    } else if bName == "refNew" {
-      let hTy = freshTyVar(st)
-      let vTy = zonkTy(st, texprTy(tArgs[0]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("St", hTy, restEff))
-      TEBuiltin("refNew", tArgs, TRef(zonkTy(st, hTy), vTy))
-    } else if bName == "refGet" {
-      let hTy = freshTyVar(st)
-      let innerTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
-      TEBuiltin("refGet", tArgs, zonkTy(st, innerTy))
-    } else if bName == "refSet" {
-      let hTy = freshTyVar(st)
-      let innerTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
-      unifyTy(st, texprTy(tArgs[1]), innerTy)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
-      TEBuiltin("refSet", tArgs, TUnit)
-    } else if bName == "streamNew" {
-      let elTy = freshTyVar(st)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      let pairTy = TRecord(RExtend("_0", TEnum("Stream", [elTy]), RExtend("_1", TEnum("StreamWriter", [elTy]), REmpty)))
-      TEBuiltin("streamNew", [], pairTy)
-    } else if bName == "streamWriteBytes" {
-      unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [TInt]))
-      unifyTy(st, texprTy(tArgs[1]), TBytes)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("streamWriteBytes", tArgs, TInt)
-    } else if bName == "streamReadBytes" {
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [TInt]))
-      unifyTy(st, texprTy(tArgs[1]), TInt)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("streamReadBytes", tArgs, TBytes)
-    } else if bName == "streamDropReadable" {
-      let elTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("streamDropReadable", tArgs, TUnit)
-    } else if bName == "streamDropWritable" {
-      let elTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("streamDropWritable", tArgs, TUnit)
-    } else if bName == "futureNew" {
-      let valTy = freshTyVar(st)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      let pairTy = TRecord(RExtend("_0", TEnum("Future", [valTy]), RExtend("_1", TEnum("FutureWriter", [valTy]), REmpty)))
-      TEBuiltin("futureNew", [], pairTy)
-    } else if bName == "futureAwait" {
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("futureAwait", tArgs, zonkTy(st, valTy))
-    } else if bName == "futureWrite" {
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
-      unifyTy(st, texprTy(tArgs[1]), valTy)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("futureWrite", tArgs, TBool)
-    } else if bName == "futureDropReadable" {
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("futureDropReadable", tArgs, TUnit)
-    } else if bName == "futureDropWritable" {
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      TEBuiltin("futureDropWritable", tArgs, TUnit)
-    } else if bName == "asyncSpawn" {
-      let hTy = freshTyVar(st)
-      let valTy = freshTyVar(st)
-      let thunkEff = freshRowVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("AsyncScope", [hTy]))
-      unifyTy(st, texprTy(tArgs[1]), TArrow([], valTy, thunkEff))
-      let zH = zonkTy(st, hTy)
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zH, restEff))
-      propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
-      TEBuiltin("asyncSpawn", tArgs, TEnum("Task", [zH, zonkTy(st, valTy)]))
-    } else if bName == "asyncAwait" {
-      let hTy = freshTyVar(st)
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-      TEBuiltin("asyncAwait", tArgs, zonkTy(st, valTy))
-    } else if bName == "asyncCancel" {
-      let hTy = freshTyVar(st)
-      let valTy = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-      TEBuiltin("asyncCancel", tArgs, TUnit)
-    } else if bName == "asyncRaceIndex" {
-      let hTy = freshTyVar(st)
-      let valTy1 = freshTyVar(st)
-      let valTy2 = freshTyVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy1]))
-      unifyTy(st, texprTy(tArgs[1]), TEnum("Task", [hTy, valTy2]))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-      TEBuiltin("asyncRaceIndex", tArgs, TInt)
-    } else if bName == "asyncSpawnBg" {
-      let thunkEff = freshRowVar(st)
-      unifyTy(st, texprTy(tArgs[0]), TArrow([], TUnit, thunkEff))
-      let restEff = freshRowVar(st)
-      unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-      propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
-      TEBuiltin("asyncSpawnBg", tArgs, TUnit)
-    } else {
-      fail("unknown builtin '" ++ bName ++ "'")
+    match monoIntrinsicSpecs().find(fn(sp) => sp.name == bName) {
+      Some(sp) => {
+        unifyTyListLoop(st, tArgs.map(texprTy), sp.params, 0)
+        TEBuiltin(bName, tArgs, sp.ret)
+      },
+      None => {
+        if bName == "arrLen" {
+          let elemTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
+          TEBuiltin("arrLen", tArgs, TInt)
+        } else if bName == "arrPush" {
+          let elemTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
+          unifyTy(st, texprTy(tArgs[1]), elemTy)
+          TEBuiltin("arrPush", tArgs, TArray(zonkTy(st, elemTy)))
+        } else if bName == "arrSet" {
+          let elemTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
+          unifyTy(st, texprTy(tArgs[1]), TInt)
+          unifyTy(st, texprTy(tArgs[2]), elemTy)
+          TEBuiltin("arrSet", tArgs, TArray(zonkTy(st, elemTy)))
+        } else if bName == "refNew" {
+          let hTy = freshTyVar(st)
+          let vTy = zonkTy(st, texprTy(tArgs[0]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", hTy, restEff))
+          TEBuiltin("refNew", tArgs, TRef(zonkTy(st, hTy), vTy))
+        } else if bName == "refGet" {
+          let hTy = freshTyVar(st)
+          let innerTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin("refGet", tArgs, zonkTy(st, innerTy))
+        } else if bName == "refSet" {
+          let hTy = freshTyVar(st)
+          let innerTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
+          unifyTy(st, texprTy(tArgs[1]), innerTy)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin("refSet", tArgs, TUnit)
+        } else if bName == "streamNew" {
+          let elTy = freshTyVar(st)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          let pairTy = TRecord(RExtend("_0", TEnum("Stream", [elTy]), RExtend("_1", TEnum("StreamWriter", [elTy]), REmpty)))
+          TEBuiltin("streamNew", [], pairTy)
+        } else if bName == "streamWriteBytes" {
+          unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [TInt]))
+          unifyTy(st, texprTy(tArgs[1]), TBytes)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("streamWriteBytes", tArgs, TInt)
+        } else if bName == "streamReadBytes" {
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [TInt]))
+          unifyTy(st, texprTy(tArgs[1]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("streamReadBytes", tArgs, TBytes)
+        } else if bName == "streamDropReadable" {
+          let elTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("streamDropReadable", tArgs, TUnit)
+        } else if bName == "streamDropWritable" {
+          let elTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("streamDropWritable", tArgs, TUnit)
+        } else if bName == "futureNew" {
+          let valTy = freshTyVar(st)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          let pairTy = TRecord(RExtend("_0", TEnum("Future", [valTy]), RExtend("_1", TEnum("FutureWriter", [valTy]), REmpty)))
+          TEBuiltin("futureNew", [], pairTy)
+        } else if bName == "futureAwait" {
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("futureAwait", tArgs, zonkTy(st, valTy))
+        } else if bName == "futureWrite" {
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
+          unifyTy(st, texprTy(tArgs[1]), valTy)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("futureWrite", tArgs, TBool)
+        } else if bName == "futureDropReadable" {
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("futureDropReadable", tArgs, TUnit)
+        } else if bName == "futureDropWritable" {
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          TEBuiltin("futureDropWritable", tArgs, TUnit)
+        } else if bName == "asyncSpawn" {
+          let hTy = freshTyVar(st)
+          let valTy = freshTyVar(st)
+          let thunkEff = freshRowVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("AsyncScope", [hTy]))
+          unifyTy(st, texprTy(tArgs[1]), TArrow([], valTy, thunkEff))
+          let zH = zonkTy(st, hTy)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zH, restEff))
+          propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
+          TEBuiltin("asyncSpawn", tArgs, TEnum("Task", [zH, zonkTy(st, valTy)]))
+        } else if bName == "asyncAwait" {
+          let hTy = freshTyVar(st)
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+          TEBuiltin("asyncAwait", tArgs, zonkTy(st, valTy))
+        } else if bName == "asyncCancel" {
+          let hTy = freshTyVar(st)
+          let valTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+          TEBuiltin("asyncCancel", tArgs, TUnit)
+        } else if bName == "asyncRaceIndex" {
+          let hTy = freshTyVar(st)
+          let valTy1 = freshTyVar(st)
+          let valTy2 = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy1]))
+          unifyTy(st, texprTy(tArgs[1]), TEnum("Task", [hTy, valTy2]))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
+          TEBuiltin("asyncRaceIndex", tArgs, TInt)
+        } else if bName == "asyncSpawnBg" {
+          let thunkEff = freshRowVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TArrow([], TUnit, thunkEff))
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
+          propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
+          TEBuiltin("asyncSpawnBg", tArgs, TUnit)
+        } else {
+          fail("unknown builtin '" ++ bName ++ "'")
+        }
+      }
     }
   }
 }
@@ -547,26 +556,27 @@ fn findTraitsWithMethod(
   })
 }
 
-fn dischargeLocalEffs(st: InferSt, activeLocals: Array<String>, currEff: Row, callEffRaw: Row) -> Unit {
+fn dischargeLocalEffs(st: InferSt, ctx: InferCtx, currEff: Row, callEffRaw: Row) -> Unit {
   let flat = flattenRow(zonkRow(st, callEffRaw))
-  let keptItems = flat.items.filter(fn(it) => !activeLocals.contains(it.label))
-  let tailRow = match flat.tail {
-    None => freshRowVar(st),
-    Some(rv) => RVar(rv)
+  let hasRigidTail = match flat.tail {
+    Some(rv) => refGet(st.rigidRowVars).has(rv),
+    None => false
   }
-  let rebuilt = keptItems.reverse().fold(tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
-  unifyRow(st, "effect", currEff, rebuilt)
+  if hasRigidTail {
+    propagateSubRowWithTails(st, ctx.activeLocals, ctx.lamRowTails, currEff, callEffRaw)
+  } else {
+    let keptItems = flat.items.filter(fn(it) => !ctx.activeLocals.contains(it.label))
+    let tailRow = match flat.tail {
+      None => freshRowVar(st),
+      Some(rv) => RVar(rv)
+    }
+    let rebuilt = keptItems.reverse().fold(tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
+    unifyRow(st, "effect", currEff, rebuilt)
+  }
 }
 
-fn propagateCallEffects(st: InferSt, activeLocals: Array<String>, currEff: Row, callEff: Row) -> Row {
-  let flat = flattenRow(zonkRow(st, callEff))
-  let keptItems = flat.items.filter(fn(it) => !activeLocals.contains(it.label))
-  let tailRow = match flat.tail {
-    None => freshRowVar(st),
-    Some(rv) => RVar(rv)
-  }
-  let rebuilt = keptItems.reverse().fold(tailRow, fn(acc, it) => RExtend(it.label, it.ty, acc))
-  unifyRow(st, "effect", currEff, rebuilt)
+fn propagateCallEffects(st: InferSt, ctx: InferCtx, currEff: Row, callEff: Row) -> Row {
+  dischargeLocalEffs(st, ctx, currEff, callEff)
   zonkRow(st, callEff)
 }
 
@@ -635,7 +645,7 @@ fn inferTraitMethodCall(
     }
 
     addWanted(st, trInfo.name, zonkTy(st, selfTy))
-    let callEff = propagateCallEffects(st, ctx.activeLocals, ctx.currEff, instEff)
+    let callEff = propagateCallEffects(st, ctx, ctx.currEff, instEff)
     TETraitCall(
       trInfo.name,
       mInfo.name,
@@ -764,7 +774,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           let zOrd = zonkTy(st, texprTy(tl))
           match zOrd {
             TInt | TInt64 | TFloat => TEBinOp(op, tl, tr, TBool),
-            TStr | TBytes | TBool | TUnit | TArray(_) | TEnum(_, _) => {
+            TStr | TBytes | TBool | TUnit | TArray(_) | TEnum(_, _) | TRecord(_) | TVariant(_) => {
               addWanted(st, "Ord", zOrd)
               let cmpCall = TETraitCall("Ord", "cmp", zOrd, [], [], [tl, tr], REmpty, TInt)
               TEBinOp(op, cmpCall, TELitInt(0), TBool)
@@ -798,7 +808,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           let zEq = zonkTy(st, eqTy)
           match zEq {
             TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit => TEBinOp(op, tl, tr, TBool),
-            TArray(_) | TEnum(_, _) => {
+            TArray(_) | TEnum(_, _) | TRecord(_) | TVariant(_) => {
               addWanted(st, "Eq", zEq)
               let eqCall = TETraitCall("Eq", "eq", zEq, [], [], [tl, tr], REmpty, TBool)
               match op {
@@ -815,6 +825,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   _ => eqCall
                 }
               } else {
+                unifyTy(st, zEq, TInt)
                 TEBinOp(op, tl, tr, TBool)
               }
             },
@@ -824,8 +835,19 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
-    ELetIn(name, val, body) => {
-      let tVal = inferExpr(st, ctx, val)
+    ELetIn(name, tyOpt, val, body) => {
+      let tVal = match tyOpt {
+        None => inferExpr(st, ctx, val),
+        Some(te) => {
+          let initTys = refGet(st.rigidTyVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, TVar(id)))
+          let initRows = refGet(st.rigidRowVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, RVar(id)))
+          let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
+          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+          let tv = inferOneArgWithHint(st, ctx, val, annTy)
+          unifyTy(st, texprTy(tv), annTy)
+          tv
+        }
+      }
       let valTy = zonkTy(st, texprTy(tVal))
       let ctxBody = { ...ctx, env: ctx.env.set(name, EnvLocal(valTy)) }
       let tBody = inferExpr(st, ctxBody, body)
@@ -833,17 +855,21 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     },
 
     ELetMut(name, tyOpt, val, body) => {
-      let tVal = inferExpr(st, ctx, val)
-      let _ = match tyOpt {
+      let tVal = match tyOpt {
+        None => inferExpr(st, ctx, val),
         Some(te) => {
-          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, mkTyNameEnv([]), te)
-          unifyTy(st, texprTy(tVal), annTy)
-        },
-        None => ()
+          let initTys = refGet(st.rigidTyVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, TVar(id)))
+          let initRows = refGet(st.rigidRowVars).fold([], fn(acc, id, nm) => mapSetStr(acc, nm, RVar(id)))
+          let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
+          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+          let tv = inferOneArgWithHint(st, ctx, val, annTy)
+          unifyTy(st, texprTy(tv), annTy)
+          tv
+        }
       }
       let varTy = zonkTy(st, texprTy(tVal))
       let regionId = freshId(st)
-      let effLbl = "Local(" ++ name ++ ")$" ++ intToStr(regionId)
+      let effLbl = `Local(${name})\$${regionId}`
       let outerEff = ctx.currEff
       let ctxBody = {
         ...ctx,
@@ -931,7 +957,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           let retTy = freshTyVar(st)
           let callEff = freshRowVar(st)
           unifyTy(st, texprTy(tFn), TArrow(tArgs.map(texprTy), retTy, callEff))
-          dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+          dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
           TEApp(tFn, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
         }
       }
@@ -1008,14 +1034,14 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               match zonkTy(st, monoTy) {
                 TArrow(expPs, _, _) => {
                   if expPs.len() != 1 + args.len() {
-                    fail("method '" ++ headKey ++ "." ++ mName ++ "' expects " ++ intToStr(expPs.len() - 1) ++ " argument(s), got " ++ intToStr(args.len()))
+                    fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
                   } else {
                     unifyTy(st, zRecv, expPs[0])
                     let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
                     let retTy = freshTyVar(st)
                     let callEff = freshRowVar(st)
                     unifyTy(st, monoTy, TArrow([zRecv].concat(tArgs.map(texprTy)), retTy, callEff))
-                    dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
+                    dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
                     TEApp(tFn, [tRecv].concat(tArgs), zonkRow(st, callEff), zonkTy(st, retTy))
                   }
                 },
@@ -1032,11 +1058,11 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   match zonkTy(st, inst.ty) {
                     TArrow(expPs, expRet, expEff) => {
                       if expPs.len() != 1 + args.len() {
-                        fail("method '" ++ headKey ++ "." ++ mName ++ "' expects " ++ intToStr(expPs.len() - 1) ++ " argument(s), got " ++ intToStr(args.len()))
+                        fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
                       } else {
                         unifyTy(st, zRecv, expPs[0])
                         let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
-                        dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, expEff)
+                        dischargeLocalEffs(st, ctx, ctx.currEff, expEff)
                         let zFnTy = zonkTy(st, inst.ty)
                         let tFn = TETopFnRef(
                           inh.implFnName,
@@ -1067,21 +1093,63 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         None => {
           let isUnknownVar = match zRecv { TVar(_) => true, _ => false }
           let hits = if isUnknownVar { findTraitsWithMethod(ctx.traits, mName) } else { [] }
+          let structuralTraitHit = match zRecv {
+            TRecord(row) => {
+              let flat = flattenRow(row)
+              if flat.tail.isNone() && !flat.items.any(fn(it) => it.label == mName) {
+                let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
+                    h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Hash" || h.tr.name == "Debug"
+                })
+                if autoHits.len() == 1 { Some(autoHits[0]) } else { None }
+              } else {
+                None
+              }
+            },
+            TVariant(row) => {
+              let flat = flattenRow(row)
+              let canClose = match flat.tail {
+                None => true,
+                Some(rv) => !refGet(st.rigidRowVars).has(rv)
+              }
+              if canClose {
+                let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
+                    h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Hash" || h.tr.name == "Debug"
+                })
+                if autoHits.len() == 1 {
+                  match flat.tail {
+                    Some(rv) => bindRowVar(st, rv, REmpty),
+                    None => ()
+                  }
+                  Some(autoHits[0])
+                } else {
+                  None
+                }
+              } else {
+                None
+              }
+            },
+            _ => None
+          }
           if isUnknownVar && hits.len() == 1 {
             inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
           } else if isUnknownVar && hits.len() > 1 {
             fail("ambiguous trait method '" ++ mName ++ "' on type variable; qualify as 'Trait." ++ mName ++ "(...)'")
           } else {
-            let fieldTy = freshTyVar(st)
-            let restRow = freshRowVar(st)
-            unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
-            let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
-            let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
-            let retTy = freshTyVar(st)
-            let callEff = freshRowVar(st)
-            unifyTy(st, zonkTy(st, fieldTy), TArrow(tArgs.map(texprTy), retTy, callEff))
-            dischargeLocalEffs(st, ctx.activeLocals, ctx.currEff, callEff)
-            TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+            match structuralTraitHit {
+              Some(sh) => inferTraitMethodCall(st, ctx, sh.tr, sh.m, Some(tRecv), args),
+              None => {
+                let fieldTy = freshTyVar(st)
+                let restRow = freshRowVar(st)
+                unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
+                let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
+                let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
+                let retTy = freshTyVar(st)
+                let callEff = freshRowVar(st)
+                unifyTy(st, zonkTy(st, fieldTy), TArrow(tArgs.map(texprTy), retTy, callEff))
+                dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
+                TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+              }
+            }
           }
         }
       }
@@ -1093,7 +1161,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           match trInfo.methods.find(fn(m) => m.name == mName) {
             Some(mInfo) => {
               let arity = mInfo.paramTys.len()
-              let pNames = mInfo.paramTys.mapIdx(fn(i, _) => "__qv" ++ intToStr(i))
+              let pNames = mInfo.paramTys.mapIdx(fn(i, _) => `__qv${i}`)
               let pExprs = pNames.map(fn(nm) => EVar(nm))
               let built = pNames.fold({ pairs: [], env: ctx.env }, fn(acc, nm) => {
                   let pt = freshTyVar(st)
@@ -1172,7 +1240,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             None => fail("unknown constructor '" ++ ctorName ++ "'")
           }
           if args.len() != ctorEntry.fields.len() {
-            fail("constructor '" ++ eInfo.name ++ "." ++ ctorName ++ "' expects " ++ intToStr(ctorEntry.fields.len()) ++ " argument(s), got " ++ intToStr(args.len()))
+            fail(`constructor '${eInfo.name}.${ctorName}' expects ${ctorEntry.fields.len()} argument(s), got ${args.len()}`)
           } else {
             let inst = eInfo.tyVars.fold({ tm: [], instArgs: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
@@ -1247,7 +1315,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             None => fail("effect '" ++ effName ++ "' has no operation '" ++ opName ++ "'")
           }
           if args.len() != opInfo.paramTys.len() {
-            fail("effect operation '" ++ effName ++ "." ++ opName ++ "' expects " ++ intToStr(opInfo.paramTys.len()) ++ " argument(s), got " ++ intToStr(args.len()))
+            fail(`effect operation '${effName}.${opName}' expects ${opInfo.paramTys.len()} argument(s), got ${args.len()}`)
           } else {
             let effInst = effInfo.tyParams.fold({ tm: [], tys: [] }, fn(acc, tv) => {
                 let ft = freshTyVar(st)
@@ -1357,7 +1425,7 @@ fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   None => fail("unknown op '" ++ on ++ "'")
                 }
                 if pNames.len() != opInfo.paramTys.len() {
-                  fail("handler clause '" ++ en ++ "." ++ on ++ "' expects " ++ intToStr(opInfo.paramTys.len()) ++ " parameter(s), got " ++ intToStr(pNames.len()))
+                  fail(`handler clause '${en}.${on}' expects ${opInfo.paramTys.len()} parameter(s), got ${pNames.len()}`)
                 } else {
                   let baseTm = effSetup.instMaps.getOr(en, [])
                   let tm = opInfo.tyVars.fold(baseTm, fn(m, tv) => mapSetInt(m, tv, freshTyVar(st)))
@@ -1473,7 +1541,7 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     EResume(x) => collectCallsExpr(bound, x, acc),
     EBinOp(_, l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
     EArrIndex(l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
-    ELetIn(x, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
+    ELetIn(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     ELetMut(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     EIf(c, tb, eb) => collectCallsExpr(bound, eb, collectCallsExpr(bound, tb, collectCallsExpr(bound, c, acc))),
     ELam(ps, b) => collectCallsExpr(ps.concat(bound), b, acc),
@@ -1609,57 +1677,41 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: Map<String, Array<String>>) -> A
 
 // --- Modular & Whole-Program Inference ---
 
-fn seedBuiltins() -> Map<String, EnvEntry> {
-  let b0 = Map.empty()
-  let b1 = b0.set("strLen", EnvBuiltin("strLen", 1))
-  let b2 = b1.set("strEq", EnvBuiltin("strEq", 2))
-  let b3 = b2.set("strByteAt", EnvBuiltin("strByteAt", 2))
-  let b4 = b3.set("strSlice", EnvBuiltin("strSlice", 3))
-  let b5 = b4.set("strFromByte", EnvBuiltin("strFromByte", 1))
-  let b6 = b5.set("intToStr", EnvBuiltin("intToStr", 1))
-  let b7 = b6.set("arrLen", EnvBuiltin("arrLen", 1))
-  let b8 = b7.set("arrPush", EnvBuiltin("arrPush", 2))
-  let b9 = b8.set("arrSet", EnvBuiltin("arrSet", 3))
-  let b10 = b9.set("bytesFromArray", EnvBuiltin("bytesFromArray", 1))
-  let b11 = b10.set("bytesToArray", EnvBuiltin("bytesToArray", 1))
-  let b12 = b11.set("bytesLen", EnvBuiltin("bytesLen", 1))
-  let b13 = b12.set("bytesGet", EnvBuiltin("bytesGet", 2))
-  let b14 = b13.set("strToBytes", EnvBuiltin("strToBytes", 1))
-  let b15 = b14.set("refNew", EnvBuiltin("refNew", 1))
-  let b16 = b15.set("refGet", EnvBuiltin("refGet", 1))
-  let b17 = b16.set("refSet", EnvBuiltin("refSet", 2))
-  let b18 = b17.set("runSt", EnvBuiltin("runSt", 1))
-  let b19 = b18.set("int64ToStr", EnvBuiltin("int64ToStr", 1))
-  let b20 = b19.set("intToInt64", EnvBuiltin("intToInt64", 1))
-  let b21 = b20.set("int64ToInt", EnvBuiltin("int64ToInt", 1))
-  let b22 = b21.set("intToFloat", EnvBuiltin("intToFloat", 1))
-  let b23 = b22.set("int64ToFloat", EnvBuiltin("int64ToFloat", 1))
-  let b24 = b23.set("floatToInt", EnvBuiltin("floatToInt", 1))
-  let b25 = b24.set("floatToInt64", EnvBuiltin("floatToInt64", 1))
-  let b26 = b25.set("floatToBits", EnvBuiltin("floatToBits", 1))
-  let b27 = b26.set("floatFromBits", EnvBuiltin("floatFromBits", 1))
-  let b28 = b27.set("floatAbs", EnvBuiltin("floatAbs", 1))
-  let b29 = b28.set("floatSqrt", EnvBuiltin("floatSqrt", 1))
-  let b30 = b29.set("floatFloor", EnvBuiltin("floatFloor", 1))
-  let b31 = b30.set("floatCeil", EnvBuiltin("floatCeil", 1))
-  let b32 = b31.set("floatTrunc", EnvBuiltin("floatTrunc", 1))
-  let b33 = b32.set("streamNew", EnvBuiltin("streamNew", 0))
-  let b34 = b33.set("streamWriteBytes", EnvBuiltin("streamWriteBytes", 2))
-  let b35 = b34.set("streamReadBytes", EnvBuiltin("streamReadBytes", 2))
-  let b36 = b35.set("streamDropReadable", EnvBuiltin("streamDropReadable", 1))
-  let b37 = b36.set("streamDropWritable", EnvBuiltin("streamDropWritable", 1))
-  let b38 = b37.set("futureNew", EnvBuiltin("futureNew", 0))
-  let b39 = b38.set("futureAwait", EnvBuiltin("futureAwait", 1))
-  let b40 = b39.set("futureWrite", EnvBuiltin("futureWrite", 2))
-  let b41 = b40.set("futureDropReadable", EnvBuiltin("futureDropReadable", 1))
-  let b42 = b41.set("futureDropWritable", EnvBuiltin("futureDropWritable", 1))
-  let b43 = b42.set("asyncScope", EnvBuiltin("asyncScope", 1))
-  let b44 = b43.set("asyncSpawn", EnvBuiltin("asyncSpawn", 2))
-  let b45 = b44.set("asyncAwait", EnvBuiltin("asyncAwait", 1))
-  let b46 = b45.set("asyncCancel", EnvBuiltin("asyncCancel", 1))
-  let b47 = b46.set("asyncRaceIndex", EnvBuiltin("asyncRaceIndex", 2))
-  let b48 = b47.set("asyncSpawnBg", EnvBuiltin("asyncSpawnBg", 1))
-  b48.set("bytesToStr", EnvBuiltin("bytesToStr", 1))
+fn seedBuiltins(allowStdIntrinsics: Bool) -> Map<String, EnvEntry> {
+  let coreEntries = [
+    { name: "runSt", arity: 1 },
+    { name: "refNew", arity: 1 },
+    { name: "refGet", arity: 1 },
+    { name: "refSet", arity: 2 },
+    { name: "asyncScope", arity: 1 }
+  ]
+  let base = coreEntries.fold(Map.empty(), fn(m, it) => m.set(it.name, EnvBuiltin(it.name, it.arity)))
+  if !allowStdIntrinsics {
+    base
+  } else {
+    let monoAdded = monoIntrinsicSpecs().fold(base, fn(m, sp) => m.set(sp.name, EnvBuiltin(sp.name, sp.params.len())))
+    let stdPolyEntries = [
+      { name: "arrLen", arity: 1 },
+      { name: "arrPush", arity: 2 },
+      { name: "arrSet", arity: 3 },
+      { name: "streamNew", arity: 0 },
+      { name: "streamWriteBytes", arity: 2 },
+      { name: "streamReadBytes", arity: 2 },
+      { name: "streamDropReadable", arity: 1 },
+      { name: "streamDropWritable", arity: 1 },
+      { name: "futureNew", arity: 0 },
+      { name: "futureAwait", arity: 1 },
+      { name: "futureWrite", arity: 2 },
+      { name: "futureDropReadable", arity: 1 },
+      { name: "futureDropWritable", arity: 1 },
+      { name: "asyncSpawn", arity: 2 },
+      { name: "asyncAwait", arity: 1 },
+      { name: "asyncCancel", arity: 1 },
+      { name: "asyncRaceIndex", arity: 2 },
+      { name: "asyncSpawnBg", arity: 1 }
+    ]
+    stdPolyEntries.fold(monoAdded, fn(m, it) => m.set(it.name, EnvBuiltin(it.name, it.arity)))
+  }
 }
 
 pub fn inferModuleWithSpans(
@@ -1668,12 +1720,13 @@ pub fn inferModuleWithSpans(
   imported: Array<ModuleInterface>,
   prog: Program,
   startNextId: Int,
-  recordSpans: Bool
+  recordSpans: Bool,
+  allowStdIntrinsics: Bool
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int, spanTypes: Array<{ span: Span, ty: Ty }> } {
   runSt(fn() => {
       let st = mkInferStWithSpans(startNextId, recordSpans)
       handle {
-        inferModuleBody(st, modPath, src, imported, prog)
+        inferModuleBody(st, modPath, src, imported, prog, allowStdIntrinsics)
       } with {
         Diag.raise(msg) => {
           fail(formatDiagnostic(modPath, src, refGet(st.currSpan), msg))
@@ -1687,12 +1740,13 @@ pub fn inferModuleBestEffortSpans(
   src: String,
   imported: Array<ModuleInterface>,
   prog: Program,
-  startNextId: Int
+  startNextId: Int,
+  allowStdIntrinsics: Bool
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int, spanTypes: Array<{ span: Span, ty: Ty }> } / {} {
   runSt(fn() => {
       let st = mkInferStWithSpans(startNextId, true)
       handle {
-        inferModuleBody(st, modPath, src, imported, prog)
+        inferModuleBody(st, modPath, src, imported, prog, allowStdIntrinsics)
       } with {
         Diag.raise(_) => {
           let partialSpans = refGet(st.spanTypes).map(fn(it) => { span: it.span, ty: zonkTy(st, it.ty) })
@@ -1725,7 +1779,7 @@ pub fn inferModule(
   prog: Program,
   startNextId: Int
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int } {
-  let r = inferModuleWithSpans(modPath, src, imported, prog, startNextId, false)
+  let r = inferModuleWithSpans(modPath, src, imported, prog, startNextId, false, false)
   { tprog: r.tprog, iface: r.iface, nextId: r.nextId }
 }
 
@@ -1751,7 +1805,7 @@ type InherentMethodSpec = {
 
 fn rangeMapLocal(n: Int) -> Array<String> {
   let mut out: Array<String> = []
-  range(0, n, fn(i) => { out = out.push("__qv" ++ intToStr(i)) })
+  range(0, n, fn(i) => { out = out.push(`__qv${i}`) })
   out
 }
 
@@ -1814,7 +1868,53 @@ fn solveTraitConstraint(
       },
       _ => {
         match tyHeadKeyOpt(zt) {
-          None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
+          None => {
+            let isAutoTrait = traitName == "Eq" || traitName == "Ord" || traitName == "Hash" || traitName == "Debug"
+            match zt {
+              TRecord(row) => {
+                if !isAutoTrait {
+                  fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'")
+                } else {
+                  let flat = flattenRow(row)
+                  match flat.tail {
+                    Some(_) => {
+                      fail("type error: open row type '" ++ ppTy(zt) ++ "' cannot auto-derive trait '" ++ traitName ++ "'")
+                    },
+                    None => {
+                      flat.items.fold(acc, fn(a2, it) => {
+                          solveTraitConstraint(st, implMap, sccTvs, depth + 1, traitName, it.ty, a2)
+                      })
+                    }
+                  }
+                }
+              },
+              TVariant(row) => {
+                if !isAutoTrait {
+                  fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'")
+                } else {
+                  let flat = flattenRow(row)
+                  match flat.tail {
+                    Some(rv) => {
+                      if refGet(st.rigidRowVars).has(rv) {
+                        fail("type error: open row type '" ++ ppTy(zt) ++ "' cannot auto-derive trait '" ++ traitName ++ "'")
+                      } else {
+                        bindRowVar(st, rv, REmpty)
+                        flat.items.fold(acc, fn(a2, it) => {
+                            solveTraitConstraint(st, implMap, sccTvs, depth + 1, traitName, it.ty, a2)
+                        })
+                      }
+                    },
+                    None => {
+                      flat.items.fold(acc, fn(a2, it) => {
+                          solveTraitConstraint(st, implMap, sccTvs, depth + 1, traitName, it.ty, a2)
+                      })
+                    }
+                  }
+                }
+              },
+              _ => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'")
+            }
+          },
           Some(headKey) => {
             match implMap.get(traitName ++ "$" ++ headKey) {
               None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
@@ -1853,7 +1953,8 @@ fn inferModuleBody(
   modPath: String,
   src: String,
   imported: Array<ModuleInterface>,
-  prog: Program
+  prog: Program,
+  allowStdIntrinsics: Bool
 ) -> { tprog: TProgram, iface: ModuleInterface, nextId: Int, spanTypes: Array<{ span: Span, ty: Ty }> } {
   let mut aliasMap = Map.empty()
   let mut enumMap = Map.empty()
@@ -1863,7 +1964,7 @@ fn inferModuleBody(
   let mut traitMap = Map.empty()
   let mut implMap = Map.empty()
   let mut inhMap = Map.empty()
-  let mut env = seedBuiltins()
+  let mut env = seedBuiltins(allowStdIntrinsics)
 
   // 0. Seed built-in WASI 0.3 `Stream<a>`, `StreamWriter<a>`, `Future<a>`, `FutureWriter<a>` & `Async` effect
   let builtinHandleEnums = [
@@ -2172,7 +2273,7 @@ fn inferModuleBody(
                 None => fail("WIT interface '" ++ wEff.localName ++ "' has no function '" ++ md.name ++ "'"),
                 Some(op) => {
                   if md.params.len() != op.paramTys.len() {
-                    fail("WIT export '" ++ wEff.localName ++ "." ++ md.name ++ "' expects " ++ intToStr(op.paramTys.len()) ++ " parameter(s), got " ++ intToStr(md.params.len()))
+                    fail(`WIT export '${wEff.localName}.${md.name}' expects ${op.paramTys.len()} parameter(s), got ${md.params.len()}`)
                   }
                   let fnName = "__wit_exp$" ++ wEff.name ++ "$" ++ md.name
                   synthFns = synthFns.push({ ...md, isPub: true, name: fnName })
@@ -2247,7 +2348,7 @@ fn inferModuleBody(
                   None => fail("unknown trait method '" ++ md.name ++ "'")
                 }
                 if md.params.len() != tm.paramTys.len() {
-                  fail("impl method '" ++ trInfo.name ++ "." ++ md.name ++ "' expects " ++ intToStr(tm.paramTys.len()) ++ " parameter(s), got " ++ intToStr(md.params.len()))
+                  fail(`impl method '${trInfo.name}.${md.name}' expects ${tm.paramTys.len()} parameter(s), got ${md.params.len()}`)
                 }
                 let fnName = "__impl$" ++ trInfo.name ++ "$" ++ headKey ++ "$" ++ md.name
                 let patchedParams = md.params.mapIdx(fn(idx, p) => {
@@ -2407,7 +2508,7 @@ fn inferModuleBody(
           }
 
           // Enforce trait method signature contract if this is a synthesized `__impl$...` function
-          let implPinIds = match implMethodSpecs.get(fnDecl.name) {
+          let implPinRes = match implMethodSpecs.get(fnDecl.name) {
             Some(ims) => {
               let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ims.targetTyExpr)
               let implCount = ims.implTyParams.len()
@@ -2421,14 +2522,17 @@ fn inferModuleBody(
                   let mid = match mappedTy { TVar(v) => v, _ => freshId(st) }
                   { tm: mapSetInt(eAcc.tm, tv, mappedTy), idx: eAcc.idx + 1, ids: eAcc.ids.push(mid) }
               })
-              let rm = ims.traitMethod.rowVars.fold([], fn(m, rv) => mapSetInt(m, rv, freshRowVar(st)))
-              let expPs = ims.traitMethod.paramTys.map(fn(pt) => substVarsTy(exBuild.tm, rm, pt))
-              let expRet = substVarsTy(exBuild.tm, rm, ims.traitMethod.retTy)
-              let expEff = substVarsRow(exBuild.tm, rm, ims.traitMethod.effRow)
+              let rmBuild = ims.traitMethod.rowVars.fold({ rm: [], rIds: [] }, fn(rAcc, rv) => {
+                  let rid = freshId(st)
+                  { rm: mapSetInt(rAcc.rm, rv, RVar(rid)), rIds: rAcc.rIds.push(rid) }
+              })
+              let expPs = ims.traitMethod.paramTys.map(fn(pt) => substVarsTy(exBuild.tm, rmBuild.rm, pt))
+              let expRet = substVarsTy(exBuild.tm, rmBuild.rm, ims.traitMethod.retTy)
+              let expEff = substVarsRow(exBuild.tm, rmBuild.rm, ims.traitMethod.effRow)
               unifyTyListLoop(st, paramPairs.map(fn(p) => p.ty), expPs, 0)
               unifyTy(st, fnRetTy, expRet)
               unifyRow(st, "effect", fnEff, expEff)
-              implVarIds.concat(exBuild.ids)
+              { pinIds: implVarIds.concat(exBuild.ids), extraRigidTys: exBuild.ids, extraRigidRows: rmBuild.rIds }
             },
             None => {
               match inhMethodSpecs.get(fnDecl.name) {
@@ -2437,16 +2541,16 @@ fn inferModuleBody(
                     let elabTgt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, inhS.targetTyExpr)
                     unifyTy(st, paramPairs[0].ty, elabTgt)
                   } else { () }
-                  tpInit.orderedIds
+                  { pinIds: tpInit.orderedIds, extraRigidTys: [], extraRigidRows: [] }
                 },
                 None => {
                   match witExpSpecs.get(fnDecl.name) {
                     Some(ws) => {
                       unifyTyListLoop(st, paramPairs.map(fn(p) => p.ty), ws.paramTys, 0)
                       unifyTy(st, fnRetTy, ws.retTy)
-                      tpInit.orderedIds
+                      { pinIds: tpInit.orderedIds, extraRigidTys: [], extraRigidRows: [] }
                     },
-                    None => tpInit.orderedIds
+                    None => { pinIds: tpInit.orderedIds, extraRigidTys: [], extraRigidRows: [] }
                   }
                 }
               }
@@ -2455,15 +2559,63 @@ fn inferModuleBody(
 
           let monoTy = TArrow(paramPairs.map(fn(p) => p.ty), fnRetTy, fnEff)
           {
-            specs: acc.specs.push({ fnDecl: fnDecl, paramPairs: paramPairs, fnRetTy: fnRetTy, fnEff: fnEff, pinIds: implPinIds, declBounds: tpInit.bounds }),
+            specs: acc.specs.push({
+                fnDecl: fnDecl,
+                paramPairs: paramPairs,
+                fnRetTy: fnRetTy,
+                fnEff: fnEff,
+                pinIds: implPinRes.pinIds,
+                declBounds: tpInit.bounds,
+                nameEnv: nameEnv,
+                extraRigidTys: implPinRes.extraRigidTys,
+                extraRigidRows: implPinRes.extraRigidRows
+            }),
             sccEnv: acc.sccEnv.set(fnDecl.name, EnvScc(monoTy)),
             explicitBounds: acc.explicitBounds.concat(tpInit.bounds)
           }
       })
 
+      let mut rigTyMap: Map<Int, String> = Map.empty()
+      let mut rigRowMap: Map<Int, String> = Map.empty()
+      specBuild.specs.each(fn(sp) => {
+          refGet(sp.nameEnv.tyNames).each(fn(kv) => {
+              if kv.k != "__h" {
+                match zonkTy(st, kv.v) {
+                  TVar(zId) => { rigTyMap = rigTyMap.set(zId, kv.k) },
+                  _ => ()
+                }
+              } else { () }
+          })
+          sp.extraRigidTys.each(fn(vid) => {
+              match zonkTy(st, TVar(vid)) {
+                TVar(zId) => {
+                  if !rigTyMap.has(zId) { rigTyMap = rigTyMap.set(zId, `t${zId}`) } else { () }
+                },
+                _ => ()
+              }
+          })
+          refGet(sp.nameEnv.rowNames).each(fn(kv) => {
+              match zonkRow(st, kv.v) {
+                RVar(zId) => { rigRowMap = rigRowMap.set(zId, kv.k) },
+                _ => ()
+              }
+          })
+          sp.extraRigidRows.each(fn(rid) => {
+              match zonkRow(st, RVar(rid)) {
+                RVar(zId) => {
+                  if !rigRowMap.has(zId) { rigRowMap = rigRowMap.set(zId, `r${zId}`) } else { () }
+                },
+                _ => ()
+              }
+          })
+      })
+      refSet(st.rigidTyVars, rigTyMap)
+      refSet(st.rigidRowVars, rigRowMap)
+
       let rawBodies = specBuild.specs.map(fn(sp) => {
           refSet(st.currSpan, sp.fnDecl.span)
           let bodyEnv = sp.paramPairs.fold(specBuild.sccEnv, fn(e, p) => e.set(p.name, EnvLocal(p.ty)))
+          let bodyReqTails = refNew([])
           let ctx = {
             env: bodyEnv,
             enums: enumMap,
@@ -2478,10 +2630,11 @@ fn inferModuleBody(
             activeLocals: [],
             frameId: freshId(st),
             resumeCtx: None,
-            lamRowTails: None
+            lamRowTails: Some(bodyReqTails)
           }
           let tBody = inferExpr(st, ctx, sp.fnDecl.body)
           refSet(st.currSpan, sp.fnDecl.span)
+          finalizeLamRowTails(st, sp.fnEff, refGet(bodyReqTails))
           unifyTy(st, texprTy(tBody), sp.fnRetTy)
           {
             fnDecl: sp.fnDecl,
@@ -2543,6 +2696,8 @@ fn inferModuleBody(
           refSet(st.currSpan, w.span)
           solveTraitConstraint(st, implMap, tvs, 0, w.traitName, w.ty, acc)
       })
+      refSet(st.rigidTyVars, Map.empty())
+      refSet(st.rigidRowVars, Map.empty())
 
       // Re-filter `tvs` in case `solveTraitConstraint` defaulted an ambiguous local TVar to Unit
       let finalTvs = tvs.filter(fn(v) => {

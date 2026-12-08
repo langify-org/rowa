@@ -54,6 +54,7 @@ echo "$OUT2E"
 grep -q 'testMethodChainsAndTraits() => HIGH#2/HIGH#4/HIGH#9|315|\[L(1), L(5), H(2), H(4), H(9)\]|Some(\[1, 2\])~Ok(true)|H(9)|rowa=42' <<<"$OUT2E"
 grep -q 'testUnifiedMapAndSet() => Map{L(2): "readme", H(1): "lint", H(3): "deploy"}|read:missing|Set{"gc", "rowa", "wasm"}|Set{10, 20, 30}' <<<"$OUT2E"
 grep -q 'testOperatorEqAndOrd() => true' <<<"$OUT2E"
+grep -q 'testStructuralRowTraitsBool() => true' <<<"$OUT2E"
 
 echo "=== 2f. 64-Bit Primitives (Int64 & IEEE-754 Float) E2E ==="
 OUT2F="$($ROWA run tests/unit/primitives_num.rowa)"
@@ -62,6 +63,7 @@ grep -q 'testInt64OpsAndTraits() => 9246913578000|-9223372036854775808|109951162
 grep -q 'testFloatOpsAndTraits() => 5.0|19.625|10.25|-3:3|20.0|\[-1.25, 0.0, 0.0025, 3.5, 42.0\]|true,Infinity' <<<"$OUT2F"
 grep -q 'testDirectInt64() => 7000000000042L' <<<"$OUT2F"
 grep -q 'testDirectFloat() => 6.25' <<<"$OUT2F"
+grep -q 'testMinIntFormattingBool() => true' <<<"$OUT2F"
 
 echo "=== 2g. Official std/json RFC 8259 Parser & Serializer E2E ==="
 OUT2G="$($ROWA run tests/unit/json.rowa)"
@@ -79,6 +81,7 @@ grep -q 'testPythagoreanMultiShot() => true' <<<"$OUT2H"
 grep -q 'testNestedDeepAndFail() => \[11, 12, 21, 22\] | Err("boom")' <<<"$OUT2H"
 grep -q 'testFirstClassCont() => 92' <<<"$OUT2H"
 grep -q 'testWasmtimeDeepEffects() => 42' <<<"$OUT2H"
+grep -q 'testScopedMutMultiShotBool() => true' <<<"$OUT2H"
 
 echo "=== 2i. Pure Rowa WIT Frontend & WASI 0.3 World/Interface/Resource E2E ==="
 OUT2I="$($ROWA run tests/unit/wit_frontend.rowa)"
@@ -692,6 +695,81 @@ if $ROWA check "$TMPDIR_TEST/bad_reexport_trait.rowa" 2>"$TMPDIR_TEST/err40.txt"
 grep -q "does not export 'HiddenTrait'" "$TMPDIR_TEST/err40.txt"
 echo "✓ Non-pub-reexported trait blocked across <dir>/mod.rowa: $(cat "$TMPDIR_TEST/err40.txt")"
 
+# 4zi. Reject rigid type variable concretization
+cat > "$TMPDIR_TEST/bad_rigid_tyvar.rowa" <<'EOF'
+pub fn bad(x: a) -> a { 1 }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_rigid_tyvar.rowa" 2>"$TMPDIR_TEST/err41.txt"; then exit 1; fi
+grep -q "cannot unify rigid type variable 'a' with 'Int'" "$TMPDIR_TEST/err41.txt"
+echo "✓ Caught rigid type variable concretization: $(cat "$TMPDIR_TEST/err41.txt")"
+
+# 4zj. Reject rigid effect row widening
+cat > "$TMPDIR_TEST/bad_rigid_row.rowa" <<'EOF'
+effect Alpha { fn a() -> Int }
+pub fn sneaky(g: () -> Int / { e }) -> Int / { e } { let _ = Alpha.a(); g() }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_rigid_row.rowa" 2>"$TMPDIR_TEST/err42.txt"; then exit 1; fi
+grep -q "rigid row variable 'e'" "$TMPDIR_TEST/err42.txt"
+echo "✓ Caught rigid effect row widening: $(cat "$TMPDIR_TEST/err42.txt")"
+
+# 4zk. Reject raw compiler intrinsic outside std/
+cat > "$TMPDIR_TEST/bad_raw_intrinsic.rowa" <<'EOF'
+pub fn bad() -> Int { arrLen([1, 2]) }
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_raw_intrinsic.rowa" 2>"$TMPDIR_TEST/err43.txt"; then exit 1; fi
+grep -q "unbound variable 'arrLen'" "$TMPDIR_TEST/err43.txt"
+echo "✓ Caught raw compiler intrinsic outside std/: $(cat "$TMPDIR_TEST/err43.txt")"
+
+# 4zl. Cross-module + rowac run private effect annotation & unmangled diagnostic check
+cat > "$TMPDIR_TEST/run_priv_eff.rowa" <<'EOF'
+effect Secret { fn ask() -> Int }
+fn helper() -> Int / { Secret } { Secret.ask() + 1 }
+pub fn ok() -> Int / {} {
+  handle { helper() } with { Secret.ask() => resume(41) }
+}
+EOF
+OUT_PRIV_EFF="$($ROWA run "$TMPDIR_TEST/run_priv_eff.rowa")"
+echo "$OUT_PRIV_EFF"
+grep -q 'ok() => 42' <<<"$OUT_PRIV_EFF"
+echo "✓ 'rowac run' handled private effect annotation cleanly!"
+
+cat > "$TMPDIR_TEST/diag_helper.rowa" <<'EOF'
+pub fn helperOk() -> Int { 1 }
+fn privBad() -> Int { "not-int" }
+EOF
+cat > "$TMPDIR_TEST/diag_main.rowa" <<'EOF'
+import { helperOk } from "./diag_helper.rowa"
+pub fn main() -> Int { helperOk() }
+EOF
+if $ROWA check "$TMPDIR_TEST/diag_main.rowa" 2>"$TMPDIR_TEST/err44.txt"; then exit 1; fi
+[ -s "$TMPDIR_TEST/err44.txt" ]
+if grep -qE '__m[0-9]+_' "$TMPDIR_TEST/err44.txt"; then
+  echo "FAIL: mangled symbol leaked in diagnostic: $(cat "$TMPDIR_TEST/err44.txt")" >&2
+  exit 1
+fi
+echo "✓ Cross-module diagnostic contains unmangled symbol names: $(cat "$TMPDIR_TEST/err44.txt")"
+
+# 4zm. Enforce local immutable 'let x: Ty = ...' annotations & reject trait auto-derive on open rigid rows
+cat > "$TMPDIR_TEST/bad_let_ann.rowa" <<'EOF'
+pub fn bad() -> String {
+  let x: Int = "not-an-int"
+  "ok"
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_let_ann.rowa" 2>"$TMPDIR_TEST/err45.txt"; then exit 1; fi
+grep -q "cannot unify String with Int" "$TMPDIR_TEST/err45.txt"
+echo "✓ Caught mismatched immutable let type annotation: $(cat "$TMPDIR_TEST/err45.txt")"
+
+cat > "$TMPDIR_TEST/bad_open_row_trait.rowa" <<'EOF'
+import { Debug } from "std"
+pub fn bad(r: { x: Int | row }) -> String {
+  Debug.debug(r)
+}
+EOF
+if $ROWA check "$TMPDIR_TEST/bad_open_row_trait.rowa" 2>"$TMPDIR_TEST/err46.txt"; then exit 1; fi
+grep -q "open row type" "$TMPDIR_TEST/err46.txt"
+echo "✓ Caught trait auto-derive on open rigid row: $(cat "$TMPDIR_TEST/err46.txt")"
+
 echo "=== 5. Self-Hosting Bootstrap Fixed Point (Seed -> Stage 1 -> Stage 2 -> Stage 3) ==="
 $ROWA build src/cli.rowa -o "$TMPDIR_TEST/stage1.wasm"
 ./bootstrap/verify.sh "$TMPDIR_TEST/stage1.wasm" "$TMPDIR_TEST"
@@ -834,7 +912,7 @@ fi
 echo "=== 7. Built-in './bin/rowac test' Test Runner E2E ==="
 TEST_OUT="$($ROWA test tests)"
 echo "$TEST_OUT"
-grep -q "0 failed across 12 file(s)" <<<"$TEST_OUT"
+grep -q "53 passed, 0 failed across 12 file(s)" <<<"$TEST_OUT"
 
 cat > "$TMPDIR_TEST/failing_spec.rowa" <<'EOF'
 pub fn testPass() -> Bool { 2 + 2 == 4 }

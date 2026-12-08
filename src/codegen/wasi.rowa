@@ -590,7 +590,7 @@ pub fn resolveCanonVarCases(cg: CGState, ct: CanonTy, rowaTy: Ty) -> { baseTypeI
     CVariant(_, _, _, cs, payOff, _, _) => {
       let mapped = cs.mapIdx(fn(idx, c) => {
           let cl = eLay.ctors[idx]
-          let hasF = arrLen(cl.fields) > 0
+          let hasF = cl.fields.len() > 0
           let fTy = if hasF { cl.fields[0] } else { TUnit }
           { subIdx: cl.subIdx, hasRowaField: hasF, rowaFieldTy: fTy, canonPayloadOpt: c.payload }
       })
@@ -716,7 +716,7 @@ pub fn emitCanonStoreAt(
       let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
       let initCode = valCode.concat(insLocalSet(recLoc))
       loop({ i: 0, code: initCode }, fn(st) => {
-          if st.i >= arrLen(fs) {
+          if st.i >= fs.len() {
             Done(st.code)
           } else {
             let f = fs[st.i]
@@ -738,7 +738,7 @@ pub fn emitCanonStoreAt(
         }
         let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
         let bitsCode = loop({ i: 0, code: insI32Const(0) }, fn(st) => {
-            if st.i >= arrLen(items) {
+            if st.i >= items.len() {
               Done(st.code)
             } else {
               let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == items[st.i].rowaName)
@@ -766,10 +766,10 @@ pub fn emitCanonStoreAt(
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
-      let dsz = discByteSize(arrLen(vInfo.cases))
+      let dsz = discByteSize(vInfo.cases.len())
       let vLoc = allocTempLocal(fnSt, VTRefNull(vInfo.baseTypeIdx))
       let tagLoc = allocTempLocal(fnSt, VTI32)
-      let lastIdx = arrLen(vInfo.cases) - 1
+      let lastIdx = vInfo.cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -883,7 +883,7 @@ pub fn emitCanonLoadAt(
         other => fail(`codegen internal error: CRecord load expected TRecord, got ${ppTy(other)}`)
       }
       let loaded = loop({ i: 0, fieldLocs: [], preCode: BEmpty }, fn(st) => {
-          if st.i >= arrLen(fs) {
+          if st.i >= fs.len() {
             Done(st)
           } else {
             let f = fs[st.i]
@@ -891,12 +891,12 @@ pub fn emitCanonLoadAt(
             let fTy = rLay.fields[sIdx].ty
             let loc = allocTempLocal(fnSt, toValType(cg, fTy))
             let nextPre = ByteSeq.concatAll([st.preCode, emitCanonLoadAt(cg, fnSt, rt, f.ty, fTy, addrLocal, staticOff + f.offset), insLocalSet(loc)])
-            let nextLocs = arrPush(st.fieldLocs, { rowaName: f.rowaName, loc: loc })
+            let nextLocs = st.fieldLocs.push({ rowaName: f.rowaName, loc: loc })
             Next({ i: st.i + 1, fieldLocs: nextLocs, preCode: nextPre })
           }
       })
       let pushOrdered = loop({ k: 0, code: BEmpty }, fn(st) => {
-          if st.k >= arrLen(rLay.fields) {
+          if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
@@ -917,7 +917,7 @@ pub fn emitCanonLoadAt(
       let bitsLoc = allocTempLocal(fnSt, VTI32)
       let loadBits = if sz == 0 { insI32Const(0) } else { emitLoadDisc(addrLocal, staticOff, sz) }
       let pushFields = loop({ k: 0, code: BEmpty }, fn(st) => {
-          if st.k >= arrLen(rLay.fields) {
+          if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
@@ -938,7 +938,7 @@ pub fn emitCanonLoadAt(
       }
       let discLoc = allocTempLocal(fnSt, VTI32)
       let resVt = VTRefNull(eLay.baseTypeIdx)
-      let lastIdx = arrLen(cases) - 1
+      let lastIdx = cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -960,10 +960,10 @@ pub fn emitCanonLoadAt(
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
-      let dsz = discByteSize(arrLen(vInfo.cases))
+      let dsz = discByteSize(vInfo.cases.len())
       let discLoc = allocTempLocal(fnSt, VTI32)
       let resVt = VTRefNull(vInfo.baseTypeIdx)
-      let lastIdx = arrLen(vInfo.cases) - 1
+      let lastIdx = vInfo.cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -1092,7 +1092,7 @@ pub fn emitCanonLowerIntoFlatSlots(
       let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
       let initCode = valCode.concat(insLocalSet(recLoc))
       loop({ i: 0, curSlot: slotBase, code: initCode }, fn(st) => {
-          if st.i >= arrLen(fs) {
+          if st.i >= fs.len() {
             Done(st.code)
           } else {
             let f = fs[st.i]
@@ -1100,7 +1100,7 @@ pub fn emitCanonLowerIntoFlatSlots(
             let fTy = rLay.fields[sIdx].ty
             let fVal = insLocalGet(recLoc).concat(insStructGet(rLay.structIdx, sIdx))
             let nextCode = st.code.concat(emitCanonLowerIntoFlatSlots(cg, fnSt, rt, f.ty, fTy, fVal, targetSlots, st.curSlot))
-            Next({ i: st.i + 1, curSlot: st.curSlot + arrLen(canonTyFlat(f.ty)), code: nextCode })
+            Next({ i: st.i + 1, curSlot: st.curSlot + canonTyFlat(f.ty).len(), code: nextCode })
           }
       })
     },
@@ -1114,7 +1114,7 @@ pub fn emitCanonLowerIntoFlatSlots(
         }
         let recLoc = allocTempLocal(fnSt, VTRefNull(rLay.structIdx))
         let bitsCode = loop({ i: 0, code: insI32Const(0) }, fn(st) => {
-            if st.i >= arrLen(items) {
+            if st.i >= items.len() {
               Done(st.code)
             } else {
               let sIdx = rLay.fields.findIdx(fn(rf) => rf.label == items[st.i].rowaName)
@@ -1138,10 +1138,10 @@ pub fn emitCanonLowerIntoFlatSlots(
     },
     COption(_, _, _, _) | CResult(_, _, _, _, _) | CVariant(_, _, _, _, _, _, _) => {
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
-      let totalVariantFlats = arrLen(canonTyFlat(ct))
+      let totalVariantFlats = canonTyFlat(ct).len()
       let vLoc = allocTempLocal(fnSt, VTRefNull(vInfo.baseTypeIdx))
       let tagLoc = allocTempLocal(fnSt, VTI32)
-      let lastIdx = arrLen(vInfo.cases) - 1
+      let lastIdx = vInfo.cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -1153,7 +1153,7 @@ pub fn emitCanonLowerIntoFlatSlots(
                 let fVal = ByteSeq.concatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
                 {
                   code: tagCode.concat(emitCanonLowerIntoFlatSlots(cg, fnSt, rt, pCt, c.rowaFieldTy, fVal, targetSlots, slotBase + 1)),
-                  usedSlots: arrLen(canonTyFlat(pCt))
+                  usedSlots: canonTyFlat(pCt).len()
                 }
               },
               None => { code: tagCode, usedSlots: 0 }
@@ -1264,7 +1264,7 @@ pub fn emitCanonLiftFromFlatSlots(
         other => fail(`codegen internal error: CRecord flat lift expected TRecord, got ${ppTy(other)}`)
       }
       let lifted = loop({ i: 0, curSlot: slotBase, fieldLocs: [], preCode: BEmpty }, fn(st) => {
-          if st.i >= arrLen(fs) {
+          if st.i >= fs.len() {
             Done(st)
           } else {
             let f = fs[st.i]
@@ -1272,17 +1272,17 @@ pub fn emitCanonLiftFromFlatSlots(
             let fTy = rLay.fields[sIdx].ty
             let loc = allocTempLocal(fnSt, toValType(cg, fTy))
             let nextPre = ByteSeq.concatAll([st.preCode, emitCanonLiftFromFlatSlots(cg, fnSt, rt, f.ty, fTy, sourceSlots, st.curSlot), insLocalSet(loc)])
-            let nextLocs = arrPush(st.fieldLocs, { rowaName: f.rowaName, loc: loc })
+            let nextLocs = st.fieldLocs.push({ rowaName: f.rowaName, loc: loc })
             Next({
                 i: st.i + 1,
-                curSlot: st.curSlot + arrLen(canonTyFlat(f.ty)),
+                curSlot: st.curSlot + canonTyFlat(f.ty).len(),
                 fieldLocs: nextLocs,
                 preCode: nextPre
             })
           }
       })
       let pushOrdered = loop({ k: 0, code: BEmpty }, fn(st) => {
-          if st.k >= arrLen(rLay.fields) {
+          if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
@@ -1303,7 +1303,7 @@ pub fn emitCanonLiftFromFlatSlots(
       let bitsLoc = allocTempLocal(fnSt, VTI32)
       let loadBits = if sz == 0 { insI32Const(0) } else { getSlot(0, FSI32) }
       let pushFields = loop({ k: 0, code: BEmpty }, fn(st) => {
-          if st.k >= arrLen(rLay.fields) {
+          if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
             let lbl = rLay.fields[st.k].label
@@ -1324,7 +1324,7 @@ pub fn emitCanonLiftFromFlatSlots(
       }
       let discLoc = allocTempLocal(fnSt, VTI32)
       let resVt = VTRefNull(eLay.baseTypeIdx)
-      let lastIdx = arrLen(cases) - 1
+      let lastIdx = cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -1348,7 +1348,7 @@ pub fn emitCanonLiftFromFlatSlots(
       let vInfo = resolveCanonVarCases(cg, ct, rowaTy)
       let discLoc = allocTempLocal(fnSt, VTI32)
       let resVt = VTRefNull(vInfo.baseTypeIdx)
-      let lastIdx = arrLen(vInfo.cases) - 1
+      let lastIdx = vInfo.cases.len() - 1
       let cascade = loop({ ci: lastIdx, acc: insUnreachable() }, fn(st) => {
           if st.ci < 0 {
             Done(st.acc)
@@ -2044,7 +2044,7 @@ pub fn emitWitHostOpClosure(
   declareRefFunc(cg, wrapFuncIdx)
 
   let isDeepEff = cg.deepEffs.contains(effName)
-  let nParams = arrLen(opInfo.paramTys)
+  let nParams = opInfo.paramTys.len()
 
   match witImpOpt {
     None => {
@@ -2105,7 +2105,7 @@ pub fn emitWitHostOpClosure(
                 lowerArgsCode.concat(
                   emitCanonLowerIntoFlatSlots(cg, fnSt, rt, cSig.paramTys[pi], closeTy(opInfo.paramTys[pi]), insLocalGet(1 + pi), flatSlots, curSlot)
                 )
-                curSlot = curSlot + arrLen(canonTyFlat(cSig.paramTys[pi]))
+                curSlot = curSlot + canonTyFlat(cSig.paramTys[pi]).len()
             })
             pushCoreCallArgs = flatSlots.fold(BEmpty, fn(acc, sl) => acc.concat(insLocalGet(sl.loc)))
           }
@@ -2317,7 +2317,7 @@ fn touchFut(
   let k = tyKey(elTy)
   let idx = curList.findIdx(fn(it) => tyKey(it.elemTy) == k)
   if idx < 0 {
-    arrPush(curList, {
+    curList.push({
         elemTy: elTy,
         hasNew: opKind == 0,
         hasRead: opKind == 1,
@@ -2327,7 +2327,7 @@ fn touchFut(
     })
   } else {
     let old = curList[idx]
-    arrSet(curList, idx, {
+    curList.set(idx, {
         elemTy: old.elemTy,
         hasNew: old.hasNew || opKind == 0,
         hasRead: old.hasRead || opKind == 1,
@@ -2362,7 +2362,7 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
   let mut specBodies: Array<TExpr> = []
 
   repeat(fn() => {
-      if qHead >= arrLen(queue) {
+      if qHead >= queue.len() {
         Done(())
       } else {
         let item = queue[qHead]
@@ -2379,9 +2379,9 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
               let tm = zipSubstTyLoop(decl.tyVars, closedTAs, 0, [])
               let rm = zipSubstRowLoop(decl.rowVars, closedRAs, 0, [])
               let specBody = substAndCloseTExpr(tm, rm, decl.body)
-              specBodies = arrPush(specBodies, specBody)
+              specBodies = specBodies.push(specBody)
               loop({ work: [specBody], ei: 0 }, fn(st) => {
-                  if st.ei >= arrLen(st.work) {
+                  if st.ei >= st.work.len() {
                     Done(())
                   } else {
                     let curExpr = st.work[st.ei]
@@ -2389,30 +2389,42 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                       TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
                       TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) => st.work,
                       TETopFnRef(fnNm, tAs, rAs, _) => {
-                        queue = arrPush(queue, { fnName: fnNm, tyArgs: tAs, rowArgs: rAs })
+                        queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs })
                         st.work
                       },
                       TETraitCall(tr, mn, stTy, exTys, rAs, args, _, _) => {
                         let closedSelf = closeTy(stTy)
-                        let hk = match tyHeadKeyOpt(closedSelf) { Some(k) => k, None => "" }
-                        match iMap.get(`${tr}\$${hk}`) {
-                          Some(impInfo) => {
-                            match impInfo.methods.find(fn(m) => m.methodName == mn) {
-                              Some(mm) => {
-                                let tmImp = matchTargetTyVars(impInfo.targetTy, closedSelf, [])
-                                let implTyArgs = impInfo.tyVars.map(fn(tv) => mapGetIntOr(tmImp, tv, TUnit))
-                                queue = arrPush(queue, { fnName: mm.implFnName, tyArgs: implTyArgs.concat(exTys), rowArgs: rAs })
+                        match tyHeadKeyOpt(closedSelf) {
+                          Some(hk) => {
+                            match iMap.get(`${tr}\$${hk}`) {
+                              Some(impInfo) => {
+                                match impInfo.methods.find(fn(m) => m.methodName == mn) {
+                                  Some(mm) => {
+                                    let tmImp = matchTargetTyVars(impInfo.targetTy, closedSelf, [])
+                                    let implTyArgs = impInfo.tyVars.map(fn(tv) => mapGetIntOr(tmImp, tv, TUnit))
+                                    queue = queue.push({ fnName: mm.implFnName, tyArgs: implTyArgs.concat(exTys), rowArgs: rAs })
+                                  },
+                                  None => ()
+                                }
                               },
                               None => ()
                             }
+                            st.work.concat(args)
                           },
-                          None => ()
+                          None => {
+                            let subCalls = match closedSelf {
+                              TRecord(row) | TVariant(row) => {
+                                canonRowFields(row).map(fn(it) => TETraitCall(tr, mn, it.ty, [], [], [], REmpty, TUnit))
+                              },
+                              _ => []
+                            }
+                            st.work.concat(args).concat(subCalls)
+                          }
                         }
-                        st.work.concat(args)
                       },
                       TEPerform(en, on, args, _) => {
                         if !usedOps.any(fn(u) => u.effName == en && u.opName == on) {
-                          usedOps = arrPush(usedOps, { effName: en, opName: on })
+                          usedOps = usedOps.push({ effName: en, opName: on })
                         } else { () }
                         st.work.concat(args)
                       },
@@ -2436,40 +2448,40 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
                       },
                       TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
                       TEMutAssign(_, x, _) | TEResume(x, _) | TELam(_, x, _, _) => {
-                        arrPush(st.work, x)
+                        st.work.push(x)
                       },
                       TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) |
                       TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => {
-                        arrPush(arrPush(st.work, l), r)
+                        st.work.push(l).push(r)
                       },
                       TEIf(c, tb, eb, _) => {
-                        arrPush(arrPush(arrPush(st.work, c), tb), eb)
+                        st.work.push(c).push(tb).push(eb)
                       },
                       TEApp(f, args, _, _) => {
-                        arrPush(st.work, f).concat(args)
+                        st.work.push(f).concat(args)
                       },
                       TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) => {
                         st.work.concat(args)
                       },
                       TERecLit(fs, _) => {
-                        fs.fold(st.work, fn(w, f) => arrPush(w, f.expr))
+                        fs.fold(st.work, fn(w, f) => w.push(f.expr))
                       },
                       TERecUpdate(b, fs, _) => {
-                        fs.fold(arrPush(st.work, b), fn(w, f) => arrPush(w, f.expr))
+                        fs.fold(st.work.push(b), fn(w, f) => w.push(f.expr))
                       },
                       TEMatch(s, arms, _) => {
-                        arms.fold(arrPush(st.work, s), fn(w, arm) => {
-                            let w1 = match arm.guard { Some(g) => arrPush(w, g), None => w }
-                            arrPush(w1, arm.body)
+                        arms.fold(st.work.push(s), fn(w, arm) => {
+                            let w1 = match arm.guard { Some(g) => w.push(g), None => w }
+                            w1.push(arm.body)
                         })
                       },
                       TEHandle(_, b, cs, _, _) => {
-                        cs.fold(arrPush(st.work, b), fn(w, cl) => {
-                            match cl { THClause(_, _, _, _, cb) => arrPush(w, cb) }
+                        cs.fold(st.work.push(b), fn(w, cl) => {
+                            match cl { THClause(_, _, _, _, cb) => w.push(cb) }
                         })
                       },
                       TETailLoop(_, ps, b, _) => {
-                        ps.fold(arrPush(st.work, b), fn(w, p) => arrPush(w, p.init))
+                        ps.fold(st.work.push(b), fn(w, p) => w.push(p.init))
                       },
                       TEJump(_, args, _) => st.work.concat(args)
                     }
@@ -2488,12 +2500,12 @@ pub fn collectCompReachability(tprog: TProgram, rootExportFnNames: Array<String>
 
 pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impName: String) -> Opt<UsedWitImportItem> {
   loop(0, fn(pi) => {
-      if pi >= arrLen(reg.packages) {
+      if pi >= reg.packages.len() {
         Done(None)
       } else {
         let pkg = reg.packages[pi]
         let pkgHit = loop(0, fn(ii) => {
-            if ii >= arrLen(pkg.interfaces) {
+            if ii >= pkg.interfaces.len() {
               Done(None)
             } else {
               let ifc = pkg.interfaces[ii]
@@ -2504,7 +2516,7 @@ pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, 
                 }
               } else {
                 let resHit = loop(0, fn(ti) => {
-                    if ti >= arrLen(ifc.types) {
+                    if ti >= ifc.types.len() {
                       Done(None)
                     } else {
                       match ifc.types[ti].kind {

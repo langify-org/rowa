@@ -32,11 +32,11 @@ pub fn sleb128(v: Int) -> ByteSeq {
 }
 
 pub fn encodeName(s: String) -> ByteSeq {
-  uleb128(strLen(s)).concat(ByteSeq.fromStr(s))
+  uleb128(s.len()).concat(ByteSeq.fromStr(s))
 }
 
 pub fn encodeVec(xs: Array<a>, enc) -> ByteSeq {
-  xs.fold(uleb128(arrLen(xs)), fn(acc, x) => acc.concat(enc(x)))
+  xs.fold(uleb128(xs.len()), fn(acc, x) => acc.concat(enc(x)))
 }
 
 pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
@@ -177,7 +177,7 @@ pub fn encodeFuncBody(fb: FuncBody) -> ByteSeq {
 }
 
 pub fn encodePassiveData(seg: String) -> ByteSeq {
-  ByteSeq.concatAll([ByteSeq.one(1), uleb128(strLen(seg)), ByteSeq.fromStr(seg)])
+  ByteSeq.concatAll([ByteSeq.one(1), uleb128(seg.len()), ByteSeq.fromStr(seg)])
 }
 
 pub type GlobalEntry = {
@@ -211,8 +211,8 @@ pub fn encodeModuleWithMemAndGlobals(
   globals: Array<GlobalEntry>
 ) -> Bytes {
   let header = ByteSeq.many([0, 97, 115, 109, 1, 0, 0, 0])
-  let s1 = if arrLen(m.typeGroups) > 0 { encodeSection(1, encodeVec(m.typeGroups, encodeTypeGroup)) } else { BEmpty }
-  let impCount = arrLen(m.imports) + (match memImpOpt { Some(_) => 1, None => 0 })
+  let s1 = if m.typeGroups.len() > 0 { encodeSection(1, encodeVec(m.typeGroups, encodeTypeGroup)) } else { BEmpty }
+  let impCount = m.imports.len() + (match memImpOpt { Some(_) => 1, None => 0 })
   let s2 = if impCount > 0 {
     let fnImps = m.imports.fold(BEmpty, fn(acc, it) => acc.concat(encodeImport(it)))
     let memImp = match memImpOpt {
@@ -221,23 +221,23 @@ pub fn encodeModuleWithMemAndGlobals(
     }
     encodeSection(2, ByteSeq.concatAll([uleb128(impCount), fnImps, memImp]))
   } else { BEmpty }
-  let s3 = if arrLen(m.funcs) > 0 { encodeSection(3, encodeVec(m.funcs, fn(f) => uleb128(f.typeIdx))) } else { BEmpty }
-  let s13 = if arrLen(m.tags) > 0 {
+  let s3 = if m.funcs.len() > 0 { encodeSection(3, encodeVec(m.funcs, fn(f) => uleb128(f.typeIdx))) } else { BEmpty }
+  let s13 = if m.tags.len() > 0 {
     encodeSection(13, encodeVec(m.tags, fn(tid) => ByteSeq.one(0).concat(uleb128(tid))))
   } else { BEmpty }
-  let s6 = if arrLen(globals) > 0 {
+  let s6 = if globals.len() > 0 {
     encodeSection(6, encodeVec(globals, encodeGlobal))
   } else { BEmpty }
-  let s7 = if arrLen(m.exports) > 0 { encodeSection(7, encodeVec(m.exports, encodeExport)) } else { BEmpty }
-  let s9 = if arrLen(m.declaredFuncs) > 0 {
+  let s7 = if m.exports.len() > 0 { encodeSection(7, encodeVec(m.exports, encodeExport)) } else { BEmpty }
+  let s9 = if m.declaredFuncs.len() > 0 {
     let seg = ByteSeq.many([3, 0]).concat(encodeVec(m.declaredFuncs, uleb128))
     encodeSection(9, uleb128(1).concat(seg))
   } else { BEmpty }
-  let s12 = if arrLen(m.dataSegments) > 0 {
-    encodeSection(12, uleb128(arrLen(m.dataSegments)))
+  let s12 = if m.dataSegments.len() > 0 {
+    encodeSection(12, uleb128(m.dataSegments.len()))
   } else { BEmpty }
-  let s10 = if arrLen(m.funcs) > 0 { encodeSection(10, encodeVec(m.funcs, encodeFuncBody)) } else { BEmpty }
-  let s11 = if arrLen(m.dataSegments) > 0 { encodeSection(11, encodeVec(m.dataSegments, encodePassiveData)) } else { BEmpty }
+  let s10 = if m.funcs.len() > 0 { encodeSection(10, encodeVec(m.funcs, encodeFuncBody)) } else { BEmpty }
+  let s11 = if m.dataSegments.len() > 0 { encodeSection(11, encodeVec(m.dataSegments, encodePassiveData)) } else { BEmpty }
 
   ByteSeq.concatAll([header, s1, s2, s3, s13, s6, s7, s9, s12, s10, s11]).toBytes()
 }
@@ -310,8 +310,8 @@ pub fn insI64ConstDec(decStr: String) -> ByteSeq {
   let mut w1 = 0
   let mut w2 = 0
   let mut w3 = 0
-  range(0, strLen(decStr), fn(i) => {
-      let d = strByteAt(decStr, i) - 48
+  range(0, decStr.len(), fn(i) => {
+      let d = decStr.byteAt(i) - 48
       let t0 = w0 * 10 + d
       w0 = t0 & 65535
       let c0 = t0 >> 16
@@ -328,7 +328,7 @@ pub fn insI64ConstDec(decStr: String) -> ByteSeq {
 }
 
 fn encodeF64BytesDec(s: String) -> Array<Int> {
-  let n = strLen(s)
+  let n = s.len()
   let mut i = 0
   let mut w0 = 0
   let mut w1 = 0
@@ -341,21 +341,21 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
       if i >= n {
         Done(())
       } else {
-        let b = strByteAt(s, i)
+        let b = s.byteAt(i)
         if b == 46 {
           seenDot = true
           i = i + 1
         } else if b == 101 || b == 69 {
           i = i + 1
           let mut eNeg = false
-          if i < n && (strByteAt(s, i) == 45 || strByteAt(s, i) == 43) {
-            eNeg = strByteAt(s, i) == 45
+          if i < n && (s.byteAt(i) == 45 || s.byteAt(i) == 43) {
+            eNeg = s.byteAt(i) == 45
             i = i + 1
           }
           let mut ev = 0
           if i < n {
             range(i, n, fn(ei) => {
-                ev = ev * 10 + (strByteAt(s, ei) - 48)
+                ev = ev * 10 + (s.byteAt(ei) - 48)
             })
             i = n
           }
@@ -404,7 +404,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           let mut c = 0
           range(0, 8, fn(k) => {
               let nxt = (u[k] << 1) | c
-              u = arrSet(u, k, nxt & 65535)
+              u = u.set(k, nxt & 65535)
               c = (nxt >> 16) & 1
           })
           e2 = e2 - 1
@@ -427,12 +427,12 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                       Done(())
                     } else {
                       let cur = u[k]
-                      u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+                      u = u.set(k, ((cur >> 1) | (c << 15)) & 65535)
                       c = cur & 1
                       Next(k - 1)
                     }
                 })
-                u = arrSet(u, 0, u[0] | sticky)
+                u = u.set(0, u[0] | sticky)
                 e2 = e2 + 1
                 Next(())
               }
@@ -440,7 +440,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           let mut c = 0
           range(0, 8, fn(k) => {
               let prod = u[k] * 5 + c
-              u = arrSet(u, k, prod & 65535)
+              u = u.set(k, prod & 65535)
               c = prod >> 16
           })
           e2 = e2 + 1
@@ -451,7 +451,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                 let mut c2 = 0
                 range(0, 8, fn(k2) => {
                     let nxt = (u[k2] << 1) | c2
-                    u = arrSet(u, k2, nxt & 65535)
+                    u = u.set(k2, nxt & 65535)
                     c2 = (nxt >> 16) & 1
                 })
                 e2 = e2 - 1
@@ -474,7 +474,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                 let mut c = 0
                 range(0, 8, fn(k) => {
                     let nxt = (u[k] << 1) | c
-                    u = arrSet(u, k, nxt & 65535)
+                    u = u.set(k, nxt & 65535)
                     c = (nxt >> 16) & 1
                 })
                 e2 = e2 - 1
@@ -487,13 +487,13 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                 Done(())
               } else {
                 let cur = (rem << 16) | u[k]
-                u = arrSet(u, k, cur / 5)
+                u = u.set(k, cur / 5)
                 rem = cur % 5
                 Next(k - 1)
               }
           })
           if rem != 0 {
-            u = arrSet(u, 0, u[0] | 1)
+            u = u.set(0, u[0] | 1)
           }
           e2 = e2 - 1
           repeat(fn() => {
@@ -503,7 +503,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                 let mut c2 = 0
                 range(0, 8, fn(k2) => {
                     let nxt = (u[k2] << 1) | c2
-                    u = arrSet(u, k2, nxt & 65535)
+                    u = u.set(k2, nxt & 65535)
                     c2 = (nxt >> 16) & 1
                 })
                 e2 = e2 - 1
@@ -539,7 +539,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                   Done(())
                 } else {
                   let cur = u[k]
-                  u = arrSet(u, k, ((cur >> 1) | (c << 15)) & 65535)
+                  u = u.set(k, ((cur >> 1) | (c << 15)) & 65535)
                   c = cur & 1
                   Next(k - 1)
                 }
@@ -549,7 +549,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           let mut c = 1
           range(0, 4, fn(k) => {
               let s2 = u[k] + c
-              u = arrSet(u, k, s2 & 65535)
+              u = u.set(k, s2 & 65535)
               c = s2 >> 16
           })
           if (u[3] >> 5) != 0 {
@@ -559,7 +559,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                   Done(())
                 } else {
                   let cur = u[k2]
-                  u = arrSet(u, k2, ((cur >> 1) | (cc << 15)) & 65535)
+                  u = u.set(k2, ((cur >> 1) | (cc << 15)) & 65535)
                   cc = cur & 1
                   Next(k2 - 1)
                 }

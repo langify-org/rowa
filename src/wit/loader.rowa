@@ -227,8 +227,12 @@ fn renameExpr(
     EBinOp(op, l, r) => {
       EBinOp(op, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, l), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, r))
     },
-    ELetIn(x, v, b) => {
-      ELetIn(x, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
+    ELetIn(x, tyOpt, v, b) => {
+      let tyOpt1 = match tyOpt {
+        Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
+        None => None
+      }
+      ELetIn(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
     },
     ELetMut(x, tyOpt, v, b) => {
       let tyOpt1 = match tyOpt {
@@ -320,6 +324,22 @@ fn renameTyParamBounds(effRen: Array<{ k: String, v: String }>, tps: Array<TyPar
   })
 }
 
+fn renameEffRowOpt(
+  tyRen: Array<{ k: String, v: String }>,
+  effRen: Array<{ k: String, v: String }>,
+  erOpt: Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }>
+) -> Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }> {
+  match erOpt {
+    Some(er) => {
+      let items1 = er.effs.map(fn(it) => {
+          { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
+      })
+      Some({ effs: items1, rest: er.rest })
+    },
+    None => None
+  }
+}
+
 fn mangleModuleSymbols(
   modIdx: Int,
   onlyColliding: Bool,
@@ -328,7 +348,7 @@ fn mangleModuleSymbols(
   usedFns: Array<TFnDecl>,
   prog: Program
 ) -> Program {
-  let idxStr = intToStr(modIdx)
+  let idxStr = `${modIdx}`
   let tyRen0 = prog.typeAliases.fold([], fn(m, a) => {
       if !a.isPub && !onlyColliding { mapSetStr(m, a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
   })
@@ -387,21 +407,12 @@ fn mangleModuleSymbols(
               let t1 = match p.ty { Some(te) => Some(renameTyExpr(tyRen, effRen, te)), None => None }
               { name: p.name, ty: t1 }
           })
-          let eff1 = match md.effRow {
-            Some(er) => {
-              let items1 = er.effs.map(fn(it) => {
-                  { name: mapGetStrOr(effRen, it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
-              })
-              Some({ effs: items1, rest: er.rest })
-            },
-            None => None
-          }
           {
             ...md,
             tyParams: renameTyParamBounds(effRen, md.tyParams),
             params: ps1,
             retTy: renameTyExpr(tyRen, effRen, md.retTy),
-            effRow: eff1
+            effRow: renameEffRowOpt(tyRen, effRen, md.effRow)
           }
       })
       { ...td, name: mapGetStrOr(effRen, td.name, td.name), methods: ms1 }
@@ -423,6 +434,7 @@ fn mangleModuleSymbols(
             tyParams: renameTyParamBounds(effRen, f.tyParams),
             params: ps1,
             retTy: rt1,
+            effRow: renameEffRowOpt(tyRen, effRen, f.effRow),
             body: renameExpr(fnRen, tyRen, ctorRen, effRen, pNames, f.body)
           }
       })
@@ -447,6 +459,7 @@ fn mangleModuleSymbols(
         tyParams: renameTyParamBounds(effRen, f.tyParams),
         params: ps1,
         retTy: rt1,
+        effRow: renameEffRowOpt(tyRen, effRen, f.effRow),
         body: renameExpr(fnRen, tyRen, ctorRen, effRen, pNames, f.body)
       }
   })
@@ -618,7 +631,7 @@ fn projectExplicitRowaImport(
               } else { () }
               importedTypeHeads = importedTypeHeads.pushUnique(en.name)
               if item.local != en.name {
-                let ps = en.tyVars.mapIdx(fn(idx, _) => "__p" ++ intToStr(idx))
+                let ps = en.tyVars.mapIdx(fn(idx, _) => `__p${idx}`)
                 let body = if ps.len() == 0 {
                   TyCon(en.name)
                 } else {
@@ -659,7 +672,7 @@ fn projectExplicitRowaImport(
               matched = true
               importedTypeHeads = importedTypeHeads.pushUnique(en.name)
               if item.local != en.name {
-                let ps = en.tyVars.mapIdx(fn(idx, _) => "__p" ++ intToStr(idx))
+                let ps = en.tyVars.mapIdx(fn(idx, _) => `__p${idx}`)
                 let body = if ps.len() == 0 {
                   TyCon(en.name)
                 } else {
@@ -1540,11 +1553,12 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
               }
             } else { () }
 
+            let inStdMod = isStdModulePath(stdRoot, m.canonPath)
             let preppedAst = mangleModuleSymbols(idx, isRoot, allEnums, allEffects, allFns, m.ast)
             let res = if isRoot && bestEffortRoot {
-              inferModuleBestEffortSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef))
+              inferModuleBestEffortSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), inStdMod)
             } else {
-              inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans)
+              inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans, inStdMod)
             }
             refSet(nextIdRef, res.nextId)
             let mut mergedPubFns = res.iface.pubFns

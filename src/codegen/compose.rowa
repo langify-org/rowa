@@ -31,10 +31,10 @@ pub type CompBinarySummary = {
 }
 
 fn readByteOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / {} {
-  if pos < 0 || pos >= lim || pos >= bytesLen(bs) {
+  if pos < 0 || pos >= lim || pos >= bs.len() {
     None
   } else {
-    Some({ val: bytesGet(bs, pos), next: pos + 1 })
+    Some({ val: bs.at(pos), next: pos + 1 })
   }
 }
 
@@ -43,10 +43,10 @@ fn readUlebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ val: Int, next: Int }> / 
   let mut acc = 0
   let mut shift = 0
   repeat(fn() => {
-      if p >= lim || p >= bytesLen(bs) || shift > 28 {
+      if p >= lim || p >= bs.len() || shift > 28 {
         Done(None)
       } else {
-        let b = bytesGet(bs, p)
+        let b = bs.at(p)
         p = p + 1
         acc = acc | ((b & 127) << shift)
         if (b & 128) == 0 {
@@ -63,10 +63,10 @@ fn skipLebOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<Int> / {} {
   let mut p = pos
   let mut steps = 0
   repeat(fn() => {
-      if p >= lim || p >= bytesLen(bs) || steps > 5 {
+      if p >= lim || p >= bs.len() || steps > 5 {
         Done(None)
       } else {
-        let b = bytesGet(bs, p)
+        let b = bs.at(p)
         p = p + 1
         steps = steps + 1
         if (b & 128) == 0 {
@@ -102,10 +102,10 @@ fn readCompStrOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ str: String, next: Int
     None => None,
     Some(lr) => {
       let endPos = lr.next + lr.val
-      if lr.val < 0 || endPos > lim || endPos > bytesLen(bs) {
+      if lr.val < 0 || endPos > lim || endPos > bs.len() {
         None
       } else {
-        Some({ str: strSlice(bytesToStr(bs), lr.next, endPos), next: endPos })
+        Some({ str: bs.toStr().slice(lr.next, endPos), next: endPos })
       }
     }
   }
@@ -453,10 +453,10 @@ fn parseCompTypeDefOpt(bs: Bytes, pos: Int, lim: Int) -> Opt<{ fnsOpt: Opt<Array
 }
 
 pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Diag } {
-  let total = bytesLen(bs)
+  let total = bs.len()
   if total < 8 ||
-  bytesGet(bs, 0) != 0 || bytesGet(bs, 1) != 97 || bytesGet(bs, 2) != 115 || bytesGet(bs, 3) != 109 ||
-  bytesGet(bs, 4) != 13 || bytesGet(bs, 5) != 0 || bytesGet(bs, 6) != 1 || bytesGet(bs, 7) != 0 {
+  bs.at(0) != 0 || bs.at(1) != 97 || bs.at(2) != 115 || bs.at(3) != 109 ||
+  bs.at(4) != 13 || bs.at(5) != 0 || bs.at(6) != 1 || bs.at(7) != 0 {
     fail(`compose error: '${label}' is not a WebAssembly Component binary (expected \\0asm\\x0d\\0\\x01\\0 header)`)
   }
   let mut pos = 8
@@ -469,7 +469,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
       if pos >= total {
         Done(())
       } else {
-        let secId = bytesGet(bs, pos)
+        let secId = bs.at(pos)
         let lenRes = match readUlebOpt(bs, pos + 1, total) {
           Some(r) => r,
           None => fail(`compose error: malformed section header in '${label}'`)
@@ -492,7 +492,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                   } else {
                     match parseCompTypeDefOpt(bs, p, secEnd) {
                       Some(td) => {
-                        compTypes = arrPush(compTypes, td.fnsOpt)
+                        compTypes = compTypes.push(td.fnsOpt)
                         p = td.next
                         i = i + 1
                         Next(())
@@ -519,7 +519,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                     match skipAliasEntryOpt(bs, p, secEnd) {
                       Some(al) => {
                         if al.sort == 3 {
-                          compTypes = arrPush(compTypes, None)
+                          compTypes = compTypes.push(None)
                         } else { () }
                         p = al.next
                         i = i + 1
@@ -550,17 +550,17 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                 None => fail(`compose error: malformed import descriptor in '${label}'`)
               }
               if ed.sort == 3 && compTypesAccurate {
-                compTypes = arrPush(compTypes, None)
+                compTypes = compTypes.push(None)
               } else if ed.sort == 5 {
                 let fnsOpt = if compTypesAccurate {
                   match ed.typeIdxOpt {
-                    Some(tIdx) => if tIdx >= 0 && tIdx < arrLen(compTypes) { compTypes[tIdx] } else { None },
+                    Some(tIdx) => if tIdx >= 0 && tIdx < compTypes.len() { compTypes[tIdx] } else { None },
                     None => None
                   }
                 } else {
                   None
                 }
-                imports = arrPush(imports, { ifcId: nm.str, usedFnsOpt: fnsOpt })
+                imports = imports.push({ ifcId: nm.str, usedFnsOpt: fnsOpt })
               } else { () }
               p = ed.next
           })
@@ -598,7 +598,7 @@ pub fn scanComponentBinary(label: String, bs: Bytes) -> CompBinarySummary / { Di
                 fail(`compose error: invalid export descriptor flag in '${label}'`)
               }
               if sb.val == 3 && compTypesAccurate {
-                compTypes = arrPush(compTypes, None)
+                compTypes = compTypes.push(None)
               } else if sb.val == 5 {
                 exports = exports.pushUnique(nm.str)
               } else { () }
@@ -619,7 +619,7 @@ fn collectComposedHostIfaces(reg: WitRegistry, seedIds: Array<String>) -> Array<
   seedIds.each(fn(id) => {
       if !seeds.any(fn(x) => x.canonId == id) {
         match lookupWitInterface(reg, id) {
-          Some(ifc) => { seeds = arrPush(seeds, ifc) },
+          Some(ifc) => { seeds = seeds.push(ifc) },
           None => fail(`compose error: unknown WIT interface '${id}' (pass '--wit <file.wit>' to register custom WIT packages)`)
         }
       } else { () }
@@ -666,7 +666,7 @@ pub fn composeComponentBytes(
       }
   })
 
-  if arrLen(wiredIfaces) == 0 {
+  if wiredIfaces.len() == 0 {
     let upImps = String.join(outerInfo.imports.map(fn(i) => i.ifcId), ", ")
     let dnExps = String.join(innerInfo.exports, ", ")
     fail(`compose error: upstream '${outerLabel}' imports [${upImps}] which do not match any exported interface of downstream '${innerLabel}' [${dnExps}]`)
@@ -715,7 +715,7 @@ pub fn composeComponentBytes(
       let nextCompInstIdx = refNew(initHost.nextCompInstIdx)
 
       let pushSection = fn(secId: Int, payload: ByteSeq) => {
-        refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
+        refSet(sectionsRef, refGet(sectionsRef).push(encodeSection(secId, payload)))
       }
 
       // 2. Embed downstream (`compIdx = 0`) and upstream (`compIdx = 1`) components in Section 4!
@@ -775,7 +775,7 @@ pub fn composeComponentBytes(
                 ByteSeq.concatAll([ByteSeq.one(0), encodeName(expIfc), ByteSeq.one(5), uleb128(aliasedIdx), ByteSeq.one(0)])
               ], fn(x) => x))
           refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
-          finalExports = arrPush(finalExports, expIfc)
+          finalExports = finalExports.push(expIfc)
       })
 
       innerInfo.exports.each(fn(dExp) => {
@@ -789,7 +789,7 @@ pub fn composeComponentBytes(
                   ByteSeq.concatAll([ByteSeq.one(0), encodeName(dExp), ByteSeq.one(5), uleb128(aliasedIdx), ByteSeq.one(0)])
                 ], fn(x) => x))
             refSet(nextCompInstIdx, refGet(nextCompInstIdx) + 1)
-            finalExports = arrPush(finalExports, dExp)
+            finalExports = finalExports.push(dExp)
           } else { () }
       })
 
@@ -798,7 +798,7 @@ pub fn composeComponentBytes(
   })
 
   let outExports = innerInfo.exports.fold(outerInfo.exports, fn(acc, dExp) => {
-      if !wiredIfaces.contains(dExp) && !acc.contains(dExp) { arrPush(acc, dExp) } else { acc }
+      if !wiredIfaces.contains(dExp) && !acc.contains(dExp) { acc.push(dExp) } else { acc }
   })
   { bytes: outBytes, wired: wiredIfaces, exports: outExports }
 }

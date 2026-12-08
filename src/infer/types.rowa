@@ -1,5 +1,5 @@
 import { Opt(..), Step(..), loop, Map } from "std"
-import { emptySpan, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
+import { emptySpan, demangleIdent, formatDiagnostic, fail, mapGetStr, mapSetStr, mapGetInt, mapGetIntOr, mapSetInt, Span, Diag } from "../std.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
@@ -275,16 +275,17 @@ pub fn flattenRow(r: Row) -> { items: Array<{ label: String, ty: Ty }>, tail: Op
 pub fn ppEffRow(r: Row) -> String {
   let flat = flattenRow(r)
   let names = flat.items.map(fn(it) => {
+      let lbl = demangleIdent(it.label)
       match it.ty {
-        TUnit => it.label,
+        TUnit => lbl,
         TEnum(en, as) => {
           if en == "$args" {
-            `${it.label}<${String.join(as.map(ppTy), ", ")}>`
+            `${lbl}<${String.join(as.map(ppTy), ", ")}>`
           } else {
-            `${it.label}<${ppTy(it.ty)}>`
+            `${lbl}<${ppTy(it.ty)}>`
           }
         },
-        t => `${it.label}<${ppTy(t)}>`
+        t => `${lbl}<${ppTy(t)}>`
       }
   })
   let empty = names.len() == 0
@@ -315,12 +316,13 @@ pub fn ppTy(t: Ty) -> String {
     TArray(elem) => `Array<${ppTy(elem)}>`,
     TRef(h, inner) => `Ref<${ppTy(h)}, ${ppTy(inner)}>`,
     TEnum(name, args) => {
+      let dispName = demangleIdent(name)
       if name == "$args" {
         `<${String.join(args.map(ppTy), ", ")}>`
       } else if args.len() == 0 {
-        name
+        dispName
       } else {
-        `${name}<${String.join(args.map(ppTy), ", ")}>`
+        `${dispName}<${String.join(args.map(ppTy), ", ")}>`
       }
     },
     TVar(id) => `t${id}`,
@@ -596,6 +598,8 @@ pub type InferSt = {
   wanted: Ref<Array<WantedConstraint>>,
   currSpan: Ref<Span>,
   effAliases: Ref<Map<String, String>>,
+  rigidTyVars: Ref<Map<Int, String>>,
+  rigidRowVars: Ref<Map<Int, String>>,
   recordSpans: Bool,
   spanTypes: Ref<Array<{ span: Span, ty: Ty }>>
 }
@@ -628,6 +632,8 @@ pub fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {
     wanted: refNew([]),
     currSpan: refNew(emptySpan()),
     effAliases: refNew(Map.empty()),
+    rigidTyVars: refNew(Map.empty()),
+    rigidRowVars: refNew(Map.empty()),
     recordSpans: recordSpans,
     spanTypes: refNew([])
   }
@@ -949,10 +955,30 @@ pub fn bindTyVar(st: InferSt, v: Int, t: Ty) -> Unit {
   }
   if same {
     ()
-  } else if occursTyInTy(v, zt) {
-    fail("type error: infinite type t" ++ intToStr(v) ++ " = " ++ ppTy(zt))
   } else {
-    setTySubst(st, v, zt)
+    let rigMap = refGet(st.rigidTyVars)
+    match rigMap.get(v) {
+      Some(vName) => {
+        match zt {
+          TVar(id) => {
+            match rigMap.get(id) {
+              Some(otherName) => {
+                fail("type error: cannot unify rigid type variable '" ++ vName ++ "' with '" ++ otherName ++ "'")
+              },
+              None => setTySubst(st, id, TVar(v))
+            }
+          },
+          _ => fail("type error: cannot unify rigid type variable '" ++ vName ++ "' with '" ++ ppTy(zt) ++ "'")
+        }
+      },
+      None => {
+        if occursTyInTy(v, zt) {
+          fail("type error: infinite type t" ++ `${v}` ++ " = " ++ ppTy(zt))
+        } else {
+          setTySubst(st, v, zt)
+        }
+      }
+    }
   }
 }
 
@@ -964,10 +990,33 @@ pub fn bindRowVar(st: InferSt, rv: Int, r: Row) -> Unit {
   }
   if same {
     ()
-  } else if occursRowInRow(rv, zr) {
-    fail("type error: infinite row r" ++ intToStr(rv))
   } else {
-    setRowSubst(st, rv, zr)
+    let rigMap = refGet(st.rigidRowVars)
+    match rigMap.get(rv) {
+      Some(rName) => {
+        match zr {
+          RVar(id) => {
+            match rigMap.get(id) {
+              Some(otherName) => {
+                fail("type error: cannot unify rigid row variable '" ++ rName ++ "' with '" ++ otherName ++ "'")
+              },
+              None => setRowSubst(st, id, RVar(rv))
+            }
+          },
+          REmpty => fail("type error: cannot close rigid row variable '" ++ rName ++ "'"),
+          RExtend(lbl, _, _) => {
+            fail("type error: undeclared '" ++ demangleIdent(lbl) ++ "' (cannot extend rigid row variable '" ++ rName ++ "')")
+          }
+        }
+      },
+      None => {
+        if occursRowInRow(rv, zr) {
+          fail("type error: infinite row r" ++ `${rv}`)
+        } else {
+          setRowSubst(st, rv, zr)
+        }
+      }
+    }
   }
 }
 
@@ -997,17 +1046,24 @@ pub fn extractRowLabel(st: InferSt, ctxDesc: String, forbidTail: Opt<Int>, lbl: 
       }
     },
     RVar(rv) => {
-      let forbidden = match forbidTail {
-        Some(fv) => fv == rv,
-        None => false
-      }
-      if forbidden {
-        fail("type error: cannot unify distinct row extensions on shared row variable r" ++ intToStr(rv) ++ " (missing '" ++ lbl ++ "')")
-      } else {
-        let ft = freshTyVar(st)
-        let fr = freshRowVar(st)
-        bindRowVar(st, rv, RExtend(lbl, ft, fr))
-        { ty: ft, tail: fr }
+      match refGet(st.rigidRowVars).get(rv) {
+        Some(rName) => {
+          fail("type error: undeclared " ++ ctxDesc ++ " '" ++ demangleIdent(lbl) ++ "' (cannot extend rigid row variable '" ++ rName ++ "')")
+        },
+        None => {
+          let forbidden = match forbidTail {
+            Some(fv) => fv == rv,
+            None => false
+          }
+          if forbidden {
+            fail("type error: cannot unify distinct row extensions on shared row variable r" ++ `${rv}` ++ " (missing '" ++ lbl ++ "')")
+          } else {
+            let ft = freshTyVar(st)
+            let fr = freshRowVar(st)
+            bindRowVar(st, rv, RExtend(lbl, ft, fr))
+            { ty: ft, tail: fr }
+          }
+        }
       }
     }
   }
@@ -1082,7 +1138,7 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
             TRegion(id1) => {
               match t2 {
                 TRegion(id2) => {
-                  if id1 == id2 { () } else { fail("type error: cannot unify distinct state regions h" ++ intToStr(id1) ++ " and h" ++ intToStr(id2)) }
+                  if id1 == id2 { () } else { fail("type error: cannot unify distinct state regions h" ++ `${id1}` ++ " and h" ++ `${id2}`) }
                 },
                 _ => fail("type error: cannot unify state region " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
               }
@@ -1118,7 +1174,7 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
               match t2 {
                 TArrow(ps2, ret2, eff2) => {
                   if ps1.len() != ps2.len() {
-                    fail("type error: function arity mismatch (" ++ intToStr(ps1.len()) ++ " vs " ++ intToStr(ps2.len()) ++ ")")
+                    fail("type error: function arity mismatch (" ++ `${ps1.len()}` ++ " vs " ++ `${ps2.len()}` ++ ")")
                   } else {
                     unifyTyListLoop(st, ps1, ps2, 0)
                     unifyTy(st, ret1, ret2)
@@ -1303,7 +1359,7 @@ pub fn elaborateTyExpr(
         match enumArityMap.get(name) {
           Some(arity) => {
             if arity != 0 {
-              fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s)")
+              fail("enum '" ++ name ++ "' expects " ++ `${arity}` ++ " type argument(s)")
             } else {
               TEnum(name, [])
             }
@@ -1312,7 +1368,7 @@ pub fn elaborateTyExpr(
             match aliasMap.get(name) {
               Some(decl) => {
                 if decl.params.len() > 0 {
-                  fail("type alias '" ++ name ++ "' expects " ++ intToStr(decl.params.len()) ++ " type argument(s)")
+                  fail("type alias '" ++ name ++ "' expects " ++ `${decl.params.len()}` ++ " type argument(s)")
                 } else {
                   elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, decl.body)
                 }
@@ -1326,7 +1382,7 @@ pub fn elaborateTyExpr(
     TyApp(name, args) => {
       if name == "Array" {
         if args.len() != 1 {
-          fail("'Array<T>' expects 1 type argument, got " ++ intToStr(args.len()))
+          fail("'Array<T>' expects 1 type argument, got " ++ `${args.len()}`)
         } else {
           TArray(elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0]))
         }
@@ -1340,7 +1396,7 @@ pub fn elaborateTyExpr(
           let valTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[1])
           TRef(hTy, valTy)
         } else {
-          fail("'Ref<h, T>' (or 'Ref<T>') expects 1 or 2 type arguments, got " ++ intToStr(args.len()))
+          fail("'Ref<h, T>' (or 'Ref<T>') expects 1 or 2 type arguments, got " ++ `${args.len()}`)
         }
       } else if name == "Extern" {
         fail("'Extern<Tag>' has been abolished (Law 2 of PHILOSOPHY.md); declare WIT 'resource' types in '.wit' files instead")
@@ -1348,7 +1404,7 @@ pub fn elaborateTyExpr(
         match enumArityMap.get(name) {
           Some(arity) => {
             if arity != args.len() {
-              fail("enum '" ++ name ++ "' expects " ++ intToStr(arity) ++ " type argument(s), got " ++ intToStr(args.len()))
+              fail("enum '" ++ name ++ "' expects " ++ `${arity}` ++ " type argument(s), got " ++ `${args.len()}`)
             } else {
               TEnum(name, args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a)))
             }
@@ -1357,7 +1413,7 @@ pub fn elaborateTyExpr(
             match aliasMap.get(name) {
               Some(decl) => {
                 if decl.params.len() != args.len() {
-                  fail("type alias '" ++ name ++ "' expects " ++ intToStr(decl.params.len()) ++ " type argument(s), got " ++ intToStr(args.len()))
+                  fail("type alias '" ++ name ++ "' expects " ++ `${decl.params.len()}` ++ " type argument(s), got " ++ `${args.len()}`)
                 } else {
                   let argTys = args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a))
                   let saved = refGet(nameEnv.tyNames)
@@ -1496,7 +1552,7 @@ pub fn formatTFnSignature(f: TFnDecl) -> String / {} {
     },
     other => other
   }
-  let cParts = f.constraints.map(fn(c) => "t" ++ intToStr(c.tyVar) ++ ": " ++ c.traitName)
+  let cParts = f.constraints.map(fn(c) => "t" ++ `${c.tyVar}` ++ ": " ++ demangleIdent(c.traitName))
   let cPfx = if cParts.len() > 0 { "<" ++ String.join(cParts, ", ") ++ ">" } else { "" }
   let psStr = String.join(f.params.map(fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
   let pubPfx = if f.isPub { "pub " } else { "" }
@@ -1504,31 +1560,32 @@ pub fn formatTFnSignature(f: TFnDecl) -> String / {} {
     REmpty => " / {}",
     r => ppEffRow(r)
   }
-  pubPfx ++ "fn " ++ f.name ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
+  pubPfx ++ "fn " ++ demangleIdent(f.name) ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
 }
 
 pub fn formatTEnumSignature(en: TEnumInfo) -> String / {} {
   let pfx = if en.isPub { "pub " } else { "" }
   let tps = if en.tyVars.len() > 0 {
-    "<" ++ String.join(en.tyVars.map(fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
+    "<" ++ String.join(en.tyVars.map(fn(v) => "t" ++ `${v}`), ", ") ++ ">"
   } else { "" }
   let cs = en.ctors.map(fn(c) => {
+      let cNm = demangleIdent(c.name)
       if c.fields.len() == 0 {
-        "  " ++ c.name
+        "  " ++ cNm
       } else {
-        "  " ++ c.name ++ "(" ++ String.join(c.fields.map(ppTy), ", ") ++ ")"
+        "  " ++ cNm ++ "(" ++ String.join(c.fields.map(ppTy), ", ") ++ ")"
       }
   })
-  pfx ++ "enum " ++ en.name ++ tps ++ " {\n" ++ String.join(cs, ",\n") ++ "\n}"
+  pfx ++ "enum " ++ demangleIdent(en.name) ++ tps ++ " {\n" ++ String.join(cs, ",\n") ++ "\n}"
 }
 
 pub fn formatTEffectSignature(ef: TEffectInfo) -> String / {} {
   let pfx = if ef.isPub { "pub " } else { "" }
   let tps = if ef.tyParams.len() > 0 {
-    "<" ++ String.join(ef.tyParams.map(fn(v) => "t" ++ intToStr(v)), ", ") ++ ">"
+    "<" ++ String.join(ef.tyParams.map(fn(v) => "t" ++ `${v}`), ", ") ++ ">"
   } else { "" }
   let ops = ef.ops.map(fn(op) => {
       "  fn " ++ op.name ++ "(" ++ String.join(op.paramTys.map(ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
   })
-  pfx ++ "effect " ++ ef.name ++ tps ++ " {\n" ++ String.join(ops, "\n") ++ "\n}"
+  pfx ++ "effect " ++ demangleIdent(ef.name) ++ tps ++ " {\n" ++ String.join(ops, "\n") ++ "\n}"
 }

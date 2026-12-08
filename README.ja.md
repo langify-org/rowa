@@ -71,9 +71,9 @@ lake build Rowa.Soundness
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
 │   └── cli.rowa                  # Layer 6: `world "wasi:cli/command@0.3.0"` エントリポイント
-├── std/                          # 標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http")
+├── std/                          # 標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http"; 生組み込み関数は `std/` 内に限定しコアスコープは 5 つの Rank-2 プリミティブ `runSt`/`refNew`/`refGet`/`refSet`/`asyncScope` のみ)
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
-│   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `==`/`!=`・`<`/`<=`/`>`/`>=` を解決する `Eq`・`Ord` [プリミティブ比較は単一 Wasm 命令], `Hash`, `Display`, `Debug`)
+│   ├── trait/                    #   Layer 1: 純粋契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa`: `==`/`!=`・`<`/`<=`/`>`/`>=` を解決する `Eq`・`Ord` [プリミティブ比較は単一 Wasm 命令], `Hash`, `Display`, `Debug`；閉じたレコード・タプル・構造的バリアントへの `Eq`/`Ord`/`Hash`/`Debug` 自動構造導出)
 │   ├── prim/                     #   Layer 2: 1 型 1 ファイル実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
 │   ├── control/                  #   Layer 3: 制御と余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
 │   ├── collections/              #   Layer 4: メソッド中心コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, 統一 `map.rowa`, `set.rowa`)
@@ -87,5 +87,5 @@ lake build Rowa.Soundness
 │   ├── unit/                     #   ゼロホスト純粋単体テスト群 (`rowac test`)
 │   ├── e2e/                      #   WASI 0.3 実機コンポーネント検体および LSP stdio E2E
 │   └── run_tests.sh              #   全テスト・静的棄却・不動点一括実行ランナー
-└── Rowa/Soundness.lean           # Lean 4 機械検証証明 (`0 sorry`: 保存・進行・エフェクト安全性・リージョン非漏洩・`SpawnSafe`)
+└── Rowa/Soundness.lean           # Lean 4 機械検証証明 (`0 sorry`: コアスコープ付き行多相計算 [レコード・バリアント・開放/剛直エフェクト行・パラメトリック代入], 外側区切り 0/1/複数回再開深層ハンドラ, 並行ファイバインタリーブ付き Rank-2 `St<h>`・`AsyncScope<h>` リージョン隔離; WasmGC 出力と WIT Canonical ABI は 3 ステージ不動点 + Wasmtime E2E で検証)
 ```

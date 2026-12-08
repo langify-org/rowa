@@ -557,7 +557,7 @@ fn parseTyAtom() -> TyExpr {
             let eff = parseOptEffRow()
             TyArrow(elems, ret, eff)
           } else {
-            TyRecord(elems.mapIdx(fn(idx, t) => { label: "_" ++ intToStr(idx), ty: t }), None)
+            TyRecord(elems.mapIdx(fn(idx, t) => { label: `_${idx}`, ty: t }), None)
           }
         }
       } else {
@@ -873,7 +873,7 @@ fn parseAtomRaw() -> Expr {
           parseArgsRest([first, parseExpr()])
         }
         let _ = expect(")", "')'")
-        ERecLit(elems.mapIdx(fn(idx, ex) => { label: "_" ++ intToStr(idx), expr: ex }))
+        ERecLit(elems.mapIdx(fn(idx, ex) => { label: `_${idx}`, expr: ex }))
       } else {
         let _ = expect(")", "')'")
         first
@@ -973,18 +973,20 @@ fn parseBlockItems() -> Expr {
       wrapSpanFrom(startTok, ELetMut(name, tyOpt, val, cont))
     } else {
       let pat = parsePatAtom()
-      if eat(":") {
-        let _ = parseTyExpr()
-        ()
-      } else { () }
+      let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
       let _ = expect("=", "'='")
       let val = parseExpr()
       let _ = eat(";")
       let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
       let built = match pat {
-        PatVar(name) => ELetIn(name, val, cont),
-        PatWild => ELetIn("_", val, cont),
-        _ => EMatch(val, [{ pat: pat, guard: None, body: cont }])
+        PatVar(name) => ELetIn(name, tyOpt, val, cont),
+        PatWild => ELetIn("_", tyOpt, val, cont),
+        _ => {
+          match tyOpt {
+            None => EMatch(val, [{ pat: pat, guard: None, body: cont }]),
+            Some(_) => ELetIn("__let_pat", tyOpt, val, EMatch(EVar("__let_pat"), [{ pat: pat, guard: None, body: cont }]))
+          }
+        }
       }
       wrapSpanFrom(startTok, built)
     }
@@ -994,7 +996,7 @@ fn parseBlockItems() -> Expr {
     if Parse.peek(0).tag == "}" {
       e
     } else {
-      ELetIn("_seq", e, parseBlockItems())
+      ELetIn("_seq", None, e, parseBlockItems())
     }
   }
 }
@@ -1048,8 +1050,8 @@ fn buildPatParamNamesLoop(pats: Array<Pattern>, pfx: String, i: Int, acc: Array<
   } else {
     let nm = match pats[i] {
       PatVar(name) => name,
-      PatWild => pfx ++ "w" ++ intToStr(i),
-      _ => pfx ++ "p" ++ intToStr(i)
+      PatWild => `${pfx}w${i}`,
+      _ => `${pfx}p${i}`
     }
     buildPatParamNamesLoop(pats, pfx, i + 1, acc.push(nm))
   }
@@ -1162,7 +1164,7 @@ fn parsePatAtom() -> Pattern {
           parsePatArgsRest([first, parsePattern()])
         }
         let _ = expect(")", "')'")
-        PatRecord(elems.mapIdx(fn(idx, p) => { label: "_" ++ intToStr(idx), pat: p }))
+        PatRecord(elems.mapIdx(fn(idx, p) => { label: `_${idx}`, pat: p }))
       } else {
         let _ = expect(")", "')'")
         first

@@ -46,17 +46,17 @@ pub fn joinFlatScalar(a: FlatScalar, b: FlatScalar) -> FlatScalar {
 }
 
 pub fn joinFlatLists(xs: Array<FlatScalar>, ys: Array<FlatScalar>) -> Array<FlatScalar> {
-  let n = max(arrLen(xs), arrLen(ys))
+  let n = max(xs.len(), ys.len())
   let mut out: Array<FlatScalar> = []
   range(0, n, fn(i) => {
-      let item = if i < arrLen(xs) && i < arrLen(ys) {
+      let item = if i < xs.len() && i < ys.len() {
         joinFlatScalar(xs[i], ys[i])
-      } else if i < arrLen(xs) {
+      } else if i < xs.len() {
         xs[i]
       } else {
         ys[i]
       }
-      out = arrPush(out, item)
+      out = out.push(item)
   })
   out
 }
@@ -178,7 +178,7 @@ pub fn canonTyFlat(ct: CanonTy) -> Array<FlatScalar> {
     CTuple(fs, _, _) | CRecord(fs, _, _) => {
       fs.fold([], fn(acc, f) => acc.concat(canonTyFlat(f.ty)))
     },
-    CFlags(fs, _, _) => if arrLen(fs) == 0 { [] } else { [FSI32] },
+    CFlags(fs, _, _) => if fs.len() == 0 { [] } else { [FSI32] },
     CEnum(_, _, _, _, _, _) => [FSI32],
     COption(inn, _, _, _) => [FSI32].concat(canonTyFlat(inn)),
     CResult(okOpt, errOpt, _, _, _) => {
@@ -234,14 +234,14 @@ pub fn mkCanonRecord(rawFields: Array<{ witName: String, rowaName: String, ty: C
       let off = alignUp(cur, al)
       cur = off + sz
       maxAl = max(maxAl, al)
-      out = arrPush(out, { witName: rf.witName, rowaName: rf.rowaName, ty: rf.ty, offset: off })
+      out = out.push({ witName: rf.witName, rowaName: rf.rowaName, ty: rf.ty, offset: off })
   })
   let totalSz = alignUp(cur, maxAl)
   if isTuple { CTuple(out, totalSz, maxAl) } else { CRecord(out, totalSz, maxAl) }
 }
 
 pub fn mkCanonFlags(items: Array<{ witName: String, rowaName: String }>) -> CanonTy {
-  let n = arrLen(items)
+  let n = items.len()
   let sz = if n == 0 { 0 } else if n <= 8 { 1 } else if n <= 16 { 2 } else { 4 }
   let al = if sz == 0 { 1 } else { sz }
   CFlags(items, sz, al)
@@ -347,12 +347,12 @@ pub fn resolveNamedWitTyToCanon(reg: WitRegistry, curIface: WitInterface, rPasca
         },
         WTDFlags(items) => mkCanonFlags(items),
         WTDEnum(cases) => {
-          let dsz = discByteSize(arrLen(cases))
+          let dsz = discByteSize(cases.len())
           let cs = cases.map(fn(c) => { witName: c.witName, rowaCtor: c.rowaName })
           CEnum(curIface.canonId, td.witName, rowaTypeNm, cs, dsz, dsz)
         },
         WTDVariant(cases) => {
-          let dsz = discByteSize(arrLen(cases))
+          let dsz = discByteSize(cases.len())
           let initSt: { maxPA: Int, maxPS: Int, csOut: Array<CanonVariantCase> } = { maxPA: 1, maxPS: 0, csOut: [] }
           let folded = cases.fold(initSt, fn(st, c) => {
               match c.payload {
@@ -361,14 +361,14 @@ pub fn resolveNamedWitTyToCanon(reg: WitRegistry, curIface: WitInterface, rPasca
                   {
                     maxPA: max(st.maxPA, canonTyAlign(ct)),
                     maxPS: max(st.maxPS, canonTySize(ct)),
-                    csOut: arrPush(st.csOut, { witName: c.witName, rowaCtor: c.rowaName, payload: Some(ct) })
+                    csOut: st.csOut.push({ witName: c.witName, rowaCtor: c.rowaName, payload: Some(ct) })
                   }
                 },
                 None => {
                   {
                     maxPA: st.maxPA,
                     maxPS: st.maxPS,
-                    csOut: arrPush(st.csOut, { witName: c.witName, rowaCtor: c.rowaName, payload: None })
+                    csOut: st.csOut.push({ witName: c.witName, rowaCtor: c.rowaName, payload: None })
                   }
                 }
               }
@@ -426,19 +426,19 @@ pub fn rowaTyToCanonTy(reg: WitRegistry, lookup: Map<String, WitTypeLookupEntry>
     TBytes => CList(CU8),
     TArray(el) => CList(rowaTyToCanonTy(reg, lookup, el)),
     TEnum(nm, targs) => {
-      if nm == "Opt" && arrLen(targs) == 1 {
+      if nm == "Opt" && targs.len() == 1 {
         mkCanonOption(rowaTyToCanonTy(reg, lookup, targs[0]))
-      } else if nm == "Result" && arrLen(targs) == 2 {
+      } else if nm == "Result" && targs.len() == 2 {
         let okT = targs[0]
         let erT = targs[1]
         let okO = if isTyUnit(okT) { None } else { Some(rowaTyToCanonTy(reg, lookup, okT)) }
         let erO = if isTyUnit(erT) { None } else { Some(rowaTyToCanonTy(reg, lookup, erT)) }
         mkCanonResult(okO, erO)
-      } else if (nm == "Stream" || nm == "StreamWriter") && arrLen(targs) == 1 {
+      } else if (nm == "Stream" || nm == "StreamWriter") && targs.len() == 1 {
         let elT = targs[0]
         let elO = if isTyUnit(elT) { None } else if isTyInt(elT) { Some(CU8) } else { Some(rowaTyToCanonTy(reg, lookup, elT)) }
         mkCanonStream(elO)
-      } else if (nm == "Future" || nm == "FutureWriter") && arrLen(targs) == 1 {
+      } else if (nm == "Future" || nm == "FutureWriter") && targs.len() == 1 {
         let elT = targs[0]
         let elO = if isTyUnit(elT) { None } else { Some(rowaTyToCanonTy(reg, lookup, elT)) }
         mkCanonFuture(elO)
@@ -451,7 +451,7 @@ pub fn rowaTyToCanonTy(reg: WitRegistry, lookup: Map<String, WitTypeLookupEntry>
     },
     TRecord(row) => {
       let items = flattenRow(row).items
-      let isTup = arrLen(items) > 0 && items[0].label.startsWith("_")
+      let isTup = items.len() > 0 && items[0].label.startsWith("_")
       let rfs = items.mapIdx(fn(idx, it) => {
           let wn = if isTup { `${idx}` } else { it.label }
           { witName: wn, rowaName: it.label, ty: rowaTyToCanonTy(reg, lookup, it.ty) }
@@ -487,7 +487,7 @@ pub fn computeCanonFuncSig(paramTys: Array<CanonTy>, retOpt: Opt<CanonTy>, isAsy
     None => []
   }
   let maxFlatPs = if isAsync && isLower { 4 } else { 16 }
-  let indPs = arrLen(flatPs) > maxFlatPs
+  let indPs = flatPs.len() > maxFlatPs
 
   let mut curOff = 0
   let mut pAlign = 1
@@ -498,7 +498,7 @@ pub fn computeCanonFuncSig(paramTys: Array<CanonTy>, retOpt: Opt<CanonTy>, isAsy
       let off = alignUp(curOff, al)
       curOff = off + sz
       pAlign = max(pAlign, al)
-      pOffsets = arrPush(pOffsets, off)
+      pOffsets = pOffsets.push(off)
   })
   let pSize = alignUp(curOff, pAlign)
 
@@ -506,12 +506,12 @@ pub fn computeCanonFuncSig(paramTys: Array<CanonTy>, retOpt: Opt<CanonTy>, isAsy
   let rAlign = match retOpt { Some(rt) => canonTyAlign(rt), None => 1 }
 
   if isLower {
-    let usesRet = if isAsync { arrLen(flatRs) >= 1 } else { arrLen(flatRs) > 1 }
+    let usesRet = if isAsync { flatRs.len() >= 1 } else { flatRs.len() > 1 }
     let baseCorePs = if indPs { [VTI32] } else { flatPs.map(flatScalarToValType) }
-    let corePs = if usesRet { arrPush(baseCorePs, VTI32) } else { baseCorePs }
+    let corePs = if usesRet { baseCorePs.push(VTI32) } else { baseCorePs }
     let coreRs = if isAsync {
       [VTI32]
-    } else if usesRet || arrLen(flatRs) == 0 {
+    } else if usesRet || flatRs.len() == 0 {
       []
     } else {
       [flatScalarToValType(flatRs[0])]
@@ -550,10 +550,10 @@ pub fn computeCanonFuncSig(paramTys: Array<CanonTy>, retOpt: Opt<CanonTy>, isAsy
         coreResults: [VTI32]
       }
     } else {
-      let indRs = arrLen(flatRs) > 1
+      let indRs = flatRs.len() > 1
       let coreRs = if indRs {
         [VTI32]
-      } else if arrLen(flatRs) == 0 {
+      } else if flatRs.len() == 0 {
         []
       } else {
         [flatScalarToValType(flatRs[0])]
@@ -586,7 +586,7 @@ pub fn computeTaskReturnSig(retOpt: Opt<CanonTy>) -> CanonFuncSig {
     Some(rt) => canonTyFlat(rt),
     None => []
   }
-  let indPs = arrLen(flatPs) > 16
+  let indPs = flatPs.len() > 16
   let sz = match retOpt { Some(rt) => canonTySize(rt), None => 0 }
   let al = match retOpt { Some(rt) => canonTyAlign(rt), None => 1 }
   let corePs = if indPs { [VTI32] } else { flatPs.map(flatScalarToValType) }
@@ -625,11 +625,11 @@ pub fn witExportFuncName(ifc: WitInterface, wf: WitFunc) -> String {
 pub fn resolveWitFuncCanon(reg: WitRegistry, ifc: WitInterface, wf: WitFunc, isLower: Bool) -> CanonFuncSig {
   let mut ps: Array<CanonTy> = []
   match wf.kind {
-    WFMethod(rNm) => { ps = arrPush(ps, resolveResHandleCanon(reg, ifc, rNm, false)) },
+    WFMethod(rNm) => { ps = ps.push(resolveResHandleCanon(reg, ifc, rNm, false)) },
     _ => ()
   }
   wf.params.each(fn(p) => {
-      ps = arrPush(ps, resolveWitTyToCanon(reg, ifc, p.ty))
+      ps = ps.push(resolveWitTyToCanon(reg, ifc, p.ty))
   })
   let retOpt = match wf.retTy {
     Some(rt) => Some(resolveWitTyToCanon(reg, ifc, rt)),
@@ -739,18 +739,18 @@ fn canonTyNeedsMemOrRealloc(ct: CanonTy) -> { mem: Bool, realloc: Bool } {
 
 fn encodeCanonOpts(hasUtf8: Bool, memOpt: Opt<Int>, reallocOpt: Opt<Int>, isAsync: Bool, cbOpt: Opt<Int>) -> ByteSeq {
   let mut opts: Array<ByteSeq> = []
-  if hasUtf8 { opts = arrPush(opts, ByteSeq.one(0)) } else { () }
+  if hasUtf8 { opts = opts.push(ByteSeq.one(0)) } else { () }
   match memOpt {
-    Some(mIdx) => { opts = arrPush(opts, ByteSeq.one(3).concat(uleb128(mIdx))) },
+    Some(mIdx) => { opts = opts.push(ByteSeq.one(3).concat(uleb128(mIdx))) },
     None => ()
   }
   match reallocOpt {
-    Some(rIdx) => { opts = arrPush(opts, ByteSeq.one(4).concat(uleb128(rIdx))) },
+    Some(rIdx) => { opts = opts.push(ByteSeq.one(4).concat(uleb128(rIdx))) },
     None => ()
   }
-  if isAsync { opts = arrPush(opts, ByteSeq.one(6)) } else { () }
+  if isAsync { opts = opts.push(ByteSeq.one(6)) } else { () }
   match cbOpt {
-    Some(cbIdx) => { opts = arrPush(opts, ByteSeq.one(7).concat(uleb128(cbIdx))) },
+    Some(cbIdx) => { opts = opts.push(ByteSeq.one(7).concat(uleb128(cbIdx))) },
     None => ()
   }
   encodeVec(opts, fn(x) => x)
@@ -761,7 +761,7 @@ fn addSeedIfaceId(reg: WitRegistry, ifcId: String, cur: Array<WitInterface>) -> 
     cur
   } else {
     match lookupWitInterface(reg, ifcId) {
-      Some(ifc) => arrPush(cur, ifc),
+      Some(ifc) => cur.push(ifc),
       None => cur
     }
   }
@@ -779,31 +779,31 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
 
   let collectCanonIfaces = fn(ct: CanonTy, acc0: Array<WitInterface>) => {
     loop({ work: [ct], wi: 0, acc: acc0 }, fn(st) => {
-        if st.wi >= arrLen(st.work) {
+        if st.wi >= st.work.len() {
           Done(st.acc)
         } else {
           let nextSt = match st.work[st.wi] {
-            CList(el) => { work: arrPush(st.work, el), wi: st.wi + 1, acc: st.acc },
+            CList(el) => { work: st.work.push(el), wi: st.wi + 1, acc: st.acc },
             CTuple(fs, _, _) => {
-              let w1 = fs.fold(st.work, fn(w, f) => arrPush(w, f.ty))
+              let w1 = fs.fold(st.work, fn(w, f) => w.push(f.ty))
               { work: w1, wi: st.wi + 1, acc: st.acc }
             },
             CRecord(fs, _, _) => {
-              let w1 = fs.fold(st.work, fn(w, f) => arrPush(w, f.ty))
+              let w1 = fs.fold(st.work, fn(w, f) => w.push(f.ty))
               { work: w1, wi: st.wi + 1, acc: st.acc }
             },
-            COption(inn, _, _, _) => { work: arrPush(st.work, inn), wi: st.wi + 1, acc: st.acc },
+            COption(inn, _, _, _) => { work: st.work.push(inn), wi: st.wi + 1, acc: st.acc },
             CResult(okO, erO, _, _, _) => {
-              let w1 = match okO { Some(t) => arrPush(st.work, t), None => st.work }
-              let w2 = match erO { Some(t) => arrPush(w1, t), None => w1 }
+              let w1 = match okO { Some(t) => st.work.push(t), None => st.work }
+              let w2 = match erO { Some(t) => w1.push(t), None => w1 }
               { work: w2, wi: st.wi + 1, acc: st.acc }
             },
             CStream(elO, _) => {
-              let w1 = match elO { Some(t) => arrPush(st.work, t), None => st.work }
+              let w1 = match elO { Some(t) => st.work.push(t), None => st.work }
               { work: w1, wi: st.wi + 1, acc: st.acc }
             },
             CFuture(elO, _) => {
-              let w1 = match elO { Some(t) => arrPush(st.work, t), None => st.work }
+              let w1 = match elO { Some(t) => st.work.push(t), None => st.work }
               { work: w1, wi: st.wi + 1, acc: st.acc }
             },
             CEnum(ifcId, _, _, _, _, _) => {
@@ -811,7 +811,7 @@ fn collectNeededImportIfaces(reg: WitRegistry, spec: ComponentBuildSpec) -> Arra
             },
             CVariant(ifcId, _, _, cs, _, _, _) => {
               let acc1 = addSeedIfaceId(reg, ifcId, st.acc)
-              let w1 = cs.fold(st.work, fn(w, c) => match c.payload { Some(t) => arrPush(w, t), None => w })
+              let w1 = cs.fold(st.work, fn(w, c) => match c.payload { Some(t) => w.push(t), None => w })
               { work: w1, wi: st.wi + 1, acc: acc1 }
             },
             COwn(ifcId, _, _) => {
@@ -850,29 +850,29 @@ pub fn topoSortWitIfaces(reg: WitRegistry, seeds: Array<WitInterface>, strictDep
   let mut order: Array<WitInterface> = []
   let mut seen: Map<String, Bool> = Map.empty()
   let mut stack: Array<{ ifc: WitInterface, expanded: Bool }> = []
-  loop(arrLen(seeds) - 1, fn(si) => {
+  loop(seeds.len() - 1, fn(si) => {
       if si < 0 {
         Done(())
       } else {
-        stack = arrPush(stack, { ifc: seeds[si], expanded: false })
+        stack = stack.push({ ifc: seeds[si], expanded: false })
         Next(si - 1)
       }
   })
   repeat(fn() => {
-      if arrLen(stack) == 0 {
+      if stack.len() == 0 {
         Done(())
       } else {
-        let topIdx = arrLen(stack) - 1
+        let topIdx = stack.len() - 1
         let top = stack[topIdx]
         stack = stack.take(topIdx)
         if seen.has(top.ifc.canonId) {
           ()
         } else if top.expanded {
           seen = seen.set(top.ifc.canonId, true)
-          order = arrPush(order, top.ifc)
+          order = order.push(top.ifc)
         } else {
-          stack = arrPush(stack, { ifc: top.ifc, expanded: true })
-          loop(arrLen(top.ifc.types) - 1, fn(ti) => {
+          stack = stack.push({ ifc: top.ifc, expanded: true })
+          loop(top.ifc.types.len() - 1, fn(ti) => {
               if ti < 0 {
                 Done(())
               } else {
@@ -880,7 +880,7 @@ pub fn topoSortWitIfaces(reg: WitRegistry, seeds: Array<WitInterface>, strictDep
                   WTDUse(srcSpec, _) => {
                     if !seen.has(srcSpec) {
                       match lookupWitInterface(reg, srcSpec) {
-                        Some(depIfc) => { stack = arrPush(stack, { ifc: depIfc, expanded: false }) },
+                        Some(depIfc) => { stack = stack.push({ ifc: depIfc, expanded: false }) },
                         None => {
                           if strictDeps {
                             fail(`compose error: unknown transitive WIT interface '${srcSpec}'`)
@@ -911,7 +911,7 @@ fn emitWitTyInInstance(
   let pushDef = fn(defBytes: ByteSeq) => {
     let idx = refGet(nextIdxRef)
     refSet(nextIdxRef, idx + 1)
-    refSet(declsRef, arrPush(refGet(declsRef), ByteSeq.one(1).concat(defBytes)))
+    refSet(declsRef, refGet(declsRef).push(ByteSeq.one(1).concat(defBytes)))
     CVTypeIdx(idx)
   }
   match wt {
@@ -983,7 +983,7 @@ fn emitWitTyInInstance(
 }
 
 pub fn bytesToByteSeq(bs: Bytes) -> ByteSeq / {} {
-  ByteSeq.fromStr(bytesToStr(bs))
+  ByteSeq.fromStr(bs.toStr())
 }
 
 pub type WitOuterTypeRef = {
@@ -1006,7 +1006,7 @@ pub fn collectWitIfaceOuterTypeRefs(reg: WitRegistry, ifc: WitInterface) -> Arra
             },
             None => fail(`component encoder error: unknown WIT interface '${srcSpec}'`)
           }
-          refs = arrPush(refs, { rowaName: td0.rowaName, srcSpec: srcSpec, srcWitName: srcWitName })
+          refs = refs.push({ rowaName: td0.rowaName, srcSpec: srcSpec, srcWitName: srcWitName })
         },
         _ => ()
       }
@@ -1029,13 +1029,13 @@ pub fn encodeWitIfaceInstanceType(
       let pushLocalDef = fn(defBytes: ByteSeq) => {
         let idx = refGet(localNextRef)
         refSet(localNextRef, idx + 1)
-        refSet(declsRef, arrPush(refGet(declsRef), ByteSeq.one(1).concat(defBytes)))
+        refSet(declsRef, refGet(declsRef).push(ByteSeq.one(1).concat(defBytes)))
         idx
       }
       let pushLocalTypeExport = fn(expWitName: String, descBytes: ByteSeq) => {
         let idx = refGet(localNextRef)
         refSet(localNextRef, idx + 1)
-        refSet(declsRef, arrPush(refGet(declsRef), ByteSeq.concatAll([ByteSeq.one(4), ByteSeq.one(0), encodeName(expWitName), descBytes])))
+        refSet(declsRef, refGet(declsRef).push(ByteSeq.concatAll([ByteSeq.one(4), ByteSeq.one(0), encodeName(expWitName), descBytes])))
         idx
       }
 
@@ -1048,7 +1048,7 @@ pub fn encodeWitIfaceInstanceType(
               }
               let aliasLocalIdx = refGet(localNextRef)
               refSet(localNextRef, aliasLocalIdx + 1)
-              refSet(declsRef, arrPush(refGet(declsRef), ByteSeq.concatAll([ByteSeq.one(2), ByteSeq.one(3), ByteSeq.one(2), uleb128(1), uleb128(outerIdx)])))
+              refSet(declsRef, refGet(declsRef).push(ByteSeq.concatAll([ByteSeq.one(2), ByteSeq.one(3), ByteSeq.one(2), uleb128(1), uleb128(outerIdx)])))
               let expLocalIdx = pushLocalTypeExport(td.witName, ByteSeq.concatAll([ByteSeq.one(3), ByteSeq.one(0), uleb128(aliasLocalIdx)]))
               localTyByRowaName = localTyByRowaName.set(td.rowaName, expLocalIdx)
               match resolveNamedWitTyToCanon(reg, ifc, td.rowaName) {
@@ -1118,7 +1118,7 @@ pub fn encodeWitIfaceInstanceType(
           }
           let pEntries = wf.params.fold(initPEntries, fn(acc, p) => {
               let pv = emitWitTyInInstance(p.ty, localTyByRowaName, localResByRowaName, declsRef, localNextRef)
-              arrPush(acc, encodeName(p.witName).concat(encodeCompValRef(pv)))
+              acc.push(encodeName(p.witName).concat(encodeCompValRef(pv)))
           })
           let retVOpt = match wf.retTy {
             Some(rt) => Some(emitWitTyInInstance(rt, localTyByRowaName, localResByRowaName, declsRef, localNextRef)),
@@ -1131,7 +1131,7 @@ pub fn encodeWitIfaceInstanceType(
                 encodeCompResultList(retVOpt)
           ]))
           let expFnName = witExportFuncName(ifc, wf)
-          refSet(declsRef, arrPush(refGet(declsRef), ByteSeq.concatAll([ByteSeq.one(4), ByteSeq.one(0), encodeName(expFnName), ByteSeq.one(1), uleb128(fnTypeIdx)])))
+          refSet(declsRef, refGet(declsRef).push(ByteSeq.concatAll([ByteSeq.one(4), ByteSeq.one(0), encodeName(expFnName), ByteSeq.one(1), uleb128(fnTypeIdx)])))
       })
 
       ByteSeq.one(66).concat(encodeVec(refGet(declsRef), fn(x) => x))
@@ -1159,7 +1159,7 @@ pub fn encodeHostWitImportSections(
       let aliasedTypeCacheRef: Ref<Map<String, Int>> = refNew(Map.empty())
 
       let pushSection = fn(secId: Int, payload: ByteSeq) => {
-        refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
+        refSet(sectionsRef, refGet(sectionsRef).push(encodeSection(secId, payload)))
       }
 
       let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
@@ -1217,7 +1217,7 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
   let initHost = encodeHostWitImportSections(spec.reg, importIfaces, fn(ifc) => {
       spec.usedWitImports.fold([], fn(acc, uwi) => {
           match uwi {
-            UWIFunc(uIfc, wf, _) => if uIfc.canonId == ifc.canonId { arrPush(acc, wf) } else { acc },
+            UWIFunc(uIfc, wf, _) => if uIfc.canonId == ifc.canonId { acc.push(wf) } else { acc },
             UWIResDrop(_, _, _) => acc
           }
       })
@@ -1236,7 +1236,7 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       let compTypeCacheRef: Ref<Map<String, Int>> = refNew(Map.empty())
 
       let pushSection = fn(secId: Int, payload: ByteSeq) => {
-        refSet(sectionsRef, arrPush(refGet(sectionsRef), encodeSection(secId, payload)))
+        refSet(sectionsRef, refGet(sectionsRef).push(encodeSection(secId, payload)))
       }
 
       let ensureAliasedIfaceType = fn(ifcId: String, witTypeName: String) => {
@@ -1419,7 +1419,7 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
         pushSection(8, encodeVec([canonBytes], fn(x) => x))
         let fIdx = refGet(nextCoreFuncIdx)
         refSet(nextCoreFuncIdx, fIdx + 1)
-        refSet(cmCoreExportsRef, arrPush(refGet(cmCoreExportsRef), { name: exportName, funcIdx: fIdx }))
+        refSet(cmCoreExportsRef, refGet(cmCoreExportsRef).push({ name: exportName, funcIdx: fIdx }))
       }
 
       if spec.usesAsyncRuntime {
@@ -1536,27 +1536,27 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
       pushSection(2, encodeVec([envInstBytes], fn(x) => x))
       let envInstIdx = refGet(nextCoreInstIdx)
       refSet(nextCoreInstIdx, envInstIdx + 1)
-      instArgs = arrPush(instArgs, ByteSeq.concatAll([encodeName("env"), ByteSeq.one(18), uleb128(envInstIdx)]))
+      instArgs = instArgs.push(ByteSeq.concatAll([encodeName("env"), ByteSeq.one(18), uleb128(envInstIdx)]))
 
-      if arrLen(wasiCoreExports) > 0 {
+      if wasiCoreExports.len() > 0 {
         let wasiInstBytes = ByteSeq.one(1).concat(encodeVec(wasiCoreExports, fn(ex) => {
               ByteSeq.concatAll([encodeName(ex.name), ByteSeq.one(0), uleb128(ex.funcIdx)])
         }))
         pushSection(2, encodeVec([wasiInstBytes], fn(x) => x))
         let wasiInstIdx = refGet(nextCoreInstIdx)
         refSet(nextCoreInstIdx, wasiInstIdx + 1)
-        instArgs = arrPush(instArgs, ByteSeq.concatAll([encodeName("wasi"), ByteSeq.one(18), uleb128(wasiInstIdx)]))
+        instArgs = instArgs.push(ByteSeq.concatAll([encodeName("wasi"), ByteSeq.one(18), uleb128(wasiInstIdx)]))
       } else { () }
 
       let cmCoreExports = refGet(cmCoreExportsRef)
-      if arrLen(cmCoreExports) > 0 {
+      if cmCoreExports.len() > 0 {
         let cmInstBytes = ByteSeq.one(1).concat(encodeVec(cmCoreExports, fn(ex) => {
               ByteSeq.concatAll([encodeName(ex.name), ByteSeq.one(0), uleb128(ex.funcIdx)])
         }))
         pushSection(2, encodeVec([cmInstBytes], fn(x) => x))
         let cmInstIdx = refGet(nextCoreInstIdx)
         refSet(nextCoreInstIdx, cmInstIdx + 1)
-        instArgs = arrPush(instArgs, ByteSeq.concatAll([encodeName("cm"), ByteSeq.one(18), uleb128(cmInstIdx)]))
+        instArgs = instArgs.push(ByteSeq.concatAll([encodeName("cm"), ByteSeq.one(18), uleb128(cmInstIdx)]))
       } else { () }
 
       let mainInstBytes = ByteSeq.concatAll([ByteSeq.one(0), uleb128(1), encodeVec(instArgs, fn(x) => x)])
@@ -1621,7 +1621,7 @@ pub fn assembleComponentBytes(spec: ComponentBuildSpec) -> Bytes {
                   let sub = canonTyNeedsMemOrRealloc(ct)
                   let vr = emitTopCanonRefRec(ct)
                   {
-                    refs: arrPush(acc.refs, encodeName(p.witName).concat(encodeCompValRef(vr))),
+                    refs: acc.refs.push(encodeName(p.witName).concat(encodeCompValRef(vr))),
                     mem: acc.mem || sub.mem,
                     realloc: acc.realloc || sub.realloc
                   }

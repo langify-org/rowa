@@ -45,7 +45,109 @@ pub fn emptySpan() -> Span {
   { line: 0, col: 0, endCol: 0 }
 }
 
-pub fn formatDiagnostic(filePath: String, src: String, sp: Span, msg: String) -> String {
+fn skipAsciiDigits(s: String, n: Int, startIdx: Int) -> Int {
+  loop(startIdx, fn(i) => {
+      if i >= n {
+        Done(i)
+      } else {
+        let b = s.byteAt(i)
+        if b >= 48 && b <= 57 { Next(i + 1) } else { Done(i) }
+      }
+  })
+}
+
+pub fn demangleIdent(name: String) -> String {
+  let n = name.len()
+  if !name.startsWith("__") {
+    name
+  } else if name.startsWith("__inh$") {
+    let rest = name.slice(6, n)
+    let dIdx = rest.indexOf("$")
+    if dIdx > 0 {
+      `${demangleIdent(rest.slice(0, dIdx))}.${rest.slice(dIdx + 1, rest.len())}`
+    } else {
+      name
+    }
+  } else if name.startsWith("__impl$") {
+    let rest = name.slice(7, n)
+    let d1 = rest.indexOf("$")
+    if d1 > 0 {
+      let rest2 = rest.slice(d1 + 1, rest.len())
+      let d2 = rest2.indexOf("$")
+      if d2 > 0 {
+        `${demangleIdent(rest2.slice(0, d2))}.${rest2.slice(d2 + 1, rest2.len())}`
+      } else {
+        name
+      }
+    } else {
+      name
+    }
+  } else if name.startsWith("__wit_exp$") {
+    let rest = name.slice(10, n)
+    let dIdx = rest.indexOf("$")
+    if dIdx > 0 {
+      `${rest.slice(0, dIdx)}.${rest.slice(dIdx + 1, rest.len())}`
+    } else {
+      name
+    }
+  } else {
+    let pfxLen = if name.startsWith("__Tr") {
+      4
+    } else if n > 3 {
+      match name.byteAt(2) {
+        109 | 84 | 78 | 67 | 69 => 3,
+        _ => 0
+      }
+    } else {
+      0
+    }
+    if pfxLen > 0 {
+      let afterDigits = skipAsciiDigits(name, n, pfxLen)
+      if afterDigits > pfxLen && afterDigits < n && name.byteAt(afterDigits) == 95 {
+        name.slice(afterDigits + 1, n)
+      } else {
+        name
+      }
+    } else {
+      name
+    }
+  }
+}
+
+fn isMangleTokenByte(b: Int) -> Bool {
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+  b == 95 || b == 36 || b == 58 || b == 47 || b == 45 || b == 64 || b == 35
+}
+
+pub fn demangleDiagnosticText(msg: String) -> String {
+  let n = msg.len()
+  loop({ idx: 0, segStart: 0, acc: "" }, fn(st) => {
+      if st.idx + 3 >= n {
+        if st.segStart == 0 {
+          Done(msg)
+        } else {
+          Done(st.acc ++ msg.slice(st.segStart, n))
+        }
+      } else if msg.byteAt(st.idx) == 95 && msg.byteAt(st.idx + 1) == 95 {
+        let endIdx = loop(st.idx + 2, fn(j) => {
+            if j >= n || !isMangleTokenByte(msg.byteAt(j)) { Done(j) } else { Next(j + 1) }
+        })
+        let tok = msg.slice(st.idx, endIdx)
+        let dem = demangleIdent(tok)
+        if dem == tok {
+          Next({ ...st, idx: endIdx })
+        } else {
+          let nextAcc = st.acc ++ msg.slice(st.segStart, st.idx) ++ dem
+          Next({ idx: endIdx, segStart: endIdx, acc: nextAcc })
+        }
+      } else {
+        Next({ ...st, idx: st.idx + 1 })
+      }
+  })
+}
+
+pub fn formatDiagnostic(filePath: String, src: String, sp: Span, rawMsg: String) -> String {
+  let msg = demangleDiagnosticText(rawMsg)
   let filePfx = if filePath.len() > 0 { `${filePath}:` } else { "" }
   if sp.line <= 0 {
     if filePath.len() > 0 { `${filePath}: ${msg}` } else { msg }
