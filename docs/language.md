@@ -42,4 +42,4 @@ Working hypotheses simplified or replaced whenever practice exposes friction, pr
 
 - **Surface syntax and module ergonomics**: `import` and visibility forms, operator and trait-derivation sugar, entrypoint and package layout conventions
 - **Standard library and WIT mapping**: Primitive, resource, and async channel representation details, `std/` layering, and method API ergonomics
-- **Intermediate representations and runtime strategy**: Compiler IR staging, CPS and exception lowering, WasmGC memory and channel layouts, and non-normative backend optimization passes (such as higher-order beta-inlining and lexical tail-resumptive handler specialization)
+- **Intermediate representations and runtime strategy**: Compiler IR staging, CPS and exception lowering, WasmGC memory and channel layouts, and non-normative backend optimization passes (such as higher-order beta-inlining, lexical tail-resumptive handler specialization, and prefix-copy array append fusion)

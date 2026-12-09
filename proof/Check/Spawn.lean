@@ -478,12 +478,15 @@ mutual
             let subDir0 := tArgs.foldl (fun acc t => mergeCallableSummary acc t.direct) {}
             let subCall := guardCallable e (tArgs.foldl (fun acc t => mergeCallableSummary acc t.callable) {})
             let dir := match bName, tArgs with
-              | "runSt", [th] | "asyncScope", [th] | "asyncSpawnBg", [th]
-              | "asyncSpawn", [_, th] => mergeCallableSummary subDir0 th.callable
+              | "__rt_run_st", [th]
+              | "__rt_run_st_array", [th] | "__rt_run_st_i8_array", [th]
+              | "__rt_async_scope", [th]
+              | "__rt_fiber_spawn_bg", [th]
+              | "__rt_task_spawn", [_, th] => mergeCallableSummary subDir0 th.callable
               | _, _ => subDir0
             let sp := match bName, tArgs with
-              | "asyncSpawn", [_, th]
-              | "asyncSpawnBg", [th] =>
+              | "__rt_task_spawn", [_, th]
+              | "__rt_fiber_spawn_bg", [th] =>
                   mergeSpawnRes subSpawn {
                     effs := th.callable.effs
                     paramIdxs := th.callable.paramIdxs

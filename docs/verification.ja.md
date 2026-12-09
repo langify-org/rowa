@@ -67,7 +67,7 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 - **操作多相ハンドラ**: Core IR の節が明示する負の剛体変数（`tyVars` / `rowVars`）のスコープと非シャドウイングを検査したうえで、`tyLam` / `rowLam` と局所 CPS へ降下してスコーレム漏洩を防ぐ（`Boundary.tamper_op_poly_skolem_escape_rejected` / `Boundary.tamper_clause_skolem_shadow_rejected`）。
 - **可変束縛（`let mut`）**: セル専用ラベル `Local(x)$id` の状態渡し `handle`（`get` / `set`）と、セル非捕捉呼び出しを包む `mask` へ降下する（`Boundary.tamper_let_mut_wrong_write_rejected`）。
 - **パターン分岐（`match`）**: 名目 `enum` の 1 段展開 `nominalElim` と `matchVar` / `absurdVar` / `ifElse` の決定木へ降下し、網羅されない分岐にはカーネル項が存在しない構成とする（`Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`）。
-- **Rank-2 リージョンと `spawn` ファイバ線形性**: `runSt` と `asyncScope` はリージョン `h` を量化する System F の `tyLam` と能力ラベル `Region(St)$r<h>` / `Region(AsyncScope)$r<h>` のスコープ付き `handle` へ降下し、`Ref<h, T>`・`Task<h, T>` や `{ St<h> }` クロージャの脱出を遮断する（`Boundary.tamper_runSt_region_escape_rejected` / `Boundary.tamper_asyncScope_region_escape_rejected`）。さらに `proof/Check/Spawn.lean` が関数間不動点と `mask` 深さ付きフレームスタックを独立に再検査し、非末尾再開・multi-shot ハンドラおよび `mask` 経由の非携帯ハンドラ捕捉が `asyncSpawn` / `asyncSpawnBg` を跨ぐことを拒否する（`Boundary.tamper_spawn_control_escape_rejected` / `Boundary.tamper_spawn_masked_escape_rejected`）。
+- **Rank-2 リージョンと `spawn` ファイバ線形性**: `__rt_run_st*` と `__rt_async_scope`（`std` の `runSt`・`asyncScope`）はリージョン `h` を量化する System F の `tyLam` と能力ラベル `Region(St)$r<h>` / `Region(AsyncScope)$r<h>` のスコープ付き `handle` へ降下し、`Ref<h, T>`・`Task<h, T>`・`WasmArray<h, T>` や `{ St<h> }` クロージャの脱出を遮断する（`Boundary.tamper_runSt_region_escape_rejected` / `Boundary.tamper_asyncScope_region_escape_rejected`）。さらに `proof/Check/Spawn.lean` が関数間不動点と `mask` 深さ付きフレームスタックを独立に再検査し、非末尾再開・multi-shot ハンドラおよび `mask` 経由の非携帯ハンドラ捕捉が `__rt_task_spawn` / `__rt_fiber_spawn_bg` を跨ぐことを拒否する（`Boundary.tamper_spawn_control_escape_rejected` / `Boundary.tamper_spawn_masked_escape_rejected`）。
 
 ## 信頼境界と未証明の範囲
 
@@ -93,6 +93,6 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 過大な主張を避けるため、現在の機械証明と翻訳検証が対象外としている境界を明記する。
 
 - **降下の意味保存**: `lowerExpr` が元の関数と操作的意味を保存することは証明していない。特に multi-shot ハンドラ外側の `let mut` は、実機と `Eval.lean` では `resume` ごとに捕捉時の値へ巻き戻る一方、状態渡しハンドラへの降下では分岐間で状態が引き継がれる（型健全性のみ一致）。
-- **`PrimOp` 仮定と `spawn` 線形性再検査の位置づけ**: `runSt` / `asyncScope` のリージョン境界自体は `tyLam` と能力ラベル `handle` でカーネル検査される一方、`refNew`・`refGet`・`refSet`・`asyncSpawn`・チャネル等の個別操作は核計算の専用構文ではなく `primIntrinsic` 仮定（段階 B）として表現される。また核計算の `.spawn` 規則（`SpawnSafe`）は開放エフェクト行を許さないため、開放行を含む実プログラムの `spawn` ハンドラ線形性再検査は `checkCalculusExpr` 外の `proof/Check/Spawn.lean`（未証明チェッカ）が担う。
+- **`PrimOp` 仮定と `spawn` 線形性再検査の位置づけ**: `__rt_run_st*` / `__rt_async_scope` のリージョン境界自体は `tyLam` と能力ラベル `handle` でカーネル検査される一方、`__wasm_*`・`__cm_*`・`__rt_task_*` 等の個別組み込み命令は核計算の専用構文ではなく `primIntrinsic` 仮定（段階 B）として表現される。また核計算の `.spawn` 規則（`SpawnSafe`）は開放エフェクト行を許さないため、開放行を含む実プログラムの `spawn` ハンドラ線形性再検査は `checkCalculusExpr` 外の `proof/Check/Spawn.lean`（未証明チェッカ）が担う。
 - **全関数結合と停止性**: 翻訳検証は関数単位であり、`topFnRef` / `traitMethod` 仮定をプログラム全体でリンク消去する定理や、一般再帰・ループの停止性証明は持たない。
 - **Wasm 生成コードの形式等価**: Core IR から WebAssembly バイナリへの変換正当性は定理証明ではなく、参照評価器との Differential Conformance と 3 ステージ自己ホスト不動点による経験的検証で担保している。

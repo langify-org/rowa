@@ -31,6 +31,8 @@ inductive Val where
   | varVal  (ctor : String) (payload : Val)
   | enumVal (enumName ctor : String) (args : List Val)
   | refVal  (addr : Nat)
+  | rawArr  (addr : Nat)
+  | rawBytes (addr : Nat)
   | fnRef   (name : String)
   | clos    (params : List String) (body : DumpExpr)
             (locals : List (String × Val)) (muts : List (String × Nat))
@@ -386,72 +388,117 @@ private def evalPrimValues (op : String) (vargs : List Val) (st : EvalStore) : E
       let i := idx.toInt
       if i >= 0 && i.toNat < xs.size then .ok (.done xs[i.toNat]! st)
       else .error s!"arrGet index out of bounds: {i}"
-  | "arrLen", [.arr xs] => .ok (.done (.int (Int32.ofInt (Int.ofNat xs.size))) st)
-  | "arrPush", [.arr xs, v] => .ok (.done (.arr (xs.push v)) st)
-  | "arrSet", [.arr xs, .int idx, v] =>
-      let i := idx.toInt
-      if i >= 0 && i.toNat < xs.size then .ok (.done (.arr (xs.set! i.toNat v)) st)
-      else .error s!"arrSet index out of bounds: {i}"
-  | "strLen", [.str bs] => .ok (.done (.int (Int32.ofInt (Int.ofNat bs.size))) st)
-  | "strEq", [.str a, .str b] => .ok (.done (.bool (a == b)) st)
-  | "strByteAt", [.str bs, .int idx] =>
-      let i := idx.toInt
-      if i >= 0 && i.toNat < bs.size then .ok (.done (.int (Int32.ofInt (Int.ofNat bs[i.toNat]!.toNat))) st)
-      else .error s!"strByteAt index out of bounds: {i}"
-  | "strSlice", [.str bs, .int lo, .int hi] =>
-      let a := max 0 lo.toInt |>.toNat
-      let b := min bs.size (max a (max 0 hi.toInt |>.toNat))
-      let a' := min a b
-      let sub := bs.extract a' b
-      .ok (.done (.str sub) st)
-  | "strFromByte", [.int b] =>
-      let byte : UInt8 := UInt8.ofNat (b.toInt.toNat % 256)
-      .ok (.done (.str (ByteArray.mk #[byte])) st)
-  | "intToStr", [.int n] => .ok (.done (.str (toString n.toInt).toUTF8) st)
-  | "int64ToStr", [.int64 n] => .ok (.done (.str (toString n.toInt).toUTF8) st)
-  | "intToInt64", [.int n] => .ok (.done (.int64 (Int64.ofInt n.toInt)) st)
-  | "int64ToInt", [.int64 n] => .ok (.done (.int (Int32.ofInt n.toInt)) st)
-  | "intToFloat", [.int n] => .ok (.done (.float (Float.ofInt n.toInt)) st)
-  | "int64ToFloat", [.int64 n] => .ok (.done (.float (Float.ofInt n.toInt)) st)
-  | "floatToInt", [.float x] =>
+  | "__wasm_array_len", [.arr xs] =>
+      .ok (.done (.int (Int32.ofInt (Int.ofNat xs.size))) st)
+  | "__wasm_array_new_default", [.int len] =>
+      let n := len.toInt
+      if n < 0 then .error s!"__wasm_array_new_default negative length: {n}"
+      else
+        let addr := st.heap.size
+        let initArr := Array.replicate n.toNat Val.unit
+        .ok (.done (.rawArr addr) { st with heap := st.heap.push (.arr initArr) })
+  | "__wasm_array_set", [.rawArr addr, .int idx, v] =>
+      if h : addr < st.heap.size then
+        match st.heap[addr] with
+        | .arr xs =>
+            let i := idx.toInt
+            if i >= 0 && i.toNat < xs.size then
+              .ok (.done .unit { st with heap := st.heap.set! addr (.arr (xs.set! i.toNat v)) })
+            else .error s!"__wasm_array_set index out of bounds: {i}"
+        | _ => .error "__wasm_array_set: invalid raw array handle"
+      else .error "__wasm_array_set: invalid address"
+  | "__wasm_array_copy", [.rawArr addr, .int dstOff, .arr src, .int srcOff, .int cnt] =>
+      if h : addr < st.heap.size then
+        match st.heap[addr] with
+        | .arr dst =>
+            let d0 := dstOff.toInt
+            let s0 := srcOff.toInt
+            let c := cnt.toInt
+            if d0 >= 0 && s0 >= 0 && c >= 0 &&
+               d0.toNat + c.toNat <= dst.size && s0.toNat + c.toNat <= src.size then
+              let dst' := (List.range c.toNat).foldl (fun acc k =>
+                  acc.set! (d0.toNat + k) src[s0.toNat + k]!
+                ) dst
+              .ok (.done .unit { st with heap := st.heap.set! addr (.arr dst') })
+            else .error "__wasm_array_copy: slice out of bounds"
+        | _ => .error "__wasm_array_copy: invalid raw array handle"
+      else .error "__wasm_array_copy: invalid address"
+  | "__wasm_i8_array_new_default", [.int len] =>
+      let n := len.toInt
+      if n < 0 then .error s!"__wasm_i8_array_new_default negative length: {n}"
+      else
+        let addr := st.heap.size
+        let initBs := ByteArray.mk (Array.replicate n.toNat 0)
+        .ok (.done (.rawBytes addr) { st with heap := st.heap.push (.bytes initBs) })
+  | "__wasm_i8_array_set", [.rawBytes addr, .int idx, .int b] =>
+      if h : addr < st.heap.size then
+        match st.heap[addr] with
+        | .bytes bs =>
+            let i := idx.toInt
+            if i >= 0 && i.toNat < bs.size then
+              let byte : UInt8 := UInt8.ofNat (b.toInt.toNat % 256)
+              let bs' := ByteArray.mk (bs.data.set! i.toNat byte)
+              .ok (.done .unit { st with heap := st.heap.set! addr (.bytes bs') })
+            else .error s!"__wasm_i8_array_set index out of bounds: {i}"
+        | _ => .error "__wasm_i8_array_set: invalid raw byte array handle"
+      else .error "__wasm_i8_array_set: invalid address"
+  | "__wasm_i8_array_copy", [.rawBytes addr, .int dstOff, .bytes src, .int srcOff, .int cnt] =>
+      if h : addr < st.heap.size then
+        match st.heap[addr] with
+        | .bytes dst =>
+            let d0 := dstOff.toInt
+            let s0 := srcOff.toInt
+            let c := cnt.toInt
+            if d0 >= 0 && s0 >= 0 && c >= 0 &&
+               d0.toNat + c.toNat <= dst.size && s0.toNat + c.toNat <= src.size then
+              let data' := (List.range c.toNat).foldl (fun acc k =>
+                  acc.set! (d0.toNat + k) src.data[s0.toNat + k]!
+                ) dst.data
+              .ok (.done .unit { st with heap := st.heap.set! addr (.bytes (ByteArray.mk data')) })
+            else .error "__wasm_i8_array_copy: slice out of bounds"
+        | _ => .error "__wasm_i8_array_copy: invalid raw byte array handle"
+      else .error "__wasm_i8_array_copy: invalid address"
+  | "__wasm_i64_extend_i32_s", [.int n] =>
+      .ok (.done (.int64 (Int64.ofInt n.toInt)) st)
+  | "__wasm_i32_wrap_i64", [.int64 n] =>
+      .ok (.done (.int (Int32.ofInt n.toInt)) st)
+  | "__wasm_f64_convert_i32_s", [.int n] =>
+      .ok (.done (.float (Float.ofInt n.toInt)) st)
+  | "__wasm_f64_convert_i64_s", [.int64 n] =>
+      .ok (.done (.float (Float.ofInt n.toInt)) st)
+  | "__wasm_i32_trunc_sat_f64_s", [.float x] =>
       let i : Int := if x < 0.0 then -((-x).toUInt64.toNat) else x.toUInt64.toNat
       .ok (.done (.int (Int32.ofInt i)) st)
-  | "floatToInt64", [.float x] =>
+  | "__wasm_i64_trunc_sat_f64_s", [.float x] =>
       let i : Int := if x < 0.0 then -((-x).toUInt64.toNat) else x.toUInt64.toNat
       .ok (.done (.int64 (Int64.ofInt i)) st)
-  | "floatToBits", [.float x] => .ok (.done (.int64 (Int64.ofBitVec x.toBits.toBitVec)) st)
-  | "floatFromBits", [.int64 n] => .ok (.done (.float (Float.ofBits (UInt64.ofBitVec n.toBitVec))) st)
-  | "floatAbs", [.float x] => .ok (.done (.float x.abs) st)
-  | "floatSqrt", [.float x] => .ok (.done (.float x.sqrt) st)
-  | "floatFloor", [.float x] => .ok (.done (.float x.floor) st)
-  | "floatCeil", [.float x] => .ok (.done (.float x.ceil) st)
-  | "floatTrunc", [.float x] => .ok (.done (.float (if x < 0.0 then -((-x).floor) else x.floor)) st)
-  | "bytesFromArray", [.arr xs] =>
-      let bs := xs.foldl (fun acc v =>
-          match v with
-          | .int b => acc.push (UInt8.ofNat (b.toInt.toNat % 256))
-          | _ => acc
-        ) ByteArray.empty
-      .ok (.done (.bytes bs) st)
-  | "bytesToArray", [.bytes bs] =>
-      let xs := bs.data.map (fun b => Val.int (Int32.ofInt (Int.ofNat b.toNat)))
-      .ok (.done (.arr xs) st)
-  | "bytesLen", [.bytes bs] => .ok (.done (.int (Int32.ofInt (Int.ofNat bs.size))) st)
-  | "bytesGet", [.bytes bs, .int idx] =>
+  | "__wasm_i64_reinterpret_f64", [.float x] =>
+      .ok (.done (.int64 (Int64.ofBitVec x.toBits.toBitVec)) st)
+  | "__wasm_f64_reinterpret_i64", [.int64 n] =>
+      .ok (.done (.float (Float.ofBits (UInt64.ofBitVec n.toBitVec))) st)
+  | "__wasm_f64_abs", [.float x] => .ok (.done (.float x.abs) st)
+  | "__wasm_f64_sqrt", [.float x] => .ok (.done (.float x.sqrt) st)
+  | "__wasm_f64_floor", [.float x] => .ok (.done (.float x.floor) st)
+  | "__wasm_f64_ceil", [.float x] => .ok (.done (.float x.ceil) st)
+  | "__wasm_f64_trunc", [.float x] =>
+      .ok (.done (.float (if x < 0.0 then -((-x).floor) else x.floor)) st)
+  | "__wasm_i8_array_len", [.bytes bs] =>
+      .ok (.done (.int (Int32.ofInt (Int.ofNat bs.size))) st)
+  | "__wasm_i8_array_get_u", [.bytes bs, .int idx] =>
       let i := idx.toInt
       if i >= 0 && i.toNat < bs.size then .ok (.done (.int (Int32.ofInt (Int.ofNat bs[i.toNat]!.toNat))) st)
-      else .error s!"bytesGet out of bounds: {i}"
-  | "strToBytes", [.str bs] => .ok (.done (.bytes bs) st)
-  | "bytesToStr", [.bytes bs] => .ok (.done (.str bs) st)
-  | "refNew", [v] =>
+      else .error s!"__wasm_i8_array_get_u out of bounds: {i}"
+  | "__rt_str_to_bytes", [.str bs] => .ok (.done (.bytes bs) st)
+  | "__rt_bytes_to_str", [.bytes bs] => .ok (.done (.str bs) st)
+  | "__wasm_struct_new_ref", [v] =>
       let addr := st.heap.size
       .ok (.done (.refVal addr) { st with heap := st.heap.push v })
-  | "refGet", [.refVal addr] =>
+  | "__wasm_struct_get_ref", [.refVal addr] =>
       if h : addr < st.heap.size then .ok (.done st.heap[addr] st)
-      else .error s!"refGet invalid address {addr}"
-  | "refSet", [.refVal addr, v] =>
+      else .error s!"__wasm_struct_get_ref invalid address {addr}"
+  | "__wasm_struct_set_ref", [.refVal addr, v] =>
       if h : addr < st.heap.size then .ok (.done .unit { st with heap := st.heap.set! addr v })
-      else .error s!"refSet invalid address {addr}"
+      else .error s!"__wasm_struct_set_ref invalid address {addr}"
   | _, [v₁, v₂] => do
       let r ← evalBinOpPrim op v₁ v₂
       .ok (.done r st)
@@ -525,9 +572,31 @@ mutual
               | .bool true => .ok (.done (.bool true) st₁)
               | .bool false => evalExpr fuel' prog env r st₁
               | _ => .error "or expects Bool"
-        | .prim "runSt" _ [thunkE] _ =>
+        | .prim "__rt_run_st" _ [thunkE] _ =>
             bindOutcome fuel' (evalExpr fuel' prog env thunkE st) fun vt st₁ =>
               applyCallee fuel' prog env.curPrompt vt [] st₁
+        | .prim "__rt_run_st_array" _ [thunkE] _ =>
+            bindOutcome fuel' (evalExpr fuel' prog env thunkE st) fun vt st₁ =>
+              bindOutcome fuel' (applyCallee fuel' prog env.curPrompt vt [] st₁) fun vRes st₂ =>
+                match vRes with
+                | .rawArr addr =>
+                    if h : addr < st₂.heap.size then
+                      match st₂.heap[addr] with
+                      | .arr xs => .ok (.done (.arr xs) st₂)
+                      | _ => .error "__rt_run_st_array: corrupt raw array slot"
+                    else .error "__rt_run_st_array: invalid address"
+                | _ => .error "__rt_run_st_array: thunk did not return WasmArray"
+        | .prim "__rt_run_st_i8_array" _ [thunkE] _ =>
+            bindOutcome fuel' (evalExpr fuel' prog env thunkE st) fun vt st₁ =>
+              bindOutcome fuel' (applyCallee fuel' prog env.curPrompt vt [] st₁) fun vRes st₂ =>
+                match vRes with
+                | .rawBytes addr =>
+                    if h : addr < st₂.heap.size then
+                      match st₂.heap[addr] with
+                      | .bytes bs => .ok (.done (.bytes bs) st₂)
+                      | _ => .error "__rt_run_st_i8_array: corrupt raw byte array slot"
+                    else .error "__rt_run_st_i8_array: invalid address"
+                | _ => .error "__rt_run_st_i8_array: thunk did not return WasmI8Array"
         | .prim op _ argEs _ =>
             evalList fuel' prog env argEs st fun vargs st₁ =>
               evalPrimValues op vargs st₁

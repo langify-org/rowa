@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), range, Map } from "std"
+import { Opt(..), Step(..), range, refNew, refGet, refSet, Map } from "std"
 import { fail, Span, Diag } from "../diag.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, findEnumByCtor } from "./types.rowa"
@@ -49,6 +49,7 @@ fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkEx
 fn resolveTypeHeadKeyByName(ctx: InferCtx, upperName: String) -> Opt<String> {
   match upperName {
     "Int" | "Int64" | "Float" | "Bool" | "String" | "Bytes" | "Array" | "Unit" | "Ref" |
+    "WasmArray" | "WasmI8Array" |
     "Stream" | "StreamWriter" | "Future" | "FutureWriter" | "AsyncScope" | "Task" => Some(upperName),
     _ => {
       if ctx.enums.has(upperName) {
@@ -232,39 +233,30 @@ pub type MonoIntrinsicSpec = {
 
 pub fn monoIntrinsicSpecs() -> Array<MonoIntrinsicSpec> {
   [
-    { name: "strLen", params: [TStr], ret: TInt },
-    { name: "strEq", params: [TStr, TStr], ret: TBool },
-    { name: "strByteAt", params: [TStr, TInt], ret: TInt },
-    { name: "strSlice", params: [TStr, TInt, TInt], ret: TStr },
-    { name: "strFromByte", params: [TInt], ret: TStr },
-    { name: "intToStr", params: [TInt], ret: TStr },
-    { name: "int64ToStr", params: [TInt64], ret: TStr },
-    { name: "intToInt64", params: [TInt], ret: TInt64 },
-    { name: "int64ToInt", params: [TInt64], ret: TInt },
-    { name: "intToFloat", params: [TInt], ret: TFloat },
-    { name: "int64ToFloat", params: [TInt64], ret: TFloat },
-    { name: "floatToInt", params: [TFloat], ret: TInt },
-    { name: "floatToInt64", params: [TFloat], ret: TInt64 },
-    { name: "floatToBits", params: [TFloat], ret: TInt64 },
-    { name: "floatFromBits", params: [TInt64], ret: TFloat },
-    { name: "floatAbs", params: [TFloat], ret: TFloat },
-    { name: "floatSqrt", params: [TFloat], ret: TFloat },
-    { name: "floatFloor", params: [TFloat], ret: TFloat },
-    { name: "floatCeil", params: [TFloat], ret: TFloat },
-    { name: "floatTrunc", params: [TFloat], ret: TFloat },
-    { name: "bytesFromArray", params: [TArray(TInt)], ret: TBytes },
-    { name: "bytesToArray", params: [TBytes], ret: TArray(TInt) },
-    { name: "bytesLen", params: [TBytes], ret: TInt },
-    { name: "bytesGet", params: [TBytes, TInt], ret: TInt },
-    { name: "strToBytes", params: [TStr], ret: TBytes },
-    { name: "bytesToStr", params: [TBytes], ret: TStr }
+    { name: "__wasm_i64_extend_i32_s", params: [TInt], ret: TInt64 },
+    { name: "__wasm_i32_wrap_i64", params: [TInt64], ret: TInt },
+    { name: "__wasm_f64_convert_i32_s", params: [TInt], ret: TFloat },
+    { name: "__wasm_f64_convert_i64_s", params: [TInt64], ret: TFloat },
+    { name: "__wasm_i32_trunc_sat_f64_s", params: [TFloat], ret: TInt },
+    { name: "__wasm_i64_trunc_sat_f64_s", params: [TFloat], ret: TInt64 },
+    { name: "__wasm_i64_reinterpret_f64", params: [TFloat], ret: TInt64 },
+    { name: "__wasm_f64_reinterpret_i64", params: [TInt64], ret: TFloat },
+    { name: "__wasm_f64_abs", params: [TFloat], ret: TFloat },
+    { name: "__wasm_f64_sqrt", params: [TFloat], ret: TFloat },
+    { name: "__wasm_f64_floor", params: [TFloat], ret: TFloat },
+    { name: "__wasm_f64_ceil", params: [TFloat], ret: TFloat },
+    { name: "__wasm_f64_trunc", params: [TFloat], ret: TFloat },
+    { name: "__wasm_i8_array_len", params: [TBytes], ret: TInt },
+    { name: "__wasm_i8_array_get_u", params: [TBytes, TInt], ret: TInt },
+    { name: "__rt_str_to_bytes", params: [TStr], ret: TBytes },
+    { name: "__rt_bytes_to_str", params: [TBytes], ret: TStr }
   ]
 }
 
 fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args: Array<Expr>) -> TExpr {
   if args.len() != arity {
     fail(`builtin '${bName}' expects ${arity} argument(s), got ${args.len()}`)
-  } else if bName == "runSt" {
+  } else if bName == "__rt_run_st" {
     let regId = freshId(st)
     let regTy = TRegion(regId)
     let outerEff = ctx.currEff
@@ -278,9 +270,37 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
     if regionInTy(regId, zRes) || regionInRow(regId, zOuter) || envEscapes || effEscapes {
       fail("type error: stateful 'Ref' or 'St' closure cannot escape 'runSt' scope")
     } else {
-      TEBuiltin("runSt", [zonkTExpr(st, tThunk)], zRes)
+      TEBuiltin(bName, [zonkTExpr(st, tThunk)], zRes)
     }
-  } else if bName == "asyncScope" {
+  } else if bName == "__rt_run_st_array" {
+    let regId = freshId(st)
+    let regTy = TRegion(regId)
+    let elemTy = freshTyVar(st)
+    let rawArrTy = TEnum("WasmArray", [regTy, elemTy])
+    let innerEff = RExtend("St", regTy, REmpty)
+    let tThunk = inferRunStThunk(st, ctx, innerEff, rawArrTy, args[0])
+    let zElem = zonkTy(st, elemTy)
+    let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || regionInEnvEntry(st, regId, ent))
+    let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || regionInEffectInfo(st, regId, ei))
+    if regionInTy(regId, zElem) || envEscapes || effEscapes {
+      fail("type error: region-scoped 'WasmArray' cannot escape '__rt_run_st_array'")
+    } else {
+      TEBuiltin(bName, [zonkTExpr(st, tThunk)], TArray(zElem))
+    }
+  } else if bName == "__rt_run_st_i8_array" {
+    let regId = freshId(st)
+    let regTy = TRegion(regId)
+    let rawTy = TEnum("WasmI8Array", [regTy])
+    let innerEff = RExtend("St", regTy, REmpty)
+    let tThunk = inferRunStThunk(st, ctx, innerEff, rawTy, args[0])
+    let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || regionInEnvEntry(st, regId, ent))
+    let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || regionInEffectInfo(st, regId, ei))
+    if envEscapes || effEscapes {
+      fail("type error: region-scoped 'WasmI8Array' cannot escape '__rt_run_st_i8_array'")
+    } else {
+      TEBuiltin(bName, [zonkTExpr(st, tThunk)], TBytes)
+    }
+  } else if bName == "__rt_async_scope" {
     let regId = freshId(st)
     let regTy = TRegion(regId)
     let scopeTy = TEnum("AsyncScope", [regTy])
@@ -295,7 +315,7 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
     if regionInTy(regId, zRes) || regionInRow(regId, zOuter) || envEscapes || effEscapes {
       fail("type error: region-scoped 'Task' or 'AsyncScope' cannot escape 'asyncScope'")
     } else {
-      TEBuiltin("asyncScope", [zonkTExpr(st, tFn)], zRes)
+      TEBuiltin(bName, [zonkTExpr(st, tFn)], zRes)
     }
   } else {
     let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
@@ -305,117 +325,157 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
         TEBuiltin(bName, tArgs, sp.ret)
       },
       None => {
-        if bName == "arrLen" {
+        if bName == "__wasm_array_len" {
           let elemTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
-          TEBuiltin("arrLen", tArgs, TInt)
-        } else if bName == "arrPush" {
+          TEBuiltin(bName, tArgs, TInt)
+        } else if bName == "__wasm_i8_array_new_default" {
+          let hTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", hTy, restEff))
+          TEBuiltin(bName, tArgs, TEnum("WasmI8Array", [zonkTy(st, hTy)]))
+        } else if bName == "__wasm_i8_array_set" {
+          let hTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("WasmI8Array", [hTy]))
+          unifyTy(st, texprTy(tArgs[1]), TInt)
+          unifyTy(st, texprTy(tArgs[2]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__wasm_i8_array_copy" {
+          let hTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("WasmI8Array", [hTy]))
+          unifyTy(st, texprTy(tArgs[1]), TInt)
+          unifyTy(st, texprTy(tArgs[2]), TBytes)
+          unifyTy(st, texprTy(tArgs[3]), TInt)
+          unifyTy(st, texprTy(tArgs[4]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__wasm_array_new_default" {
+          let hTy = freshTyVar(st)
           let elemTy = freshTyVar(st)
-          unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
-          unifyTy(st, texprTy(tArgs[1]), elemTy)
-          TEBuiltin("arrPush", tArgs, TArray(zonkTy(st, elemTy)))
-        } else if bName == "arrSet" {
+          unifyTy(st, texprTy(tArgs[0]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", hTy, restEff))
+          TEBuiltin(bName, tArgs, TEnum("WasmArray", [zonkTy(st, hTy), zonkTy(st, elemTy)]))
+        } else if bName == "__wasm_array_set" {
+          let hTy = freshTyVar(st)
           let elemTy = freshTyVar(st)
-          unifyTy(st, texprTy(tArgs[0]), TArray(elemTy))
+          unifyTy(st, texprTy(tArgs[0]), TEnum("WasmArray", [hTy, elemTy]))
           unifyTy(st, texprTy(tArgs[1]), TInt)
           unifyTy(st, texprTy(tArgs[2]), elemTy)
-          TEBuiltin("arrSet", tArgs, TArray(zonkTy(st, elemTy)))
-        } else if bName == "refNew" {
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__wasm_array_copy" {
+          let hTy = freshTyVar(st)
+          let elemTy = freshTyVar(st)
+          unifyTy(st, texprTy(tArgs[0]), TEnum("WasmArray", [hTy, elemTy]))
+          unifyTy(st, texprTy(tArgs[1]), TInt)
+          unifyTy(st, texprTy(tArgs[2]), TArray(elemTy))
+          unifyTy(st, texprTy(tArgs[3]), TInt)
+          unifyTy(st, texprTy(tArgs[4]), TInt)
+          let restEff = freshRowVar(st)
+          unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__wasm_struct_new_ref" {
           let hTy = freshTyVar(st)
           let vTy = zonkTy(st, texprTy(tArgs[0]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("St", hTy, restEff))
-          TEBuiltin("refNew", tArgs, TRef(zonkTy(st, hTy), vTy))
-        } else if bName == "refGet" {
+          TEBuiltin(bName, tArgs, TRef(zonkTy(st, hTy), vTy))
+        } else if bName == "__wasm_struct_get_ref" {
           let hTy = freshTyVar(st)
           let innerTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
-          TEBuiltin("refGet", tArgs, zonkTy(st, innerTy))
-        } else if bName == "refSet" {
+          TEBuiltin(bName, tArgs, zonkTy(st, innerTy))
+        } else if bName == "__wasm_struct_set_ref" {
           let hTy = freshTyVar(st)
           let innerTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TRef(hTy, innerTy))
           unifyTy(st, texprTy(tArgs[1]), innerTy)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("St", zonkTy(st, hTy), restEff))
-          TEBuiltin("refSet", tArgs, TUnit)
-        } else if bName == "streamNew" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__cm_stream_new" {
           let elTy = freshTyVar(st)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
           let pairTy = TRecord(RExtend("_0", TEnum("Stream", [elTy]), RExtend("_1", TEnum("StreamWriter", [elTy]), REmpty)))
-          TEBuiltin("streamNew", [], pairTy)
-        } else if bName == "streamWriteBytes" {
+          TEBuiltin(bName, [], pairTy)
+        } else if bName == "__cm_stream_write_bytes" {
           unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [TInt]))
           unifyTy(st, texprTy(tArgs[1]), TBytes)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamWriteBytes", tArgs, TInt)
-        } else if bName == "streamReadBytes" {
+          TEBuiltin(bName, tArgs, TInt)
+        } else if bName == "__cm_stream_read_bytes" {
           unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [TInt]))
           unifyTy(st, texprTy(tArgs[1]), TInt)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamReadBytes", tArgs, TBytes)
-        } else if bName == "streamReadOne" {
+          TEBuiltin(bName, tArgs, TBytes)
+        } else if bName == "__cm_stream_read_one" {
           let elTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamReadOne", tArgs, TEnum("Opt", [zonkTy(st, elTy)]))
-        } else if bName == "streamWriteOne" {
+          TEBuiltin(bName, tArgs, TEnum("Opt", [zonkTy(st, elTy)]))
+        } else if bName == "__cm_stream_write_one" {
           let elTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
           unifyTy(st, texprTy(tArgs[1]), elTy)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamWriteOne", tArgs, TBool)
-        } else if bName == "streamDropReadable" {
+          TEBuiltin(bName, tArgs, TBool)
+        } else if bName == "__cm_stream_drop_readable" {
           let elTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Stream", [elTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamDropReadable", tArgs, TUnit)
-        } else if bName == "streamDropWritable" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__cm_stream_drop_writable" {
           let elTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("StreamWriter", [elTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("streamDropWritable", tArgs, TUnit)
-        } else if bName == "futureNew" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__cm_future_new" {
           let valTy = freshTyVar(st)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
           let pairTy = TRecord(RExtend("_0", TEnum("Future", [valTy]), RExtend("_1", TEnum("FutureWriter", [valTy]), REmpty)))
-          TEBuiltin("futureNew", [], pairTy)
-        } else if bName == "futureAwait" {
+          TEBuiltin(bName, [], pairTy)
+        } else if bName == "__cm_future_read" {
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("futureAwait", tArgs, zonkTy(st, valTy))
-        } else if bName == "futureWrite" {
+          TEBuiltin(bName, tArgs, zonkTy(st, valTy))
+        } else if bName == "__cm_future_write" {
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
           unifyTy(st, texprTy(tArgs[1]), valTy)
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("futureWrite", tArgs, TBool)
-        } else if bName == "futureDropReadable" {
+          TEBuiltin(bName, tArgs, TBool)
+        } else if bName == "__cm_future_drop_readable" {
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Future", [valTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("futureDropReadable", tArgs, TUnit)
-        } else if bName == "futureDropWritable" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__cm_future_drop_writable" {
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("FutureWriter", [valTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
-          TEBuiltin("futureDropWritable", tArgs, TUnit)
-        } else if bName == "asyncSpawn" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__rt_task_spawn" {
           let hTy = freshTyVar(st)
           let valTy = freshTyVar(st)
           let thunkEff = freshRowVar(st)
@@ -425,22 +485,22 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zH, restEff))
           propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
-          TEBuiltin("asyncSpawn", tArgs, TEnum("Task", [zH, zonkTy(st, valTy)]))
-        } else if bName == "asyncAwait" {
+          TEBuiltin(bName, tArgs, TEnum("Task", [zH, zonkTy(st, valTy)]))
+        } else if bName == "__rt_task_await" {
           let hTy = freshTyVar(st)
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-          TEBuiltin("asyncAwait", tArgs, zonkTy(st, valTy))
-        } else if bName == "asyncCancel" {
+          TEBuiltin(bName, tArgs, zonkTy(st, valTy))
+        } else if bName == "__rt_task_cancel" {
           let hTy = freshTyVar(st)
           let valTy = freshTyVar(st)
           unifyTy(st, texprTy(tArgs[0]), TEnum("Task", [hTy, valTy]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-          TEBuiltin("asyncCancel", tArgs, TUnit)
-        } else if bName == "asyncRaceIndex" {
+          TEBuiltin(bName, tArgs, TUnit)
+        } else if bName == "__rt_task_race_index" {
           let hTy = freshTyVar(st)
           let valTy1 = freshTyVar(st)
           let valTy2 = freshTyVar(st)
@@ -448,14 +508,14 @@ fn inferBuiltinCall(st: InferSt, ctx: InferCtx, bName: String, arity: Int, args:
           unifyTy(st, texprTy(tArgs[1]), TEnum("Task", [hTy, valTy2]))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("AsyncScope", zonkTy(st, hTy), restEff))
-          TEBuiltin("asyncRaceIndex", tArgs, TInt)
-        } else if bName == "asyncSpawnBg" {
+          TEBuiltin(bName, tArgs, TInt)
+        } else if bName == "__rt_fiber_spawn_bg" {
           let thunkEff = freshRowVar(st)
           unifyTy(st, texprTy(tArgs[0]), TArrow([], TUnit, thunkEff))
           let restEff = freshRowVar(st)
           unifyRow(st, "effect", ctx.currEff, RExtend("Async", TUnit, restEff))
           propagateSubRow(st, ctx.activeLocals, ctx.currEff, thunkEff)
-          TEBuiltin("asyncSpawnBg", tArgs, TUnit)
+          TEBuiltin(bName, tArgs, TUnit)
         } else {
           fail("unknown builtin '" ++ bName ++ "'")
         }

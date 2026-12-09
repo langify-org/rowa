@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, Map } from "std"
+import { Opt(..), Step(..), loop, refGet, refSet, Map } from "std"
 import { fail, Span } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
@@ -168,7 +168,7 @@ fn exprHasOpenClosureCall(e: CoreExpr) -> Bool {
     },
     CPrim(op, args, _) => {
       match op {
-        PRunSt | PAsyncScope | PAsyncSpawnBg => {
+        PRunSt | PRunStArr | PRunStI8Arr | PAsyncScope | PAsyncSpawnBg => {
           if args.len() == 1 {
             thunkArgHasOpenClosureCall(args[0])
           } else {
@@ -547,7 +547,7 @@ fn buildCaptureSnapsLoop(cg: CpsState, savedTrailVar: String, baseLenExpr: LowEx
     REmpty,
     rClos
   )
-  let nextAcc = LOp(LPrim(PArrPush), [LVar(accVar, sArr), stepCall], sArr)
+  let nextAcc = LOp(LRt(LTrailArrPush), [LVar(accVar, sArr), stepCall], sArr)
   let nextIdx = LOp(LPrim(PBin(OpAdd)), [LVar(iVar, TInt), LLit(CLInt(1))], TInt)
   let loopBody = LIf(
     LOp(LPrim(PBin(OpGe)), [LVar(iVar, TInt), LVar(nVar, TInt)], TBool),
@@ -633,7 +633,7 @@ fn exprCanPerformMultiShot(activeMulti: Array<String>, ctx: CpsCtx, e: LowExpr) 
       },
       LOp(op, args, _) => {
         match op {
-          LPrim(PRunSt) | LPrim(PAsyncScope) => {
+          LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) | LPrim(PAsyncScope) => {
             if args.len() == 1 {
               match args[0] {
                 LLam(_, body, _, _) => exprCanPerformMultiShot(activeMulti, ctx, body),
@@ -762,7 +762,7 @@ fn exprCanPerformDeep(cg: CpsState, ctx: CpsCtx, e: LowExpr) -> Bool {
     },
     LOp(op, args, _) => {
       match op {
-        LPrim(PRunSt) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) => {
           if args.len() == 1 {
             match args[0] {
               LLam(_, body, _, _) => exprCanPerformDeep(cg, ctx, body),
@@ -1049,17 +1049,17 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr) -> LowExpr {
     },
     LOp(op, args, t) => {
       match op {
-        LPrim(PRunSt) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) => {
           if args.len() == 1 {
             match args[0] {
               LLam(ps, body, eff, fnTy) => {
                 let ps1 = ps.map(fn(p) => { name: p.name, ty: cpsTy(cg, p.ty) })
-                LOp(LPrim(PRunSt), [LLam(ps1, directLowerExpr(cg, ctx, body), cpsRow(cg, eff), cpsTy(cg, fnTy))], cpsTy(cg, t))
+                LOp(op, [LLam(ps1, directLowerExpr(cg, ctx, body), cpsRow(cg, eff), cpsTy(cg, fnTy))], cpsTy(cg, t))
               },
-              _ => LOp(LPrim(PRunSt), args.map(fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
+              _ => LOp(op, args.map(fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
             }
           } else {
-            LOp(LPrim(PRunSt), args.map(fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
+            LOp(op, args.map(fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
           }
         },
         LPrim(PAsyncScope) => {
@@ -1328,7 +1328,7 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr, k: CpsCont) -> Low
             )
             let pushExpr = LOp(
               LRt(LTrailSet),
-              [LOp(LPrim(PArrPush), [LVar(prevVar, tArr), snapFn], tArr)],
+              [LOp(LRt(LTrailArrPush), [LVar(prevVar, tArr), snapFn], tArr)],
               TUnit
             )
             LLetMut(
@@ -1435,6 +1435,9 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr, k: CpsCont) -> Low
                   applyCont(k, LOp(LPrim(PRunSt), dArgs, cpsTy(cg, resTy)))
               })
             }
+          },
+          LPrim(PRunStArr) | LPrim(PRunStI8Arr) => {
+            applyCont(k, directLowerExpr(cg, ctx, LOp(op, args, resTy)))
           },
           LPrim(PAsyncScope) => {
             if args.len() == 1 {

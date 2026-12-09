@@ -25,11 +25,11 @@ pub fn getEnv() -> Array<(String, String)> {
 
 pub fn getEnvVar(key: String) -> Opt<String> {
   let env = Environment.getEnvironment()
-  let n = arrLen(env)
+  let n = env.len()
   loop(0, fn(i) => {
       if i >= n {
         Done(None)
-      } else if strEq(env[i].0, key) {
+      } else if env[i].0 == key {
         Done(Some(env[i].1))
       } else {
         Next(i + 1)
@@ -48,42 +48,38 @@ pub fn exitWithCode(code: Int) -> Unit {
 // --- Stdout / Stderr Stream Writers ---
 
 pub fn writeStdoutBytes(data: Bytes) -> Result<Unit, CliError> {
-  let (rx, tx) = streamNew()
+  let (rx, tx) = Stream.new()
   let fut = Stdout.writeViaStream(rx)
-  let _ = streamWriteBytes(tx, data)
-  streamDropWritable(tx)
-  let res = futureAwait(fut)
-  futureDropReadable(fut)
-  res
+  let _ = tx.writeBytes(data)
+  tx.drop()
+  fut.intoVal()
 }
 
 pub fn writeStderrBytes(data: Bytes) -> Result<Unit, CliError> {
-  let (rx, tx) = streamNew()
+  let (rx, tx) = Stream.new()
   let fut = Stderr.writeViaStream(rx)
-  let _ = streamWriteBytes(tx, data)
-  streamDropWritable(tx)
-  let res = futureAwait(fut)
-  futureDropReadable(fut)
-  res
+  let _ = tx.writeBytes(data)
+  tx.drop()
+  fut.intoVal()
 }
 
 pub fn print(msg: String) -> Unit {
-  let _ = writeStdoutBytes(strToBytes(msg))
+  let _ = writeStdoutBytes(msg.toBytes())
   ()
 }
 
 pub fn println(msg: String) -> Unit {
-  let _ = writeStdoutBytes(strToBytes(msg ++ "\n"))
+  let _ = writeStdoutBytes((msg ++ "\n").toBytes())
   ()
 }
 
 pub fn eprint(msg: String) -> Unit {
-  let _ = writeStderrBytes(strToBytes(msg))
+  let _ = writeStderrBytes(msg.toBytes())
   ()
 }
 
 pub fn eprintln(msg: String) -> Unit {
-  let _ = writeStderrBytes(strToBytes(msg ++ "\n"))
+  let _ = writeStderrBytes((msg ++ "\n").toBytes())
   ()
 }
 
@@ -91,11 +87,11 @@ pub fn eprintln(msg: String) -> Unit {
 
 pub fn readAllBytesFromStream(rx: Stream<Int>) -> ByteSeq {
   loop(ByteSeq.empty(), fn(acc) => {
-      let chunk = streamReadBytes(rx, 65536)
-      if bytesLen(chunk) == 0 {
+      let chunk = rx.readBytes(65536)
+      if chunk.isEmpty() {
         Done(acc)
       } else {
-        Next(acc.concat(ByteSeq.fromStr(bytesToStr(chunk))))
+        Next(acc.concat(ByteSeq.fromBytes(chunk)))
       }
   })
 }
@@ -105,7 +101,7 @@ pub fn openStdin() -> (Stream<Int>, Future<Result<Unit, CliError>>) {
 }
 
 pub fn closeStdin(rx: Stream<Int>, fut: Future<Result<Unit, CliError>>) -> Unit {
-  streamDropReadable(rx)
-  let _ = futureAwait(fut)
-  futureDropReadable(fut)
+  rx.drop()
+  let _ = fut.intoVal()
+  ()
 }

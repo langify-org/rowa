@@ -13,7 +13,6 @@ import { Opt(..) } from "../control/option.rowa"
 import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop, range } from "../control/loop.rowa"
 import { ByteSeq(..) } from "../collections/bytes.rowa"
-import { Ord } from "../trait/cmp.rowa"
 
 // std/wasi/fs.rowa — Pure Rowa WASI 0.3 (`wasi:filesystem@0.3.0`) Preopen & Async Streaming File I/O!
 
@@ -39,45 +38,27 @@ pub fn fsErrorToStr(e: FsError) -> String / {} {
   }
 }
 
-fn strStartsWithHelper(s: String, pfx: String) -> Bool {
-  let lp = strLen(pfx)
-  if strLen(s) < lp {
-    false
-  } else {
-    strEq(strSlice(s, 0, lp), pfx)
-  }
-}
-
 fn findDirIdxByGuestPath(dirs: Array<(Descriptor, String)>, target: String) -> Int {
-  let n = arrLen(dirs)
-  loop(0, fn(i) => {
-      if i >= n {
-        Done(-1)
-      } else if strEq(dirs[i].1, target) {
-        Done(i)
-      } else {
-        Next(i + 1)
-      }
-  })
+  dirs.findIdx(fn(d) => d.1 == target)
 }
 
 fn stripLeadingDotSlash(p: String) -> String {
   loop(p, fn(cur) => {
-      if strStartsWithHelper(cur, "./") {
-        Next(strSlice(cur, 2, strLen(cur)))
+      if cur.startsWith("./") {
+        Next(cur.slice(2, cur.len()))
       } else {
-        Done(if strLen(cur) == 0 { "." } else { cur })
+        Done(if cur.isEmpty() { "." } else { cur })
       }
   })
 }
 
 fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
   let dirs = Preopens.getDirectories()
-  let n = arrLen(dirs)
+  let n = dirs.len()
   if n == 0 {
     None
   } else {
-    let isAbs = strLen(path) > 0 && strByteAt(path, 0) == 47
+    let isAbs = !path.isEmpty() && path.byteAt(0) == 47
     let mut bestIdx = -1
     let mut bestRel = ""
     let mut bestScore = -1
@@ -85,34 +66,34 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
     if isAbs {
       range(0, n, fn(i) => {
           let gp = dirs[i].1
-          if strEq(gp, "/") {
-            let rel = strSlice(path, 1, strLen(path))
-            let relClean = if strLen(rel) == 0 { "." } else { rel }
+          if gp == "/" {
+            let rel = path.slice(1, path.len())
+            let relClean = if rel.isEmpty() { "." } else { rel }
             if 1 > bestScore {
               bestIdx = i
               bestRel = relClean
               bestScore = 1
             } else { () }
-          } else if strEq(path, gp) {
-            if strLen(gp) > bestScore {
+          } else if path == gp {
+            if gp.len() > bestScore {
               bestIdx = i
               bestRel = "."
-              bestScore = strLen(gp)
+              bestScore = gp.len()
             } else { () }
-          } else if strStartsWithHelper(path, gp ++ "/") && strLen(gp) > bestScore {
+          } else if path.startsWith(gp ++ "/") && gp.len() > bestScore {
             bestIdx = i
-            bestRel = strSlice(path, strLen(gp) + 1, strLen(path))
-            bestScore = strLen(gp)
+            bestRel = path.slice(gp.len() + 1, path.len())
+            bestScore = gp.len()
           } else { () }
       })
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
           Some(cwd) => {
-            if strStartsWithHelper(path, cwd ++ "/") {
+            if path.startsWith(cwd ++ "/") {
               let dotIdx = findDirIdxByGuestPath(dirs, ".")
               if dotIdx >= 0 {
                 bestIdx = dotIdx
-                bestRel = strSlice(path, strLen(cwd) + 1, strLen(path))
+                bestRel = path.slice(cwd.len() + 1, path.len())
               } else { () }
             } else { () }
           },
@@ -129,11 +110,11 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
       if bestIdx < 0 {
         match Environment.getInitialCwd() {
           Some(cwd) => {
-            let full = if strEq(cwd, "/") { "/" ++ cleanRel } else { cwd ++ "/" ++ cleanRel }
+            let full = if cwd == "/" { "/" ++ cleanRel } else { cwd ++ "/" ++ cleanRel }
             let rootIdx = findDirIdxByGuestPath(dirs, "/")
             if rootIdx >= 0 {
               bestIdx = rootIdx
-              bestRel = strSlice(full, 1, strLen(full))
+              bestRel = full.slice(1, full.len())
             } else { () }
           },
           None => ()
@@ -145,7 +126,6 @@ fn selectPreopenForPath(path: String) -> Opt<(Descriptor, String)> {
       } else { () }
     }
 
-    // Drop all unselected preopen handles so the resource table never leaks!
     range(0, n, fn(k) => {
         if k != bestIdx {
           dirs[k].0.drop()
@@ -181,9 +161,8 @@ pub fn readBytes(path: String) -> Result<Bytes, String> {
         Ok(fileDesc) => {
           let (rx, fut) = fileDesc.readViaStream(0L)
           let seq = readAllBytesFromStream(rx)
-          streamDropReadable(rx)
-          let ioRes = futureAwait(fut)
-          futureDropReadable(fut)
+          rx.drop()
+          let ioRes = fut.intoVal()
           fileDesc.drop()
           match ioRes {
             Ok(_) => Ok(seq.toBytes()),
@@ -197,7 +176,7 @@ pub fn readBytes(path: String) -> Result<Bytes, String> {
 
 pub fn readFile(path: String) -> Result<String, String> {
   match readBytes(path) {
-    Ok(bs) => Ok(bytesToStr(bs)),
+    Ok(bs) => Ok(bs.toStr()),
     Err(e) => Err(e)
   }
 }
@@ -221,12 +200,11 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
       match openRes {
         Err(fe) => Err("cannot open '" ++ path ++ "' for writing: " ++ fsErrorToStr(fe)),
         Ok(fileDesc) => {
-          let (rx, tx) = streamNew()
+          let (rx, tx) = Stream.new()
           let fut = fileDesc.writeViaStream(rx, 0L)
-          let _ = streamWriteBytes(tx, data)
-          streamDropWritable(tx)
-          let ioRes = futureAwait(fut)
-          futureDropReadable(fut)
+          let _ = tx.writeBytes(data)
+          tx.drop()
+          let ioRes = fut.intoVal()
           fileDesc.drop()
           match ioRes {
             Ok(_) => Ok(()),
@@ -239,7 +217,7 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
 }
 
 pub fn writeFile(path: String, content: String) -> Result<Unit, String> {
-  writeBytes(path, strToBytes(content))
+  writeBytes(path, content.toBytes())
 }
 
 pub type DirEntry = {
@@ -306,24 +284,23 @@ pub fn readDir(path: String) -> Result<Array<DirEntry>, String> {
           let (rx, fut) = dHandle.readDirectory()
           let initEntries: Array<DirEntry> = []
           let entries = loop(initEntries, fn(acc) => {
-              match streamReadOne(rx) {
+              match rx.readOne() {
                 None => Done(acc),
                 Some(ent) => {
-                  if strEq(ent.name, ".") || strEq(ent.name, "..") {
+                  if ent.name == "." || ent.name == ".." {
                     Next(acc)
                   } else {
                     let isD = match ent.type_ {
                       Directory => true,
                       _ => false
                     }
-                    Next(arrPush(acc, { name: ent.name, isDir: isD }))
+                    Next(acc.push({ name: ent.name, isDir: isD }))
                   }
                 }
               }
           })
-          streamDropReadable(rx)
-          let ioRes = futureAwait(fut)
-          futureDropReadable(fut)
+          rx.drop()
+          let ioRes = fut.intoVal()
           dHandle.drop()
           match ioRes {
             Ok(_) => Ok(entries),
@@ -335,88 +312,28 @@ pub fn readDir(path: String) -> Result<Array<DirEntry>, String> {
   }
 }
 
-fn strEndsWithHelper(s: String, sfx: String) -> Bool {
-  let ls = strLen(s)
-  let lx = strLen(sfx)
-  if ls < lx {
-    false
-  } else {
-    strEq(strSlice(s, ls - lx, ls), sfx)
-  }
-}
-
-fn strLessHelper(a: String, b: String) -> Bool {
-  let la = strLen(a)
-  let lb = strLen(b)
-  let lim = if la < lb { la } else { lb }
-  loop(0, fn(i) => {
-      if i >= lim {
-        Done(la < lb)
-      } else {
-        let ba = strByteAt(a, i)
-        let bb = strByteAt(b, i)
-        if ba != bb {
-          Done(ba < bb)
-        } else {
-          Next(i + 1)
-        }
-      }
-  })
-}
-
-fn insertSortedEntry(sorted: Array<DirEntry>, item: DirEntry) -> Array<DirEntry> {
-  let n = arrLen(sorted)
-  let initOut: Array<DirEntry> = []
-  let res = loop({ i: 0, placed: false, out: initOut }, fn(st) => {
-      if st.i >= n {
-        let finalOut = if st.placed { st.out } else { arrPush(st.out, item) }
-        Done(finalOut)
-      } else {
-        let cur = sorted[st.i]
-        if !st.placed && strLessHelper(item.name, cur.name) {
-          Next({ i: st.i + 1, placed: true, out: arrPush(arrPush(st.out, item), cur) })
-        } else {
-          Next({ i: st.i + 1, placed: st.placed, out: arrPush(st.out, cur) })
-        }
-      }
-  })
-  res
-}
-
-fn sortDirEntries(entries: Array<DirEntry>) -> Array<DirEntry> {
-  let n = arrLen(entries)
-  let initSorted: Array<DirEntry> = []
-  loop({ i: 0, acc: initSorted }, fn(st) => {
-      if st.i >= n {
-        Done(st.acc)
-      } else {
-        Next({ i: st.i + 1, acc: insertSortedEntry(st.acc, entries[st.i]) })
-      }
-  })
-}
-
 fn collectFilesRec(dirPath: String, ext: String, acc0: Array<String>) -> Result<Array<String>, String> {
   match readDir(dirPath) {
     Err(e) => Err(e),
     Ok(entries) => {
-      let sorted = sortDirEntries(entries)
+      let sorted = entries.sortBy(fn(a, b) => a.name < b.name)
       loop({ i: 0, acc: acc0 }, fn(st) => {
-          if st.i >= arrLen(sorted) {
+          if st.i >= sorted.len() {
             Done(Ok(st.acc))
           } else {
             let ent = sorted[st.i]
             let nm = ent.name
-            if strLen(nm) > 0 && strByteAt(nm, 0) == 46 {
+            if !nm.isEmpty() && nm.byteAt(0) == 46 {
               Next({ i: st.i + 1, acc: st.acc })
             } else {
-              let child = if strEq(dirPath, ".") { nm } else { dirPath ++ "/" ++ nm }
+              let child = if dirPath == "." { nm } else { dirPath ++ "/" ++ nm }
               if ent.isDir {
                 match collectFilesRec(child, ext, st.acc) {
                   Err(e) => Done(Err(e)),
                   Ok(acc1) => Next({ i: st.i + 1, acc: acc1 })
                 }
-              } else if strEndsWithHelper(child, ext) {
-                Next({ i: st.i + 1, acc: arrPush(st.acc, child) })
+              } else if child.endsWith(ext) {
+                Next({ i: st.i + 1, acc: st.acc.push(child) })
               } else {
                 Next({ i: st.i + 1, acc: st.acc })
               }
@@ -430,7 +347,7 @@ fn collectFilesRec(dirPath: String, ext: String, acc0: Array<String>) -> Result<
 pub fn collectFilesWithExt(targets: Array<String>, ext: String) -> Result<Array<String>, String> {
   let initFiles: Array<String> = []
   loop({ i: 0, acc: initFiles }, fn(st) => {
-      if st.i >= arrLen(targets) {
+      if st.i >= targets.len() {
         Done(Ok(st.acc))
       } else {
         let t = targets[st.i]
@@ -443,7 +360,7 @@ pub fn collectFilesWithExt(targets: Array<String>, ext: String) -> Result<Array<
             }
           },
           Ok(false) => {
-            Next({ i: st.i + 1, acc: arrPush(st.acc, t) })
+            Next({ i: st.i + 1, acc: st.acc.push(t) })
           }
         }
       }

@@ -1,12 +1,12 @@
-import { Opt(..), ByteSeq(..), Map } from "std"
+import { Opt(..), refNew, refGet, refSet, ByteSeq(..), Map } from "std"
 import { fail, Span } from "../diag.rowa"
 import { flattenRow, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import {
-  CoreFnDecl, CoreProgram, collectCorePatBoundVars,
+  PrimOp(..), CoreFnDecl, CoreProgram, collectCorePatBoundVars,
   closeTy, closeRow, canonRowFields, isPhantomLocalEff, canonEffNames, multisetEffNames,
   tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
 } from "../core/ir.rowa"
-import { LowExpr(..), LowClause(..) } from "./ir.rowa"
+import { LowOp(..), LowExpr(..), LowClause(..) } from "./ir.rowa"
 import { CanonTy } from "./component.rowa"
 import {
   encodeModule, encodeModuleWithMemAndGlobals, insUnreachable, insDrop, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32DivU, insI32RemS, insI32RemU, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eqz, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64DivU, insI64RemS, insI64RemU, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64ExtendI32U, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insF32DemoteF64, insF64PromoteF32, insI32ReinterpretF32, insF32ReinterpretI32, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefNullAny, insRefNullType, insRefIsNull, insI32Load, insI64Load, insF32Load, insF64Load, insI32Load8S, insI32Load8U, insI32Load16S, insI32Load16U, insI32Store, insI64Store, insF32Store, insF64Store, insI32Store8, insI32Store16, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insArrayCopy, insRefCastNonNull, insRefCastNull, insRefI31, insRefCastI31, insI31GetS, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..)
@@ -30,9 +30,7 @@ pub fn byteArrTypeIdx() -> Int { 0 }
 pub type ArrayLayout = {
   viewIdx: Int,
   bufIdx: Int,
-  rawIdx: Int,
-  pushFuncIdx: Int,
-  setFuncIdx: Int
+  rawIdx: Int
 }
 
 pub type EnumLayout = {
@@ -166,8 +164,6 @@ pub type CGState = {
   rtEqIdx: Ref<Int>,
   rtSliceIdx: Ref<Int>,
   rtFromByteIdx: Ref<Int>,
-  rtIntToStrIdx: Ref<Int>,
-  rtInt64ToStrIdx: Ref<Int>,
   nextFuncIdx: Ref<Int>,
   dataSegments: Ref<Array<String>>,
   strDataMap: Ref<Map<String, { segIdx: Int, byteLen: Int }>>,
@@ -225,9 +221,7 @@ pub fn mkCGStateWithExactDeep(cprog: CoreProgram, exactDeepEffs: Array<String>) 
     rtEqIdx: refNew(1),
     rtSliceIdx: refNew(2),
     rtFromByteIdx: refNew(3),
-    rtIntToStrIdx: refNew(4),
-    rtInt64ToStrIdx: refNew(5),
-    nextFuncIdx: refNew(6),
+    nextFuncIdx: refNew(4),
     dataSegments: refNew([]),
     strDataMap: refNew(Map.empty()),
     tags: refNew([]),
@@ -434,14 +428,10 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
       let viewSlot = reserveRecSlot(cg)
       let bufSlot = reserveRecSlot(cg)
       let rawSlot = reserveRecSlot(cg)
-      let pushF = allocFuncIdx(cg)
-      let setF = allocFuncIdx(cg)
       let lay: ArrayLayout = {
         viewIdx: viewSlot.typeIdx,
         bufIdx: bufSlot.typeIdx,
-        rawIdx: rawSlot.typeIdx,
-        pushFuncIdx: pushF,
-        setFuncIdx: setF
+        rawIdx: rawSlot.typeIdx
       }
       refSet(cg.arrCache, refGet(cg.arrCache).set(key, lay))
 
@@ -455,78 +445,6 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
             { vt: VTI32, isMut: false },
             { vt: VTRefNull(bufSlot.typeIdx), isMut: false }
       ]))
-
-      let viewVt = VTRefNull(viewSlot.typeIdx)
-      let bufVt = VTRefNull(bufSlot.typeIdx)
-      let rawVt = VTRefNull(rawSlot.typeIdx)
-
-      // `$rt_arr_push<T>(v: viewVt, x: elemVt) -> viewVt`
-      // locals: 2=n, 3=b, 4=raw, 5=newRaw
-      let pushSig = internFuncSig(cg, [viewVt, elemVt], [viewVt])
-      let pushCode = ByteSeq.concatAll([
-          insLocalGet(0), insStructGet(viewSlot.typeIdx, 0), insLocalSet(2),
-          insLocalGet(0), insStructGet(viewSlot.typeIdx, 1), insLocalTee(3),
-          insStructGet(bufSlot.typeIdx, 1), insLocalSet(4),
-          insLocalGet(2),
-          insLocalGet(3), insStructGet(bufSlot.typeIdx, 0),
-          insI32Eq(),
-          insLocalGet(2),
-          insLocalGet(4), insArrayLen(),
-          insI32LtS(),
-          insI32And(),
-          insIfElse(
-            BTVal(viewVt),
-            ByteSeq.concatAll([
-                insLocalGet(4), insLocalGet(2), insLocalGet(1), insArraySet(rawSlot.typeIdx),
-                insLocalGet(3), insLocalGet(2), insI32Const(1), insI32Add(), insStructSet(bufSlot.typeIdx, 0),
-                insLocalGet(2), insI32Const(1), insI32Add(),
-                insLocalGet(3),
-                insStructNew(viewSlot.typeIdx)
-            ]),
-            Some(ByteSeq.concatAll([
-                  insLocalGet(2), insI32Const(4), insI32LtS(),
-                  insIfElse(BTVal(VTI32), insI32Const(8), Some(ByteSeq.concatAll([insLocalGet(2), insI32Const(1), insI32Shl()]))),
-                  insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
-                  insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(2),
-                  insArrayCopy(rawSlot.typeIdx, rawSlot.typeIdx),
-                  insLocalGet(5), insLocalGet(2), insLocalGet(1), insArraySet(rawSlot.typeIdx),
-                  insLocalGet(2), insI32Const(1), insI32Add(),
-                  insLocalGet(2), insI32Const(1), insI32Add(),
-                  insLocalGet(5),
-                  insStructNew(bufSlot.typeIdx),
-                  insStructNew(viewSlot.typeIdx)
-            ]))
-          )
-      ])
-      putCompiledFunc(cg, pushF, {
-          typeIdx: pushSig,
-          locals: [VTI32, bufVt, rawVt, rawVt],
-          code: pushCode
-      })
-
-      // `$rt_arr_set<T>(v: viewVt, idx: i32, x: elemVt) -> viewVt`
-      // locals: 3=n, 4=raw, 5=newRaw
-      let setSig = internFuncSig(cg, [viewVt, VTI32, elemVt], [viewVt])
-      let setCode = ByteSeq.concatAll([
-          insLocalGet(0), insStructGet(viewSlot.typeIdx, 0), insLocalSet(3),
-          insLocalGet(1), insLocalGet(3), insI32GeU(),
-          insIfElse(BTEmpty, insUnreachable(), None),
-          insLocalGet(0), insStructGet(viewSlot.typeIdx, 1), insStructGet(bufSlot.typeIdx, 1), insLocalSet(4),
-          insLocalGet(3), insArrayNewDefault(rawSlot.typeIdx), insLocalSet(5),
-          insLocalGet(5), insI32Const(0), insLocalGet(4), insI32Const(0), insLocalGet(3),
-          insArrayCopy(rawSlot.typeIdx, rawSlot.typeIdx),
-          insLocalGet(5), insLocalGet(1), insLocalGet(2), insArraySet(rawSlot.typeIdx),
-          insLocalGet(3),
-          insLocalGet(3),
-          insLocalGet(5),
-          insStructNew(bufSlot.typeIdx),
-          insStructNew(viewSlot.typeIdx)
-      ])
-      putCompiledFunc(cg, setF, {
-          typeIdx: setSig,
-          locals: [VTI32, rawVt, rawVt],
-          code: setCode
-      })
 
       lay
     }
@@ -808,6 +726,11 @@ pub fn toValType(cg: CGState, t: Ty) -> ValType {
         VTRefNull(ensureAsyncGcTypes(cg).scopeCellIdx)
       } else if n == "__StreamQueue" {
         VTRefNull(ensureAsyncGcTypes(cg).streamQueueIdx)
+      } else if n == "WasmI8Array" {
+        VTRefNull(byteArrTypeIdx())
+      } else if n == "WasmArray" {
+        let elem = if as.len() >= 2 { as [1] } else { TUnit }
+        VTRefNull(getArrayLayout(cg, elem).rawIdx)
       } else {
         VTRefNull(getEnumBaseIdx(cg, n, as))
       }
@@ -960,7 +883,24 @@ pub fn isCapturedByClosure(varName: String, inClos: Bool, e: LowExpr) -> Bool {
     LVar(x, _) => inClos && x == varName,
     LMutGet(x, _) => inClos && x == varName,
     LMutSet(x, r, _) => (inClos && x == varName) || isCapturedByClosure(varName, inClos, r),
-    LOp(_, args, _) | LEnum(_, _, args, _) | LPerform(_, _, args, _) | LJump(_, args, _) => {
+    LOp(op, args, _) => {
+      match op {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) => {
+          if args.len() == 1 {
+            match args[0] {
+              LLam(ps, b, _, _) => {
+                if ps.any(fn(p) => p.name == varName) { false } else { isCapturedByClosure(varName, inClos, b) }
+              },
+              _ => args.any(fn(a) => isCapturedByClosure(varName, inClos, a))
+            }
+          } else {
+            args.any(fn(a) => isCapturedByClosure(varName, inClos, a))
+          }
+        },
+        _ => args.any(fn(a) => isCapturedByClosure(varName, inClos, a))
+      }
+    },
+    LEnum(_, _, args, _) | LPerform(_, _, args, _) | LJump(_, args, _) => {
       args.any(fn(a) => isCapturedByClosure(varName, inClos, a))
     },
     LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => {
@@ -1223,63 +1163,10 @@ pub fn emitRuntimeHelpers(cg: CGState) -> Unit {
       insLocalGet(1)
   ])
 
-  let rtFromByte = refGet(cg.rtFromByteIdx)
-  let rtConcat = refGet(cg.rtConcatIdx)
-  let sigIntToStr = internFuncSig(cg, [VTI32], [byteVt])
-  let zeroCheck = ByteSeq.concatAll([
-      insLocalGet(0), insI32Eqz(),
-      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), None)
-  ])
-  let initVars = ByteSeq.concatAll([
-      insLocalGet(0), insI32Const(0), insI32LtS(), insLocalTee(1),
-      insIfElse(BTVal(VTI32), ByteSeq.concatAll([insI32Const(0), insLocalGet(0), insI32Sub()]), Some(insLocalGet(0))),
-      insLocalSet(2),
-      insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
-  ])
-  let i2sLoop = ByteSeq.concatAll([
-      insLocalGet(2), insI32Const(10), insI32RemU(), insLocalSet(4),
-      insLocalGet(2), insI32Const(10), insI32DivU(), insLocalSet(2),
-      insI32Const(48), insLocalGet(4), insI32Add(), insCall(rtFromByte),
-      insLocalGet(3),
-      insCall(rtConcat),
-      insLocalSet(3),
-      insLocalGet(2), insI32Const(0), insI32Ne(), insBrIf(0)
-  ])
-  let signFix = insLocalGet(1).concat(insIfElse(
-      BTEmpty,
-      ByteSeq.concatAll([insI32Const(45), insCall(rtFromByte), insLocalGet(3), insCall(rtConcat), insLocalSet(3)]),
-      None
-  ))
-  let codeIntToStr = ByteSeq.concatAll([zeroCheck, initVars, insLoop(BTEmpty, i2sLoop), signFix, insLocalGet(3)])
-
-  let sigInt64ToStr = internFuncSig(cg, [VTI64], [byteVt])
-  let zeroCheck64 = ByteSeq.concatAll([
-      insLocalGet(0), insI64Eqz(),
-      insIfElse(BTEmpty, ByteSeq.concatAll([insI32Const(48), insCall(rtFromByte), insRet()]), None)
-  ])
-  let initVars64 = ByteSeq.concatAll([
-      insLocalGet(0), insI64ConstSmall(0), insI64LtS(), insLocalTee(1),
-      insIfElse(BTVal(VTI64), ByteSeq.concatAll([insI64ConstSmall(0), insLocalGet(0), insI64Sub()]), Some(insLocalGet(0))),
-      insLocalSet(2),
-      insI32Const(0), insArrayNewDefault(bArrIdx), insLocalSet(3)
-  ])
-  let i64sLoop = ByteSeq.concatAll([
-      insLocalGet(2), insI64ConstSmall(10), insI64RemU(), insI32WrapI64(), insLocalSet(4),
-      insLocalGet(2), insI64ConstSmall(10), insI64DivU(), insLocalSet(2),
-      insI32Const(48), insLocalGet(4), insI32Add(), insCall(rtFromByte),
-      insLocalGet(3),
-      insCall(rtConcat),
-      insLocalSet(3),
-      insLocalGet(2), insI64ConstSmall(0), insI64Ne(), insBrIf(0)
-  ])
-  let codeInt64ToStr = ByteSeq.concatAll([zeroCheck64, initVars64, insLoop(BTEmpty, i64sLoop), signFix, insLocalGet(3)])
-
   putCompiledFunc(cg, refGet(cg.rtConcatIdx), { typeIdx: sigConcat, locals: [VTI32, VTI32, byteVt], code: codeConcat })
   putCompiledFunc(cg, refGet(cg.rtEqIdx), { typeIdx: sigEq, locals: [VTI32, VTI32], code: codeEq })
   putCompiledFunc(cg, refGet(cg.rtSliceIdx), { typeIdx: sigSlice, locals: [VTI32, byteVt], code: codeSlice })
-  putCompiledFunc(cg, rtFromByte, { typeIdx: sigFromByte, locals: [byteVt], code: codeFromByte })
-  putCompiledFunc(cg, refGet(cg.rtIntToStrIdx), { typeIdx: sigIntToStr, locals: [VTI32, VTI32, byteVt, VTI32], code: codeIntToStr })
-  putCompiledFunc(cg, refGet(cg.rtInt64ToStrIdx), { typeIdx: sigInt64ToStr, locals: [VTI32, VTI64, byteVt, VTI32], code: codeInt64ToStr })
+  putCompiledFunc(cg, refGet(cg.rtFromByteIdx), { typeIdx: sigFromByte, locals: [byteVt], code: codeFromByte })
 }
 
 pub fn extractFutureElemTy(t: Ty) -> Ty {

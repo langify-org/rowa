@@ -1,0 +1,169 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Hash } from "../trait/hash.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// std/prim/bytes.rowa — Core immutable WasmGC `Bytes` (`(array (mut i8))`) primitives and builders
+
+fn rawBytesLen(b: Bytes) -> Int {
+  __wasm_i8_array_len(b)
+}
+
+fn rawBytesGet(b: Bytes, idx: Int) -> Int {
+  __wasm_i8_array_get_u(b, idx)
+}
+
+fn rawBytesNewDefault<h>(len: Int) -> WasmI8Array<h> / { St<h> } {
+  __wasm_i8_array_new_default(len)
+}
+
+fn rawBytesSet<h>(dst: WasmI8Array<h>, idx: Int, byteVal: Int) -> Unit / { St<h> } {
+  __wasm_i8_array_set(dst, idx, byteVal)
+}
+
+fn rawBytesCopy<h>(dst: WasmI8Array<h>, dstOff: Int, src: Bytes, srcOff: Int, count: Int) -> Unit / { St<h> } {
+  __wasm_i8_array_copy(dst, dstOff, src, srcOff, count)
+}
+
+fn runRawBytes(thunk) {
+  __rt_run_st_i8_array(thunk)
+}
+
+fn rawBytesToStr(b: Bytes) -> String {
+  __rt_bytes_to_str(b)
+}
+
+fn bytesEmpty() -> Bytes {
+  runRawBytes(fn() => rawBytesNewDefault(0))
+}
+
+fn bytesOne(byteVal: Int) -> Bytes {
+  runRawBytes(fn() => {
+      let buf = rawBytesNewDefault(1)
+      rawBytesSet(buf, 0, byteVal & 255)
+      buf
+  })
+}
+
+fn bytesSlice(b: Bytes, startIdx: Int, endIdx: Int) -> Bytes {
+  let n = rawBytesLen(b)
+  let s = if startIdx < 0 { 0 } else if startIdx > n { n } else { startIdx }
+  let e = if endIdx < s { s } else if endIdx > n { n } else { endIdx }
+  let cnt = e - s
+  if cnt <= 0 {
+    bytesEmpty()
+  } else {
+    runRawBytes(fn() => {
+        let buf = rawBytesNewDefault(cnt)
+        rawBytesCopy(buf, 0, b, s, cnt)
+        buf
+    })
+  }
+}
+
+fn bytesConcat(a: Bytes, b: Bytes) -> Bytes {
+  let na = rawBytesLen(a)
+  let nb = rawBytesLen(b)
+  if na == 0 {
+    b
+  } else if nb == 0 {
+    a
+  } else {
+    runRawBytes(fn() => {
+        let buf = rawBytesNewDefault(na + nb)
+        rawBytesCopy(buf, 0, a, 0, na)
+        rawBytesCopy(buf, na, b, 0, nb)
+        buf
+    })
+  }
+}
+
+fn cmpBytesAt(a: Bytes, b: Bytes, la: Int, lb: Int, i: Int) -> Int {
+  if i >= la && i >= lb {
+    0
+  } else if i >= la {
+    -1
+  } else if i >= lb {
+    1
+  } else {
+    let ba = rawBytesGet(a, i)
+    let bb = rawBytesGet(b, i)
+    if ba < bb {
+      -1
+    } else if ba > bb {
+      1
+    } else {
+      cmpBytesAt(a, b, la, lb, i + 1)
+    }
+  }
+}
+
+pub impl Bytes {
+  pub fn empty() -> Bytes { bytesEmpty() }
+  pub fn one(byteVal: Int) -> Bytes { bytesOne(byteVal) }
+  pub fn tabulate(len: Int, f: (Int) -> Int / {}) -> Bytes {
+    if len <= 0 {
+      bytesEmpty()
+    } else {
+      runRawBytes(fn() => {
+          let buf = rawBytesNewDefault(len)
+          loop(0, fn(i) => {
+              if i >= len {
+                Done(())
+              } else {
+                rawBytesSet(buf, i, f(i) & 255)
+                Next(i + 1)
+              }
+          })
+          buf
+      })
+    }
+  }
+  pub fn unfoldRight<s>(len: Int, init: s, step: (s) -> { byte: Int, next: s } / {}) -> Bytes {
+    if len <= 0 {
+      bytesEmpty()
+    } else {
+      runRawBytes(fn() => {
+          let buf = rawBytesNewDefault(len)
+          loop({ idx: len - 1, st: init }, fn(cur) => {
+              if cur.idx < 0 {
+                Done(())
+              } else {
+                let r = step(cur.st)
+                rawBytesSet(buf, cur.idx, r.byte & 255)
+                Next({ idx: cur.idx - 1, st: r.next })
+              }
+          })
+          buf
+      })
+    }
+  }
+  pub fn len(self) -> Int { rawBytesLen(self) }
+  pub fn isEmpty(self) -> Bool { rawBytesLen(self) == 0 }
+  pub fn at(self, idx: Int) -> Int { rawBytesGet(self, idx) }
+  pub fn slice(self, startIdx: Int, endIdx: Int) -> Bytes { bytesSlice(self, startIdx, endIdx) }
+  pub fn concat(self, other: Bytes) -> Bytes { bytesConcat(self, other) }
+  pub fn toStr(self) -> String { rawBytesToStr(self) }
+}
+
+pub impl Eq for Bytes {
+  fn eq(self, other: Bytes) -> Bool { self == other }
+}
+
+pub impl Ord for Bytes {
+  fn cmp(self, other: Bytes) -> Int {
+    cmpBytesAt(self, other, rawBytesLen(self), rawBytesLen(other), 0)
+  }
+}
+
+pub impl Hash for Bytes {
+  fn hash(self) -> Int {
+    let n = rawBytesLen(self)
+    loop({ i: 0, h: -2128831035 }, fn(st) => {
+        if st.i >= n {
+          Done(st.h)
+        } else {
+          Next({ i: st.i + 1, h: (st.h ^ rawBytesGet(self, st.i)) * 16777619 })
+        }
+    })
+  }
+}

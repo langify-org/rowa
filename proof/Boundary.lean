@@ -684,7 +684,7 @@ private def fixtureRunStPureOk : DumpProgram :=
     params := []
     ret := .int
     eff := .empty
-    body := .prim "runSt" none
+    body := .prim "__rt_run_st" none
       [.lam [] (.lit (.int 42)) st0Eff (.arrow [] .int st0Eff)] .int
   }
 
@@ -698,14 +698,14 @@ private def fixtureRunStRefOk : DumpProgram :=
     params := []
     ret := .int
     eff := .empty
-    body := .prim "runSt" none
+    body := .prim "__rt_run_st" none
       [.lam []
-        (.letIn "r" (.prim "refNew" none [.lit (.int 21)] ref0IntTy) ref0IntTy
-          (.prim "refGet" none [.var "r" ref0IntTy] .int) .int)
+        (.letIn "r" (.prim "__wasm_struct_new_ref" none [.lit (.int 21)] ref0IntTy) ref0IntTy
+          (.prim "__wasm_struct_get_ref" none [.var "r" ref0IntTy] .int) .int)
         st0Eff (.arrow [] .int st0Eff)] .int
   }
 
-/-- Forged `runSt` leaking a stateful `{ St<0> }` closure disguised under a stripped `() -> Int / {}`
+/-- Forged `__rt_run_st` leaking a stateful `{ St<0> }` closure disguised under a stripped `() -> Int / {}`
     return annotation. -/
 private def fixtureRunStClosureEscape : DumpProgram :=
   let innerClosTy : DumpTy := .arrow [] .int st0Eff
@@ -719,10 +719,10 @@ private def fixtureRunStClosureEscape : DumpProgram :=
     params := []
     ret := forgedPureClosTy
     eff := .empty
-    body := .prim "runSt" none
+    body := .prim "__rt_run_st" none
       [.lam []
-        (.letIn "r" (.prim "refNew" none [.lit (.int 1)] ref0IntTy) ref0IntTy
-          (.lam [] (.prim "refGet" none [.var "r" ref0IntTy] .int) st0Eff innerClosTy)
+        (.letIn "r" (.prim "__wasm_struct_new_ref" none [.lit (.int 1)] ref0IntTy) ref0IntTy
+          (.lam [] (.prim "__wasm_struct_get_ref" none [.var "r" ref0IntTy] .int) st0Eff innerClosTy)
           innerClosTy)
         st0Eff (.arrow [] innerClosTy st0Eff)]
       forgedPureClosTy
@@ -752,14 +752,14 @@ private def fixtureAsyncScopeOk : DumpProgram :=
       params := []
       ret := .int
       eff := .empty
-      body := .prim "asyncScope" none
+      body := .prim "__rt_async_scope" none
         [.lam [("s", scope0Ty)]
           (.letIn "t"
-            (.prim "asyncSpawn" none
+            (.prim "__rt_task_spawn" none
               [.var "s" scope0Ty, .lam [] (.lit (.int 42)) .empty (.arrow [] .int .empty)]
               task0IntTy)
             task0IntTy
-            (.prim "asyncAwait" none [.var "t" task0IntTy] .int)
+            (.prim "__rt_task_await" none [.var "t" task0IntTy] .int)
             .int)
           scope0Eff (.arrow [scope0Ty] .int scope0Eff)]
         .int
@@ -781,9 +781,9 @@ private def fixtureAsyncScopeTaskEscape : DumpProgram :=
       params := []
       ret := task0IntTy
       eff := .empty
-      body := .prim "asyncScope" none
+      body := .prim "__rt_async_scope" none
         [.lam [("s", scope0Ty)]
-          (.prim "asyncSpawn" none
+          (.prim "__rt_task_spawn" none
             [.var "s" scope0Ty, .lam [] (.lit (.int 42)) .empty (.arrow [] .int .empty)]
             task0IntTy)
           scope0Eff (.arrow [scope0Ty] task0IntTy scope0Eff)]
@@ -801,14 +801,14 @@ private def mkSpawnHandlerProg (name : String) (outerClauseBody : DumpExpr)
     if wrapInnerMask then .mask "Ask" (.perform "Ask" "ask" [] .int) .int
     else .perform "Ask" "ask" [] .int
   let scopeCall : DumpExpr :=
-    .prim "asyncScope" none
+    .prim "__rt_async_scope" none
       [.lam [("s", scope0Ty)]
         (.letIn "t"
-          (.prim "asyncSpawn" none
+          (.prim "__rt_task_spawn" none
             [.var "s" scope0Ty, .lam [] performExpr innerAskEff (.arrow [] .int innerAskEff)]
             task0IntTy)
           task0IntTy
-          (.prim "asyncAwait" none [.var "t" task0IntTy] .int)
+          (.prim "__rt_task_await" none [.var "t" task0IntTy] .int)
           .int)
         scopeWithAsk (.arrow [scope0Ty] .int scopeWithAsk)]
       .int

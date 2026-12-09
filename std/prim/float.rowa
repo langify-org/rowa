@@ -4,6 +4,11 @@ import { Display, Debug } from "../trait/fmt.rowa"
 
 // std/prim/float.rowa — Trait implementations and IEEE 754 methods for Float
 
+fn rawFloatToBits(x: Float) -> Int64 { __wasm_i64_reinterpret_f64(x) }
+fn rawFloatAbs(x: Float) -> Float { __wasm_f64_abs(x) }
+fn rawFloatFloor(x: Float) -> Float { __wasm_f64_floor(x) }
+fn rawFloatToInt64(x: Float) -> Int64 { __wasm_i64_trunc_sat_f64_s(x) }
+
 fn pow10FloatLoop(e: Int, base: Float, res: Float) -> Float {
   if e <= 0 {
     res
@@ -19,16 +24,12 @@ fn pow10Float(exp: Int) -> Float {
   pow10FloatLoop(exp, 10.0, 1.0)
 }
 
-fn repeatZerosLoop(rem: Int, acc: String) -> String {
-  if rem <= 0 { acc } else { repeatZerosLoop(rem - 1, acc ++ "0") }
-}
-
 fn repeatZeros(count: Int) -> String {
-  repeatZerosLoop(count, "")
+  String.repeatByte(48, count)
 }
 
 fn stripTrailingZerosEnd(s: String, minLen: Int, end: Int) -> Int {
-  if end > minLen && strByteAt(s, end - 1) == 48 {
+  if end > minLen && s.byteAt(end - 1) == 48 {
     stripTrailingZerosEnd(s, minLen, end - 1)
   } else {
     end
@@ -36,7 +37,7 @@ fn stripTrailingZerosEnd(s: String, minLen: Int, end: Int) -> Int {
 }
 
 fn stripTrailingZerosFrom(s: String, minLen: Int) -> String {
-  strSlice(s, 0, stripTrailingZerosEnd(s, minLen, strLen(s)))
+  s.slice(0, stripTrailingZerosEnd(s, minLen, s.len()))
 }
 
 fn normExp10Down16(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
@@ -56,9 +57,9 @@ fn normExp10Up1(probe: Float, e10: Int) -> { probe: Float, e10: Int } {
 }
 
 fn fmtFloat(x: Float) -> String {
-  let bits = floatToBits(x)
+  let bits = rawFloatToBits(x)
   let signBit = (bits >> 63L) & 1L
-  let expBits = int64ToInt((bits >> 52L) & 2047L)
+  let expBits = ((bits >> 52L) & 2047L).toInt()
   let mantBits = bits & 4503599627370495L
   if expBits == 2047 {
     if mantBits != 0L {
@@ -72,9 +73,9 @@ fn fmtFloat(x: Float) -> String {
     if signBit != 0L { "-0.0" } else { "0.0" }
   } else {
     let pfx = if signBit != 0L { "-" } else { "" }
-    let ax = floatAbs(x)
-    if ax >= 1.0 && ax < 1.0e15 && floatFloor(ax) == ax {
-      pfx ++ int64ToStr(floatToInt64(ax)) ++ ".0"
+    let ax = rawFloatAbs(x)
+    if ax >= 1.0 && ax < 1.0e15 && rawFloatFloor(ax) == ax {
+      pfx ++ rawFloatToInt64(ax).display() ++ ".0"
     } else {
       let n1 = normExp10Down16(ax, 0)
       let n2 = normExp10Down1(n1.probe, n1.e10)
@@ -92,25 +93,25 @@ fn fmtFloat(x: Float) -> String {
       } else {
         ax / pow10Float(0 - sigShift)
       }
-      let mut digits64 = floatToInt64(scaled + 0.5)
+      let mut digits64 = rawFloatToInt64(scaled + 0.5)
       if digits64 >= 1000000000000000L {
         digits64 = digits64 / 10L
         e10 = e10 + 1
       }
-      let rawDigits = int64ToStr(digits64)
+      let rawDigits = digits64.display()
       if e10 >= 0 && e10 < 15 {
         let splitPos = e10 + 1
-        let intPart = strSlice(rawDigits, 0, splitPos)
-        let fracRaw = strSlice(rawDigits, splitPos, strLen(rawDigits))
+        let intPart = rawDigits.slice(0, splitPos)
+        let fracRaw = rawDigits.slice(splitPos, rawDigits.len())
         let fracClean = stripTrailingZerosFrom(fracRaw, 1)
         pfx ++ intPart ++ "." ++ fracClean
       } else if e10 < 0 && e10 >= -4 {
         let trimmed = stripTrailingZerosFrom(rawDigits, 1)
         pfx ++ "0." ++ repeatZeros(0 - e10 - 1) ++ trimmed
       } else {
-        let head = strSlice(rawDigits, 0, 1)
-        let tail = stripTrailingZerosFrom(strSlice(rawDigits, 1, strLen(rawDigits)), 1)
-        pfx ++ head ++ "." ++ tail ++ "e" ++ intToStr(e10)
+        let head = rawDigits.slice(0, 1)
+        let tail = stripTrailingZerosFrom(rawDigits.slice(1, rawDigits.len()), 1)
+        pfx ++ head ++ "." ++ tail ++ "e" ++ e10.display()
       }
     }
   }
@@ -128,8 +129,8 @@ pub impl Ord for Float {
 
 pub impl Hash for Float {
   fn hash(self) -> Int {
-    let bits = floatToBits(self)
-    int64ToInt(bits ^ (bits >> 32L))
+    let bits = rawFloatToBits(self)
+    (bits ^ (bits >> 32L)).toInt()
   }
 }
 
@@ -142,17 +143,18 @@ pub impl Debug for Float {
 }
 
 pub impl Float {
-  pub fn toInt(self) -> Int { floatToInt(self) }
-  pub fn toInt64(self) -> Int64 { floatToInt64(self) }
-  pub fn toBits(self) -> Int64 { floatToBits(self) }
-  pub fn abs(self) -> Float { floatAbs(self) }
-  pub fn sqrt(self) -> Float { floatSqrt(self) }
-  pub fn floor(self) -> Float { floatFloor(self) }
-  pub fn ceil(self) -> Float { floatCeil(self) }
-  pub fn trunc(self) -> Float { floatTrunc(self) }
+  pub fn fromBits(bits: Int64) -> Float { __wasm_f64_reinterpret_i64(bits) }
+  pub fn toInt(self) -> Int { __wasm_i32_trunc_sat_f64_s(self) }
+  pub fn toInt64(self) -> Int64 { rawFloatToInt64(self) }
+  pub fn toBits(self) -> Int64 { rawFloatToBits(self) }
+  pub fn abs(self) -> Float { rawFloatAbs(self) }
+  pub fn sqrt(self) -> Float { __wasm_f64_sqrt(self) }
+  pub fn floor(self) -> Float { rawFloatFloor(self) }
+  pub fn ceil(self) -> Float { __wasm_f64_ceil(self) }
+  pub fn trunc(self) -> Float { __wasm_f64_trunc(self) }
   pub fn isNaN(self) -> Bool { self != self }
   pub fn isFinite(self) -> Bool {
-    let expBits = int64ToInt((floatToBits(self) >> 52L) & 2047L)
+    let expBits = ((rawFloatToBits(self) >> 52L) & 2047L).toInt()
     expBits != 2047
   }
 }

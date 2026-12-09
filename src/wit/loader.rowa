@@ -1,4 +1,4 @@
-import { Opt(..), Result(..), Step(..), loop, findRange, findRangeRev, Map } from "std"
+import { Opt(..), Result(..), Step(..), loop, findRange, findRangeRev, runSt, refNew, refGet, refSet, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
@@ -540,9 +540,62 @@ fn isStdModulePath(stdRoot: String, canonPath: String) -> Bool {
   canonPath.startsWith(normStd ++ "/") || canonPath.startsWith("std/")
 }
 
+fn stdRelModulePath(stdRoot: String, canonPath: String) -> String {
+  let normStd = normalizePath(if stdRoot.len() > 0 { stdRoot } else { "std" })
+  let pfx = normStd ++ "/"
+  if canonPath.startsWith(pfx) {
+    canonPath.slice(pfx.len(), canonPath.len())
+  } else if canonPath.startsWith("std/") {
+    canonPath.slice(4, canonPath.len())
+  } else {
+    canonPath
+  }
+}
+
+fn stdLayerImplicitSpecs(rel: String, usesWit: Bool) -> Array<String> {
+  if rel.startsWith("trait/") || rel.startsWith("control/") ||
+  rel == "prim/unit.rowa" || rel == "prim/bool.rowa" || rel == "prim/bytes.rowa" {
+    []
+  } else if rel == "prim/string.rowa" {
+    ["std/prim/bytes"]
+  } else if rel == "prim/int.rowa" {
+    ["std/prim/bytes", "std/prim/string"]
+  } else if rel == "prim/float.rowa" || rel == "prim/char.rowa" {
+    ["std/prim/bytes", "std/prim/string", "std/prim/int"]
+  } else if rel == "collections/array.rowa" {
+    ["std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string", "std/prim/int", "std/prim/float"]
+  } else if rel.startsWith("collections/") {
+    [
+      "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
+      "std/prim/int", "std/prim/float", "std/collections/array"
+    ]
+  } else if rel.startsWith("encoding/") || rel == "wasi/async.rowa" {
+    [
+      "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
+      "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
+      "std/prim/int", "std/prim/float",
+      "std/collections/array", "std/collections/bytes", "std/collections/string"
+    ]
+  } else {
+    let base = [
+      "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
+      "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
+      "std/prim/int", "std/prim/float",
+      "std/control/st",
+      "std/collections/array", "std/collections/bytes", "std/collections/string",
+      "std/wasi/async"
+    ]
+    if usesWit {
+      base.concat(["std/control/option", "std/control/result"])
+    } else {
+      base
+    }
+  }
+}
+
 fn isPrimitiveHeadKey(hk: String) -> Bool {
   match hk {
-    "Int" | "Int64" | "Float" | "Bool" | "String" | "Bytes" | "Array" | "Unit" |
+    "Int" | "Int64" | "Float" | "Bool" | "String" | "Bytes" | "Array" | "Unit" | "Ref" |
     "Stream" | "StreamWriter" | "Future" | "FutureWriter" | "AsyncScope" | "Task" => true,
     _ => false
   }
@@ -1387,20 +1440,13 @@ fn visitModule(
     let usesWit = ast.worldOpt.isSome() || ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
     let inStd = isStdModulePath(stdRoot, canon)
     let implicitSpecs = if inStd {
-      if usesWit {
-        [
-          "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
-          "std/prim/unit", "std/prim/bool", "std/prim/int", "std/prim/float",
-          "std/control/option", "std/control/result",
-          "std/collections/array", "std/collections/bytes", "std/collections/string"
-        ]
-      } else {
-        []
-      }
+      stdLayerImplicitSpecs(stdRelModulePath(stdRoot, canon), usesWit)
     } else {
       let baseSpecs = [
         "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
-        "std/prim/unit", "std/prim/bool", "std/prim/int", "std/prim/float",
+        "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
+        "std/prim/int", "std/prim/float",
+        "std/control/st",
         "std/collections/array", "std/collections/bytes", "std/collections/string",
         "std/wasi/async"
       ]

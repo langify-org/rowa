@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, range, Map } from "std"
+import { Opt(..), Step(..), loop, range, refGet, refSet, Map } from "std"
 import { Span } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
@@ -7,7 +7,7 @@ import {
   substVarsRow
 } from "../infer/types.rowa"
 import {
-  PrimOp(..), CoreLit(..), CorePat(..), CoreFnDecl,
+  PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..), CoreFnDecl,
   closeTy, closeRow, multisetEffNames, tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
 } from "../core/ir.rowa"
 import { specializeCoreBody } from "../core/lower.rowa"
@@ -117,12 +117,12 @@ fn isPureSimpleVal(e: LowExpr) -> Bool {
                 _ => true
               }
             },
-            PArrLit(_) | PArrLen | PStrLen | PStrEq | PBytesLen |
-            PIntToStr | PInt64ToStr | PIntToInt64 | PInt64ToInt |
+            PArrLit(_) | PArrLen | PBytesLen |
+            PIntToInt64 | PInt64ToInt |
             PIntToFloat | PInt64ToFloat | PFloatToInt | PFloatToInt64 |
             PFloatToBits | PFloatFromBits | PFloatAbs | PFloatSqrt |
             PFloatFloor | PFloatCeil | PFloatTrunc |
-            PBytesFromArray | PBytesToArray | PStrToBytes => true,
+            PStrToBytes | PBytesToStr => true,
             _ => false
           }
           pureOp && args.all(isPureSimpleVal)
@@ -613,7 +613,7 @@ fn checkCallbackUsage(
     },
     LOp(op, args, _) => {
       match op {
-        LPrim(PRunSt) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) => {
           if args.len() == 1 {
             checkCallbackUsage(cbName, selfTailOpt, args[0])
           } else {
@@ -1307,6 +1307,167 @@ fn tryInlineHigherOrderCall(
   }
 }
 
+fn isTrivialAtom(e: LowExpr) -> Bool {
+  match e {
+    LLit(_) | LVar(_, _) => true,
+    _ => false
+  }
+}
+
+fn mkFlatLet(x: String, v: LowExpr, vt: Ty, b: LowExpr, t: Ty) -> LowExpr {
+  match v {
+    LLet(y, v1, t1, v2, _) => {
+      if y != x && !containsLocalVar(y, b) {
+        mkFlatLet(y, v1, t1, mkFlatLet(x, v2, vt, b, t), t)
+      } else {
+        LLet(x, v, vt, b, t)
+      }
+    },
+    _ => LLet(x, v, vt, b, t)
+  }
+}
+
+fn coreListBoundedSize(rem: Int, xs: Array<CoreExpr>, idx: Int) -> Int {
+  if rem < 0 || idx >= xs.len() {
+    rem
+  } else {
+    coreListBoundedSize(coreBodyBoundedSize(rem, xs[idx]), xs, idx + 1)
+  }
+}
+
+fn coreBodyBoundedSize(rem: Int, e: CoreExpr) -> Int {
+  if rem <= 0 {
+    -1
+  } else {
+    let r0 = rem - 1
+    match e {
+      CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => r0,
+      CMutSet(_, x, _) | CField(x, _, _) | CVariant(_, x, _) | CResume(x, _) | CMask(_, x, _) | CLam(_, x, _, _) => {
+        coreBodyBoundedSize(r0, x)
+      },
+      CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
+        let r1 = coreBodyBoundedSize(r0, l)
+        if r1 < 0 { -1 } else { coreBodyBoundedSize(r1, r) }
+      },
+      CIf(c, tb, eb, _) => {
+        let r1 = coreBodyBoundedSize(r0, c)
+        let r2 = if r1 < 0 { -1 } else { coreBodyBoundedSize(r1, tb) }
+        if r2 < 0 { -1 } else { coreBodyBoundedSize(r2, eb) }
+      },
+      CApp(f, args, _, _) => coreListBoundedSize(coreBodyBoundedSize(r0, f), args, 0),
+      CPrim(_, args, _) | CEnum(_, _, args, _) | CTraitCall(_, _, _, _, _, args, _, _) | CPerform(_, _, args, _) => {
+        coreListBoundedSize(r0, args, 0)
+      },
+      CRecLit(fs, _) => {
+        fs.fold(r0, fn(acc, f) => if acc < 0 { -1 } else { coreBodyBoundedSize(acc, f.expr) })
+      },
+      CRecUpdate(b, fs, _) => {
+        fs.fold(coreBodyBoundedSize(r0, b), fn(acc, f) => if acc < 0 { -1 } else { coreBodyBoundedSize(acc, f.expr) })
+      },
+      CMatch(s, arms, _) => {
+        arms.fold(coreBodyBoundedSize(r0, s), fn(acc, arm) => {
+            if acc < 0 {
+              -1
+            } else {
+              let a1 = match arm.guard {
+                Some(ge) => coreBodyBoundedSize(acc, ge),
+                None => acc
+              }
+              if a1 < 0 { -1 } else { coreBodyBoundedSize(a1, arm.body) }
+            }
+        })
+      },
+      CHandle(_, b, cs, _, _) => {
+        cs.fold(coreBodyBoundedSize(r0, b), fn(acc, cl) => {
+            if acc < 0 {
+              -1
+            } else {
+              match cl { CClause(_, _, _, _, _, _, cb) => coreBodyBoundedSize(acc, cb) }
+            }
+        })
+      }
+    }
+  }
+}
+
+fn tryInlineTinyLeafCall(
+  cpsSt: CpsState,
+  fnMap: Map<String, CoreFnDecl>,
+  implMap: Map<String, TImplInfo>,
+  depth: Int,
+  calleeName: String,
+  cTyArgs: Array<Ty>,
+  cRowArgs: Array<Row>,
+  inlinedArgs: Array<LowExpr>,
+  callEff: Row,
+  retTy: Ty
+) -> Opt<LowExpr> {
+  if depth >= 6 || rowHasDeepEff(cpsSt, callEff) {
+    None
+  } else {
+    match fnMap.get(calleeName) {
+      None => None,
+      Some(decl) => {
+        let closedTAs = cTyArgs.map(closeTy)
+        let closedRAs = cRowArgs.map(closeRow)
+        if decl.params.len() != inlinedArgs.len() ||
+        decl.tyVars.len() != closedTAs.len() ||
+        decl.rowVars.len() != closedRAs.len() ||
+        (decl.constraints.len() > 0 && closedTAs.any(tyContainsTVar)) ||
+        coreBodyBoundedSize(10, decl.body) < 0 {
+          None
+        } else {
+          let tm = zipSubstTyMap(decl.tyVars, closedTAs)
+          let rm = zipSubstRowMap(decl.rowVars, closedRAs)
+          let calleeEff = closeRow(substVarsRow(tm, rm, decl.effRow))
+          if rowHasDeepEff(cpsSt, calleeEff) {
+            None
+          } else {
+            let rawCalleeBody = coreToLowExpr(specializeCoreBody(implMap, cpsSt.nextCpsId, tm, rm, decl.body))
+            if astSize(rawCalleeBody) > 10 || containsResumeOrDeep(cpsSt, rawCalleeBody) || containsFnRef(calleeName, rawCalleeBody) {
+              None
+            } else {
+              let pSetup = decl.params.mapIdx(fn(idx, p) => {
+                  let fp = freshInlVar(cpsSt, p.name)
+                  let pTy = lowExprTy(inlinedArgs[idx])
+                  { orig: p.name, fresh: fp, ty: pTy }
+              })
+              let initRen = pSetup.fold(Map.empty(), fn(m, ps) => m.set(ps.orig, ps.fresh))
+              let calleeBody = alphaRenameExpr(cpsSt, initRen, rawCalleeBody)
+              let mut atomMap: Map<String, LowExpr> = Map.empty()
+              pSetup.eachIdx(fn(idx, ps) => {
+                  if isTrivialAtom(inlinedArgs[idx]) {
+                    atomMap = atomMap.set(ps.fresh, inlinedArgs[idx])
+                  } else { () }
+              })
+              let unfolded = if atomMap.isEmpty() {
+                calleeBody
+              } else {
+                rewriteInlinedBody(cpsSt, atomMap, None, true, calleeBody)
+              }
+              let mut wrapped = unfolded
+              let n = pSetup.len()
+              range(0, n, fn(k) => {
+                  let idx = n - 1 - k
+                  let ps = pSetup[idx]
+                  if !atomMap.has(ps.fresh) {
+                    let argE = inlinedArgs[idx]
+                    if !containsLocalVar(ps.fresh, wrapped) && isPureSimpleVal(argE) {
+                      ()
+                    } else {
+                      wrapped = mkFlatLet(ps.fresh, argE, ps.ty, wrapped, retTy)
+                    }
+                  } else { () }
+              })
+              Some(inlineExpr(cpsSt, fnMap, implMap, depth + 1, wrapped))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 fn inlineExpr(
   cpsSt: CpsState,
   fnMap: Map<String, CoreFnDecl>,
@@ -1322,7 +1483,7 @@ fn inlineExpr(
     LResume(x, t) => LResume(inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LMask(ef, x, t) => LMask(ef, inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LLet(x, v, vt, b, t) => {
-      LLet(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
+      mkFlatLet(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
     },
     LLetMut(x, v, vt, b, t) => {
       LLetMut(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
@@ -1342,7 +1503,12 @@ fn inlineExpr(
         LTopFn(calleeName, cTyArgs, cRowArgs, _) => {
           match tryInlineHigherOrderCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
             Some(inlined) => inlined,
-            None => LApp(f, args1, callEff, retTy)
+            None => {
+              match tryInlineTinyLeafCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
+                Some(leafInlined) => leafInlined,
+                None => LApp(f, args1, callEff, retTy)
+              }
+            }
           }
         },
         _ => {
@@ -1555,7 +1721,7 @@ fn collectClauseReferencedEffs(
     },
     LOp(op, args, _) => {
       match op {
-        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) | LPrim(PAsyncScope) => {
           if args.len() == 1 {
             match args[0] {
               LLam(_, lamBody, _, _) => collectClauseReferencedEffs(fnMap, lamBody, acc),
@@ -1817,7 +1983,7 @@ fn frameNeededAtDepth(
     },
     LOp(op, args, _) => {
       match op {
-        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) | LPrim(PAsyncScope) => {
           if args.len() == 1 {
             match args[0] {
               LLam(_, lamBody, _, _) => frameNeededAtDepth(fnMap, en, depth, lamBody),
@@ -1920,7 +2086,7 @@ fn stripFrameMasksAtDepth(en: String, depth: Int, e: LowExpr) -> LowExpr {
     },
     LOp(op, args, t) => {
       match op {
-        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+        LPrim(PRunSt) | LPrim(PRunStArr) | LPrim(PRunStI8Arr) | LPrim(PAsyncScope) => {
           if args.len() == 1 {
             match args[0] {
               LLam(ps, lamBody, lamEff, lamTy) => {

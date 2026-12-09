@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, repeat, range, min, Map } from "std"
+import { Opt(..), Step(..), loop, repeat, range, min, runSt, refNew, refGet, refSet, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, texprTy, flattenRow, ppTy, tyHeadKeyOpt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr, finalizeSccRefs, bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr } from "./types.rowa"
@@ -166,42 +166,122 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: Map<String, Array<String>>) -> A
 
 // --- Modular & Whole-Program Inference ---
 
-fn seedBuiltins(allowStdIntrinsics: Bool) -> Map<String, EnvEntry> {
-  let coreEntries = [
-    { name: "runSt", arity: 1 },
-    { name: "refNew", arity: 1 },
-    { name: "refGet", arity: 1 },
-    { name: "refSet", arity: 2 },
-    { name: "asyncScope", arity: 1 }
+fn stdPolyIntrinsicEntries() -> Array<{ name: String, arity: Int }> {
+  [
+    { name: "__wasm_array_len", arity: 1 },
+    { name: "__wasm_array_new_default", arity: 1 },
+    { name: "__wasm_array_set", arity: 3 },
+    { name: "__wasm_array_copy", arity: 5 },
+    { name: "__rt_run_st_array", arity: 1 },
+    { name: "__wasm_i8_array_new_default", arity: 1 },
+    { name: "__wasm_i8_array_set", arity: 3 },
+    { name: "__wasm_i8_array_copy", arity: 5 },
+    { name: "__rt_run_st_i8_array", arity: 1 },
+    { name: "__rt_run_st", arity: 1 },
+    { name: "__wasm_struct_new_ref", arity: 1 },
+    { name: "__wasm_struct_get_ref", arity: 1 },
+    { name: "__wasm_struct_set_ref", arity: 2 },
+    { name: "__rt_async_scope", arity: 1 },
+    { name: "__rt_task_spawn", arity: 2 },
+    { name: "__rt_task_await", arity: 1 },
+    { name: "__rt_task_cancel", arity: 1 },
+    { name: "__rt_task_race_index", arity: 2 },
+    { name: "__rt_fiber_spawn_bg", arity: 1 },
+    { name: "__cm_stream_new", arity: 0 },
+    { name: "__cm_stream_write_bytes", arity: 2 },
+    { name: "__cm_stream_read_bytes", arity: 2 },
+    { name: "__cm_stream_read_one", arity: 1 },
+    { name: "__cm_stream_write_one", arity: 2 },
+    { name: "__cm_stream_drop_readable", arity: 1 },
+    { name: "__cm_stream_drop_writable", arity: 1 },
+    { name: "__cm_future_new", arity: 0 },
+    { name: "__cm_future_read", arity: 1 },
+    { name: "__cm_future_write", arity: 2 },
+    { name: "__cm_future_drop_readable", arity: 1 },
+    { name: "__cm_future_drop_writable", arity: 1 }
   ]
-  let base = coreEntries.fold(Map.empty(), fn(m, it) => m.set(it.name, EnvBuiltin(it.name, it.arity)))
+}
+
+pub fn allStdIntrinsicNames() -> Array<String> {
+  monoIntrinsicSpecs().map(fn(sp) => sp.name).concat(stdPolyIntrinsicEntries().map(fn(it) => it.name))
+}
+
+fn seedBuiltins(allowStdIntrinsics: Bool) -> Map<String, EnvEntry> {
   if !allowStdIntrinsics {
-    base
+    Map.empty()
   } else {
-    let monoAdded = monoIntrinsicSpecs().fold(base, fn(m, sp) => m.set(sp.name, EnvBuiltin(sp.name, sp.params.len())))
-    let stdPolyEntries = [
-      { name: "arrLen", arity: 1 },
-      { name: "arrPush", arity: 2 },
-      { name: "arrSet", arity: 3 },
-      { name: "streamNew", arity: 0 },
-      { name: "streamWriteBytes", arity: 2 },
-      { name: "streamReadBytes", arity: 2 },
-      { name: "streamReadOne", arity: 1 },
-      { name: "streamWriteOne", arity: 2 },
-      { name: "streamDropReadable", arity: 1 },
-      { name: "streamDropWritable", arity: 1 },
-      { name: "futureNew", arity: 0 },
-      { name: "futureAwait", arity: 1 },
-      { name: "futureWrite", arity: 2 },
-      { name: "futureDropReadable", arity: 1 },
-      { name: "futureDropWritable", arity: 1 },
-      { name: "asyncSpawn", arity: 2 },
-      { name: "asyncAwait", arity: 1 },
-      { name: "asyncCancel", arity: 1 },
-      { name: "asyncRaceIndex", arity: 2 },
-      { name: "asyncSpawnBg", arity: 1 }
-    ]
-    stdPolyEntries.fold(monoAdded, fn(m, it) => m.set(it.name, EnvBuiltin(it.name, it.arity)))
+    let monoAdded = monoIntrinsicSpecs().fold(Map.empty(), fn(m, sp) => m.set(sp.name, EnvBuiltin(sp.name, sp.params.len())))
+    stdPolyIntrinsicEntries().fold(monoAdded, fn(m, it) => m.set(it.name, EnvBuiltin(it.name, it.arity)))
+  }
+}
+
+fn stripExprSpans(e: Expr) -> Expr {
+  match e {
+    ESpan(_, inner) => stripExprSpans(inner),
+    _ => e
+  }
+}
+
+fn matchRank2StdForwarder(allowStdIntrinsics: Bool, fd: FnDecl) -> Opt<String> {
+  if !allowStdIntrinsics || fd.params.len() != 1 || fd.tyParams.len() != 0 {
+    None
+  } else {
+    let p0 = fd.params[0].name
+    match stripExprSpans(fd.body) {
+      EApp(callee, args) => {
+        if args.len() != 1 {
+          None
+        } else {
+          match (stripExprSpans(callee), stripExprSpans(args[0])) {
+            (EVar(bName), EVar(argName)) => {
+              if argName == p0 && (
+                bName == "__rt_run_st" ||
+                bName == "__rt_run_st_array" ||
+                bName == "__rt_run_st_i8_array" ||
+                bName == "__rt_async_scope"
+              ) {
+                Some(bName)
+              } else {
+                None
+              }
+            },
+            _ => None
+          }
+        }
+      },
+      _ => None
+    }
+  }
+}
+
+fn mkRank2ForwarderScheme(st: InferSt, bName: String) -> Scheme {
+  let hTv = freshId(st)
+  let aTv = freshId(st)
+  let eRv = freshId(st)
+  if bName == "__rt_async_scope" {
+    let cbTy = TArrow([TEnum("AsyncScope", [TVar(hTv)])], TVar(aTv), RExtend("AsyncScope", TVar(hTv), RVar(eRv)))
+    {
+      tyVars: [hTv, aTv],
+      rowVars: [eRv],
+      constraints: [],
+      ty: TArrow([cbTy], TVar(aTv), RVar(eRv)),
+      spawnEffs: [],
+      spawnParamIdxs: [0],
+      forbidSpawnArgs: [],
+      rank2BuiltinOpt: Some(bName)
+    }
+  } else {
+    let thunkTy = TArrow([], TVar(aTv), RExtend("St", TVar(hTv), RVar(eRv)))
+    {
+      tyVars: [hTv, aTv],
+      rowVars: [eRv],
+      constraints: [],
+      ty: TArrow([thunkTy], TVar(aTv), RVar(eRv)),
+      spawnEffs: [],
+      spawnParamIdxs: [],
+      forbidSpawnArgs: [],
+      rank2BuiltinOpt: Some(bName)
+    }
   }
 }
 
@@ -524,7 +604,16 @@ fn inferModuleBody(
     { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], ctors: [{ name: "__AsyncScope", fields: [] }] },
     { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__TaskHandle", fields: [] }] }
   ]
-  builtinHandleEnums.each(fn(be) => {
+  let stdRawArrEnums = if allowStdIntrinsics {
+    [
+      { isPub: false, name: "WasmI8Array", tyVars: [freshId(st)], ctors: [{ name: "__WasmI8Array", fields: [] }] },
+      { isPub: false, name: "WasmArray", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__WasmArray", fields: [] }] }
+    ]
+  } else {
+    []
+  }
+  let allBuiltinEnums = builtinHandleEnums.concat(stdRawArrEnums)
+  allBuiltinEnums.each(fn(be) => {
       enumMap = enumMap.set(be.name, be)
       enumArityMap = enumArityMap.set(be.name, be.tyVars.len())
   })
@@ -576,8 +665,15 @@ fn inferModuleBody(
           }
       })
       iface.pubFns.each(fn(fnKv) => {
-          env = env.set(fnKv.name, EnvPoly(fnKv.canonName, fnKv.scheme))
-          refSet(canonSchemeRef, refGet(canonSchemeRef).set(fnKv.canonName, fnKv.scheme))
+          match fnKv.scheme.rank2BuiltinOpt {
+            Some(bName) => {
+              env = env.set(fnKv.name, EnvBuiltin(bName, 1))
+            },
+            None => {
+              env = env.set(fnKv.name, EnvPoly(fnKv.canonName, fnKv.scheme))
+              refSet(canonSchemeRef, refGet(canonSchemeRef).set(fnKv.canonName, fnKv.scheme))
+            }
+          }
       })
   })
 
@@ -1015,7 +1111,25 @@ fn inferModuleBody(
       }
   })
 
-  let allFnDecls = synthFns.concat(prog.fns)
+  let mut rank2PubFns: Array<{ name: String, canonName: String, scheme: Scheme }> = []
+  let regularProgFns = prog.fns.fold([], fn(acc, fd) => {
+      match matchRank2StdForwarder(allowStdIntrinsics, fd) {
+        Some(bName) => {
+          env = env.set(fd.name, EnvBuiltin(bName, 1))
+          if fd.isPub {
+            rank2PubFns = rank2PubFns.push({
+                name: fd.name,
+                canonName: fd.name,
+                scheme: mkRank2ForwarderScheme(st, bName)
+            })
+          } else { () }
+          acc
+        },
+        None => acc.push(fd)
+      }
+  })
+
+  let allFnDecls = synthFns.concat(regularProgFns)
   let sccs = computeFnSCCs(allFnDecls, dotInhMap)
   let mut tFnMap = Map.empty()
   let mut localInhs = []
@@ -1298,7 +1412,8 @@ fn inferModuleBody(
             ty: fullFnTy,
             spawnEffs: [],
             spawnParamIdxs: [],
-            forbidSpawnArgs: []
+            forbidSpawnArgs: [],
+            rank2BuiltinOpt: None
           }
           refSet(canonSchemeRef, refGet(canonSchemeRef).set(rb.fnDecl.name, initScheme))
           {
@@ -1320,7 +1435,7 @@ fn inferModuleBody(
               let pRowVars = fb.finalParams.map(fn(p) => collectVarsTy(p.ty, { tvs: [], rvs: [] }).rvs)
               let prevSch = curSchemes.getOr(fb.fnDecl.name, {
                   tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
-                  spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: []
+                  spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: [], rank2BuiltinOpt: None
               })
               let res = analyzeSpawnSoundnessExpr(curSchemes, pNames, pRowVars, Map.empty(), [], fb.finalBody)
               let nextSch = {
@@ -1349,7 +1464,7 @@ fn inferModuleBody(
           }
           let scheme = curSchemes.getOr(fb.fnDecl.name, {
               tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
-              spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: []
+              spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: [], rank2BuiltinOpt: None
           })
           env = env.set(fb.fnDecl.name, EnvPoly(fb.fnDecl.name, scheme))
 
@@ -1415,10 +1530,10 @@ fn inferModuleBody(
       let fnTy = TArrow(f.params.map(fn(p) => p.ty), f.retTy, f.effRow)
       let baseSch = finalCanonSchemes.getOr(f.name, {
           tyVars: f.tyVars, rowVars: f.rowVars, constraints: f.constraints, ty: fnTy,
-          spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: []
+          spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: [], rank2BuiltinOpt: None
       })
       { name: f.name, canonName: f.name, scheme: { ...baseSch, ty: fnTy } }
-  })
+  }).concat(rank2PubFns)
 
   let localImpls = localImplKeys.fold([], fn(acc, k) => {
       match implMap.get(k) {
@@ -1460,7 +1575,7 @@ fn inferModuleBody(
   }
 
   {
-    tprog: { enums: builtinHandleEnums.concat(localEnumInfos), effects: [builtinAsyncEff].concat(zonedEffs), traits: allKnownTraits, impls: localImpls, fns: zonedFns },
+    tprog: { enums: allBuiltinEnums.concat(localEnumInfos), effects: [builtinAsyncEff].concat(zonedEffs), traits: allKnownTraits, impls: localImpls, fns: zonedFns },
     iface: iface,
     nextId: refGet(st.nextId),
     spanTypes: zonedSpans

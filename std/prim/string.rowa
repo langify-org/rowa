@@ -1,0 +1,169 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Hash } from "../trait/hash.rowa"
+import { Display, Debug } from "../trait/fmt.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// std/prim/string.rowa — Core UTF-8 `String` methods and trait implementations
+
+fn rawStrToBytes(s: String) -> Bytes {
+  __rt_str_to_bytes(s)
+}
+
+fn strLenOf(s: String) -> Int {
+  rawStrToBytes(s).len()
+}
+
+fn strByteAtOf(s: String, idx: Int) -> Int {
+  rawStrToBytes(s).at(idx)
+}
+
+fn strSliceOf(s: String, startIdx: Int, endIdx: Int) -> String {
+  rawStrToBytes(s).slice(startIdx, endIdx).toStr()
+}
+
+fn rangeEqLoop(a: String, aOff: Int, b: String, n: Int, k: Int) -> Bool {
+  if k >= n {
+    true
+  } else if strByteAtOf(a, aOff + k) != strByteAtOf(b, k) {
+    false
+  } else {
+    rangeEqLoop(a, aOff, b, n, k + 1)
+  }
+}
+
+fn indexOfLoop(s: String, needle: String, firstByte: Int, limit: Int, nLen: Int, i: Int) -> Int {
+  if i > limit {
+    -1
+  } else if strByteAtOf(s, i) == firstByte && rangeEqLoop(s, i, needle, nLen, 1) {
+    i
+  } else {
+    indexOfLoop(s, needle, firstByte, limit, nLen, i + 1)
+  }
+}
+
+fn isWsByte(b: Int) -> Bool {
+  match b {
+    9 | 10 | 13 | 32 => true,
+    _ => false
+  }
+}
+
+fn trimStartLoop(s: String, n: Int, i: Int) -> Int {
+  if i >= n || !isWsByte(strByteAtOf(s, i)) { i } else { trimStartLoop(s, n, i + 1) }
+}
+
+fn trimEndLoop(s: String, start: Int, j: Int) -> Int {
+  if j <= start || !isWsByte(strByteAtOf(s, j - 1)) { j } else { trimEndLoop(s, start, j - 1) }
+}
+
+fn repeatStrLoop(s: String, count: Int, acc: String) -> String {
+  if count <= 0 {
+    acc
+  } else {
+    let nextAcc = if (count & 1) != 0 { acc ++ s } else { acc }
+    let nextCount = count >> 1
+    let nextS = if nextCount > 0 { s ++ s } else { s }
+    repeatStrLoop(nextS, nextCount, nextAcc)
+  }
+}
+
+fn cmpStrBytesAt(a: String, b: String, minLen: Int, lenCmp: Int, i: Int) -> Int {
+  if i >= minLen {
+    lenCmp
+  } else {
+    let ba = strByteAtOf(a, i)
+    let bb = strByteAtOf(b, i)
+    if ba == bb {
+      cmpStrBytesAt(a, b, minLen, lenCmp, i + 1)
+    } else if ba < bb {
+      -1
+    } else {
+      1
+    }
+  }
+}
+
+fn cmpStrBytes(a: String, b: String) -> Int {
+  let la = strLenOf(a)
+  let lb = strLenOf(b)
+  let minLen = if la < lb { la } else { lb }
+  let lenCmp = if la == lb { 0 } else if la < lb { -1 } else { 1 }
+  cmpStrBytesAt(a, b, minLen, lenCmp, 0)
+}
+
+pub impl String {
+  pub fn fromByte(b: Int) -> String { Bytes.one(b).toStr() }
+  pub fn fromBytes(b: Bytes) -> String { b.toStr() }
+  pub fn repeatByte(byteVal: Int, count: Int) -> String {
+    if count <= 0 { "" } else { repeatStrLoop(Bytes.one(byteVal).toStr(), count, "") }
+  }
+  pub fn len(self) -> Int { strLenOf(self) }
+  pub fn isEmpty(self) -> Bool { strLenOf(self) == 0 }
+  pub fn byteAt(self, idx: Int) -> Int { strByteAtOf(self, idx) }
+  pub fn toBytes(self) -> Bytes { rawStrToBytes(self) }
+  pub fn slice(self, startIdx: Int, endIdx: Int) -> String { strSliceOf(self, startIdx, endIdx) }
+  pub fn trim(self) -> String {
+    let n = strLenOf(self)
+    let st = trimStartLoop(self, n, 0)
+    let ed = trimEndLoop(self, st, n)
+    strSliceOf(self, st, ed)
+  }
+  pub fn startsWith(self, prefix: String) -> Bool {
+    let ls = strLenOf(self)
+    let lp = strLenOf(prefix)
+    if lp > ls { false } else { rangeEqLoop(self, 0, prefix, lp, 0) }
+  }
+  pub fn endsWith(self, suffix: String) -> Bool {
+    let ls = strLenOf(self)
+    let lf = strLenOf(suffix)
+    if lf > ls { false } else { rangeEqLoop(self, ls - lf, suffix, lf, 0) }
+  }
+  pub fn indexOf(self, needle: String) -> Int {
+    let nLen = strLenOf(needle)
+    if nLen == 0 {
+      0
+    } else {
+      indexOfLoop(self, needle, strByteAtOf(needle, 0), strLenOf(self) - nLen, nLen, 0)
+    }
+  }
+  pub fn contains(self, needle: String) -> Bool {
+    let nLen = strLenOf(needle)
+    if nLen == 0 {
+      true
+    } else {
+      indexOfLoop(self, needle, strByteAtOf(needle, 0), strLenOf(self) - nLen, nLen, 0) >= 0
+    }
+  }
+  pub fn repeat(self, count: Int) -> String {
+    if count <= 0 || strLenOf(self) == 0 { "" } else { repeatStrLoop(self, count, "") }
+  }
+}
+
+pub impl Eq for String {
+  fn eq(self, other: String) -> Bool { self == other }
+}
+
+pub impl Ord for String {
+  fn cmp(self, other: String) -> Int { cmpStrBytes(self, other) }
+}
+
+pub impl Hash for String {
+  fn hash(self) -> Int {
+    let n = strLenOf(self)
+    loop({ i: 0, h: -2128831035 }, fn(st) => {
+        if st.i >= n {
+          Done(st.h)
+        } else {
+          Next({ i: st.i + 1, h: (st.h ^ strByteAtOf(self, st.i)) * 16777619 })
+        }
+    })
+  }
+}
+
+pub impl Display for String {
+  fn display(self) -> String { self }
+}
+
+pub impl Debug for String {
+  fn debug(self) -> String { "\"" ++ self ++ "\"" }
+}

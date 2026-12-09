@@ -232,24 +232,35 @@ def packRecUpdateLet : AnnotatedExpr → List (String × AnnotatedExpr × Nat ×
 def primCoreEffect (env : LowerEnv) (op : String) (argDumps : List DumpTy) (retDump : DumpTy) :
     Row CoreTy :=
   match op, argDumps, retDump with
-  | "refNew", _, .ref hTy _ =>
+  | "__wasm_struct_new_ref", _, .ref hTy _ =>
       .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
-  | "refGet", [.ref hTy _], _
-  | "refSet", [.ref hTy _, _], _ =>
+  | "__wasm_struct_get_ref", [.ref hTy _], _
+  | "__wasm_struct_set_ref", [.ref hTy _, _], _ =>
       .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
-  | "asyncSpawn", [.enumTy "AsyncScope" [hTy], _], _ =>
+  | "__wasm_array_new_default", _, .enumTy "WasmArray" [hTy, _]
+  | "__wasm_i8_array_new_default", _, .enumTy "WasmI8Array" [hTy] =>
+      .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
+  | "__wasm_array_set", [.enumTy "WasmArray" [hTy, _], _, _], _
+  | "__wasm_array_copy", [.enumTy "WasmArray" [hTy, _], _, _, _, _], _
+  | "__wasm_i8_array_set", [.enumTy "WasmI8Array" [hTy], _, _], _
+  | "__wasm_i8_array_copy", [.enumTy "WasmI8Array" [hTy], _, _, _, _], _ =>
+      .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
+  | "__rt_task_spawn", [.enumTy "AsyncScope" [hTy], _], _ =>
       .extend (scopeRegionLabel env.cfg.keepScopeRegions hTy) .unit .empty
-  | "asyncAwait", [.enumTy "Task" [hTy, _]], _
-  | "asyncCancel", [.enumTy "Task" [hTy, _]], _
-  | "asyncRaceIndex", [.enumTy "Task" [hTy, _], _], _ =>
+  | "__rt_task_await", [.enumTy "Task" [hTy, _]], _
+  | "__rt_task_cancel", [.enumTy "Task" [hTy, _]], _
+  | "__rt_task_race_index", [.enumTy "Task" [hTy, _], _], _ =>
       .extend (scopeRegionLabel env.cfg.keepScopeRegions hTy) .unit .empty
-  | "runSt", _, _ | "asyncScope", _, _ =>
+  | "__rt_run_st", _, _
+  | "__rt_run_st_array", _, _ | "__rt_run_st_i8_array", _, _
+  | "__rt_async_scope", _, _ =>
       env.activeEff
-  | "asyncSpawnBg", _, _
-  | "streamNew", _, _ | "streamReadBytes", _, _ | "streamWriteBytes", _, _ | "streamReadOne", _, _
-  | "streamWriteOne", _, _ | "streamDropReadable", _, _ | "streamDropWritable", _, _
-  | "futureNew", _, _ | "futureAwait", _, _ | "futureWrite", _, _
-  | "futureDropReadable", _, _ | "futureDropWritable", _, _ =>
+  | "__rt_fiber_spawn_bg", _, _
+  | "__cm_stream_new", _, _ | "__cm_stream_read_bytes", _, _ | "__cm_stream_write_bytes", _, _
+  | "__cm_stream_read_one", _, _ | "__cm_stream_write_one", _, _
+  | "__cm_stream_drop_readable", _, _ | "__cm_stream_drop_writable", _, _
+  | "__cm_future_new", _, _ | "__cm_future_read", _, _ | "__cm_future_write", _, _
+  | "__cm_future_drop_readable", _, _ | "__cm_future_drop_writable", _, _ =>
       if checkRowSub (.extend "Async" .unit .empty) env.activeEff then
         .extend "Async" .unit .empty
       else

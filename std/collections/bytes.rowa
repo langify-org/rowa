@@ -1,67 +1,20 @@
-import { Eq, Ord } from "../trait/cmp.rowa"
-import { Hash } from "../trait/hash.rowa"
 import { Debug } from "../trait/fmt.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
 
-// std/collections/bytes.rowa — Bytes methods and weight-balanced coalescing ByteSeq rope
-
-fn cmpBytesAt(a: Bytes, b: Bytes, la: Int, lb: Int, i: Int) -> Int {
-  if i >= la && i >= lb {
-    0
-  } else if i >= la {
-    -1
-  } else if i >= lb {
-    1
-  } else {
-    let ba = bytesGet(a, i)
-    let bb = bytesGet(b, i)
-    if ba < bb {
-      -1
-    } else if ba > bb {
-      1
-    } else {
-      cmpBytesAt(a, b, la, lb, i + 1)
-    }
-  }
-}
+// std/collections/bytes.rowa — Array conversions for Bytes and weight-balanced coalescing ByteSeq rope
 
 pub impl Bytes {
-  pub fn empty() -> Bytes { strToBytes("") }
-  pub fn fromStr(s: String) -> Bytes { strToBytes(s) }
-  pub fn fromArray(xs: Array<Int>) -> Bytes { bytesFromArray(xs) }
-  pub fn len(self) -> Int { bytesLen(self) }
-  pub fn isEmpty(self) -> Bool { bytesLen(self) == 0 }
-  pub fn at(self, idx: Int) -> Int { bytesGet(self, idx) }
-  pub fn slice(self, startIdx: Int, endIdx: Int) -> Bytes {
-    strToBytes(strSlice(bytesToStr(self), startIdx, endIdx))
+  pub fn fromStr(s: String) -> Bytes { s.toBytes() }
+  pub fn fromArray(xs: Array<Int>) -> Bytes {
+    Bytes.tabulate(xs.len(), fn(i) => xs[i])
   }
-  pub fn concat(self, other: Bytes) -> Bytes {
-    strToBytes(bytesToStr(self) ++ bytesToStr(other))
-  }
-  pub fn toStr(self) -> String { bytesToStr(self) }
-  pub fn toArray(self) -> Array<Int> { bytesToArray(self) }
-}
-
-pub impl Eq for Bytes {
-  fn eq(self, other: Bytes) -> Bool {
-    bytesToStr(self) == bytesToStr(other)
-  }
-}
-
-pub impl Ord for Bytes {
-  fn cmp(self, other: Bytes) -> Int {
-    cmpBytesAt(self, other, bytesLen(self), bytesLen(other), 0)
-  }
-}
-
-pub impl Hash for Bytes {
-  fn hash(self) -> Int {
-    let n = bytesLen(self)
-    loop({ i: 0, h: -2128831035 }, fn(st) => {
+  pub fn toArray(self) -> Array<Int> {
+    let n = self.len()
+    loop({ i: 0, acc: [] }, fn(st) => {
         if st.i >= n {
-          Done(st.h)
+          Done(st.acc)
         } else {
-          Next({ i: st.i + 1, h: (st.h ^ bytesGet(self, st.i)) * 16777619 })
+          Next({ i: st.i + 1, acc: st.acc.push(self.at(st.i)) })
         }
     })
   }
@@ -69,7 +22,7 @@ pub impl Hash for Bytes {
 
 pub impl Debug for Bytes {
   fn debug(self) -> String {
-    "<Bytes " ++ intToStr(bytesLen(self)) ++ "B>"
+    `<Bytes ${self.len()}B>`
   }
 }
 
@@ -82,16 +35,8 @@ pub enum ByteSeq {
 fn bsize(b: ByteSeq) -> Int {
   match b {
     BEmpty => 0,
-    BRawStr(s) => strLen(s),
+    BRawStr(s) => s.len(),
     BCat(n, _, _) => n
-  }
-}
-
-fn manyToStrLoop(xs: Array<Int>, i: Int, acc: String) -> String {
-  if i >= arrLen(xs) {
-    acc
-  } else {
-    manyToStrLoop(xs, i + 1, acc ++ strFromByte(xs[i] & 255))
   }
 }
 
@@ -152,7 +97,7 @@ fn bcat(a: ByteSeq, b: ByteSeq) -> ByteSeq {
 }
 
 fn concatAllLoop(seqs: Array<ByteSeq>, i: Int, acc: ByteSeq) -> ByteSeq {
-  if i >= arrLen(seqs) {
+  if i >= seqs.len() {
     acc
   } else {
     concatAllLoop(seqs, i + 1, bcat(acc, seqs[i]))
@@ -161,15 +106,20 @@ fn concatAllLoop(seqs: Array<ByteSeq>, i: Int, acc: ByteSeq) -> ByteSeq {
 
 pub impl ByteSeq {
   pub fn empty() -> ByteSeq { BEmpty }
-  pub fn one(byteVal: Int) -> ByteSeq { BRawStr(strFromByte(byteVal & 255)) }
+  pub fn one(byteVal: Int) -> ByteSeq { BRawStr(String.fromByte(byteVal & 255)) }
   pub fn many(xs: Array<Int>) -> ByteSeq {
-    if arrLen(xs) == 0 { BEmpty } else { BRawStr(manyToStrLoop(xs, 0, "")) }
+    let n = xs.len()
+    if n == 0 {
+      BEmpty
+    } else {
+      BRawStr(Bytes.tabulate(n, fn(i) => xs[i]).toStr())
+    }
   }
   pub fn fromStr(s: String) -> ByteSeq {
-    if strLen(s) == 0 { BEmpty } else { BRawStr(s) }
+    if s.isEmpty() { BEmpty } else { BRawStr(s) }
   }
   pub fn fromBytes(b: Bytes) -> ByteSeq {
-    if bytesLen(b) == 0 { BEmpty } else { BRawStr(bytesToStr(b)) }
+    if b.isEmpty() { BEmpty } else { BRawStr(b.toStr()) }
   }
   pub fn concatAll(seqs: Array<ByteSeq>) -> ByteSeq {
     concatAllLoop(seqs, 0, BEmpty)
@@ -178,5 +128,5 @@ pub impl ByteSeq {
   pub fn isEmpty(self) -> Bool { bsize(self) == 0 }
   pub fn concat(self, other: ByteSeq) -> ByteSeq { bcat(self, other) }
   pub fn toStr(self) -> String { byteSeqToStr(self) }
-  pub fn toBytes(self) -> Bytes { strToBytes(byteSeqToStr(self)) }
+  pub fn toBytes(self) -> Bytes { byteSeqToStr(self).toBytes() }
 }

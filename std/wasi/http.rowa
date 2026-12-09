@@ -3,6 +3,7 @@ import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop, range } from "../control/loop.rowa"
 import { ByteSeq(..) } from "../collections/bytes.rowa"
 import { Json } from "../encoding/json.rowa"
+import { spawnBackground } from "./async.rowa"
 import {
   Method,
   Scheme,
@@ -30,49 +31,6 @@ pub type HttpResponseSpec = {
   status: Int,
   headers: Array<(String, String)>,
   body: Bytes
-}
-
-fn httpArrMap(xs, f) {
-  let n = arrLen(xs)
-  loop({ i: 0, acc: [] }, fn(st) => {
-      if st.i >= n {
-        Done(st.acc)
-      } else {
-        Next({ i: st.i + 1, acc: arrPush(st.acc, f(xs[st.i])) })
-      }
-  })
-}
-
-fn httpArrConcat(a, b) {
-  let n = arrLen(b)
-  loop({ i: 0, acc: a }, fn(st) => {
-      if st.i >= n {
-        Done(st.acc)
-      } else {
-        Next({ i: st.i + 1, acc: arrPush(st.acc, b[st.i]) })
-      }
-  })
-}
-
-fn httpStrIndexOf(haystack: String, needle: String) -> Int {
-  let nh = strLen(haystack)
-  let nn = strLen(needle)
-  if nn == 0 {
-    0
-  } else if nn > nh {
-    -1
-  } else {
-    let limit = nh - nn
-    loop(0, fn(i) => {
-        if i > limit {
-          Done(-1)
-        } else if strEq(strSlice(haystack, i, i + nn), needle) {
-          Done(i)
-        } else {
-          Next(i + 1)
-        }
-    })
-  }
 }
 
 pub fn methodToStr(m: Method) -> String / {} {
@@ -114,13 +72,13 @@ pub fn schemeToStr(s: Scheme) -> String / {} {
 }
 
 pub fn splitPathAndQuery(pathWithQuery: String) -> { path: String, query: String } / {} {
-  let qIdx = httpStrIndexOf(pathWithQuery, "?")
+  let qIdx = pathWithQuery.indexOf("?")
   if qIdx < 0 {
     { path: pathWithQuery, query: "" }
   } else {
     {
-      path: strSlice(pathWithQuery, 0, qIdx),
-      query: strSlice(pathWithQuery, qIdx + 1, strLen(pathWithQuery))
+      path: pathWithQuery.slice(0, qIdx),
+      query: pathWithQuery.slice(qIdx + 1, pathWithQuery.len())
     }
   }
 }
@@ -135,25 +93,25 @@ pub fn specBytes(
 ) -> HttpResponseSpec / {} {
   let baseHeaders = [
     ("content-type", contentType),
-    ("content-length", intToStr(bytesLen(body)))
+    ("content-length", `${body.len()}`)
   ]
   {
     status: status,
-    headers: httpArrConcat(baseHeaders, extraHeaders),
+    headers: baseHeaders.concat(extraHeaders),
     body: body
   }
 }
 
 pub fn specText(status: Int, text: String) -> HttpResponseSpec / {} {
-  specBytes(status, "text/plain; charset=utf-8", [], strToBytes(text))
+  specBytes(status, "text/plain; charset=utf-8", [], text.toBytes())
 }
 
 pub fn specHtml(status: Int, html: String) -> HttpResponseSpec / {} {
-  specBytes(status, "text/html; charset=utf-8", [], strToBytes(html))
+  specBytes(status, "text/html; charset=utf-8", [], html.toBytes())
 }
 
 pub fn specJson(status: Int, val: Json) -> HttpResponseSpec / {} {
-  specBytes(status, "application/json; charset=utf-8", [], strToBytes(val.stringify()))
+  specBytes(status, "application/json; charset=utf-8", [], val.stringify().toBytes())
 }
 
 pub fn specNotFound(msg: String) -> HttpResponseSpec / {} {
@@ -163,7 +121,7 @@ pub fn specNotFound(msg: String) -> HttpResponseSpec / {} {
 // --- WASI 0.3 Resource & Stream/Future Conversion Helpers ---
 
 pub fn buildFields(headers: Array<(String, String)>) -> Result<Fields, HeaderError> {
-  let pairs = httpArrMap(headers, fn(kv) => (kv.0, strToBytes(kv.1)))
+  let pairs = headers.map(fn(kv) => (kv.0, kv.1.toBytes()))
   Fields.fromList(pairs)
 }
 
@@ -178,30 +136,29 @@ pub fn requestHeader(req: Request, name: String) -> Opt<String> {
   let hdrs = req.getHeaders()
   let vals = hdrs.get(name)
   hdrs.drop()
-  if arrLen(vals) > 0 {
-    Some(bytesToStr(vals[0]))
+  if !vals.isEmpty() {
+    Some(vals[0].toStr())
   } else {
     None
   }
 }
 
 pub fn readRequestBodyBytes(req: Request) -> Result<Bytes, ErrorCode> {
-  let (resRx, resTx) = futureNew()
+  let (resRx, resTx) = Future.new()
   let (bodyRx, trailersFut) = Request.consumeBody(req, resRx)
   let buf = loop(ByteSeq.empty(), fn(acc) => {
-      let chunk = streamReadBytes(bodyRx, 16384)
-      if bytesLen(chunk) == 0 {
+      let chunk = bodyRx.readBytes(16384)
+      if chunk.isEmpty() {
         Done(acc)
       } else {
-        Next(acc.concat(ByteSeq.fromStr(bytesToStr(chunk))))
+        Next(acc.concat(ByteSeq.fromBytes(chunk)))
       }
   })
-  streamDropReadable(bodyRx)
-  let trRes = futureAwait(trailersFut)
-  futureDropReadable(trailersFut)
-  asyncSpawnBg(fn() => {
-      let _ = futureWrite(resTx, Ok(()))
-      futureDropWritable(resTx)
+  bodyRx.drop()
+  let trRes = trailersFut.intoVal()
+  spawnBackground(fn() => {
+      let _ = resTx.write(Ok(()))
+      resTx.drop()
   })
   match trRes {
     Ok(Some(tr)) => {
@@ -215,7 +172,7 @@ pub fn readRequestBodyBytes(req: Request) -> Result<Bytes, ErrorCode> {
 
 pub fn readRequestBodyStr(req: Request) -> Result<String, ErrorCode> {
   match readRequestBodyBytes(req) {
-    Ok(bs) => Ok(bytesToStr(bs)),
+    Ok(bs) => Ok(bs.toStr()),
     Err(err) => Err(err)
   }
 }
@@ -224,9 +181,9 @@ pub fn intoWasiResponse(spec: HttpResponseSpec) -> Result<Response, ErrorCode> {
   match buildFields(spec.headers) {
     Err(_) => Err(ErrorCode.InternalError(Some("invalid HTTP response headers"))),
     Ok(hdrs) => {
-      let (trailersRx, trailersTx) = futureNew()
+      let (trailersRx, trailersTx) = Future.new()
       let bodyBytes = spec.body
-      if bytesLen(bodyBytes) == 0 {
+      if bodyBytes.isEmpty() {
         let (resp, txFut) = Response.new(hdrs, None, trailersRx)
         if spec.status != 200 {
           match resp.setStatusCode(spec.status) {
@@ -234,14 +191,14 @@ pub fn intoWasiResponse(spec: HttpResponseSpec) -> Result<Response, ErrorCode> {
             Err(_) => ()
           }
         } else { () }
-        asyncSpawnBg(fn() => {
-            let _ = futureWrite(trailersTx, Ok(None))
-            futureDropWritable(trailersTx)
-            futureDropReadable(txFut)
+        spawnBackground(fn() => {
+            let _ = trailersTx.write(Ok(None))
+            trailersTx.drop()
+            txFut.drop()
         })
         Ok(resp)
       } else {
-        let (bodyRx, bodyTx) = streamNew()
+        let (bodyRx, bodyTx) = Stream.new()
         let (resp, txFut) = Response.new(hdrs, Some(bodyRx), trailersRx)
         if spec.status != 200 {
           match resp.setStatusCode(spec.status) {
@@ -249,12 +206,12 @@ pub fn intoWasiResponse(spec: HttpResponseSpec) -> Result<Response, ErrorCode> {
             Err(_) => ()
           }
         } else { () }
-        asyncSpawnBg(fn() => {
-            let _ = streamWriteBytes(bodyTx, bodyBytes)
-            streamDropWritable(bodyTx)
-            let _ = futureWrite(trailersTx, Ok(None))
-            futureDropWritable(trailersTx)
-            futureDropReadable(txFut)
+        spawnBackground(fn() => {
+            let _ = bodyTx.writeBytes(bodyBytes)
+            bodyTx.drop()
+            let _ = trailersTx.write(Ok(None))
+            trailersTx.drop()
+            txFut.drop()
         })
         Ok(resp)
       }
@@ -288,7 +245,7 @@ pub fn getRequestSpec(
     authorityOpt: Some(authority),
     pathWithQuery: pathWithQuery,
     headers: headers,
-    body: strToBytes("")
+    body: Bytes.empty()
   }
 }
 
@@ -296,25 +253,25 @@ pub fn intoWasiRequest(spec: HttpRequestSpec) -> Result<Request, ErrorCode> / { 
   match buildFields(spec.headers) {
     Err(_) => Err(ErrorCode.InternalError(Some("invalid HTTP request headers"))),
     Ok(hdrs) => {
-      let (trailersRx, trailersTx) = futureNew()
+      let (trailersRx, trailersTx) = Future.new()
       let bodyBytes = spec.body
-      let req = if bytesLen(bodyBytes) == 0 {
+      let req = if bodyBytes.isEmpty() {
         let (r, txFut) = Request.new(hdrs, None, trailersRx, None)
-        asyncSpawnBg(fn() => {
-            let _ = futureWrite(trailersTx, Ok(None))
-            futureDropWritable(trailersTx)
-            futureDropReadable(txFut)
+        spawnBackground(fn() => {
+            let _ = trailersTx.write(Ok(None))
+            trailersTx.drop()
+            txFut.drop()
         })
         r
       } else {
-        let (bodyRx, bodyTx) = streamNew()
+        let (bodyRx, bodyTx) = Stream.new()
         let (r, txFut) = Request.new(hdrs, Some(bodyRx), trailersRx, None)
-        asyncSpawnBg(fn() => {
-            let _ = streamWriteBytes(bodyTx, bodyBytes)
-            streamDropWritable(bodyTx)
-            let _ = futureWrite(trailersTx, Ok(None))
-            futureDropWritable(trailersTx)
-            futureDropReadable(txFut)
+        spawnBackground(fn() => {
+            let _ = bodyTx.writeBytes(bodyBytes)
+            bodyTx.drop()
+            let _ = trailersTx.write(Ok(None))
+            trailersTx.drop()
+            txFut.drop()
         })
         r
       }
@@ -338,23 +295,22 @@ pub fn readWasiResponse(resp: Response) -> Result<HttpResponseSpec, ErrorCode> /
   let hdrsRes = resp.getHeaders()
   let rawPairs = hdrsRes.copyAll()
   hdrsRes.drop()
-  let headers = httpArrMap(rawPairs, fn(kv) => (kv.0, bytesToStr(kv.1)))
-  let (resRx, resTx) = futureNew()
+  let headers = rawPairs.map(fn(kv) => (kv.0, kv.1.toStr()))
+  let (resRx, resTx) = Future.new()
   let (bodyRx, trailersFut) = Response.consumeBody(resp, resRx)
   let buf = loop(ByteSeq.empty(), fn(acc) => {
-      let chunk = streamReadBytes(bodyRx, 16384)
-      if bytesLen(chunk) == 0 {
+      let chunk = bodyRx.readBytes(16384)
+      if chunk.isEmpty() {
         Done(acc)
       } else {
-        Next(acc.concat(ByteSeq.fromStr(bytesToStr(chunk))))
+        Next(acc.concat(ByteSeq.fromBytes(chunk)))
       }
   })
-  streamDropReadable(bodyRx)
-  let trRes = futureAwait(trailersFut)
-  futureDropReadable(trailersFut)
-  asyncSpawnBg(fn() => {
-      let _ = futureWrite(resTx, Ok(()))
-      futureDropWritable(resTx)
+  bodyRx.drop()
+  let trRes = trailersFut.intoVal()
+  spawnBackground(fn() => {
+      let _ = resTx.write(Ok(()))
+      resTx.drop()
   })
   match trRes {
     Ok(Some(tr)) => {
@@ -378,8 +334,6 @@ pub fn sendHttpRequest(spec: HttpRequestSpec) -> Result<HttpResponseSpec, ErrorC
   }
 }
 
-// Zero-copy WASI 0.3 streaming response header augmentation for HTTP middleware:
-// clones and mutates `Fields`, then forwards downstream `Stream<u8>` & trailers `Future` directly!
 pub fn withResponseHeaders(
   resp: Response,
   extraHeaders: Array<(String, String)>
@@ -388,21 +342,20 @@ pub fn withResponseHeaders(
   let origHdrs = resp.getHeaders()
   let mutHdrs = origHdrs.clone()
   origHdrs.drop()
-  range(0, arrLen(extraHeaders), fn(i) => {
+  range(0, extraHeaders.len(), fn(i) => {
       let kv = extraHeaders[i]
-      let _ = mutHdrs.set(kv.0, [strToBytes(kv.1)])
+      let _ = mutHdrs.set(kv.0, [kv.1.toBytes()])
   })
-  let (resRx, resTx) = futureNew()
+  let (resRx, resTx) = Future.new()
   let (bodyStream, trailersFut) = Response.consumeBody(resp, resRx)
   let (newResp, newTxFut) = Response.new(mutHdrs, Some(bodyStream), trailersFut)
   if status != 200 {
     let _ = newResp.setStatusCode(status)
   } else { () }
-  asyncSpawnBg(fn() => {
-      let txRes = futureAwait(newTxFut)
-      futureDropReadable(newTxFut)
-      let _ = futureWrite(resTx, txRes)
-      futureDropWritable(resTx)
+  spawnBackground(fn() => {
+      let txRes = newTxFut.intoVal()
+      let _ = resTx.write(txRes)
+      resTx.drop()
   })
   Ok(newResp)
 }

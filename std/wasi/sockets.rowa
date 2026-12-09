@@ -2,6 +2,7 @@ import { Opt(..) } from "../control/option.rowa"
 import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
 import { ByteSeq(..) } from "../collections/bytes.rowa"
+import { spawnBackground } from "./async.rowa"
 pub import {
   ErrorCode,
   IpAddressFamily,
@@ -160,9 +161,9 @@ pub fn socketAddressEq(x: IpSocketAddress, y: IpSocketAddress) -> Bool / {} {
 fn hexDigitChar(n: Int) -> String / {} {
   let d = n & 15
   if d < 10 {
-    strFromByte(48 + d)
+    String.fromByte(48 + d)
   } else {
-    strFromByte(87 + d)
+    String.fromByte(87 + d)
   }
 }
 
@@ -190,7 +191,7 @@ fn formatU16Hex(v: Int) -> String / {} {
 pub fn formatIpAddress(ip: IpAddress) -> String / {} {
   match ip {
     IpAddress.Ipv4(a) => {
-      intToStr(a._0) ++ "." ++ intToStr(a._1) ++ "." ++ intToStr(a._2) ++ "." ++ intToStr(a._3)
+      `${a._0}.${a._1}.${a._2}.${a._3}`
     },
     IpAddress.Ipv6(a) => {
       if a._0 == 0 && a._1 == 0 && a._2 == 0 && a._3 == 0 &&
@@ -212,10 +213,10 @@ pub fn formatIpAddress(ip: IpAddress) -> String / {} {
 pub fn formatSocketAddress(addr: IpSocketAddress) -> String / {} {
   match addr {
     IpSocketAddress.Ipv4(s4) => {
-      formatIpAddress(IpAddress.Ipv4(s4.address)) ++ ":" ++ intToStr(s4.port)
+      `${formatIpAddress(IpAddress.Ipv4(s4.address))}:${s4.port}`
     },
     IpSocketAddress.Ipv6(s6) => {
-      "[" ++ formatIpAddress(IpAddress.Ipv6(s6.address)) ++ "]:" ++ intToStr(s6.port)
+      `[${formatIpAddress(IpAddress.Ipv6(s6.address))}]:${s6.port}`
     }
   }
 }
@@ -233,7 +234,7 @@ pub fn resolveFirstSocketAddr(
   match IpNameLookup.resolveAddresses(name) {
     Err(err) => Err(err),
     Ok(addrs) => {
-      if arrLen(addrs) == 0 {
+      if addrs.isEmpty() {
         Err(LookupErrorCode.NameUnresolvable)
       } else {
         Ok(socketAddrFromIp(addrs[0], port))
@@ -285,37 +286,33 @@ pub fn tcpListen(
 }
 
 pub fn tcpSendBytes(sock: TcpSocket, payload: Bytes) -> Result<Unit, ErrorCode> {
-  let (rx, tx) = streamNew()
+  let (rx, tx) = Stream.new()
   let doneFut = sock.send(rx)
-  asyncSpawnBg(fn() => {
-      if bytesLen(payload) > 0 {
-        let _ = streamWriteBytes(tx, payload)
+  spawnBackground(fn() => {
+      if !payload.isEmpty() {
+        let _ = tx.writeBytes(payload)
       } else { () }
-      streamDropWritable(tx)
+      tx.drop()
   })
-  let res = futureAwait(doneFut)
-  futureDropReadable(doneFut)
-  res
+  doneFut.intoVal()
 }
 
 pub fn tcpSendStr(sock: TcpSocket, text: String) -> Result<Unit, ErrorCode> {
-  tcpSendBytes(sock, strToBytes(text))
+  tcpSendBytes(sock, text.toBytes())
 }
 
 pub fn tcpRecvAllBytes(sock: TcpSocket) -> Result<Bytes, ErrorCode> {
   let (rx, doneFut) = sock.receive()
   let buf = loop(ByteSeq.empty(), fn(acc) => {
-      let chunk = streamReadBytes(rx, 16384)
-      if bytesLen(chunk) == 0 {
+      let chunk = rx.readBytes(16384)
+      if chunk.isEmpty() {
         Done(acc)
       } else {
-        Next(acc.concat(ByteSeq.fromStr(bytesToStr(chunk))))
+        Next(acc.concat(ByteSeq.fromBytes(chunk)))
       }
   })
-  streamDropReadable(rx)
-  let res = futureAwait(doneFut)
-  futureDropReadable(doneFut)
-  match res {
+  rx.drop()
+  match doneFut.intoVal() {
     Ok(_) => Ok(buf.toBytes()),
     Err(err) => Err(err)
   }
@@ -323,7 +320,7 @@ pub fn tcpRecvAllBytes(sock: TcpSocket) -> Result<Bytes, ErrorCode> {
 
 pub fn tcpRecvAllStr(sock: TcpSocket) -> Result<String, ErrorCode> {
   match tcpRecvAllBytes(sock) {
-    Ok(bs) => Ok(bytesToStr(bs)),
+    Ok(bs) => Ok(bs.toStr()),
     Err(err) => Err(err)
   }
 }

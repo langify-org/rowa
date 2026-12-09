@@ -117,17 +117,17 @@ fn ephemeralLoopbackAddr(family: IpAddressFamily, port: Int) -> IpSocketAddress 
 
 fn wildcardAddrKey(family: IpAddressFamily, port: Int) -> String {
   match family {
-    IpAddressFamily.Ipv4 => "0.0.0.0:" ++ intToStr(port),
-    IpAddressFamily.Ipv6 => "[::]:" ++ intToStr(port)
+    IpAddressFamily.Ipv4 => `0.0.0.0:${port}`,
+    IpAddressFamily.Ipv6 => `[::]:${port}`
   }
 }
 
 fn lookupSockFault(faults: Array<(String, SockError)>, key: String) -> Opt<SockError> {
-  let n = arrLen(faults)
+  let n = faults.len()
   loop(0, fn(i) => {
       if i >= n {
         Done(None)
-      } else if strEq(faults[i].0, key) {
+      } else if faults[i].0 == key {
         Done(Some(faults[i].1))
       } else {
         Next(i + 1)
@@ -150,11 +150,11 @@ fn lookupDnsRule(
   rules: Array<(String, Result<Array<IpAddress>, LookupError>)>,
   host: String
 ) -> Opt<Result<Array<IpAddress>, LookupError>> {
-  let n = arrLen(rules)
+  let n = rules.len()
   loop(0, fn(i) => {
       if i >= n {
         Done(None)
-      } else if strEq(rules[i].0, host) {
+      } else if rules[i].0 == host {
         Done(Some(rules[i].1))
       } else {
         Next(i + 1)
@@ -166,11 +166,11 @@ fn lookupPeerHandler(
   peers: Array<(String, Bytes -> Result<Bytes, SockError>)>,
   addrKey: String
 ) -> Opt<Bytes -> Result<Bytes, SockError>> {
-  let n = arrLen(peers)
+  let n = peers.len()
   loop(0, fn(i) => {
       if i >= n {
         Done(None)
-      } else if strEq(peers[i].0, addrKey) {
+      } else if peers[i].0 == addrKey {
         Done(Some(peers[i].1))
       } else {
         Next(i + 1)
@@ -234,7 +234,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
   }
 
   let tcpAddrInUse = fn(addrKey: String) => {
-    let n = arrLen(tcpIds)
+    let n = tcpIds.len()
     loop(0, fn(i) => {
         if i >= n {
           Done(false)
@@ -244,7 +244,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
               if st.stateTag == 1 || st.stateTag == 2 {
                 match st.localAddr {
                   Some(la) => {
-                    if strEq(formatSocketAddress(la), addrKey) {
+                    if formatSocketAddress(la) == addrKey {
                       Done(true)
                     } else {
                       Next(i + 1)
@@ -265,7 +265,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
   let findListeningTcp = fn(family: IpAddressFamily, remoteAddr: IpSocketAddress) => {
     let exactKey = formatSocketAddress(remoteAddr)
     let wildKey = wildcardAddrKey(family, socketAddrPort(remoteAddr))
-    let n = arrLen(tcpIds)
+    let n = tcpIds.len()
     loop(0, fn(i) => {
         if i >= n {
           Done(None)
@@ -277,7 +277,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
                 match st.localAddr {
                   Some(la) => {
                     let lk = formatSocketAddress(la)
-                    if strEq(lk, exactKey) || strEq(lk, wildKey) {
+                    if lk == exactKey || lk == wildKey {
                       Done(Some((candId, st)))
                     } else {
                       Next(i + 1)
@@ -296,7 +296,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
   }
 
   let udpAddrInUse = fn(addrKey: String) => {
-    let n = arrLen(udpIds)
+    let n = udpIds.len()
     loop(0, fn(i) => {
         if i >= n {
           Done(false)
@@ -306,7 +306,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
               if !st.closed {
                 match st.localAddr {
                   Some(la) => {
-                    if strEq(formatSocketAddress(la), addrKey) {
+                    if formatSocketAddress(la) == addrKey {
                       Done(true)
                     } else {
                       Next(i + 1)
@@ -327,7 +327,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
   let findBoundUdp = fn(family: IpAddressFamily, targetAddr: IpSocketAddress) => {
     let exactKey = formatSocketAddress(targetAddr)
     let wildKey = wildcardAddrKey(family, socketAddrPort(targetAddr))
-    let n = arrLen(udpIds)
+    let n = udpIds.len()
     loop(0, fn(i) => {
         if i >= n {
           Done(None)
@@ -338,7 +338,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
                 match st.localAddr {
                   Some(la) => {
                     let lk = formatSocketAddress(la)
-                    if strEq(lk, exactKey) || strEq(lk, wildKey) {
+                    if lk == exactKey || lk == wildKey {
                       Done(Some(st))
                     } else {
                       Next(i + 1)
@@ -360,16 +360,16 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
     prog()
   } with {
     IpNameLookup.resolveAddresses(name) => {
-      dnsQueries = arrPush(dnsQueries, name)
-      if strLen(name) == 0 {
+      dnsQueries = dnsQueries.push(name)
+      if name.isEmpty() {
         resume(Err(LookupError.InvalidArgument))
       } else {
         match lookupDnsRule(cfg.dns, name) {
           Some(ruleRes) => resume(ruleRes),
           None => {
-            if strEq(name, "localhost") || strEq(name, "127.0.0.1") {
+            if name == "localhost" || name == "127.0.0.1" {
               resume(Ok([ipv4(127, 0, 0, 1)]))
-            } else if strEq(name, "::1") {
+            } else if name == "::1" {
               resume(Ok([ipv6(0, 0, 0, 0, 0, 0, 0, 1)]))
             } else {
               resume(Err(LookupError.NameUnresolvable))
@@ -384,7 +384,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
         Some(err) => resume(Err(err)),
         None => {
           let id = allocId()
-          tcpIds = arrPush(tcpIds, id)
+          tcpIds = tcpIds.push(id)
           tcpTbl = tcpTbl.set(id, newMockTcpState(family))
           resume(Ok(MockTcpSocket(id)))
         }
@@ -473,7 +473,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
             resume(Err(SockError.InvalidArgument))
           } else {
             let remKey = formatSocketAddress(remoteAddress)
-            tcpConnections = arrPush(tcpConnections, remKey)
+            tcpConnections = tcpConnections.push(remKey)
             match lookupSockFault2(cfg.faults, "connect:" ++ remKey, remKey) {
               Some(err) => {
                 tcpTbl = tcpTbl.set(id, { ...st, stateTag: 4 })
@@ -491,7 +491,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
                     let okClientFut: Future<Result<Unit, SockError>> = Future.ready(Ok(()))
                     let okServerFut: Future<Result<Unit, SockError>> = Future.ready(Ok(()))
                     let accId = allocId()
-                    tcpIds = arrPush(tcpIds, accId)
+                    tcpIds = tcpIds.push(accId)
                     tcpTbl = tcpTbl.set(accId, {
                         ...lst,
                         stateTag: 3,
@@ -532,7 +532,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
                             c2sRx.drop()
                             match peerFn(reqSeq.toBytes()) {
                               Ok(respBytes) => {
-                                if bytesLen(respBytes) > 0 {
+                                if !respBytes.isEmpty() {
                                   let _ = s2cTx.writeBytes(respBytes)
                                 } else { () }
                                 s2cTx.drop()
@@ -613,9 +613,9 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
                     let futRx: Future<Result<Unit, SockError>> = Future.spawn(fn() => {
                         let ok = loop(true, fn(_) => {
                             let chunk = dataRx.readBytes(16384)
-                            if bytesLen(chunk) == 0 {
+                            if chunk.isEmpty() {
                               Done(true)
-                            } else if outTx.writeBytes(chunk) == bytesLen(chunk) {
+                            } else if outTx.writeBytes(chunk) == chunk.len() {
                               Next(true)
                             } else {
                               Done(false)
@@ -975,7 +975,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
         None => {
           let id = allocId()
           let (inRx, inTx) = Stream.new()
-          udpIds = arrPush(udpIds, id)
+          udpIds = udpIds.push(id)
           udpTbl = udpTbl.set(id, {
               family: family,
               closed: false,
@@ -1095,7 +1095,7 @@ pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
         Some(st) => {
           if st.closed {
             resume(Err(SockError.InvalidState))
-          } else if bytesLen(data) > 65535 {
+          } else if data.len() > 65535 {
             resume(Err(SockError.DatagramTooLarge))
           } else {
             let targetRes: Result<IpSocketAddress, SockError> = match st.remoteAddr {

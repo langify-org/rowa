@@ -1,148 +1,197 @@
+import { Opt(..) } from "../control/option.rowa"
 import { Result, Ok, Err } from "../control/result.rowa"
 
 // std/wasi/async.rowa — Function-Color-Free WASI 0.3 Structured Concurrency & Stream/Future Methods!
 // Multiplexes region-scoped fibers (`AsyncScope<h>`, `Task<h, a>`) over Component Model `waitable-set` + `subtask.cancel`,
 // and degrades to 100% deterministic zero-host execution inside pure Core Wasm 3.0 / `handle`-mocked tests.
 
-fn asyncArrMapLoop(xs, f, i: Int, n: Int, acc) {
+pub fn asyncScope(cb) {
+  __rt_async_scope(cb)
+}
+
+fn rawTaskAwait<h, a>(t: Task<h, a>) -> a {
+  __rt_task_await(t)
+}
+
+fn rawTaskRaceIndex(t1, t2) -> Int {
+  __rt_task_race_index(t1, t2)
+}
+
+fn rawFiberSpawnBg(thunk: () -> Unit / { Async | r }) -> Unit / { Async | r } {
+  __rt_fiber_spawn_bg(thunk)
+}
+
+fn rawStreamNew<a>() -> (Stream<a>, StreamWriter<a>) {
+  __cm_stream_new()
+}
+
+fn rawStreamWriteOne<a>(tx: StreamWriter<a>, val: a) -> Bool {
+  __cm_stream_write_one(tx, val)
+}
+
+fn rawStreamDropW<a>(tx: StreamWriter<a>) -> Unit {
+  __cm_stream_drop_writable(tx)
+}
+
+fn rawFutureNew<a>() -> (Future<a>, FutureWriter<a>) {
+  __cm_future_new()
+}
+
+fn rawFutureRead<a>(f: Future<a>) -> a {
+  __cm_future_read(f)
+}
+
+fn rawFutureWrite<a>(w: FutureWriter<a>, val: a) -> Bool {
+  __cm_future_write(w, val)
+}
+
+fn rawFutureDropR<a>(f: Future<a>) -> Unit {
+  __cm_future_drop_readable(f)
+}
+
+fn rawFutureDropW<a>(w: FutureWriter<a>) -> Unit {
+  __cm_future_drop_writable(w)
+}
+
+fn asyncArrMapLoop<a, b>(xs: Array<a>, f, i: Int, n: Int, acc: Array<b>) -> Array<b> {
   if i >= n {
     acc
   } else {
-    asyncArrMapLoop(xs, f, i + 1, n, arrPush(acc, f(xs[i])))
+    asyncArrMapLoop(xs, f, i + 1, n, acc.push(f(xs[i])))
   }
 }
 
-fn asyncArrMap(xs, f) {
-  asyncArrMapLoop(xs, f, 0, arrLen(xs), [])
+fn asyncArrMap<a, b>(xs: Array<a>, f) -> Array<b> {
+  asyncArrMapLoop(xs, f, 0, xs.len(), [])
 }
 
 pub impl<h> AsyncScope<h> {
   pub fn spawn(self: AsyncScope<h>, thunk) {
-    asyncSpawn(self, thunk)
+    __rt_task_spawn(self, thunk)
   }
 
   pub fn raceTasks(self: AsyncScope<h>, t1, t2) {
-    if asyncRaceIndex(t1, t2) == 0 {
-      Ok(asyncAwait(t1))
+    if rawTaskRaceIndex(t1, t2) == 0 {
+      Ok(rawTaskAwait(t1))
     } else {
-      Err(asyncAwait(t2))
+      Err(rawTaskAwait(t2))
     }
   }
 }
 
 pub impl<h, a> Task<h, a> {
   pub fn await(self: Task<h, a>) -> a {
-    asyncAwait(self)
+    rawTaskAwait(self)
   }
 
   pub fn cancel(self: Task<h, a>) -> Unit {
-    asyncCancel(self)
+    __rt_task_cancel(self)
   }
 }
 
 pub impl<a> Future<a> {
   pub fn new() -> (Future<a>, FutureWriter<a>) {
-    futureNew()
+    rawFutureNew()
   }
 
   pub fn ready(val: a) -> Future<a> {
-    let p = futureNew()
-    let _ = futureWrite(p._1, val)
-    futureDropWritable(p._1)
+    let p = rawFutureNew()
+    let _ = rawFutureWrite(p._1, val)
+    rawFutureDropW(p._1)
     p._0
   }
 
   pub fn spawn(thunk) -> Future<a> {
-    let p = futureNew()
-    asyncSpawnBg(fn() => {
+    let p = rawFutureNew()
+    rawFiberSpawnBg(fn() => {
         let v = thunk()
-        let _ = futureWrite(p._1, v)
-        futureDropWritable(p._1)
+        let _ = rawFutureWrite(p._1, v)
+        rawFutureDropW(p._1)
     })
     p._0
   }
 
   pub fn await(self: Future<a>) -> a {
-    futureAwait(self)
+    rawFutureRead(self)
   }
 
   pub fn drop(self: Future<a>) -> Unit {
-    futureDropReadable(self)
+    rawFutureDropR(self)
   }
 
   pub fn intoVal(self: Future<a>) -> a {
-    let v = futureAwait(self)
-    futureDropReadable(self)
+    let v = rawFutureRead(self)
+    rawFutureDropR(self)
     v
   }
 }
 
 pub impl<a> FutureWriter<a> {
   pub fn write(self: FutureWriter<a>, val: a) -> Bool {
-    futureWrite(self, val)
+    rawFutureWrite(self, val)
   }
 
   pub fn drop(self: FutureWriter<a>) -> Unit {
-    futureDropWritable(self)
+    rawFutureDropW(self)
   }
 }
 
 fn streamWriteArrayLoop<a>(tx: StreamWriter<a>, items: Array<a>, i: Int, n: Int) -> Unit {
   if i >= n {
-    streamDropWritable(tx)
-  } else if streamWriteOne(tx, items[i]) {
+    rawStreamDropW(tx)
+  } else if rawStreamWriteOne(tx, items[i]) {
     streamWriteArrayLoop(tx, items, i + 1, n)
   } else {
-    streamDropWritable(tx)
+    rawStreamDropW(tx)
   }
 }
 
 pub impl Stream<Int> {
   pub fn readBytes(self: Stream<Int>, maxBytes: Int) -> Bytes {
-    streamReadBytes(self, maxBytes)
+    __cm_stream_read_bytes(self, maxBytes)
   }
 }
 
 pub impl<a> Stream<a> {
   pub fn new() -> (Stream<a>, StreamWriter<a>) {
-    streamNew()
+    rawStreamNew()
   }
 
   pub fn fromArray(items: Array<a>) -> Stream<a> {
-    let p = streamNew()
-    streamWriteArrayLoop(p._1, items, 0, arrLen(items))
+    let p = rawStreamNew()
+    streamWriteArrayLoop(p._1, items, 0, items.len())
     p._0
   }
 
   pub fn readOne(self: Stream<a>) -> Opt<a> {
-    streamReadOne(self)
+    __cm_stream_read_one(self)
   }
 
   pub fn drop(self: Stream<a>) -> Unit {
-    streamDropReadable(self)
+    __cm_stream_drop_readable(self)
   }
 }
 
 pub impl StreamWriter<Int> {
   pub fn writeBytes(self: StreamWriter<Int>, data: Bytes) -> Int {
-    streamWriteBytes(self, data)
+    __cm_stream_write_bytes(self, data)
   }
 }
 
 pub impl<a> StreamWriter<a> {
   pub fn writeOne(self: StreamWriter<a>, val: a) -> Bool {
-    streamWriteOne(self, val)
+    rawStreamWriteOne(self, val)
   }
 
   pub fn drop(self: StreamWriter<a>) -> Unit {
-    streamDropWritable(self)
+    rawStreamDropW(self)
   }
 }
 
 // --- Structured Concurrency Combinators ---
 
-pub fn spawnBackground(thunk) -> Unit {
-  asyncSpawnBg(thunk)
+pub fn spawnBackground(thunk: () -> Unit / { Async | r }) -> Unit / { Async | r } {
+  rawFiberSpawnBg(thunk)
 }
 
 pub fn both(f1, f2) {
@@ -180,10 +229,10 @@ pub fn race(f1, f2) {
   asyncScope(fn(s) => {
       let t1 = s.spawn(f1)
       let t2 = s.spawn(f2)
-      if asyncRaceIndex(t1, t2) == 0 {
-        t1.await()
+      if rawTaskRaceIndex(t1, t2) == 0 {
+        rawTaskAwait(t1)
       } else {
-        t2.await()
+        rawTaskAwait(t2)
       }
   })
 }
@@ -192,10 +241,10 @@ pub fn raceEither(f1, f2) {
   asyncScope(fn(s) => {
       let t1 = s.spawn(f1)
       let t2 = s.spawn(f2)
-      if asyncRaceIndex(t1, t2) == 0 {
-        Ok(t1.await())
+      if rawTaskRaceIndex(t1, t2) == 0 {
+        Ok(rawTaskAwait(t1))
       } else {
-        Err(t2.await())
+        Err(rawTaskAwait(t2))
       }
   })
 }

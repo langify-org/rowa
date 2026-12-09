@@ -1,11 +1,11 @@
-import { Opt(..), Step(..), loop, repeat, range, ByteSeq(..), Map } from "std"
+import { Opt(..), Step(..), loop, repeat, range, runSt, refNew, refGet, refSet, ByteSeq(..), Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
 import { flattenRow, ppTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, collectCorePatBoundVars, closeTy, closeRow, canonRowFields, canonEffNames, multisetEffNames, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
 import { specializeCoreBody } from "../core/lower.rowa"
 import { LowRtOp(..), LowOp(..), LowExpr(..), LowClause(..), lowExprTy, coreToLowExpr } from "./ir.rowa"
-import { encodeModuleWithMemAndGlobals, insUnreachable, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32RemS, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64RemS, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefIsNull, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insRefCastNonNull, insRefCastNull, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
+import { encodeModuleWithMemAndGlobals, insUnreachable, insDrop, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GtU, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32RemS, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64RemS, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefIsNull, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insArrayCopy, insRefCastNonNull, insRefCastNull, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
 import { WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
 import { FlatScalar(..), CanonRecordField, CanonVariantCase, CanonTy(..), WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedStreamSpec, UsedFutureSpec, ExportedWitFuncSpec, ExportedWitIfaceSpec, ComponentBuildSpec } from "./component.rowa"
 import { CpsState, CpsCtx, CpsCont(..), kClosureTy, emptyCpsCtx, freshCpsName, directLowerExpr, cpsLowerExpr } from "./cps.rowa"
@@ -745,6 +745,409 @@ fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr)
   }
 }
 
+fn extractWasmArrElemTy(t: Ty) -> Ty {
+  match closeTy(t) {
+    TEnum("WasmArray", as) => if as.len() >= 2 { as [1] } else { TUnit },
+    TArray(et) => et,
+    other => fail("codegen error: expected WasmArray or Array, got " ++ ppTy(other))
+  }
+}
+
+fn emitRawArrCopyFromView(
+  cg: CGState,
+  fnSt: FnCG,
+  lay: ArrayLayout,
+  dstCode: ByteSeq,
+  dstOffCode: ByteSeq,
+  srcViewExpr: LowExpr,
+  srcOffExpr: LowExpr,
+  cntExpr: LowExpr,
+  dstBoundLocOpt: Opt<Int>
+) -> ByteSeq {
+  let dstLoc = allocTempLocal(fnSt, VTRefNull(lay.rawIdx))
+  let dstOffLoc = allocTempLocal(fnSt, VTI32)
+  let srcViewLoc = allocTempLocal(fnSt, VTRefNull(lay.viewIdx))
+  let srcLenLoc = allocTempLocal(fnSt, VTI32)
+  let srcOffLoc = allocTempLocal(fnSt, VTI32)
+  let cntLoc = allocTempLocal(fnSt, VTI32)
+  let dstBoundCheck = match dstBoundLocOpt {
+    None => BEmpty,
+    Some(boundLoc) => ByteSeq.concatAll([
+        insLocalGet(cntLoc), insLocalGet(boundLoc), insI32GtU(),
+        insLocalGet(dstOffLoc), insLocalGet(boundLoc), insLocalGet(cntLoc), insI32Sub(), insI32GtU(),
+        insI32Or(),
+        insIfElse(BTEmpty, insUnreachable(), None)
+    ])
+  }
+  ByteSeq.concatAll([
+      dstCode, insLocalSet(dstLoc),
+      dstOffCode, insLocalSet(dstOffLoc),
+      emitExpr(cg, fnSt, srcViewExpr), insLocalTee(srcViewLoc),
+      insStructGet(lay.viewIdx, 0), insLocalSet(srcLenLoc),
+      emitExpr(cg, fnSt, srcOffExpr), insLocalSet(srcOffLoc),
+      emitExpr(cg, fnSt, cntExpr), insLocalTee(cntLoc),
+      insLocalGet(srcLenLoc), insI32GtU(),
+      insLocalGet(srcOffLoc), insLocalGet(srcLenLoc), insLocalGet(cntLoc), insI32Sub(), insI32GtU(),
+      insI32Or(),
+      insIfElse(BTEmpty, insUnreachable(), None),
+      dstBoundCheck,
+      insLocalGet(dstLoc),
+      insLocalGet(dstOffLoc),
+      insLocalGet(srcViewLoc), insStructGet(lay.viewIdx, 1), insStructGet(lay.bufIdx, 1),
+      insLocalGet(srcOffLoc),
+      insLocalGet(cntLoc),
+      insArrayCopy(lay.rawIdx, lay.rawIdx),
+      insI32Const(0)
+  ])
+}
+
+fn lowContainsLocal(varName: String, e: LowExpr) -> Bool {
+  match e {
+    LLit(_) | LTopFn(_, _, _, _) => false,
+    LVar(x, _) | LMutGet(x, _) => x == varName,
+    LMutSet(x, r, _) => x == varName || lowContainsLocal(varName, r),
+    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => lowContainsLocal(varName, x),
+    LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
+      lowContainsLocal(varName, v) || (if x == varName { false } else { lowContainsLocal(varName, b) })
+    },
+    LIf(c, tb, eb, _) => lowContainsLocal(varName, c) || lowContainsLocal(varName, tb) || lowContainsLocal(varName, eb),
+    LLam(ps, b, _, _) => if ps.any(fn(p) => p.name == varName) { false } else { lowContainsLocal(varName, b) },
+    LApp(f, args, _, _) => lowContainsLocal(varName, f) || args.any(fn(a) => lowContainsLocal(varName, a)),
+    LOp(_, args, _) | LEnum(_, _, args, _) | LPerform(_, _, args, _) | LJump(_, args, _) => {
+      args.any(fn(a) => lowContainsLocal(varName, a))
+    },
+    LRecLit(fs, _) => fs.any(fn(f) => lowContainsLocal(varName, f.expr)),
+    LRecUpdate(b, fs, _) => lowContainsLocal(varName, b) || fs.any(fn(f) => lowContainsLocal(varName, f.expr)),
+    LMatch(scr, arms, _) => {
+      lowContainsLocal(varName, scr) || arms.any(fn(arm) => {
+          let bound = collectCorePatBoundVars(arm.pat, [])
+          if bound.any(fn(v) => v.name == varName) {
+            false
+          } else {
+            let gHit = match arm.guard { Some(ge) => lowContainsLocal(varName, ge), None => false }
+            gHit || lowContainsLocal(varName, arm.body)
+          }
+      })
+    },
+    LHandle(_, body, cs, _, _) => {
+      lowContainsLocal(varName, body) || cs.any(fn(cl) => {
+          match cl {
+            LClause(_, _, ps, _, cb) => if ps.any(fn(p) => p.name == varName) { false } else { lowContainsLocal(varName, cb) }
+          }
+      })
+    },
+    LTailLoop(_, ps, body, _) => {
+      ps.any(fn(p) => lowContainsLocal(varName, p.init)) ||
+      (if ps.any(fn(p) => p.name == varName) { false } else { lowContainsLocal(varName, body) })
+    }
+  }
+}
+
+fn isOffsetAtLeastVar(prefVar: String, e: LowExpr) -> Bool {
+  match e {
+    LVar(v, _) => v == prefVar,
+    LOp(LPrim(PBin(OpAdd)), args, _) => {
+      if args.len() != 2 {
+        false
+      } else {
+        match (args[0], args[1]) {
+          (LVar(v, _), LLit(CLInt(k))) => v == prefVar && k >= 0,
+          (LLit(CLInt(k)), LVar(v, _)) => v == prefVar && k >= 0,
+          _ => false
+        }
+      }
+    },
+    _ => false
+  }
+}
+
+fn checkAppendOnlyTail(bufVar: String, prefVar: String, hasWrite: Bool, e: LowExpr) -> Bool {
+  match e {
+    LVar(v, _) => hasWrite && v == bufVar,
+    LLet(y, rhs, _, rest, _) => {
+      if y == bufVar || y == prefVar {
+        false
+      } else if !lowContainsLocal(bufVar, rhs) {
+        checkAppendOnlyTail(bufVar, prefVar, hasWrite, rest)
+      } else {
+        match rhs {
+          LOp(LPrim(PRawArrSet), wArgs, _) => {
+            if wArgs.len() != 3 {
+              false
+            } else {
+              match wArgs[0] {
+                LVar(b, _) => {
+                  b == bufVar &&
+                  !lowContainsLocal(bufVar, wArgs[1]) &&
+                  !lowContainsLocal(bufVar, wArgs[2]) &&
+                  isOffsetAtLeastVar(prefVar, wArgs[1]) &&
+                  checkAppendOnlyTail(bufVar, prefVar, true, rest)
+                },
+                _ => false
+              }
+            }
+          },
+          LOp(LPrim(PRawArrCopy), cArgs, _) => {
+            if cArgs.len() != 5 {
+              false
+            } else {
+              match cArgs[0] {
+                LVar(b, _) => {
+                  b == bufVar &&
+                  !lowContainsLocal(bufVar, cArgs[1]) &&
+                  !lowContainsLocal(bufVar, cArgs[2]) &&
+                  !lowContainsLocal(bufVar, cArgs[3]) &&
+                  !lowContainsLocal(bufVar, cArgs[4]) &&
+                  isOffsetAtLeastVar(prefVar, cArgs[1]) &&
+                  checkAppendOnlyTail(bufVar, prefVar, true, rest)
+                },
+                _ => false
+              }
+            }
+          },
+          _ => false
+        }
+      }
+    },
+    _ => false
+  }
+}
+
+fn emitFusedAppendTail(
+  cg: CGState,
+  fnSt: FnCG,
+  lay: ArrayLayout,
+  bufVar: String,
+  bufLocal: Int,
+  newLenLoc: Int,
+  e: LowExpr
+) -> ByteSeq {
+  match e {
+    LVar(_, _) => BEmpty,
+    LLet(y, rhs, yTy, rest, _) => {
+      let rhsCode = if !lowContainsLocal(bufVar, rhs) {
+        emitExpr(cg, fnSt, rhs)
+      } else {
+        match rhs {
+          LOp(LPrim(PRawArrSet), wArgs, _) => {
+            let idxLoc = allocTempLocal(fnSt, VTI32)
+            let valVt = toValType(cg, lowExprTy(wArgs[2]))
+            let valLoc = allocTempLocal(fnSt, valVt)
+            ByteSeq.concatAll([
+                emitExpr(cg, fnSt, wArgs[1]), insLocalSet(idxLoc),
+                emitExpr(cg, fnSt, wArgs[2]), insLocalSet(valLoc),
+                insLocalGet(idxLoc), insLocalGet(newLenLoc), insI32GeU(),
+                insIfElse(BTEmpty, insUnreachable(), None),
+                insLocalGet(bufLocal), insLocalGet(idxLoc), insLocalGet(valLoc), insArraySet(lay.rawIdx),
+                insI32Const(0)
+            ])
+          },
+          LOp(LPrim(PRawArrCopy), cArgs, _) => {
+            emitRawArrCopyFromView(
+              cg,
+              fnSt,
+              lay,
+              insLocalGet(bufLocal),
+              emitExpr(cg, fnSt, cArgs[1]),
+              cArgs[2],
+              cArgs[3],
+              cArgs[4],
+              Some(newLenLoc)
+            )
+          },
+          _ => emitExpr(cg, fnSt, rhs)
+        }
+      }
+      let yLoc = allocTempLocal(fnSt, toValType(cg, yTy))
+      let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
+      refSet(fnSt.localMap, saved.set(y, yLoc))
+      refSet(fnSt.cellMap, savedCells.remove(y))
+      let restCode = emitFusedAppendTail(cg, fnSt, lay, bufVar, bufLocal, newLenLoc, rest)
+      refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
+      ByteSeq.concatAll([rhsCode, insLocalSet(yLoc), restCode])
+    },
+    _ => emitExpr(cg, fnSt, e).concat(insDrop())
+  }
+}
+
+// Prefix-Copy Append Fusion for `__rt_run_st_array`:
+// Recognizes `let buf = __wasm_array_new_default(newLen); __wasm_array_copy(buf, 0, src, 0, prefVar); <appendWrites>; buf`
+// (after peeling any prefix `LLet` bindings) and fuses into WasmGC `$BackBuf` frontier ownership:
+// - Fast path (`prefLen == src.len && prefLen == src.buf.used && newLen > prefLen && newLen <= array.len(src.buf.raw)`):
+//   claims `src.buf.used = newLen` in O(1) without allocation or prefix copy, then runs `<appendWrites>`.
+// - Slow path: allocates geometric capacity `max(newLen, max(8, prefLen * 2))`, copies `0 ..< prefLen`, then runs `<appendWrites>`.
+// Falls back to exact-size allocation + view wrapping for all non-append builders (`set`, `slice`, `fill`, `reverse`).
+fn emitRunStArrBody(cg: CGState, fnSt: FnCG, lay: ArrayLayout, body: LowExpr) -> ByteSeq {
+  let fusedOpt = match body {
+    LLet(bufVar, LOp(LPrim(PRawArrNewDefault), allocArgs, _), _, afterAlloc, _) => {
+      if allocArgs.len() != 1 {
+        None
+      } else {
+        match afterAlloc {
+          LLet(copyVar, LOp(LPrim(PRawArrCopy), copyArgs, _), _, tailBody, _) => {
+            if copyVar == bufVar || copyArgs.len() != 5 {
+              None
+            } else {
+              match (copyArgs[0], copyArgs[1], copyArgs[3], copyArgs[4]) {
+                (LVar(b1, _), LLit(CLInt(0)), LLit(CLInt(0)), LVar(prefVar, _)) => {
+                  if b1 == bufVar &&
+                  prefVar != bufVar &&
+                  !lowContainsLocal(bufVar, copyArgs[2]) &&
+                  checkAppendOnlyTail(bufVar, prefVar, false, tailBody) {
+                    Some({
+                        bufVar: bufVar,
+                        newLenExpr: allocArgs[0],
+                        srcExpr: copyArgs[2],
+                        prefVar: prefVar,
+                        tailBody: tailBody
+                    })
+                  } else {
+                    None
+                  }
+                },
+                _ => None
+              }
+            }
+          },
+          _ => None
+        }
+      }
+    },
+    _ => None
+  }
+  match fusedOpt {
+    Some(f) => {
+      let bufVt = VTRefNull(lay.bufIdx)
+      let rawVt = VTRefNull(lay.rawIdx)
+      let newLenLoc = allocTempLocal(fnSt, VTI32)
+      let srcLoc = allocTempLocal(fnSt, VTRefNull(lay.viewIdx))
+      let srcLenLoc = allocTempLocal(fnSt, VTI32)
+      let prefLenLoc = allocTempLocal(fnSt, VTI32)
+      let bLoc = allocTempLocal(fnSt, bufVt)
+      let rawLoc = allocTempLocal(fnSt, rawVt)
+      let bufLocal = allocTempLocal(fnSt, rawVt)
+      let outBufLoc = allocTempLocal(fnSt, bufVt)
+      let doubledLoc = allocTempLocal(fnSt, VTI32)
+
+      let saved = refGet(fnSt.localMap)
+      let savedCells = refGet(fnSt.cellMap)
+      refSet(fnSt.localMap, saved.set(f.bufVar, bufLocal))
+      refSet(fnSt.cellMap, savedCells.remove(f.bufVar))
+      let tailCode = emitFusedAppendTail(cg, fnSt, lay, f.bufVar, bufLocal, newLenLoc, f.tailBody)
+      refSet(fnSt.localMap, saved)
+      refSet(fnSt.cellMap, savedCells)
+
+      let capCode = ByteSeq.concatAll([
+          insLocalGet(prefLenLoc), insI32Const(4), insI32LtS(),
+          insIfElse(
+            BTVal(VTI32),
+            insI32Const(8),
+            Some(ByteSeq.concatAll([
+                  insLocalGet(prefLenLoc), insI32Const(536870911), insI32GtS(),
+                  insIfElse(
+                    BTVal(VTI32),
+                    insLocalGet(newLenLoc),
+                    Some(ByteSeq.concatAll([insLocalGet(prefLenLoc), insI32Const(1), insI32Shl()]))
+                  )
+            ]))
+          ),
+          insLocalTee(doubledLoc),
+          insLocalGet(newLenLoc),
+          insI32LtS(),
+          insIfElse(BTVal(VTI32), insLocalGet(newLenLoc), Some(insLocalGet(doubledLoc)))
+      ])
+
+      ByteSeq.concatAll([
+          emitExpr(cg, fnSt, f.newLenExpr), insLocalTee(newLenLoc),
+          insI32Const(0), insI32LtS(),
+          insIfElse(BTEmpty, insUnreachable(), None),
+          emitExpr(cg, fnSt, f.srcExpr), insLocalTee(srcLoc),
+          insStructGet(lay.viewIdx, 0), insLocalSet(srcLenLoc),
+          emitExpr(cg, fnSt, LVar(f.prefVar, TInt)), insLocalTee(prefLenLoc),
+          insLocalGet(srcLenLoc), insI32GtU(),
+          insLocalGet(prefLenLoc), insLocalGet(newLenLoc), insI32GtS(),
+          insI32Or(),
+          insIfElse(BTEmpty, insUnreachable(), None),
+          insLocalGet(srcLoc), insStructGet(lay.viewIdx, 1), insLocalTee(bLoc),
+          insStructGet(lay.bufIdx, 1), insLocalSet(rawLoc),
+          insLocalGet(prefLenLoc), insLocalGet(srcLenLoc), insI32Eq(),
+          insLocalGet(prefLenLoc), insLocalGet(bLoc), insStructGet(lay.bufIdx, 0), insI32Eq(),
+          insI32And(),
+          insLocalGet(newLenLoc), insLocalGet(prefLenLoc), insI32GtS(),
+          insI32And(),
+          insLocalGet(newLenLoc), insLocalGet(rawLoc), insArrayLen(), insI32LeS(),
+          insI32And(),
+          insIfElse(
+            BTVal(bufVt),
+            ByteSeq.concatAll([
+                insLocalGet(bLoc), insLocalGet(newLenLoc), insStructSet(lay.bufIdx, 0),
+                insLocalGet(rawLoc), insLocalSet(bufLocal),
+                insLocalGet(bLoc)
+            ]),
+            Some(ByteSeq.concatAll([
+                  capCode,
+                  insArrayNewDefault(lay.rawIdx), insLocalSet(bufLocal),
+                  insLocalGet(bufLocal), insI32Const(0), insLocalGet(rawLoc), insI32Const(0), insLocalGet(prefLenLoc),
+                  insArrayCopy(lay.rawIdx, lay.rawIdx),
+                  insLocalGet(newLenLoc),
+                  insLocalGet(bufLocal),
+                  insStructNew(lay.bufIdx)
+            ]))
+          ),
+          insLocalSet(outBufLoc),
+          tailCode,
+          insLocalGet(newLenLoc),
+          insLocalGet(outBufLoc),
+          insStructNew(lay.viewIdx)
+      ])
+    },
+    None => {
+      match body {
+        LLet(px, pv, pvTy, rest, _) => {
+          let isRawNew = match pv { LOp(LPrim(PRawArrNewDefault), _, _) => true, _ => false }
+          if !isRawNew {
+            let pxLoc = allocTempLocal(fnSt, toValType(cg, pvTy))
+            let pvCode = emitExpr(cg, fnSt, pv)
+            let saved = refGet(fnSt.localMap)
+            let savedCells = refGet(fnSt.cellMap)
+            refSet(fnSt.localMap, saved.set(px, pxLoc))
+            refSet(fnSt.cellMap, savedCells.remove(px))
+            let restCode = emitRunStArrBody(cg, fnSt, lay, rest)
+            refSet(fnSt.localMap, saved)
+            refSet(fnSt.cellMap, savedCells)
+            ByteSeq.concatAll([pvCode, insLocalSet(pxLoc), restCode])
+          } else {
+            let rawLoc = allocTempLocal(fnSt, VTRefNull(lay.rawIdx))
+            let lenLoc = allocTempLocal(fnSt, VTI32)
+            ByteSeq.concatAll([
+                emitExpr(cg, fnSt, body), insLocalTee(rawLoc),
+                insArrayLen(), insLocalTee(lenLoc),
+                insLocalGet(lenLoc),
+                insLocalGet(rawLoc),
+                insStructNew(lay.bufIdx),
+                insStructNew(lay.viewIdx)
+            ])
+          }
+        },
+        _ => {
+          let rawLoc = allocTempLocal(fnSt, VTRefNull(lay.rawIdx))
+          let lenLoc = allocTempLocal(fnSt, VTI32)
+          ByteSeq.concatAll([
+              emitExpr(cg, fnSt, body), insLocalTee(rawLoc),
+              insArrayLen(), insLocalTee(lenLoc),
+              insLocalGet(lenLoc),
+              insLocalGet(rawLoc),
+              insStructNew(lay.bufIdx),
+              insStructNew(lay.viewIdx)
+          ])
+        }
+      }
+    }
+  }
+}
+
 fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
   let bArrIdx = byteArrTypeIdx()
   match e {
@@ -844,41 +1247,13 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             PArrLen => {
               let elemTy = match lowExprTy(args[0]) {
                 TArray(et) => et,
-                other => fail("codegen error: arrLen expected Array, got " ++ ppTy(other))
+                other => fail("codegen error: __wasm_array_len expected Array, got " ++ ppTy(other))
               }
               let lay = getArrayLayout(cg, elemTy)
               emitExpr(cg, fnSt, args[0]).concat(insStructGet(lay.viewIdx, 0))
             },
-            PArrPush => {
-              let elemTy = match resTy {
-                TArray(et) => et,
-                other => fail("codegen error: arrPush expected Array, got " ++ ppTy(other))
-              }
-              let lay = getArrayLayout(cg, elemTy)
-              let callOp = if inTail { insReturnCall(lay.pushFuncIdx) } else { insCall(lay.pushFuncIdx) }
-              ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), callOp])
-            },
-            PArrSet => {
-              let elemTy = match resTy {
-                TArray(et) => et,
-                other => fail("codegen error: arrSet expected Array, got " ++ ppTy(other))
-              }
-              let lay = getArrayLayout(cg, elemTy)
-              let callOp = if inTail { insReturnCall(lay.setFuncIdx) } else { insCall(lay.setFuncIdx) }
-              ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), emitExpr(cg, fnSt, args[2]), callOp])
-            },
-            PStrLen | PBytesLen => emitExpr(cg, fnSt, args[0]).concat(insArrayLen()),
-            PStrEq => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insCall(refGet(cg.rtEqIdx))]),
-            PStrByteAt | PBytesGet => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insArrayGetU(bArrIdx)]),
-            PStrSlice => ByteSeq.concatAll([
-                emitExpr(cg, fnSt, args[0]),
-                emitExpr(cg, fnSt, args[1]),
-                emitExpr(cg, fnSt, args[2]),
-                insCall(refGet(cg.rtSliceIdx))
-            ]),
-            PStrFromByte => emitExpr(cg, fnSt, args[0]).concat(insCall(refGet(cg.rtFromByteIdx))),
-            PIntToStr => emitExpr(cg, fnSt, args[0]).concat(insCall(refGet(cg.rtIntToStrIdx))),
-            PInt64ToStr => emitExpr(cg, fnSt, args[0]).concat(insCall(refGet(cg.rtInt64ToStrIdx))),
+            PBytesLen => emitExpr(cg, fnSt, args[0]).concat(insArrayLen()),
+            PBytesGet => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insArrayGetU(bArrIdx)]),
             PIntToInt64 => emitExpr(cg, fnSt, args[0]).concat(insI64ExtendI32S()),
             PInt64ToInt => emitExpr(cg, fnSt, args[0]).concat(insI32WrapI64()),
             PIntToFloat => emitExpr(cg, fnSt, args[0]).concat(insF64ConvertI32S()),
@@ -892,90 +1267,76 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             PFloatFloor => emitExpr(cg, fnSt, args[0]).concat(insF64Floor()),
             PFloatCeil => emitExpr(cg, fnSt, args[0]).concat(insF64Ceil()),
             PFloatTrunc => emitExpr(cg, fnSt, args[0]).concat(insF64Trunc()),
-            PBytesFromArray => {
-              let intLay = getArrayLayout(cg, TInt)
-              let viewLocal = allocTempLocal(fnSt, VTRefNull(intLay.viewIdx))
-              let srcLocal = allocTempLocal(fnSt, VTRefNull(intLay.rawIdx))
-              let lenLocal = allocTempLocal(fnSt, VTI32)
-              let dstLocal = allocTempLocal(fnSt, VTRefNull(bArrIdx))
-              let iLocal = allocTempLocal(fnSt, VTI32)
-              let init = ByteSeq.concatAll([
-                  emitExpr(cg, fnSt, args[0]),
-                  insLocalTee(viewLocal),
-                  insStructGet(intLay.viewIdx, 0),
-                  insLocalTee(lenLocal),
-                  insArrayNewDefault(bArrIdx),
-                  insLocalSet(dstLocal),
-                  insLocalGet(viewLocal),
-                  insStructGet(intLay.viewIdx, 1),
-                  insStructGet(intLay.bufIdx, 1),
-                  insLocalSet(srcLocal),
-                  insI32Const(0),
-                  insLocalSet(iLocal)
-              ])
-              let loopBody = ByteSeq.concatAll([
-                  insLocalGet(iLocal),
-                  insLocalGet(lenLocal),
-                  insI32GeS(),
-                  insBrIf(1),
-                  insLocalGet(dstLocal),
-                  insLocalGet(iLocal),
-                  insLocalGet(srcLocal),
-                  insLocalGet(iLocal),
-                  insArrayGet(intLay.rawIdx),
-                  insArraySet(bArrIdx),
-                  insLocalGet(iLocal),
-                  insI32Const(1),
-                  insI32Add(),
-                  insLocalSet(iLocal),
-                  insBr(0)
-              ])
-              ByteSeq.concatAll([init, insBlock(BTEmpty, insLoop(BTEmpty, loopBody)), insLocalGet(dstLocal)])
-            },
-            PBytesToArray => {
-              let intLay = getArrayLayout(cg, TInt)
-              let srcLocal = allocTempLocal(fnSt, VTRefNull(bArrIdx))
-              let lenLocal = allocTempLocal(fnSt, VTI32)
-              let dstLocal = allocTempLocal(fnSt, VTRefNull(intLay.rawIdx))
-              let iLocal = allocTempLocal(fnSt, VTI32)
-              let init = ByteSeq.concatAll([
-                  emitExpr(cg, fnSt, args[0]),
-                  insLocalTee(srcLocal),
-                  insArrayLen(),
-                  insLocalTee(lenLocal),
-                  insArrayNewDefault(intLay.rawIdx),
-                  insLocalSet(dstLocal),
-                  insI32Const(0),
-                  insLocalSet(iLocal)
-              ])
-              let loopBody = ByteSeq.concatAll([
-                  insLocalGet(iLocal),
-                  insLocalGet(lenLocal),
-                  insI32GeS(),
-                  insBrIf(1),
-                  insLocalGet(dstLocal),
-                  insLocalGet(iLocal),
-                  insLocalGet(srcLocal),
-                  insLocalGet(iLocal),
-                  insArrayGetU(bArrIdx),
-                  insArraySet(intLay.rawIdx),
-                  insLocalGet(iLocal),
-                  insI32Const(1),
-                  insI32Add(),
-                  insLocalSet(iLocal),
-                  insBr(0)
-              ])
-              ByteSeq.concatAll([
-                  init,
-                  insBlock(BTEmpty, insLoop(BTEmpty, loopBody)),
-                  insLocalGet(lenLocal),
-                  insLocalGet(lenLocal),
-                  insLocalGet(dstLocal),
-                  insStructNew(intLay.bufIdx),
-                  insStructNew(intLay.viewIdx)
-              ])
-            },
             PStrToBytes | PBytesToStr => emitExprAt(cg, fnSt, inTail, args[0]),
+            PI8ArrNewDefault => emitExpr(cg, fnSt, args[0]).concat(insArrayNewDefault(bArrIdx)),
+            PI8ArrSet => {
+              ByteSeq.concatAll([
+                  emitExpr(cg, fnSt, args[0]),
+                  emitExpr(cg, fnSt, args[1]),
+                  emitExpr(cg, fnSt, args[2]),
+                  insArraySet(bArrIdx),
+                  insI32Const(0)
+              ])
+            },
+            PI8ArrCopy => {
+              ByteSeq.concatAll([
+                  emitExpr(cg, fnSt, args[0]),
+                  emitExpr(cg, fnSt, args[1]),
+                  emitExpr(cg, fnSt, args[2]),
+                  emitExpr(cg, fnSt, args[3]),
+                  emitExpr(cg, fnSt, args[4]),
+                  insArrayCopy(bArrIdx, bArrIdx),
+                  insI32Const(0)
+              ])
+            },
+            PRunStI8Arr => {
+              match args[0] {
+                LLam(_, body, _, _) => emitExprAt(cg, fnSt, inTail, body),
+                thunkExpr => emitExprAt(cg, fnSt, inTail, LApp(thunkExpr, [], REmpty, TEnum("WasmI8Array", [TUnit])))
+              }
+            },
+            PRawArrNewDefault => {
+              let elemTy = extractWasmArrElemTy(resTy)
+              let lay = getArrayLayout(cg, elemTy)
+              emitExpr(cg, fnSt, args[0]).concat(insArrayNewDefault(lay.rawIdx))
+            },
+            PRawArrSet => {
+              let elemTy = extractWasmArrElemTy(lowExprTy(args[0]))
+              let lay = getArrayLayout(cg, elemTy)
+              ByteSeq.concatAll([
+                  emitExpr(cg, fnSt, args[0]),
+                  emitExpr(cg, fnSt, args[1]),
+                  emitExpr(cg, fnSt, args[2]),
+                  insArraySet(lay.rawIdx),
+                  insI32Const(0)
+              ])
+            },
+            PRawArrCopy => {
+              let elemTy = extractWasmArrElemTy(lowExprTy(args[0]))
+              let lay = getArrayLayout(cg, elemTy)
+              emitRawArrCopyFromView(
+                cg,
+                fnSt,
+                lay,
+                emitExpr(cg, fnSt, args[0]),
+                emitExpr(cg, fnSt, args[1]),
+                args[2],
+                args[3],
+                args[4],
+                None
+              )
+            },
+            PRunStArr => {
+              let elemTy = extractWasmArrElemTy(resTy)
+              let lay = getArrayLayout(cg, elemTy)
+              match args[0] {
+                LLam(_, body, _, _) => emitRunStArrBody(cg, fnSt, lay, body),
+                thunkExpr => {
+                  let rawCall = LApp(thunkExpr, [], REmpty, TEnum("WasmArray", [TUnit, elemTy]))
+                  emitRunStArrBody(cg, fnSt, lay, rawCall)
+                }
+              }
+            },
             PRunSt => {
               match args[0] {
                 LLam(_, body, _, _) => emitExprAt(cg, fnSt, inTail, body),
@@ -1044,6 +1405,50 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             LTrailSet => {
               let tg = ensureMutTrailGlobal(cg)
               ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), insGlobalSet(tg.gIdx), insI32Const(0)])
+            },
+            LTrailArrPush => {
+              let elemTy = extractWasmArrElemTy(resTy)
+              let lay = getArrayLayout(cg, elemTy)
+              let viewVt = VTRefNull(lay.viewIdx)
+              let vLoc = allocTempLocal(fnSt, viewVt)
+              let xLoc = allocTempLocal(fnSt, toValType(cg, elemTy))
+              let nLoc = allocTempLocal(fnSt, VTI32)
+              let bLoc = allocTempLocal(fnSt, VTRefNull(lay.bufIdx))
+              let rawLoc = allocTempLocal(fnSt, VTRefNull(lay.rawIdx))
+              let newRawLoc = allocTempLocal(fnSt, VTRefNull(lay.rawIdx))
+              ByteSeq.concatAll([
+                  emitExpr(cg, fnSt, args[0]), insLocalSet(vLoc),
+                  emitExpr(cg, fnSt, args[1]), insLocalSet(xLoc),
+                  insLocalGet(vLoc), insStructGet(lay.viewIdx, 0), insLocalSet(nLoc),
+                  insLocalGet(vLoc), insStructGet(lay.viewIdx, 1), insLocalTee(bLoc),
+                  insStructGet(lay.bufIdx, 1), insLocalSet(rawLoc),
+                  insLocalGet(nLoc), insLocalGet(bLoc), insStructGet(lay.bufIdx, 0), insI32Eq(),
+                  insLocalGet(nLoc), insLocalGet(rawLoc), insArrayLen(), insI32LtS(),
+                  insI32And(),
+                  insIfElse(
+                    BTVal(viewVt),
+                    ByteSeq.concatAll([
+                        insLocalGet(rawLoc), insLocalGet(nLoc), insLocalGet(xLoc), insArraySet(lay.rawIdx),
+                        insLocalGet(bLoc), insLocalGet(nLoc), insI32Const(1), insI32Add(), insStructSet(lay.bufIdx, 0),
+                        insLocalGet(nLoc), insI32Const(1), insI32Add(),
+                        insLocalGet(bLoc),
+                        insStructNew(lay.viewIdx)
+                    ]),
+                    Some(ByteSeq.concatAll([
+                          insLocalGet(nLoc), insI32Const(4), insI32LtS(),
+                          insIfElse(BTVal(VTI32), insI32Const(8), Some(ByteSeq.concatAll([insLocalGet(nLoc), insI32Const(1), insI32Shl()]))),
+                          insArrayNewDefault(lay.rawIdx), insLocalSet(newRawLoc),
+                          insLocalGet(newRawLoc), insI32Const(0), insLocalGet(rawLoc), insI32Const(0), insLocalGet(nLoc),
+                          insArrayCopy(lay.rawIdx, lay.rawIdx),
+                          insLocalGet(newRawLoc), insLocalGet(nLoc), insLocalGet(xLoc), insArraySet(lay.rawIdx),
+                          insLocalGet(nLoc), insI32Const(1), insI32Add(),
+                          insLocalGet(nLoc), insI32Const(1), insI32Add(),
+                          insLocalGet(newRawLoc),
+                          insStructNew(lay.bufIdx),
+                          insStructNew(lay.viewIdx)
+                    ]))
+                  )
+              ])
             },
             LStreamReadBytesCps | LStreamReadOneCps | LStreamWriteOneCps | LStreamWriteBytesCps | LStreamDropWCps |
             LFutureAwaitCps | LFutureWriteCps => {
@@ -1590,15 +1995,13 @@ pub fn compileProgramToWasm(cprog: CoreProgram) -> Bytes {
           } else { () }
       })
 
-      // 2. Reserve the 6 pure-Wasm runtime helpers at index 0..5
+      // 2. Reserve the 4 pure-Wasm runtime helpers at index 0..3
       refSet(cg.rtBaseFuncIdx, 0)
       refSet(cg.rtConcatIdx, 0)
       refSet(cg.rtEqIdx, 1)
       refSet(cg.rtSliceIdx, 2)
       refSet(cg.rtFromByteIdx, 3)
-      refSet(cg.rtIntToStrIdx, 4)
-      refSet(cg.rtInt64ToStrIdx, 5)
-      refSet(cg.nextFuncIdx, 6)
+      refSet(cg.nextFuncIdx, 4)
       emitRuntimeHelpers(cg)
 
       // 3. Enqueue `pub fn` exports (wrapping top-level `/ { Async }` functions in a synchronous entry trampoline!)

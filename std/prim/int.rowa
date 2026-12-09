@@ -2,13 +2,65 @@ import { Eq, Ord } from "../trait/cmp.rowa"
 import { Hash } from "../trait/hash.rowa"
 import { Display, Debug } from "../trait/fmt.rowa"
 
-// std/prim/int.rowa — Trait implementations and methods for Int and Int64
+// std/prim/int.rowa — Trait implementations, decimal formatting, and methods for Int and Int64
+
+fn wrapI64ToInt(x: Int64) -> Int {
+  __wasm_i32_wrap_i64(x)
+}
+
+fn countNegDigits32(neg: Int, acc: Int) -> Int {
+  let q = neg / 10
+  if q == 0 { acc + 1 } else { countNegDigits32(q, acc + 1) }
+}
+
+fn fmtInt32(n: Int) -> String {
+  if n == 0 {
+    "0"
+  } else {
+    let isNeg = n < 0
+    let neg = if isNeg { n } else { 0 - n }
+    let digits = countNegDigits32(neg, 0)
+    let totalLen = if isNeg { digits + 1 } else { digits }
+    Bytes.unfoldRight(totalLen, neg, fn(cur) => {
+        if cur == 0 {
+          { byte: 45, next: 0 }
+        } else {
+          let q = cur / 10
+          { byte: 48 - (cur - q * 10), next: q }
+        }
+    }).toStr()
+  }
+}
+
+fn countNegDigits64(neg: Int64, acc: Int) -> Int {
+  let q = neg / 10L
+  if q == 0L { acc + 1 } else { countNegDigits64(q, acc + 1) }
+}
+
+fn fmtInt64(n: Int64) -> String {
+  if n == 0L {
+    "0"
+  } else {
+    let isNeg = n < 0L
+    let neg = if isNeg { n } else { 0L - n }
+    let digits = countNegDigits64(neg, 0)
+    let totalLen = if isNeg { digits + 1 } else { digits }
+    Bytes.unfoldRight(totalLen, neg, fn(cur) => {
+        if cur == 0L {
+          { byte: 45, next: 0L }
+        } else {
+          let q = cur / 10L
+          { byte: 48 - wrapI64ToInt(cur - q * 10L), next: q }
+        }
+    }).toStr()
+  }
+}
 
 fn parseDigitsLoop(s: String, n: Int, i: Int, acc: Int) -> Int {
   if i >= n {
     acc
   } else {
-    let b = strByteAt(s, i)
+    let b = s.byteAt(i)
     if b >= 48 && b <= 57 {
       parseDigitsLoop(s, n, i + 1, acc * 10 + (b - 48))
     } else {
@@ -34,16 +86,16 @@ pub impl Hash for Int {
 }
 
 pub impl Display for Int {
-  fn display(self) -> String { intToStr(self) }
+  fn display(self) -> String { fmtInt32(self) }
 }
 
 pub impl Debug for Int {
-  fn debug(self) -> String { intToStr(self) }
+  fn debug(self) -> String { fmtInt32(self) }
 }
 
 pub impl Int {
-  pub fn toInt64(self) -> Int64 { intToInt64(self) }
-  pub fn toFloat(self) -> Float { intToFloat(self) }
+  pub fn toInt64(self) -> Int64 { __wasm_i64_extend_i32_s(self) }
+  pub fn toFloat(self) -> Float { __wasm_f64_convert_i32_s(self) }
   pub fn abs(self) -> Int { if self < 0 { 0 - self } else { self } }
   pub fn min(self, other: Int) -> Int { if self <= other { self } else { other } }
   pub fn max(self, other: Int) -> Int { if self >= other { self } else { other } }
@@ -51,11 +103,11 @@ pub impl Int {
     if self < lo { lo } else if self > hi { hi } else { self }
   }
   pub fn parseDecimal(s: String) -> Int {
-    let n = strLen(s)
+    let n = s.len()
     if n == 0 {
       0
     } else {
-      let b0 = strByteAt(s, 0)
+      let b0 = s.byteAt(0)
       if b0 == 45 {
         0 - parseDigitsLoop(s, n, 1, 0)
       } else if b0 == 43 {
@@ -79,20 +131,20 @@ pub impl Ord for Int64 {
 
 pub impl Hash for Int64 {
   fn hash(self) -> Int {
-    int64ToInt(self ^ (self >> 32L))
+    wrapI64ToInt(self ^ (self >> 32L))
   }
 }
 
 pub impl Display for Int64 {
-  fn display(self) -> String { int64ToStr(self) }
+  fn display(self) -> String { fmtInt64(self) }
 }
 
 pub impl Debug for Int64 {
-  fn debug(self) -> String { int64ToStr(self) }
+  fn debug(self) -> String { fmtInt64(self) }
 }
 
 pub impl Int64 {
-  pub fn toInt(self) -> Int { int64ToInt(self) }
-  pub fn toFloat(self) -> Float { int64ToFloat(self) }
+  pub fn toInt(self) -> Int { wrapI64ToInt(self) }
+  pub fn toFloat(self) -> Float { __wasm_f64_convert_i64_s(self) }
   pub fn abs(self) -> Int64 { if self < 0L { 0L - self } else { self } }
 }

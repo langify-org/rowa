@@ -196,7 +196,42 @@ def lowerRunSt (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t : Dum
           | _ => throw s!"[{env.fnName}] runSt lowered operand is not an arrow")
   | _ => throw s!"[{env.fnName}] runSt expects 1 thunk argument"
 
-def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t : DumpTy) :
+def lowerRunStRawBuilder (rec : LowerRec) (env : LowerEnv) (opName : String)
+    (mkRawDumpTy : Int → DumpTy) (args : List DumpExpr) (t : DumpTy) : LowerM Lowered := do
+  match args with
+  | [.lam [] b eff _] =>
+      let h := (findFreshRegionInRow "St" env.cfg.keepStRegions eff).getD (-1)
+      let regLabel := s!"Region(St)$r{h}"
+      let rawDumpTy := mkRawDumpTy h
+      lowerInRegionScope env h false regLabel (.extend "St" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => do
+          let rawCoreTy := innerEnv.lowerTy rawDumpTy
+          let freezeTy := CoreTy.arrow rawCoreTy ctInner (.extend regLabel .unit .empty)
+          let freeze ← allocVerifiedVar innerEnv (.primIntrinsic opName freezeTy)
+          let rawAnn ← rec.check innerEnv b rawCoreTy
+          return .app freeze rawAnn)
+  | [thunkExpr] =>
+      let eff ← match dumpExprTy thunkExpr with
+        | .arrow [] _ eff => pure eff
+        | _ => throw s!"[{env.fnName}] {opName} expects thunk argument"
+      let h := (findFreshRegionInRow "St" env.cfg.keepStRegions eff).getD (-1)
+      let regLabel := s!"Region(St)$r{h}"
+      let rawDumpTy := mkRawDumpTy h
+      lowerInRegionScope env h false regLabel (.extend "St" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => do
+          let rawCoreTy := innerEnv.lowerTy rawDumpTy
+          let freezeTy := CoreTy.arrow rawCoreTy ctInner (.extend regLabel .unit .empty)
+          let freeze ← allocVerifiedVar innerEnv (.primIntrinsic opName freezeTy)
+          let lth ← rec.infer innerEnv thunkExpr
+          match lth.ty with
+          | .arrow _ cRet cFnEff =>
+              let call := maskedCallAnn (callMasks innerEnv.nestLabels innerEnv.activeEff cFnEff) lth.ann []
+              let rawAnn ← liftPure (coerceAnn coerceFuel cRet rawCoreTy call)
+              return .app freeze rawAnn
+          | _ => throw s!"[{env.fnName}] {opName} lowered operand is not an arrow")
+  | _ => throw s!"[{env.fnName}] {opName} expects 1 thunk argument"
+
+def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (opName : String) (args : List DumpExpr) (t : DumpTy) :
     LowerM Lowered := do
   match args with
   | [.lam [(sNm, sDumpTy)] b eff _] =>
@@ -210,7 +245,7 @@ def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t 
         (fun innerEnv ctInner => do
           let sCoreTy := innerEnv.lowerTy sDumpTy
           let mkScopeTy := CoreTy.arrow .unit sCoreTy (.extend regLabel .unit .empty)
-          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic "asyncScope" mkScopeTy)
+          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic opName mkScopeTy)
           let bodyAnn ← rec.check (innerEnv.bind ⟨sNm, sCoreTy, sDumpTy⟩) b ctInner
           return .letIn (.app mkScope .unit) bodyAnn)
   | [cbExpr] =>
@@ -227,7 +262,7 @@ def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t 
         (fun innerEnv ctInner => do
           let sCoreTy := innerEnv.lowerTy sDumpTy
           let mkScopeTy := CoreTy.arrow .unit sCoreTy (.extend regLabel .unit .empty)
-          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic "asyncScope" mkScopeTy)
+          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic opName mkScopeTy)
           let lcb ← rec.infer innerEnv cbExpr
           match lcb.ty with
           | .arrow _ cRet cFnEff =>
@@ -237,13 +272,20 @@ def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t 
           | _ => throw s!"[{env.fnName}] asyncScope lowered operand is not an arrow")
   | _ => throw s!"[{env.fnName}] asyncScope expects 1 callback argument"
 
-/-- A primitive is an application of its `primIntrinsic` contract; `runSt` and `asyncScope` are
-    lowered to Rank-2 `tyLam` + scoped region-capability `handle` scopes above. -/
+/-- A primitive is an application of its `primIntrinsic` contract; Rank-2 region delimiters
+    (`__rt_run_st*`, `__rt_async_scope`) are lowered to `tyLam` + scoped region-capability `handle` scopes above. -/
 def lowerPrim (rec : LowerRec) (env : LowerEnv) (op : String) (args : List DumpExpr) (t : DumpTy) :
     LowerM Lowered := do
   match op with
-  | "runSt" => lowerRunSt rec env args t
-  | "asyncScope" => lowerAsyncScope rec env args t
+  | "__rt_run_st" => lowerRunSt rec env args t
+  | "__rt_run_st_array" =>
+      let elemDumpTy ← match t with
+        | .array el => pure el
+        | _ => throw s!"[{env.fnName}] __rt_run_st_array must have Array<T> result type"
+      lowerRunStRawBuilder rec env op (fun h => .enumTy "WasmArray" [.region h, elemDumpTy]) args t
+  | "__rt_run_st_i8_array" =>
+      lowerRunStRawBuilder rec env op (fun h => .enumTy "WasmI8Array" [.region h]) args t
+  | "__rt_async_scope" => lowerAsyncScope rec env op args t
   | _ =>
       let lArgs ← args.mapM (rec.infer env)
       let retCore := env.lowerTy t

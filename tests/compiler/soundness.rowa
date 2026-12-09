@@ -4,6 +4,9 @@ import { Opt(..), Result(..), Fail, Map, isDigit, range, tryResult } from "std"
 import { println, eprintln, readFile } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import { Diag } from "../../src/diag.rowa"
+import { collectPatBoundVars, Program, Expr(..), HandlerClause(..) } from "../../src/frontend/syntax.rowa"
+import { parseProgramAt } from "../../src/frontend/parser.rowa"
+import { allStdIntrinsicNames } from "../../src/infer/engine.rowa"
 import {
   normalizePath,
   resolveImportPathWithStd,
@@ -22,17 +25,22 @@ import { formatRowaSource } from "../../src/tools/fmt.rowa"
 // checks, multi-file `pub import` re-export checks, and post-formatter typechecking purely in memory (`/ {}`)
 // by handling `Fs.tryReadFile` and `Diag.raise` directly — zero temp files and zero subprocess spawns.
 
-fn loadBaseCache(stdRoot: String) -> Map<String, Result<String, String>> {
-  let mut cache: Map<String, Result<String, String>> = Map.empty()
-  let stdMods = [
+fn allStdModSpecs() -> Array<String> / {} {
+  [
     "mod",
     "trait/cmp", "trait/hash", "trait/fmt",
-    "prim/unit", "prim/bool", "prim/int", "prim/float", "prim/char",
-    "control/fail", "control/option", "control/result", "control/loop", "control/state", "control/reader",
+    "prim/unit", "prim/bool", "prim/bytes", "prim/string", "prim/int", "prim/float", "prim/char",
+    "control/fail", "control/option", "control/result", "control/loop", "control/st", "control/state", "control/reader",
     "collections/array", "collections/bytes", "collections/string", "collections/map", "collections/set",
     "encoding/json",
-    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/http", "wasi/random"
+    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/http", "wasi/random",
+    "wasi/sockets", "wasi/mock", "wasi/mock_sockets"
   ]
+}
+
+fn loadBaseCache(stdRoot: String) -> Map<String, Result<String, String>> {
+  let mut cache: Map<String, Result<String, String>> = Map.empty()
+  let stdMods = allStdModSpecs()
   stdMods.each(fn(m) => {
       let p = normalizePath(resolveImportPathWithStd(stdRoot, "virtual.rowa", `std/${m}`))
       cache = cache.set(p, readFile(p))
@@ -165,6 +173,111 @@ fn expectBuildErr(
   }
 }
 
+fn countIntrinsicUsesExpr(
+  intrSet: Map<String, Bool>,
+  bound: Array<String>,
+  e: Expr,
+  counts: Map<String, Int>
+) -> Map<String, Int> / {} {
+  match e {
+    ELitInt(_) | ELitInt64(_) | ELitFloat(_) | ELitBool(_) | ELitStr(_) | ELitUnit | EQualVar(_, _) => counts,
+    ETemplate(_, parts) => parts.fold(counts, fn(c, p) => countIntrinsicUsesExpr(intrSet, bound, p.expr, c)),
+    EVar(x) => {
+      if !bound.contains(x) && (intrSet.has(x) || x.startsWith("__wasm_") || x.startsWith("__cm_") || x.startsWith("__rt_")) {
+        counts.set(x, counts.getOr(x, 0) + 1)
+      } else {
+        counts
+      }
+    },
+    EUnaryNeg(x) | EUnaryNot(x) | EField(x, _) | EAssign(_, x) | EResume(x) | EMask(_, x) | ESpan(_, x) => {
+      countIntrinsicUsesExpr(intrSet, bound, x, counts)
+    },
+    EMethodCall(r, _, as) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, r, counts)
+      as.fold(c1, fn(c, a) => countIntrinsicUsesExpr(intrSet, bound, a, c))
+    },
+    EBinOp(_, l, r) | EArrIndex(l, r) => {
+      countIntrinsicUsesExpr(intrSet, bound, r, countIntrinsicUsesExpr(intrSet, bound, l, counts))
+    },
+    ELetIn(x, _, v, b) | ELetMut(x, _, v, b) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, v, counts)
+      countIntrinsicUsesExpr(intrSet, bound.push(x), b, c1)
+    },
+    EIf(cond, tb, eb) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, cond, counts)
+      let c2 = countIntrinsicUsesExpr(intrSet, bound, tb, c1)
+      countIntrinsicUsesExpr(intrSet, bound, eb, c2)
+    },
+    ELam(ps, b) => countIntrinsicUsesExpr(intrSet, ps.concat(bound), b, counts),
+    EApp(f, as) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, f, counts)
+      as.fold(c1, fn(c, a) => countIntrinsicUsesExpr(intrSet, bound, a, c))
+    },
+    EArrLit(es) | ECtor(_, _, es) | EPerform(_, _, es) => {
+      es.fold(counts, fn(c, a) => countIntrinsicUsesExpr(intrSet, bound, a, c))
+    },
+    ERecLit(fs) => fs.fold(counts, fn(c, f) => countIntrinsicUsesExpr(intrSet, bound, f.expr, c)),
+    ERecUpdate(b, fs) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, b, counts)
+      fs.fold(c1, fn(c, f) => countIntrinsicUsesExpr(intrSet, bound, f.expr, c))
+    },
+    EMatch(s, arms) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, s, counts)
+      arms.fold(c1, fn(c, arm) => {
+          let bvs = collectPatBoundVars(arm.pat, bound)
+          let c2 = match arm.guard {
+            Some(ge) => countIntrinsicUsesExpr(intrSet, bvs, ge, c),
+            None => c
+          }
+          countIntrinsicUsesExpr(intrSet, bvs, arm.body, c2)
+      })
+    },
+    EHandle(b, cs) => {
+      let c1 = countIntrinsicUsesExpr(intrSet, bound, b, counts)
+      cs.fold(c1, fn(c, cl) => {
+          match cl { HClause(_, _, ps, cb) => countIntrinsicUsesExpr(intrSet, ps.concat(bound), cb, c) }
+      })
+    }
+  }
+}
+
+fn verifyStdIntrinsicSingleUse(stdRoot: String, base: Map<String, Result<String, String>>) -> Unit {
+  let declared = allStdIntrinsicNames()
+  let intrSet = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, true))
+  let mut counts: Map<String, Int> = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, 0))
+  allStdModSpecs().each(fn(m) => {
+      let p = normalizePath(resolveImportPathWithStd(stdRoot, "virtual.rowa", `std/${m}`))
+      let src = match lookupVirtual(base, p) {
+        Ok(s) => s,
+        Err(e) => Fail.fail(`std single-use check failed to read '${p}': ${e}`)
+      }
+      let prog = handle {
+        parseProgramAt(p, src)
+      } with {
+        Diag.raise(msg) => Fail.fail(`std single-use check failed to parse '${p}':\n${msg}`)
+      }
+      prog.fns.each(fn(fd) => {
+          let pNames = fd.params.map(fn(pr) => pr.name)
+          counts = countIntrinsicUsesExpr(intrSet, pNames, fd.body, counts)
+      })
+      prog.impls.each(fn(imp) => {
+          imp.methods.each(fn(md) => {
+              let pNames = md.params.map(fn(pr) => pr.name)
+              counts = countIntrinsicUsesExpr(intrSet, pNames, md.body, counts)
+          })
+      })
+  })
+  counts.each(fn(nm, cnt) => {
+      if !intrSet.has(nm) {
+        Fail.fail(`std intrinsic single-use violation: undeclared intrinsic '${nm}' referenced in std/`)
+      } else if cnt == 0 {
+        Fail.fail(`std intrinsic single-use violation: compiler intrinsic '${nm}' is used 0 times in std/ (dead intrinsic)`)
+      } else if cnt != 1 {
+        Fail.fail(`std intrinsic single-use violation: compiler intrinsic '${nm}' is used ${cnt} times in std/ (must be used exactly 1 time)`)
+      } else { () }
+  })
+}
+
 fn hasMangledModuleIdent(s: String) -> Bool / {} {
   let n = s.len()
   let mut found = false
@@ -178,6 +291,7 @@ fn hasMangledModuleIdent(s: String) -> Bool / {} {
 
 fn runAllCompilerSoundnessChecks() -> Unit {
   let base = loadBaseCache("std")
+  verifyStdIntrinsicSingleUse("std", base)
 
   // 4a. Missing record field + span caret
   expectCheckErr(base, "4a", "bad_rec.rowa",
@@ -241,7 +355,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     "fn makeCounter() {\n  let mut n = 0\n  fn() => { n = n + 1; n }\n}\npub fn main() -> Int { makeCounter()() }\n",
     ["local mutable variable 'n' cannot escape its lexical scope"])
   expectCheckErr(base, "4n", "bad_mut_ref_leak.rowa",
-    "pub fn main() -> Int {\n  runSt(fn() => {\n    let slot = refNew(fn() => 0)\n    let _ = {\n      let mut secret = 10\n      refSet(slot, fn() => { secret = secret + 1; secret })\n    }\n    refGet(slot)()\n  })\n}\n",
+    "import { runSt, refNew, refGet, refSet } from \"std\"\npub fn main() -> Int {\n  runSt(fn() => {\n    let slot = refNew(fn() => 0)\n    let _ = {\n      let mut secret = 10\n      refSet(slot, fn() => { secret = secret + 1; secret })\n    }\n    refGet(slot)()\n  })\n}\n",
     ["local mutable variable 'secret' cannot escape its lexical scope"])
   expectCheckErr(base, "4o", "bad_mut_pure_cb.rowa",
     "fn demandPure(f: () -> Int / {}) -> Int { f() }\npub fn main() -> Int {\n  let mut x = 0\n  demandPure(fn() => { x = x + 1; x })\n}\n",
@@ -249,7 +363,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
 
   // 4p-4p4. `breakWith` across `spawn`, wildcard `import { .. }`, missing `Display`, legacy `while`
   expectCheckErr(base, "4p", "bad_break_spawn.rowa",
-    "import { withBreak, breakWith } from \"std\"\npub fn main() -> Int {\n  withBreak(fn() => {\n    asyncScope(fn(s) => {\n      let t = s.spawn(fn() => breakWith(42))\n      t.await()\n    })\n  })\n}\n",
+    "import { withBreak, breakWith, asyncScope } from \"std\"\npub fn main() -> Int {\n  withBreak(fn() => {\n    asyncScope(fn(s) => {\n      let t = s.spawn(fn() => breakWith(42))\n      t.await()\n    })\n  })\n}\n",
     ["Break"])
   expectCheckErr(base, "4p2", "bad_wildcard_imp.rowa",
     "import { .. } from \"std\"\npub fn main() -> Int { 0 }\n",
@@ -274,13 +388,13 @@ fn runAllCompilerSoundnessChecks() -> Unit {
 
   // 4t-4v. `St<h>` & `Ref<h, T>` Rank-2 region isolation
   expectBuildErr(base, "4t", "bad_unhandled_st.rowa",
-    "pub fn main() -> Int {\n  let r = refNew(41)\n  refSet(r, refGet(r) + 1)\n  refGet(r)\n}\n",
+    "import { refNew, refGet, refSet } from \"std\"\npub fn main() -> Int {\n  let r = refNew(41)\n  refSet(r, refGet(r) + 1)\n  refGet(r)\n}\n",
     "unhandled state effect 'St'")
   expectCheckErr(base, "4u", "bad_ref_escape.rowa",
-    "pub fn main() -> Int {\n  let leaked = runSt(fn() => refNew(42))\n  runSt(fn() => refGet(leaked))\n}\n",
+    "import { runSt, refNew, refGet } from \"std\"\npub fn main() -> Int {\n  let leaked = runSt(fn() => refNew(42))\n  runSt(fn() => refGet(leaked))\n}\n",
     ["stateful 'Ref' or 'St' closure cannot escape 'runSt' scope"])
   expectCheckErr(base, "4v", "bad_st_clos_escape.rowa",
-    "pub fn main() -> Int {\n  let bump = runSt(fn() => {\n    let r = refNew(0)\n    fn() => { refSet(r, refGet(r) + 1); refGet(r) }\n  })\n  runSt(fn() => bump())\n}\n",
+    "import { runSt, refNew, refGet, refSet } from \"std\"\npub fn main() -> Int {\n  let bump = runSt(fn() => {\n    let r = refNew(0)\n    fn() => { refSet(r, refGet(r) + 1); refGet(r) }\n  })\n  runSt(fn() => bump())\n}\n",
     ["stateful 'Ref' or 'St' closure cannot escape 'runSt' scope"])
 
   // 4w-4z. `Int`/`Int64` mixing, `Float` `%`, `Fail<e>` mismatch, guarded match exhaustiveness
@@ -322,19 +436,19 @@ fn runAllCompilerSoundnessChecks() -> Unit {
 
   // 4zf-4zg. `AsyncScope<h>` / `Task<h, a>` region isolation & `SpawnSafe` handler linearity
   expectCheckErr(base, "4zf-1", "bad_task_escape.rowa",
-    "pub fn main() -> Int {\n  let leaked = asyncScope(fn(s) => s.spawn(fn() => 42))\n  asyncScope(fn(_) => leaked.await())\n}\n",
+    "import { asyncScope } from \"std\"\npub fn main() -> Int {\n  let leaked = asyncScope(fn(s) => s.spawn(fn() => 42))\n  asyncScope(fn(_) => leaked.await())\n}\n",
     ["region-scoped 'Task' or 'AsyncScope' cannot escape 'asyncScope'"])
   expectBuildErr(base, "4zf-2", "bad_unhandled_async_scope.rowa",
     "pub fn leakScope(s: AsyncScope<h>) -> Int {\n  let t = s.spawn(fn() => 1)\n  t.await()\n}\n",
     "unhandled concurrency scope effect 'AsyncScope'")
   expectCheckErr(base, "4zg-1", "bad_spawn_multishot.rowa",
-    "effect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    asyncScope(fn(s) => {\n      let t = s.spawn(fn() => if Amb.flip() { [1] } else { [2] })\n      t.await()\n    })\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+    "import { asyncScope } from \"std\"\neffect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    asyncScope(fn(s) => {\n      let t = s.spawn(fn() => if Amb.flip() { [1] } else { [2] })\n      t.await()\n    })\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
     ["non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary"])
   expectCheckErr(base, "4zg-2", "bad_spawn_abort.rowa",
     "import { Fail, tryResult, Result, parMap } from \"std\"\npub fn bad() -> Result<Array<Int>, String> {\n  tryResult(fn() => parMap([1, 2], fn(x) => if x == 2 { Fail.fail(\"boom\") } else { x }))\n}\n",
     ["non-tail-resumptive or multi-shot handler for 'Fail' cannot intercept operations across 'spawn' fiber boundary"])
   expectCheckErr(base, "4zg-3", "bad_spawn_delegated.rowa",
-    "effect Clock { fn tick() -> Int }\neffect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => [Clock.tick()])\n        t.await()\n      })\n    } with {\n      Clock.tick() => {\n        let b = Amb.flip()\n        resume(if b { 10 } else { 20 })\n      }\n    }\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+    "import { asyncScope } from \"std\"\neffect Clock { fn tick() -> Int }\neffect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => [Clock.tick()])\n        t.await()\n      })\n    } with {\n      Clock.tick() => {\n        let b = Amb.flip()\n        resume(if b { 10 } else { 20 })\n      }\n    }\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
     ["non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary"])
 
   // 4zh. Multi-file `pub import` re-exports & `<dir>/mod.rowa` resolution (positive build + negative encapsulation)
@@ -394,9 +508,24 @@ fn runAllCompilerSoundnessChecks() -> Unit {
   expectCheckErr(base, "4zj", "bad_rigid_row.rowa",
     "effect Alpha { fn a() -> Int }\npub fn sneaky(g: () -> Int / { e }) -> Int / { e } { let _ = Alpha.a(); g() }\n",
     ["rigid row variable 'e'"])
-  expectCheckErr(base, "4zk", "bad_raw_intrinsic.rowa",
+  expectCheckErr(base, "4zk-1", "bad_raw_intrinsic.rowa",
     "pub fn bad() -> Int { arrLen([1, 2]) }\n",
     ["unbound variable 'arrLen'"])
+  expectCheckErr(base, "4zk-2", "bad_wasm_intrinsic.rowa",
+    "pub fn bad() -> Int { __wasm_array_len([1, 2]) }\n",
+    ["unbound variable '__wasm_array_len'"])
+  expectCheckErr(base, "4zk-3", "bad_rt_intrinsic.rowa",
+    "pub fn bad() -> Int { __rt_run_st(fn() => 1) }\n",
+    ["unbound variable '__rt_run_st'"])
+  expectCheckErr(base, "4zk-4", "bad_raw_wasm_ty.rowa",
+    "pub fn bad(x: WasmArray<h, Int>) -> Int { 0 }\n",
+    ["unknown parameterized type 'WasmArray'"])
+  expectCheckErr(base, "4zk-5", "bad_unimported_runst.rowa",
+    "pub fn bad() -> Int { runSt(fn() => 1) }\n",
+    ["unbound variable 'runSt'"])
+  expectCheckErr(base, "4zk-6", "bad_unimported_async_scope.rowa",
+    "pub fn bad() -> Int { asyncScope(fn(_) => 1) }\n",
+    ["unbound variable 'asyncScope'"])
 
   let privEffFiles = [
     ("run_priv_eff.rowa", "effect Secret { fn ask() -> Int }\nfn helper() -> Int / { Secret } { Secret.ask() + 1 }\npub fn ok() -> Int / {} { handle { helper() } with { Secret.ask() => resume(41) } }\n"),
@@ -447,7 +576,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     "effect Outer { fn ping() -> Int }\neffect Inner { fn step() -> Int }\npub fn bad() -> Int / { Outer } {\n  handle {\n    let _ = Inner.step()\n    Outer.ping()\n  } with {\n    Inner.step() => mask<Outer> { resume(1) }\n  }\n}\n",
     ["unexpected effect 'Outer'"])
   expectCheckErr(base, "4zo-3", "bad_mask_spawn_tunnel.rowa",
-    "effect Bail { fn bail() -> Int }\npub fn bad() -> Int {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => mask<Bail> { Bail.bail() })\n        t.await()\n      })\n    } with {\n      Bail.bail() => resume(1)\n    }\n  } with {\n    Bail.bail() => 0\n  }\n}\n",
+    "import { asyncScope } from \"std\"\neffect Bail { fn bail() -> Int }\npub fn bad() -> Int {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => mask<Bail> { Bail.bail() })\n        t.await()\n      })\n    } with {\n      Bail.bail() => resume(1)\n    }\n  } with {\n    Bail.bail() => 0\n  }\n}\n",
     ["non-tail-resumptive or multi-shot handler for 'Bail' cannot intercept operations across 'spawn' fiber boundary"])
 
   // Post-formatter full typecheck with `std`
