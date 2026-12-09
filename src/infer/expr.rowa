@@ -1,7 +1,7 @@
 import { Opt(..), Step(..), range, Map } from "std"
 import { fail, Span, Diag } from "../diag.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
-import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, findEnumByCtor } from "./types.rowa"
+import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, findEnumByCtor } from "./types.rowa"
 import { inferPat, checkExhaustiveMatrix } from "./exhaustiveness.rowa"
 import { CallableSummary, SpawnSoundnessRes } from "./spawn_check.rowa"
 
@@ -1418,24 +1418,28 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   let savedRigTys = refGet(st.rigidTyVars)
                   let savedRigRows = refGet(st.rigidRowVars)
                   let wantedStart = refGet(st.wanted).len()
-                  let tSkolems = opInfo.tyVars.fold({ tm: baseTm, skIds: [], eraseTm: Map.empty(), rigMap: savedRigTys, idx: 0 }, fn(acc, tv) => {
+                  let tSkolems = opInfo.tyVars.fold({ tm: baseTm, skIds: [], skBinders: [], eraseTm: Map.empty(), rigMap: savedRigTys, idx: 0 }, fn(acc, tv) => {
                       let skId = freshId(st)
+                      let negId = opSkolemId(skId)
                       let skNm = if acc.idx == 0 { "a" } else { `a${acc.idx}` }
                       {
                         tm: acc.tm.set(tv, TVar(skId)),
                         skIds: acc.skIds.push(skId),
-                        eraseTm: acc.eraseTm.set(skId, TVar(-100 - acc.idx)),
+                        skBinders: acc.skBinders.push(negId),
+                        eraseTm: acc.eraseTm.set(skId, TVar(negId)),
                         rigMap: acc.rigMap.set(skId, skNm),
                         idx: acc.idx + 1
                       }
                   })
-                  let rSkolems = opInfo.rowVars.fold({ rm: Map.empty(), skRvs: [], eraseRm: Map.empty(), rigMap: savedRigRows, idx: 0 }, fn(acc, rv) => {
+                  let rSkolems = opInfo.rowVars.fold({ rm: Map.empty(), skRvs: [], skRowBinders: [], eraseRm: Map.empty(), rigMap: savedRigRows, idx: 0 }, fn(acc, rv) => {
                       let skRv = freshId(st)
+                      let negRv = opSkolemId(skRv)
                       let skNm = if acc.idx == 0 { "r" } else { `r${acc.idx}` }
                       {
                         rm: acc.rm.set(rv, RVar(skRv)),
                         skRvs: acc.skRvs.push(skRv),
-                        eraseRm: acc.eraseRm.set(skRv, RVar(-100 - acc.idx)),
+                        skRowBinders: acc.skRowBinders.push(negRv),
+                        eraseRm: acc.eraseRm.set(skRv, RVar(negRv)),
                         rigMap: acc.rigMap.set(skRv, skNm),
                         idx: acc.idx + 1
                       }
@@ -1485,10 +1489,10 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     })
                     let finalRet = substVarsTy(tSkolems.eraseTm, rSkolems.eraseRm, zonkTy(st, instRet))
                     let finalBody = substVarsTExpr(tSkolems.eraseTm, rSkolems.eraseRm, zonkTExpr(st, tClauseBody))
-                    THClause(effInfo.name, on, finalPs, finalRet, finalBody)
+                    THClause(effInfo.name, on, tSkolems.skBinders, rSkolems.skRowBinders, finalPs, finalRet, finalBody)
                   } else {
                     let finalPs = pBuild.pairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-                    THClause(effInfo.name, on, finalPs, zonkTy(st, instRet), tClauseBody)
+                    THClause(effInfo.name, on, [], [], finalPs, zonkTy(st, instRet), tClauseBody)
                   }
                 }
               }

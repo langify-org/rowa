@@ -53,7 +53,7 @@ structure HandlerData where
   outerEnv : EvalEnv
   pid      : Nat
   handled  : List String
-  clauses  : List (String × String × List (String × DumpTy) × DumpTy × DumpExpr)
+  clauses  : List DumpClause
 
 /-- Strictly-positive Freer-Monad interaction tree for deep algebraic effects & reified continuations. -/
 inductive Outcome where
@@ -771,10 +771,10 @@ private def stepOutcome (fuel : Nat) (prog : DumpProgram)
                   )
                 .ok (bubbled, conts)
               else
-                match hData.clauses.find? (fun (ce, co, _, _, _) => ce == ef && co == op) with
+                match hData.clauses.find? (fun cl => cl.eff == ef && cl.op == op) with
                 | none => .error s!"missing clause '{ef}.{op}'"
-                | some (_, _, ps, _, cb) =>
-                    let pBinds := (ps.map Prod.fst).zip vargs
+                | some cl =>
+                    let pBinds := (cl.params.map Prod.fst).zip vargs
                     let snaps := snapshotMutsFrom hData.pid stAtPerf.mutCells
                     let idDone : Val → EvalStore → EvalM := fun v s => .ok (.done v s)
                     let resumeFn : Val → EvalStore → EvalM :=
@@ -792,7 +792,7 @@ private def stepOutcome (fuel : Nat) (prog : DumpProgram)
                       resumeId := some rid
                     }
                     do
-                      let nextOut ← bindOutcome fuel' (evalExpr fuel' prog clEnv cb stAtPerf) k
+                      let nextOut ← bindOutcome fuel' (evalExpr fuel' prog clEnv cl.body stAtPerf) k
                       .ok (nextOut, conts')
           | _ => do
               let (inner', conts') ← stepOutcome fuel' prog conts inner

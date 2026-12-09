@@ -54,6 +54,16 @@ inductive DumpPat where
   | orPat   (left right : DumpPat) (ty : DumpTy)
   deriving Repr, Inhabited
 
+structure DumpClauseOf (ε : Type) where
+  eff     : String
+  op      : String
+  tyVars  : List Int
+  rowVars : List Int
+  params  : List (String × DumpTy)
+  ret     : DumpTy
+  body    : ε
+  deriving Repr, Inhabited
+
 inductive DumpExpr where
   | lit       (lit : DumpLit)
   | var       (name : String) (ty : DumpTy)
@@ -76,11 +86,13 @@ inductive DumpExpr where
               (rowArgs : List (DumpRow DumpTy)) (args : List DumpExpr) (eff : DumpRow DumpTy) (ty : DumpTy)
   | perform   (eff op : String) (args : List DumpExpr) (ty : DumpTy)
   | handle    (handled : List String) (body : DumpExpr)
-              (clauses : List (String × String × List (String × DumpTy) × DumpTy × DumpExpr))
+              (clauses : List (DumpClauseOf DumpExpr))
               (outerEff : DumpRow DumpTy) (ty : DumpTy)
   | resume    (arg : DumpExpr) (ty : DumpTy)
   | mask      (eff : String) (body : DumpExpr) (ty : DumpTy)
   deriving Repr, Inhabited
+
+abbrev DumpClause := DumpClauseOf DumpExpr
 
 structure DumpEnumCtor where
   name   : String
@@ -418,10 +430,12 @@ def parseExpr (fuel : Nat) (j : Json) : Except String DumpExpr :=
           let clauses ← mapMList (fun cj => do
               let en ← jStr cj "eff"
               let on ← jStr cj "op"
+              let tvs ← mapMList Json.getInt? (← jArr cj "tyVars")
+              let rvs ← mapMList Json.getInt? (← jArr cj "rowVars")
               let ps ← mapMList (parseParamPair fuel') (← jArr cj "params")
               let ort ← parseTy fuel' (← jField cj "opRet")
               let cb ← parseExpr fuel' (← jField cj "body")
-              return (en, on, ps, ort, cb)
+              return ({ eff := en, op := on, tyVars := tvs, rowVars := rvs, params := ps, ret := ort, body := cb } : DumpClause)
             ) (← jArr j "clauses")
           let outEff ← parseRow fuel' (← jField j "outerEff")
           let t ← parseTy fuel' (← jField j "ty")

@@ -64,7 +64,7 @@ fn collectMaskedEffsExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
     },
     CHandle(_, body, cs, _, _) => {
       let a1 = collectMaskedEffsExpr(body, acc)
-      cs.fold(a1, fn(a, cl) => match cl { CClause(_, _, _, _, cb) => collectMaskedEffsExpr(cb, a) })
+      cs.fold(a1, fn(a, cl) => match cl { CClause(_, _, _, _, _, _, cb) => collectMaskedEffsExpr(cb, a) })
     }
   }
 }
@@ -122,7 +122,7 @@ fn collectDeepSeedExpr(maskedEffs: Array<String>, e: CoreExpr, acc: Array<String
       let a1 = collectDeepSeedExpr(maskedEffs, body, acc)
       cs.fold(a1, fn(a, cl) => {
           match cl {
-            CClause(en, _, _, _, cb) => {
+            CClause(en, _, _, _, _, _, cb) => {
               let needsPrompt = !isTailResumptiveCoreClause(cb) || (maskedEffs.contains(en) && coreClauseCanAbort(cb))
               let a2 = if needsPrompt { a.pushUnique(en) } else { a }
               collectDeepSeedExpr(maskedEffs, cb, a2)
@@ -197,7 +197,7 @@ fn exprHasOpenClosureCall(e: CoreExpr) -> Bool {
       })
     },
     CHandle(_, b, cs, _, _) => {
-      exprHasOpenClosureCall(b) || cs.any(fn(cl) => match cl { CClause(_, _, _, _, cb) => exprHasOpenClosureCall(cb) })
+      exprHasOpenClosureCall(b) || cs.any(fn(cl) => match cl { CClause(_, _, _, _, _, _, cb) => exprHasOpenClosureCall(cb) })
     }
   }
 }
@@ -208,7 +208,7 @@ fn handleNeedsDeepPromotion(deep: Array<String>, body: CoreExpr, cs: Array<CoreC
     true
   } else {
     let hasOpen = flat.tail.isSome()
-    hasOpen && (exprHasOpenClosureCall(body) || cs.any(fn(cl) => match cl { CClause(_, _, _, _, cb) => exprHasOpenClosureCall(cb) }))
+    hasOpen && (exprHasOpenClosureCall(body) || cs.any(fn(cl) => match cl { CClause(_, _, _, _, _, _, cb) => exprHasOpenClosureCall(cb) }))
   }
 }
 
@@ -255,7 +255,7 @@ fn expandDeepHandlesExpr(e: CoreExpr, deep: Array<String>) -> Array<String> {
         d = handledEffs.fold(d, fn(acc, x) => acc.pushUnique(x))
       }
       let d1 = expandDeepHandlesExpr(body, d)
-      cs.fold(d1, fn(a, cl) => match cl { CClause(_, _, _, _, cb) => expandDeepHandlesExpr(cb, a) })
+      cs.fold(d1, fn(a, cl) => match cl { CClause(_, _, _, _, _, _, cb) => expandDeepHandlesExpr(cb, a) })
     }
   }
 }
@@ -362,7 +362,7 @@ fn collectMultiShotSeedExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
       let a1 = collectMultiShotSeedExpr(body, acc)
       cs.fold(a1, fn(a, cl) => {
           match cl {
-            CClause(en, _, _, _, cb) => {
+            CClause(en, _, _, _, _, _, cb) => {
               let a2 = if !isAtMostOneShotLinearClause(cb) { a.pushUnique(en) } else { a }
               collectMultiShotSeedExpr(cb, a2)
             }
@@ -401,8 +401,17 @@ pub fn isTVar(t: Ty) -> Bool {
   }
 }
 
+// Codegen-internal negative type variables (`TVar(-1)` = boxed `anyref` answer, `TVar(-2)` = CPS continuation parameter).
+pub fn boxedAnyTy() -> Ty {
+  TVar(-1)
+}
+
+pub fn kontParamTy() -> Ty {
+  TVar(-2)
+}
+
 pub fn kClosureTy() -> Ty {
-  TArrow([TVar(-2)], TVar(-1), REmpty)
+  TArrow([kontParamTy()], boxedAnyTy(), REmpty)
 }
 
 pub fn isKClosureTy(t: Ty) -> Bool {

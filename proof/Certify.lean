@@ -8,7 +8,7 @@ import Eval
 Subcommands:
 - `rowa-certify check <core1.json> [<core2.json> ...]`:
   Parses `rowac dump-core` JSON outputs and certifies every `CoreFnDecl` via `Rowa.Check.certifyDumpProgram`,
-  requiring 100% of functions to pass both `checkDumpExpr` and the kernel-proved `checkCalculusExpr`
+  requiring 100% of functions to pass both the `DumpTy` validator `checkDumpExpr` and, after lowering, the kernel-proved `checkCalculusExpr`
   (`checkCalculusExpr_sound` -> `HasType`).
 - `rowa-certify profile <core.json> [<fnName> ...]`:
   Certifies each function (or only the named ones) separately and prints the ones that are slow

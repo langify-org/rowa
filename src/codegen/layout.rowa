@@ -13,7 +13,7 @@ import {
 } from "./wasm.rowa"
 import {
   CpsState, computeDeepEffsWithExtra, computeMultiShotEffs,
-  isTVar, kClosureTy, isKClosureTy, rowHasDeepEffs, cpsRowByEffs, cpsTyByEffs
+  isTVar, boxedAnyTy, kontParamTy, kClosureTy, isKClosureTy, rowHasDeepEffs, cpsRowByEffs, cpsTyByEffs
 } from "./cps.rowa"
 
 // src/codegen/layout.rowa — WasmGC Memory Layouts & Persistent Append-Owning Slice Arrays
@@ -666,7 +666,7 @@ pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> Cl
 pub fn normEvOpTy(polyTvs: Array<Int>, t: Ty) -> Ty {
   let vars = collectVarsTy(t, { tvs: [], rvs: [] }).tvs
   if vars.any(fn(v) => polyTvs.contains(v)) {
-    TVar(-1)
+    boxedAnyTy()
   } else {
     closeTy(t)
   }
@@ -687,7 +687,7 @@ pub fn getEvStructLayout(cg: CGState, effName: String) -> EvStructLayout {
           let normR0 = cpsTy(cg, normEvOpTy(allPoly, op.retTy))
           let isPolyPs0 = normPs0.map(isTVar)
           let normPs = if isDeepEff { normPs0.push(kClosureTy()) } else { normPs0 }
-          let normR = if isDeepEff { TVar(-1) } else { normR0 }
+          let normR = if isDeepEff { boxedAnyTy() } else { normR0 }
           let isPolyPs = if isDeepEff { isPolyPs0.push(false) } else { isPolyPs0 }
           let isPolyR = if isDeepEff { false } else { isTVar(normR0) }
           let closLay = getClosureLayout(cg, normPs, normR, REmpty)
@@ -722,7 +722,7 @@ pub fn ensureAsyncGcTypes(cg: CGState) -> {
       streamQueueIdx: refGet(cg.streamQueueTypeIdx)
     }
   } else {
-    let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+    let kLay = getClosureLayout(cg, [kontParamTy()], boxedAnyTy(), REmpty)
     let cellSlot = reserveRecSlot(cg)
     let nodeSlot = reserveRecSlot(cg)
     let scopeSlot = reserveRecSlot(cg)
@@ -774,7 +774,7 @@ pub fn ensureIdKClosure(cg: CGState) -> ByteSeq {
   match refGet(cg.idKClosOpt) {
     Some(hit) => insRefFunc(hit.funcIdx).concat(insStructNew(hit.closSubIdx)),
     None => {
-      let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+      let kLay = getClosureLayout(cg, [kontParamTy()], boxedAnyTy(), REmpty)
       let subIdx = addRecDef(cg, STStructSubFinal([kLay.closBaseIdx], [{ vt: VTRefNonNull(kLay.codeSigIdx), isMut: false }]))
       let fIdx = allocFuncIdx(cg)
       declareRefFunc(cg, fIdx)
@@ -1037,15 +1037,113 @@ pub type TailLoopTarget = {
   againDepth: Int
 }
 
+// Per-effect lexical evidence stack (`0` = innermost handler frame, `len - 1` = outermost).
+// `evPush` prepends an innermost frame (`LHandle`), `evMask` pops the innermost frame (`LMask`),
+// `evTop` resolves `LPerform` at depth 0, and `evCaptures` / `evRebind` form an exact inverse pair
+// preserving per-effect frame order across closure boundaries.
+pub type EvStack = {
+  stacks: Map<String, Array<Int>>
+}
+
+pub type EvCaptureSlot = {
+  effName: String,
+  locIdx: Int
+}
+
+pub fn evEmpty() -> EvStack {
+  { stacks: Map.empty() }
+}
+
+pub fn evFromParams(effNames: Array<String>, baseIdx: Int) -> EvStack {
+  let initAcc: { idx: Int, m: Map<String, Array<Int>> } = { idx: 0, m: Map.empty() }
+  let built = effNames.fold(initAcc, fn(acc, en) => {
+      let prev = acc.m.getOr(en, [])
+      { idx: acc.idx + 1, m: acc.m.set(en, prev.push(baseIdx + acc.idx)) }
+  })
+  { stacks: built.m }
+}
+
+pub fn evTop(ev: EvStack, effName: String) -> Int {
+  match ev.stacks.get(effName) {
+    Some(locs) => {
+      if locs.len() > 0 {
+        locs[0]
+      } else {
+        fail(`codegen internal error: empty evidence stack for '${effName}'`)
+      }
+    },
+    None => fail(`codegen internal error: missing active evidence for '${effName}'`)
+  }
+}
+
+pub fn evNth(ev: EvStack, effName: String, occ: Int) -> Int {
+  match ev.stacks.get(effName) {
+    Some(locs) => {
+      if occ < locs.len() {
+        locs[occ]
+      } else {
+        fail(`codegen internal error: evidence stack underflow for '${effName}' (needed occurrence ${occ}, have ${locs.len()})`)
+      }
+    },
+    None => fail(`codegen internal error: missing active evidence for '${effName}'`)
+  }
+}
+
+pub fn evPush(ev: EvStack, effName: String, locIdx: Int) -> EvStack {
+  let prev = ev.stacks.getOr(effName, [])
+  { stacks: ev.stacks.set(effName, [locIdx].concat(prev)) }
+}
+
+pub fn evMask(ev: EvStack, effName: String) -> EvStack {
+  match ev.stacks.get(effName) {
+    Some(locs) => {
+      let popped = locs.drop(1)
+      if popped.len() == 0 {
+        { stacks: ev.stacks.remove(effName) }
+      } else {
+        { stacks: ev.stacks.set(effName, popped) }
+      }
+    },
+    None => ev
+  }
+}
+
+pub fn evCaptures(ev: EvStack) -> Array<EvCaptureSlot> {
+  ev.stacks.entries().fold([], fn(acc, kv) => {
+      kv.v.fold(acc, fn(a2, locIdx) => a2.push({ effName: kv.k, locIdx: locIdx }))
+  })
+}
+
+pub fn evRebind(caps: Array<EvCaptureSlot>, newLocs: Array<Int>) -> EvStack {
+  if caps.len() != newLocs.len() {
+    fail("codegen internal error: evRebind length mismatch")
+  } else {
+    let initAcc: { idx: Int, m: Map<String, Array<Int>> } = { idx: 0, m: Map.empty() }
+    let built = caps.fold(initAcc, fn(acc, cap) => {
+        let prev = acc.m.getOr(cap.effName, [])
+        { idx: acc.idx + 1, m: acc.m.set(cap.effName, prev.push(newLocs[acc.idx])) }
+    })
+    { stacks: built.m }
+  }
+}
+
 pub type FnCG = {
   numParams: Int,
   extraLocals: Ref<Array<ValType>>,
   localMap: Ref<Map<String, Int>>,
   cellMap: Ref<Map<String, Int>>,
-  evMap: Ref<Map<String, Array<Int>>>,
+  evMap: Ref<EvStack>,
   handlerTgt: Opt<HandlerTarget>,
   blockDepth: Ref<Int>,
   tailLoops: Ref<Array<TailLoopTarget>>
+}
+
+pub fn withEvStack(fnSt: FnCG, nextEv: EvStack, body: () -> ByteSeq) -> ByteSeq {
+  let saved = refGet(fnSt.evMap)
+  refSet(fnSt.evMap, nextEv)
+  let res = body()
+  refSet(fnSt.evMap, saved)
+  res
 }
 
 pub fn captureValType(cg: CGState, parentCells: Map<String, Int>, c: { name: String, ty: Ty }) -> ValType {
@@ -1067,17 +1165,8 @@ pub fn emitPushEvArgs(fnSt: FnCG, effNames: Array<String>) -> ByteSeq {
   let initSt: { code: ByteSeq, counts: Map<String, Int> } = { code: BEmpty, counts: Map.empty() }
   effNames.fold(initSt, fn(st, en) => {
       let occ = st.counts.getOr(en, 0)
-      match evs.get(en) {
-        Some(locs) => {
-          if locs.len() == 0 {
-            fail(`codegen internal error: empty evidence stack for effect '${en}'`)
-          } else {
-            let pick = if occ < locs.len() { locs[occ] } else { locs[locs.len() - 1] }
-            { code: st.code.concat(insLocalGet(pick)), counts: st.counts.set(en, occ + 1) }
-          }
-        },
-        None => fail(`codegen internal error: missing active evidence for effect '${en}'`)
-      }
+      let pick = evNth(evs, en, occ)
+      { code: st.code.concat(insLocalGet(pick)), counts: st.counts.set(en, occ + 1) }
   }).code
 }
 
@@ -1213,7 +1302,7 @@ pub fn newDummyFnSt(numParams: Int) -> FnCG {
     extraLocals: refNew([]),
     localMap: refNew(Map.empty()),
     cellMap: refNew(Map.empty()),
-    evMap: refNew(Map.empty()),
+    evMap: refNew(evEmpty()),
     handlerTgt: None,
     blockDepth: refNew(0),
     tailLoops: refNew([])

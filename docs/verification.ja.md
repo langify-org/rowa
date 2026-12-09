@@ -27,10 +27,10 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 ### コンパイラ注釈の非信頼化
 
-検証器 `Boundary.translationValidator`（`rowa-certify`）は、`rowac dump-core` が出力した全関数（セルフホストコンパイラ自身の全関数を含む）について、式ノードに付与されたコンパイラの型注釈を信頼せず再検査する。再検査は未証明の検査器 `checkDumpExpr` と、降下結果に対する証明済み検査器 `checkCalculusExpr` の二重で行う。
+検証器 `Boundary.translationValidator`（`rowa-certify`）は、`rowac dump-core` が出力した全関数（セルフホストコンパイラ自身の全関数を含む）について、式ノードに付与されたコンパイラの型注釈を信頼せず再検査する。再検査は 2 段で行う。未証明の検査器 `checkDumpExpr`（`proof/Check/Validate.lean`）が `DumpTy` 水準の検査を単独で担い、各ノードの型を子と宣言表から合成して注釈と照合する。これを通過した関数のみが降下（`proof/Check/Lower/`）の入力となり、降下は注釈を読むだけで再照合しない。降下結果は証明済み検査器 `checkCalculusExpr` が判定する。両段は宣言表の解決（`proof/Check/Decl.lean`）を共有する。
 
 - `Boundary.pureCoercion`: `CoreExpr` への降下時に用いる型整合関数 `coerceAnn` が状態モナドを持たない純粋な `Except` 型であることを型レベルで固定する。厳密一致・証明済み行置換（`.conv`）・カーネル検査される高階関数/直積の η 展開のみで成功し、未検証の外部仮定を捏造する経路を持たない。
-- `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: 不正な型強制、`perform` の戻り値偽装、`recUpdate` の非更新フィールド型改ざん、`traitCall` の宣言不整合、および負の型変数（操作多相スコーレム `TVar(-1)`）をワイルドカードとして悪用する改ざん Core IR を検証器が確実に拒否することのカーネル計算証明
+- `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: 不正な型強制、`perform` の戻り値偽装、`recUpdate` の非更新フィールド型改ざん、`traitCall` の宣言不整合、および束縛するハンドラ節の外に負の型変数 ID を置いてワイルドカードとして悪用する改ざん Core IR を検証器が確実に拒否することのカーネル計算証明
 
 ### 外部仮定と検証段階
 
@@ -54,8 +54,9 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - `perform` はカーネル構文 `perform` へ降下する。引数に現れない型変数のみを返す `op<a>(..) -> a` 形の操作は空バリアントを返す操作として扱い、送出箇所を `absurdVar` で包む。
 - 単相操作の `handle` は操作ごとのカーネル構文 `handle` の入れ子へ降下する。操作節はカーネル規則が要求するカリー化ラムダ `paramTy -> (retTy -> τ / ε) -> τ / ε` であり、`resume` はラムダ束縛された継続となる。
 - 操作自体が型多相・行多相である `handle`（`op<a, r>(..) -> ..`）は、各操作節を System F・行多相の `tyLam` / `rowLam` で量化された継続渡しハンドラ関数として `letIn` 束縛し、被処理本体を局所選択的 CPS で降下して各 `perform` 箇所で `tyApp` / `rowApp` により具体化する。これによりスコーレム変数がハンドラ結果型・外側エフェクト行・外部仮定へ漏洩しないことをカーネル検査器が強制する。
+- 操作多相の節が束縛する剛体変数は Core IR の節自身（`tyVars` / `rowVars`）に明示され、負の ID を持つ。Core IR に現れる負の型変数・行変数 ID はこれに限られ、宣言表と関数が宣言する ID は非負である。`checkDumpExpr` はレキシカルスコープを検査する: 束縛数は操作の宣言と一致し、1 つの節の束縛は相異なり、外側の節の剛体変数を再束縛せず、負の ID は束縛する節の引数型・戻り値型・本体にのみ現れる。
 - 核計算のエフェクト行はユーザラベルについて多重集合であり、同じラベルの重複は吸収されない（領域ラベルの重複のみ吸収される）。行変数を尾に持つ行の弱化規則も持たない。開放行を持つ呼び出しにおいて周囲の活性エフェクト行が余剰のユーザエフェクトラベルを持つ場合、`src/core/lower.rowa`（`insertScopedMasksCore`）が `CMask` を挿入し、核計算の `mask<L>`・WasmGC 3 層ランタイム（`LMask` によるエビデンススタック先頭のポップおよびマスク対象中断ハンドラのフレーム単位プロンプト確保）・参照評価器 `Eval.lean`（`Outcome.underMask`）の三者すべてが同一のレキシカルスコープ付きトンネリング意味論（最内の `L` ハンドラを 1 段飛ばして外側のハンドラへ解決）を実行する。
-- `Boundary.tamper_resume_wrong_type_rejected` / `Boundary.tamper_op_poly_skolem_escape_rejected`: 宣言と異なる型の値による `resume`、および操作多相スコーレム変数をハンドラ節の結果型へ漏洩させる改ざんが拒否されることのカーネル計算証明
+- `Boundary.tamper_resume_wrong_type_rejected` / `Boundary.tamper_op_poly_skolem_escape_rejected` / `Boundary.tamper_clause_skolem_shadow_rejected`: 宣言と異なる型の値による `resume`、操作多相スコーレム変数をハンドラ節の結果型へ漏洩させる改ざん、および内側の節が外側の節の剛体変数を再束縛する改ざんが拒否されることのカーネル計算証明
 
 ### `let mut` の降下
 
@@ -91,7 +92,7 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 - **表面意図と宣言表の構築**（`surfaceIntentAndDecls`: `src/frontend/`・宣言表・`PrimOp` 規則）: 構文解析結果と `fns`・`enums`・`effects`・`traits` 宣言表および組み込み `PrimOp` 型規則が言語仕様の意図を正しく反映していること
 - **Core JSON ブリッジ**（`coreJsonBridge`: `src/core/lower.rowa` の `coreProgramToJson` と `proof/Bridge.lean`）: `CoreProgram` と Lean `DumpProgram` の 1 対 1 直列化・逆直列化
-- **カーネル構文への降下**（`kernelLowering`: `proof/Check.lean` の `lowerExprInfer`）: `DumpExpr` から `AnnotatedExpr` への降下が元の関数を忠実に表すこと。証明済み検査器が保証するのは降下後の項の型付けであり、降下の意味保存は証明していない。
+- **カーネル構文への降下**（`kernelLowering`: `proof/Check/Lower/` の `lowerExpr`）: `DumpExpr` から `AnnotatedExpr` への降下が元の関数を忠実に表すこと。証明済み検査器が保証するのは降下後の項の型付けであり、降下の意味保存は証明していない。
 - **Core から Wasm へのコード生成**（`coreToWasmBackend`: `src/codegen/`）: 選択的 CPS・WasmGC レイアウト・Component ABI 生成。独立した Lean 参照評価器 `Boundary.differentialOracle`（`proof/Eval.lean`）と Wasmtime P3 実機実行の出力を照合する Differential Conformance（`checks.conformance`）によって継続検証する。
 - **基盤実行エンジン**（`foundationalEngines`）: Lean 4 カーネル（Nix 評価時の `sorry` / `axiom` / `admit` ゼロ検査付き）、Wasmtime WASI 0.3 ランタイム、および 3 ステージ自己ホスト不動点（`stage2.wasm == stage3.wasm`）を検証する Nix サンドボックス
 

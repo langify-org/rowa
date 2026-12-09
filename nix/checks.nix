@@ -30,28 +30,15 @@ let
       == builtins.readFile "${sources.stdWitSrc}/http.wit"
     );
 
-  # Pure Nix evaluation-time check: zero `sorry` / `axiom` / `admit` tokens across all `proof/*.lean` modules.
-  leanModules = [
-    "Row.lean"
-    "Syntax.lean"
-    "Step.lean"
-    "Typing.lean"
-    "Preservation.lean"
-    "Frames.lean"
-    "Config.lean"
-    "Soundness.lean"
-    "Bridge.lean"
-    "Check.lean"
-    "Eval.lean"
-    "Boundary.lean"
-    "Certify.lean"
-  ];
-  proofText =
-    " "
-    + lib.concatMapStringsSep " " (f: builtins.readFile "${sources.proofSrc}/${f}") leanModules
-    + " ";
+  # Pure Nix evaluation-time check: zero escape-hatch tokens across every `*.lean` file under `proof/` (including submodules).
+  leanModuleFiles = builtins.filter (p: lib.hasSuffix ".lean" (toString p)) (
+    lib.filesystem.listFilesRecursive sources.proofSrc
+  );
+  proofText = " " + lib.concatMapStringsSep " " builtins.readFile leanModuleFiles + " ";
   proofHasNoSorry =
-    builtins.length (builtins.split "[^A-Za-z0-9_](sorry|axiom|admit)[^A-Za-z0-9_]" proofText) == 1;
+    builtins.length (
+      builtins.split "[^A-Za-z0-9_](sorry|axiom|admit|native_decide|implemented_by|unsafe|extern)[^A-Za-z0-9_]" proofText
+    ) == 1;
 
   # Pure Nix evaluation-time bidirectional drift lock between `proof/Boundary.lean` and `docs/verification.{ja.,}md`.
   boundaryLines = lib.splitString "\n" (builtins.readFile "${sources.proofSrc}/Boundary.lean");
@@ -60,7 +47,7 @@ let
       lib.concatMap (
         line:
         let
-          m = builtins.match "^(theorem|def|abbrev|inductive) ([A-Za-z0-9_]+).*" line;
+          m = builtins.match "^(theorem|def|abbrev|inductive|structure) ([A-Za-z0-9_]+).*" line;
         in
         if m == null then [ ] else [ (builtins.elemAt m 1) ]
       ) boundaryLines

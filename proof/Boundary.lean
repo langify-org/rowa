@@ -13,12 +13,13 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
    fails `lake build Boundary`.
 2. **Closed Assumption & Pure Coercion Witnesses**: Witnesses at the type level that `coerceAnn`
    is stateless (`Except`, unable to fabricate external context entries) and exhaustively
-   classifies all 9 `VerifiedAssumption` constructors into explicit trust classes, separating
-   declaration interfaces (`Δ`) from undischarged core-semantics gaps (`Ω`).
+   classifies all 5 `VerifiedAssumption` constructors into explicit trust classes, and that
+   none of them is an undischarged core-semantics gap (`Ω`).
 3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
-   compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, negative `TVar(-1)`
-   skolems, non-exhaustive `match` expressions, and ill-typed `resume` are rejected by
-   `certifyDumpProgram`.
+   compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, a negative type
+   variable id outside a handler clause that binds it, a handler clause that rebinds a rigid
+   variable of an enclosing clause, non-exhaustive `match` expressions, and ill-typed `resume`
+   are rejected by `certifyDumpProgram`.
 4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
    public declaration in this file and every `` `Boundary.<ident>` `` reference in both
    `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
@@ -391,7 +392,7 @@ private def mkAskHandlerProg (resumeArg : DumpExpr) : DumpProgram :=
       ret := .int
       eff := .empty
       body := .handle ["Ask"] (.perform "Ask" "ask" [] .int)
-        [("Ask", "ask", [], .int, .resume resumeArg .int)] .empty .int
+        [{ eff := "Ask", op := "ask", tyVars := [], rowVars := [], params := [], ret := .int, body := .resume resumeArg .int }] .empty .int
     }]
   }
 
@@ -454,7 +455,7 @@ private def fixtureOpenRowLetMut : DumpProgram :=
 private def fixtureOpenRowHandle : DumpProgram :=
   mkOpenRowProg "withAsk"
     (.handle ["Ask"] (.letIn "x" callProg .int (.perform "Ask" "ask" [] .int) .int)
-      [("Ask", "ask", [], .int, .resume (.lit (.int 1)) .int)] (.var 7) .int)
+      [{ eff := "Ask", op := "ask", tyVars := [], rowVars := [], params := [], ret := .int, body := .resume (.lit (.int 1)) .int }] (.var 7) .int)
 
 /-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
 theorem tamper_forged_coercion_rejected :
@@ -540,6 +541,16 @@ theorem tamper_let_mut_wrong_write_rejected :
   (.mask "B" (.perform "B" .unit))).isOk
 #guard !(checkCalculusExpr sigAB [] (.extend "B" .unit .empty) (.mask "B" (.perform "B" .unit))).isOk
 
+/- Controls for the kernel checker on `tyLam`, independent of the validator's scope rule for clause
+   binders: entering the binder shifts the outer context, so the bound `tvar 0` is distinct from
+   every outer type. An outer value of the outer variable (seen as `tvar 1` inside) is accepted at
+   `tvar 1` and refused at the bound `tvar 0`, and a value of the bound type cannot be passed to an
+   outer function whose domain is the outer variable, so it cannot leak into the outer context. -/
+#guard (checkCalculusExpr sigAB [.tvar 0] .empty (.tyLam (.app (.lam (.tvar 1) .empty (.var 0)) (.var 0)))).isOk
+#guard !(checkCalculusExpr sigAB [.tvar 0] .empty (.tyLam (.app (.lam (.tvar 0) .empty (.var 0)) (.var 0)))).isOk
+#guard !(checkCalculusExpr sigAB [.arrow (.tvar 0) .int .empty] .empty
+  (.tyLam (.lam (.tvar 0) .empty (.app (.var 1) (.var 0))))).isOk
+
 private def polyPipeEffect : DumpEffectInfo :=
   {
     name := "PolyPipe"
@@ -563,7 +574,7 @@ private def fixtureOpPolyBounce : DumpProgram :=
       ret := .int
       eff := .empty
       body := .handle ["PolyPipe"] (.perform "PolyPipe" "bounce" [.lit (.int 42)] .int)
-        [("PolyPipe", "bounce", [("v", .var (-100))], .var (-100), .resume (.var "v" (.var (-100))) .int)]
+        [{ eff := "PolyPipe", op := "bounce", tyVars := [-101], rowVars := [], params := [("v", .var (-101))], ret := .var (-101), body := .resume (.var "v" (.var (-101))) .int }]
         .empty .int
     }]
   }
@@ -580,14 +591,14 @@ private def fixtureOpPolySkolemEscape : DumpProgram :=
       tyVars := []
       rowVars := []
       constraints := []
-      params := [("z", .var (-100))]
-      ret := .var (-100)
+      params := [("z", .var (-101))]
+      ret := .var (-101)
       eff := .empty
       body := .handle ["PolyPipe"]
         (.letIn "_" (.perform "PolyPipe" "bounce" [.lit (.int 42)] .int) .int
-          (.var "z" (.var (-100))) (.var (-100)))
-        [("PolyPipe", "bounce", [("v", .var (-100))], .var (-100), .var "v" (.var (-100)))]
-        .empty (.var (-100))
+          (.var "z" (.var (-101))) (.var (-101)))
+        [{ eff := "PolyPipe", op := "bounce", tyVars := [-101], rowVars := [], params := [("v", .var (-101))], ret := .var (-101), body := .var "v" (.var (-101)) }]
+        .empty (.var (-101))
     }]
   }
 
@@ -595,10 +606,68 @@ private def fixtureOpPolySkolemEscape : DumpProgram :=
    System F `tyLam`/`tyApp` and local selective CPS with zero assumptions (tier A). -/
 #guard (certifyDumpProgram fixtureOpPolyBounce).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
 
-/-- Leaking an operation-polymorphic skolem variable (`TVar(-100)`) into the handler answer type
-    without `resume` is rejected by System F `tyLam` scoping in the kernel checker. -/
+/-- Leaking the rigid variable of an operation-polymorphic clause into the handler answer type
+    and the function signature is rejected: a negative id is in scope only inside the clause
+    that binds it. The lowering also quantifies the clause with `tyLam`, so the kernel checker
+    scopes the binder as well. -/
 theorem tamper_op_poly_skolem_escape_rejected :
     (certifyDumpProgram fixtureOpPolySkolemEscape).isOk = false :=
+  rfl
+
+private def polyTapEffect : DumpEffectInfo :=
+  {
+    name := "PolyTap"
+    tyParams := []
+    ops := [{ name := "tap", tyVars := [11], rowVars := [], params := [.var 11], ret := .var 11 }]
+  }
+
+/-- `handle { PolyPipe.bounce(41) } with { bounce(v) => { let w = handle { PolyTap.tap(1) }
+    with { tap(u) => { let keep = v; resume(u) } }; resume(v) } }`, where the inner clause binds
+    the rigid variable `innerId` and reads the outer clause's parameter `v`. -/
+private def mkNestedOpPolyProg (innerId : Int) : DumpProgram :=
+  let outerTy : DumpTy := .var (-101)
+  let innerTy : DumpTy := .var innerId
+  let innerHandle : DumpExpr :=
+    .handle ["PolyTap"] (.perform "PolyTap" "tap" [.lit (.int 1)] .int)
+      [{ eff := "PolyTap", op := "tap", tyVars := [innerId], rowVars := [],
+         params := [("u", innerTy)], ret := innerTy,
+         body := .letIn "keep" (.var "v" outerTy) outerTy (.resume (.var "u" innerTy) .int) .int }]
+      .empty .int
+  {
+    enums := []
+    effects := [polyPipeEffect, polyTapEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "nestedOpPoly"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .handle ["PolyPipe"] (.perform "PolyPipe" "bounce" [.lit (.int 41)] .int)
+        [{ eff := "PolyPipe", op := "bounce", tyVars := [-101], rowVars := [],
+           params := [("v", outerTy)], ret := outerTy,
+           body := .letIn "w" innerHandle .int (.resume (.var "v" outerTy) .int) .int }]
+        .empty .int
+    }]
+  }
+
+private def fixtureNestedOpPoly : DumpProgram := mkNestedOpPolyProg (-102)
+
+private def fixtureClauseSkolemShadow : DumpProgram := mkNestedOpPolyProg (-101)
+
+/- Positive control for nested operation-polymorphic handlers: the inner clause binds its own
+   rigid variable and reads a parameter typed at the outer clause's rigid variable. Both clauses
+   are quantified separately and the function is certified with zero assumptions (tier A). -/
+#guard (certifyDumpProgram fixtureNestedOpPoly).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+
+/-- An inner handler clause that rebinds the rigid variable of an enclosing clause would make the
+    two variables indistinguishable; it is rejected. -/
+theorem tamper_clause_skolem_shadow_rejected :
+    (certifyDumpProgram fixtureClauseSkolemShadow).isOk = false :=
   rfl
 
 end Rowa.Boundary
