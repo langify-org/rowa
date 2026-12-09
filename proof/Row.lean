@@ -15,6 +15,11 @@ This module provides a complete, kernel-checked Lean 4 formalization of Rowa's c
      re-wrapped delimited continuation `λ x. handle eff (ctx[x]) ...` as a first-class continuation
      value (unifying 0-shot abort, 1-shot tail/non-tail resumption, and multi-shot resumption
      without dynamic handler capture).
+   - Scoped row masking (`mask`): `mask<L>` skips the innermost handler frame for `L` and adds one
+     `L` to the row of its body. A user effect label is therefore counted with multiplicity in an
+     effect row (`rowCount`): `RowSub.drop_dup` absorbs a duplicate only for a region label, and
+     a handler answers a `perform` exactly when `EvalCtx.free` reports depth `0` at its frame.
+     Verified by `mask_skips_inner_handler_example` (reducing to `2`, the outer handler's answer).
    - Verified by `nested_handler_outer_scope_example` (3-handler `A`/`B` benchmark reducing to `2`)
      and `scoped_state_multishot_example` (lexical state inside vs. outside multi-shot `Amb`
      reducing to `(1, 1)` vs. `(1, 2)`).
@@ -290,7 +295,22 @@ theorem LookupRow.not_rowNotIn {α : Type} {l : String} {r : Row α} {v : α}
     simp only [RowNotIn, Bool.and_eq_true] at hni
     exact ih hni.2
 
-/-- Scoped sub-rowing (sub-effecting) compatible with open row variables and substitution. -/
+/-- User-declared algebraic effect names are disjoint from built-in `St#...` and `AS#...` region tags. -/
+def IsUserEff (l : String) : Bool :=
+  match l.toList with
+  | 'S' :: 't' :: '#' :: _ => false
+  | 'A' :: 'S' :: '#' :: _ => false
+  | _                      => true
+
+/-- Multiplicity of label `l` among the explicit labels of a scoped row. -/
+def rowCount {α : Type} (l : String) : Row α → Nat
+  | .empty          => 0
+  | .var _          => 0
+  | .extend l' _ tl => (if l = l' then 1 else 0) + rowCount l tl
+
+/-- Scoped sub-rowing (sub-effecting) compatible with open row variables and substitution.
+    User effect labels form a multiset: a duplicate is one more handler frame to cross (`mask`),
+    so only a duplicated built-in region label may be dropped (`drop_dup`). -/
 inductive RowSub {α : Type} : Row α → Row α → Prop where
   | refl (r : Row α) :
       RowSub r r
@@ -310,6 +330,7 @@ inductive RowSub {α : Type} : Row α → Row α → Prop where
       LookupRow l r v →
       RowSub r (.extend l v r)
   | drop_dup {l : String} {v : α} {r : Row α} :
+      IsUserEff l = false →
       LookupRow l r v →
       RowSub (.extend l v r) r
 
@@ -338,7 +359,7 @@ theorem RowSub.lookup {α : Type} {r₁ r₂ : Row α} {l : String} {v : α}
       subst hvEq
       exact .here
     · exact .there hEq hlk
-  | @drop_dup l₀ v₀ r hLk₀ =>
+  | @drop_dup l₀ v₀ r _ hLk₀ =>
     cases hlk with
     | here => exact hLk₀
     | there _ htl => exact htl
@@ -363,7 +384,62 @@ theorem RowSub.rowClosed_preserved {α : Type} {r₁ r₂ : Row α}
   | lift _ ih => exact ih hc₂
   | step_closed hc _ => exact hc
   | step_dup _ => exact hc₂
-  | drop_dup _ => exact hc₂
+  | drop_dup _ _ => exact hc₂
+
+theorem RowEquiv.rowCount_eq {α : Type} {r₁ r₂ : Row α} (heq : RowEquiv r₁ r₂) (l : String) :
+    rowCount l r₁ = rowCount l r₂ := by
+  induction heq with
+  | refl => rfl
+  | symm _ ih => exact ih.symm
+  | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
+  | cong _ ih => simp [rowCount, ih]
+  | swap _ => simp only [rowCount]; omega
+
+/-- Sub-rowing never loses an occurrence of a user effect label. -/
+theorem RowSub.rowCount_le {α : Type} {r₁ r₂ : Row α} (hsub : RowSub r₁ r₂)
+    {l : String} (hu : IsUserEff l = true) :
+    rowCount l r₁ ≤ rowCount l r₂ := by
+  induction hsub with
+  | refl => exact Nat.le_refl _
+  | trans _ _ ih₁ ih₂ => exact Nat.le_trans ih₁ ih₂
+  | empty => exact Nat.zero_le _
+  | equiv heq => exact Nat.le_of_eq (heq.rowCount_eq l)
+  | lift _ ih => simp only [rowCount]; omega
+  | step_closed _ _ => simp only [rowCount]; omega
+  | step_dup _ => simp only [rowCount]; omega
+  | @drop_dup l₀ _ _ hnu _ =>
+    have hne : l ≠ l₀ := by intro hEq; subst hEq; rw [hu] at hnu; cases hnu
+    simp [rowCount, hne]
+
+theorem LookupRow.rowCount_pos {α : Type} {l : String} {r : Row α} {v : α}
+    (hlk : LookupRow l r v) : 0 < rowCount l r := by
+  induction hlk with
+  | here => simp only [rowCount, ↓reduceIte]; omega
+  | there _ _ ih => simp only [rowCount]; omega
+
+theorem rowCount_pos_lookup {α : Type} {l : String} {r : Row α}
+    (h : 0 < rowCount l r) : ∃ v, LookupRow l r v := by
+  induction r with
+  | empty => simp [rowCount] at h
+  | var _ => simp [rowCount] at h
+  | extend l' v tl ih =>
+    by_cases hEq : l = l'
+    · subst hEq; exact ⟨v, .here⟩
+    · simp only [rowCount, hEq, ↓reduceIte, Nat.zero_add] at h
+      obtain ⟨w, hw⟩ := ih h
+      exact ⟨w, .there hEq hw⟩
+
+theorem RemoveRow.rowCount_self {α : Type} {l : String} {r r' : Row α} {v : α}
+    (h : RemoveRow l r v r') : rowCount l r = rowCount l r' + 1 := by
+  induction h with
+  | here => simp only [rowCount, ↓reduceIte]; omega
+  | there hne _ ih => simp only [rowCount, hne, ↓reduceIte]; omega
+
+theorem RemoveRow.rowCount_other {α : Type} {l l' : String} {r r' : Row α} {v : α}
+    (h : RemoveRow l r v r') (hne : l' ≠ l) : rowCount l' r = rowCount l' r' := by
+  induction h with
+  | here => simp [rowCount, hne]
+  | there _ _ ih => simp only [rowCount, ih]
 
 /-- Open row variable contract: an open row variable `var rv` can never sub-row into `.empty`! -/
 theorem RowSub.not_var_to_empty {α : Type} (rv : Nat) (h : RowSub (.var rv : Row α) .empty) : False := by

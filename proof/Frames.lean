@@ -68,7 +68,7 @@ def ValidFrames : CoreExpr → Bool
   | .stToken _ | .refLoc _ _ | .scopeToken _ | .taskRef _ _ => true
   | .lam b | .tyLam b | .rowLam b | .runSt b | .asyncScope b => NoActiveFrames b
   | .fst p | .snd p | .tyApp p | .rowApp p | .recSelect p _ | .recRestrict p _
-  | .inj _ p | .absurdVar p | .perform _ p | .refGet p | .awaitTask p
+  | .inj _ p | .absurdVar p | .perform _ p | .mask _ p | .refGet p | .awaitTask p
   | .stFrame _ p | .scopeFrame _ p =>
       ValidFrames p
   | .add a b | .pair a b | .app a b | .letIn a b | .recExtend _ a b
@@ -96,7 +96,7 @@ def ValidCtx : EvalCtx → Bool
   | .ifCtx c retCl opCl | .handleCtx _ c retCl opCl     => ValidCtx c && NoActiveFrames retCl && NoActiveFrames opCl
   | .handleTailCtx _ c opCl       => ValidCtx c && NoActiveFrames opCl
   | .fstCtx c | .sndCtx c | .tyAppCtx c | .rowAppCtx c | .recSelectCtx c _
-  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c
+  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c | .maskCtx _ c
   | .refGetCtx c | .stFrameCtx _ c | .awaitCtx c | .scopeFrameCtx _ c =>
       ValidCtx c
 
@@ -107,7 +107,7 @@ theorem noActiveFrames_validFrames {e : CoreExpr} (h : NoActiveFrames e = true) 
   | stToken _ | refLoc _ _ | scopeToken _ | taskRef _ _ => rfl
   | lam _ | tyLam _ | rowLam _ | runSt _ | asyncScope _ => exact h
   | fst _ ih | snd _ ih | tyApp _ ih | rowApp _ ih | recSelect _ _ ih | recRestrict _ _ ih
-  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | refGet _ ih | awaitTask _ ih =>
+  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | mask _ _ ih | refGet _ ih | awaitTask _ ih =>
     exact ih h
   | add _ _ iha ihb | pair _ _ iha ihb | app _ _ iha ihb | letIn _ _ iha ihb
   | recExtend _ _ _ iha ihb | refNew _ _ iha ihb | refSet _ _ iha ihb | spawn _ _ iha ihb =>
@@ -148,7 +148,7 @@ theorem noActiveFrames_rename (ρ : Nat → Nat) (e : CoreExpr) :
     simp [rename, NoActiveFrames, iha, ihb]
   | fst _ ih | snd _ ih | lam _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
     simp [rename, NoActiveFrames, ih]
   | ifElse _ _ _ ih₁ ih₂ ih₃ | matchVar _ _ _ _ ih₁ ih₂ ih₃ | handle _ _ _ _ ih₁ ih₂ ih₃ =>
     simp [rename, NoActiveFrames, ih₁, ih₂, ih₃]
@@ -170,7 +170,7 @@ theorem validFrames_rename (ρ : Nat → Nat) (e : CoreExpr) :
   | lam _ | tyLam _ | rowLam _ | runSt _ | asyncScope _ =>
     simp [rename, ValidFrames, noActiveFrames_rename]
   | fst _ ih | snd _ ih | tyApp _ ih | rowApp _ ih | recSelect _ _ ih | recRestrict _ _ ih
-  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | refGet _ ih | awaitTask _ ih
+  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | mask _ _ ih | refGet _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     simp [rename, ValidFrames, ih]
   | add _ _ iha ihb | pair _ _ iha ihb | app _ _ iha ihb | letIn _ _ iha ihb
@@ -207,7 +207,7 @@ theorem noActiveFrames_subst {σs : Nat → CoreExpr}
     simp [subst, NoActiveFrames, ih (liftSubst_noActiveFrames hσ)]
   | fst _ ih | snd _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
     simp [subst, NoActiveFrames, ih hσ]
   | matchVar _ _ _ _ ih₁ ih₂ ih₃ =>
     simp [subst, NoActiveFrames, ih₁ hσ, ih₂ (liftSubst_noActiveFrames hσ), ih₃ (liftSubst_noActiveFrames hσ)]
@@ -243,7 +243,7 @@ theorem validFrames_subst {σs : Nat → CoreExpr}
     simp only [ValidFrames, subst] at hvf ⊢
     rwa [noActiveFrames_subst hσ]
   | fst _ ih | snd _ ih | tyApp _ ih | rowApp _ ih | recSelect _ _ ih | recRestrict _ _ ih
-  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | refGet _ ih | awaitTask _ ih
+  | inj _ _ ih | absurdVar _ ih | perform _ _ ih | mask _ _ ih | refGet _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     exact ih hσ hvf
   | add _ _ iha ihb | pair _ _ iha ihb | app _ _ iha ihb | recExtend _ _ _ iha ihb
@@ -315,7 +315,7 @@ theorem validFrames_plug_nonVal {ctx : EvalCtx} {focus : CoreExpr}
     obtain ⟨hc, hf⟩ := ih hvf.1
     exact ⟨by simp [ValidCtx, hc, hvf.2], hf⟩
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     exact ih hvf
 
@@ -342,7 +342,7 @@ theorem validCtx_replug {ctx : EvalCtx} {focus' : CoreExpr}
     simp only [ValidCtx, Bool.and_eq_true] at hc
     simp [EvalCtx.plug, ValidFrames, ih hc.1, hc.2]
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     exact ih hc
 
@@ -368,7 +368,7 @@ theorem validCtx_shift (ρ : Nat → Nat) {ctx : EvalCtx} (hc : ValidCtx ctx = t
     simp only [ValidCtx, Bool.and_eq_true] at hc
     simp [EvalCtx.shift, ValidCtx, noActiveFrames_rename, ih hc.1, hc.2]
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     exact ih hc
 
@@ -396,7 +396,7 @@ theorem validCtx_noBarrier_noActiveFrames {ctx : EvalCtx} {focus' : CoreExpr}
     simp only [ValidCtx, Bool.and_eq_true] at hc
     simp [EvalCtx.plug, NoActiveFrames, ih hc.1 hNoCr, hc.2]
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | awaitCtx _ ih =>
     exact ih hc hNoCr
 
@@ -407,7 +407,7 @@ theorem shift_crossesRegionFrame (ρ : Nat → Nat) (ctx : EvalCtx) :
   | addL _ _ ih | addR _ _ _ ih | pairL _ _ ih | pairR _ _ _ ih | fstCtx _ ih | sndCtx _ ih
   | appL _ _ ih | appR _ _ _ ih | letL _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
-  | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | ifCtx _ _ _ ih | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
   | refGetCtx _ ih | refSetL _ _ ih | refSetR _ _ _ ih | spawnL _ _ ih | spawnR _ _ _ ih | awaitCtx _ ih =>
     exact ih
@@ -433,7 +433,7 @@ theorem validCtx_wrapTailHandlers_noActiveFrames {ctx : EvalCtx} {d : CoreExpr}
     simp only [ValidCtx, Bool.and_eq_true] at hc
     exact ih hc.1.1
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     exact ih hc
 
@@ -443,7 +443,7 @@ def countFrame (isScope : Bool) (target : Nat) : CoreExpr → Nat
   | .stToken _ | .refLoc _ _ | .scopeToken _ | .taskRef _ _ => 0
   | .lam b | .tyLam b | .rowLam b | .runSt b | .asyncScope b
   | .fst b | .snd b | .tyApp b | .rowApp b | .recSelect b _ | .recRestrict b _
-  | .inj _ b | .absurdVar b | .perform _ b | .refGet b | .awaitTask b =>
+  | .inj _ b | .absurdVar b | .perform _ b | .mask _ b | .refGet b | .awaitTask b =>
       countFrame isScope target b
   | .add a b | .pair a b | .app a b | .letIn a b | .tailBind a b
   | .recExtend _ a b | .refNew a b | .refSet a b | .spawn a b =>
@@ -470,7 +470,7 @@ def countCtxFrame (isScope : Bool) (target : Nat) : EvalCtx → Nat
   | .handleTailCtx _ c opCl =>
       countCtxFrame isScope target c + countFrame isScope target opCl
   | .fstCtx c | .sndCtx c | .tyAppCtx c | .rowAppCtx c | .recSelectCtx c _
-  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c
+  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c | .maskCtx _ c
   | .refGetCtx c | .awaitCtx c =>
       countCtxFrame isScope target c
   | .stFrameCtx h c =>
@@ -490,7 +490,7 @@ theorem noActiveFrames_countFrame_zero (isScope : Bool) (target : Nat) {e : Core
     simp [countFrame, iha h.1, ihb h.2]
   | fst _ ih | snd _ ih | lam _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih =>
     exact ih h
   | ifElse _ _ _ ih₁ ih₂ ih₃ | matchVar _ _ _ _ ih₁ ih₂ ih₃ | handle _ _ _ _ ih₁ ih₂ ih₃ =>
     simp only [NoActiveFrames, Bool.and_eq_true] at h
@@ -511,7 +511,7 @@ theorem countFrame_rename (isScope : Bool) (target : Nat) (ρ : Nat → Nat) (e 
     simp [rename, countFrame, iha, ihb]
   | fst _ ih | snd _ ih | lam _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     simp [rename, countFrame, ih]
   | ifElse _ _ _ ih₁ ih₂ ih₃ | matchVar _ _ _ _ ih₁ ih₂ ih₃ | handle _ _ _ _ ih₁ ih₂ ih₃ =>
@@ -536,7 +536,7 @@ theorem countFrame_subst (isScope : Bool) (target : Nat) {σs : Nat → CoreExpr
     simp [subst, countFrame, ih (liftSubst_noActiveFrames hσ)]
   | fst _ ih | snd _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     simp [subst, countFrame, ih hσ]
   | matchVar _ _ _ _ ih₁ ih₂ ih₃ =>
@@ -571,7 +571,7 @@ theorem countFrame_plug (isScope : Bool) (target : Nat) (ctx : EvalCtx) (focus :
     simp [EvalCtx.plug, countFrame, countCtxFrame, ih]
     omega
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | awaitCtx _ ih =>
     simp [EvalCtx.plug, countFrame, countCtxFrame, ih]
   | stFrameCtx _ _ ih | scopeFrameCtx _ _ ih =>
@@ -588,7 +588,7 @@ theorem countCtxFrame_shift (isScope : Bool) (target : Nat) (ρ : Nat → Nat) (
   | recExtendTail _ _ _ _ ih | refNewR _ _ _ ih | refSetR _ _ _ ih | spawnR _ _ _ ih
   | ifCtx _ _ _ ih | matchVarCtx _ _ _ _ ih | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp [EvalCtx.shift, countCtxFrame, countFrame_rename, ih]
 
@@ -607,7 +607,7 @@ theorem hasStFrame_count_pos {ctx : EvalCtx} {h : Nat}
   | recExtendTail _ _ _ _ ih | refNewR _ _ _ ih | refSetR _ _ _ ih | spawnR _ _ _ ih
   | ifCtx _ _ _ ih | matchVarCtx _ _ _ _ ih | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     have := ih hHas; simp [countCtxFrame]; omega
 
@@ -626,7 +626,7 @@ theorem hasScopeFrame_count_pos {ctx : EvalCtx} {h : Nat}
   | recExtendTail _ _ _ _ ih | refNewR _ _ _ ih | refSetR _ _ _ ih | spawnR _ _ _ ih
   | ifCtx _ _ _ ih | matchVarCtx _ _ _ _ ih | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih =>
     have := ih hHas; simp [countCtxFrame]; omega
 
@@ -864,6 +864,11 @@ theorem step_preserves_validFrames_and_count {sig : EffSig} {S : StoreCtx} {ε :
   | @performArg eff _ _ _ ih =>
     obtain ⟨_, _, hd⟩ := EvalCtx.decomp_typing (ctx := .performArg eff .hole) ht
     exact ih hd.focusTy hvf
+  | maskRet _ =>
+    exact ⟨by simpa [ValidFrames] using hvf, fun s t => by simp [countFrame]⟩
+  | @maskStep eff _ _ _ ih =>
+    obtain ⟨_, _, hd⟩ := EvalCtx.decomp_typing (ctx := .maskCtx eff .hole) ht
+    exact ih hd.focusTy hvf
   | @ifStep _ _ tb eb _ ih =>
     simp only [ValidFrames, Bool.and_eq_true] at hvf
     obtain ⟨_, _, hd⟩ := EvalCtx.decomp_typing (ctx := .ifCtx .hole tb eb) ht
@@ -932,7 +937,7 @@ def hasTaskRef (targetTid : Nat) : CoreExpr → Bool
   | .stToken _ | .refLoc _ _ | .scopeToken _ => false
   | .lam b | .tyLam b | .rowLam b | .runSt b | .asyncScope b
   | .fst b | .snd b | .tyApp b | .rowApp b | .recSelect b _ | .recRestrict b _
-  | .inj _ b | .absurdVar b | .perform _ b | .refGet b | .awaitTask b
+  | .inj _ b | .absurdVar b | .perform _ b | .mask _ b | .refGet b | .awaitTask b
   | .stFrame _ b | .scopeFrame _ b =>
       hasTaskRef targetTid b
   | .add a b | .pair a b | .app a b | .letIn a b | .tailBind a b
@@ -954,7 +959,7 @@ def ctxHasTaskRef (targetTid : Nat) : EvalCtx → Bool
   | .ifCtx c br rest | .matchVarCtx c _ br rest | .handleCtx _ c br rest =>
       ctxHasTaskRef targetTid c || hasTaskRef targetTid br || hasTaskRef targetTid rest
   | .fstCtx c | .sndCtx c | .tyAppCtx c | .rowAppCtx c | .recSelectCtx c _
-  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c
+  | .recRestrictCtx c _ | .injCtx _ c | .absurdVarCtx c | .performArg _ c | .maskCtx _ c
   | .refGetCtx c | .stFrameCtx _ c | .awaitCtx c | .scopeFrameCtx _ c =>
       ctxHasTaskRef targetTid c
 
@@ -969,7 +974,7 @@ theorem hasTaskRef_rename (tid : Nat) (ρ : Nat → Nat) (e : CoreExpr) :
     simp [rename, hasTaskRef, iha, ihb]
   | fst _ ih | snd _ ih | lam _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     simp [rename, hasTaskRef, ih]
   | ifElse _ _ _ ih₁ ih₂ ih₃ | matchVar _ _ _ _ ih₁ ih₂ ih₃ | handle _ _ _ _ ih₁ ih₂ ih₃ =>
@@ -1007,7 +1012,7 @@ theorem hasTaskRef_subst {tid : Nat} {σs : Nat → CoreExpr} {e : CoreExpr}
       | succ n => simp only [liftSubst, hasTaskRef_rename] at hi; exact .inr ⟨n, hi⟩
   | fst _ ih | snd _ ih | tyLam _ ih | tyApp _ ih | rowLam _ ih | rowApp _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ _ ih | absurdVar _ ih
-  | perform _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
+  | perform _ _ ih | mask _ _ ih | runSt _ ih | refGet _ ih | asyncScope _ ih | awaitTask _ ih
   | stFrame _ _ ih | scopeFrame _ _ ih =>
     exact ih h
   | matchVar _ _ _ _ ih₁ ih₂ ih₃ =>
@@ -1050,7 +1055,7 @@ theorem hasTaskRef_plug (tid : Nat) (ctx : EvalCtx) (focus : CoreExpr) :
   | ifCtx _ _ _ ih | matchVarCtx _ _ _ _ ih | handleCtx _ _ _ _ ih =>
     simp [EvalCtx.plug, hasTaskRef, ctxHasTaskRef, ih, Bool.or_assoc, Bool.or_comm, Bool.or_left_comm]
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp [EvalCtx.plug, hasTaskRef, ctxHasTaskRef, ih]
 
@@ -1064,7 +1069,7 @@ theorem ctxHasTaskRef_shift (tid : Nat) (ρ : Nat → Nat) (ctx : EvalCtx) :
   | recExtendTail _ _ _ _ ih | refNewR _ _ _ ih | refSetR _ _ _ ih | spawnR _ _ _ ih
   | ifCtx _ _ _ ih | matchVarCtx _ _ _ _ ih | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp [EvalCtx.shift, ctxHasTaskRef, hasTaskRef_rename, ih]
 
@@ -1096,7 +1101,7 @@ theorem hasTaskRef_wrapTailHandlers {tid : Nat} {ctx : EvalCtx} {d : CoreExpr}
     · simp [ctxHasTaskRef, hC]
     · exact .inr hD
   | fstCtx _ ih | sndCtx _ ih | tyAppCtx _ ih | rowAppCtx _ ih | recSelectCtx _ _ ih
-  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
+  | recRestrictCtx _ _ ih | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih | maskCtx _ _ ih
   | refGetCtx _ ih | stFrameCtx _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     exact ih h
 
@@ -1147,6 +1152,7 @@ theorem step_hasTaskRef_sub {tid : Nat} {e e' : CoreExpr}
     · exact .inl (.inr hret)
     · exact .inr hop2
   | handleTailRet _ => simp [hasTaskRef, h]
+  | maskRet _ => simpa [hasTaskRef] using h
   | handleTailPerform _ _ =>
     simp only [hasTaskRef, hasTaskRef_plug, ctxHasTaskRef_shift, hasTaskRef_rename, Bool.or_eq_true] at h ⊢
     rcases h with hres | (hctx | hvar) | hop2
@@ -1172,7 +1178,7 @@ theorem step_hasTaskRef_sub {tid : Nat} {e e' : CoreExpr}
     · exact .inr h3
   | fstStep _ ih | sndStep _ ih | tyAppStep _ ih | rowAppStep _ ih
   | recSelectStep _ ih | recRestrictStep _ ih | injStep _ ih | absurdVarStep _ ih
-  | performArg _ ih | refGetStep _ ih | stFrameStep _ ih | awaitStep _ ih | scopeFrameStep _ ih =>
+  | performArg _ ih | maskStep _ ih | refGetStep _ ih | stFrameStep _ ih | awaitStep _ ih | scopeFrameStep _ ih =>
     exact ih h
 
 theorem lookupAssoc_mem {κ υ : Type} [DecidableEq κ] {xs : List (κ × υ)} {k : κ} {v : υ}
@@ -1201,7 +1207,7 @@ theorem HasType.hasTaskRef_bound {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε : 
     exact hBound ((h, tid), _) (lookupAssoc_mem hlk)
   | lam _ ih | fst _ ih | snd _ ih | tyApp _ _ _ ih | rowApp _ _ _ ih
   | recSelect _ _ ih | recRestrict _ _ ih | inj _ ih | absurdVar _ ih
-  | perform _ _ _ ih | refGet _ _ ih | stFrame _ _ _ ih | awaitTask _ _ ih
+  | perform _ _ _ ih | mask _ _ _ ih | refGet _ _ ih | stFrame _ _ _ ih | awaitTask _ _ ih
   | scopeFrame _ _ _ ih | subEff _ _ ih | conv _ _ ih =>
     exact ih hBound hRef
   | @tyLam _ S₀ _ _ _ _ _ ih =>
@@ -2038,15 +2044,14 @@ private theorem thread_progress_step {sig S cfg τ rank rankBound}
   cases progress_with_effects ht with
   | val hv => exact .inl hv
   | step hs => exact .inr ⟨cfg, _, .pureStep hs⟩
-  | performActive eff v ctx _ hu _ hlk =>
+  | performActive eff v ctx _ hu _ hlt =>
     cases owner with
-    | none => rw [hOwner.2.1] at hlk; cases hlk
+    | none => rw [hOwner.2.1] at hlt; exact False.elim (Nat.not_lt_zero _ hlt)
     | some tid =>
       obtain ⟨t, _, _, _, _, hε, _⟩ := hOwner
-      rw [hε] at hlk
-      rcases LookupRow.extend_inv hlk with ⟨hEq, _⟩ | ⟨_, hEmpty⟩
-      · exact False.elim (userEff_ne_effScope hu t.region hEq)
-      · cases hEmpty
+      rw [hε] at hlt
+      simp only [rowCount, userEff_ne_effScope hu t.region, ↓reduceIte, Nat.add_zero] at hlt
+      exact False.elim (Nat.not_lt_zero _ hlt)
   | regionActive ctx focus hRed =>
     have hOwnerSt : (owner = none ∧ ctx.plug focus = cfg.main ∧ ε_thr = .empty) ∨
         (∃ tid t, owner = some tid ∧ t ∈ cfg.tasks ∧ t.tid = tid ∧ ctx.plug focus = t.expr ∧

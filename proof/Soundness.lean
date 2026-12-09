@@ -438,6 +438,69 @@ theorem nested_handler_outer_scope_example :
   dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
   exact .refl (.lit 2)
 
+/-! ### 9.1b Scoped Row Masking Theorem (`mask_skips_inner_handler_example`) -/
+
+/-- Two nested `"B"` handlers around a masked `perform`:
+    ```
+    handle "B" {
+      handle "B" { mask<"B"> { perform "B" () } } with { return x => x | B(_) k => k 1 }
+    } with { return x => x | B(_) k => k 2 }
+    ``` -/
+def maskedBExpr : CoreExpr :=
+  .handle "B"
+    (.handle "B"
+      (.mask "B" (.perform "B" .unit))
+      (.lam (.var 0))
+      (.lam (.lam (.app (.var 0) (.lit 1)))))
+    (.lam (.var 0))
+    (.lam (.lam (.app (.var 0) (.lit 2))))
+
+theorem mask_skips_inner_handler_well_typed :
+    HasType sigAB emptyStore [] .empty maskedBExpr .int := by
+  refine .handle (τ_body := .int) rfl rfl ?_
+    (.lam (.var rfl))
+    (.lam (.lam (.app (.refl _) (.var rfl) .lit)))
+  refine .handle (τ_body := .int) rfl rfl ?_
+    (.lam (.var rfl))
+    (.lam (.lam (.app (.refl _) (.var rfl) .lit)))
+  exact .mask rfl rfl (.perform rfl .here .unit)
+
+/-- **Scoped Row Masking Theorem (`mask_skips_inner_handler_example`)**:
+    `mask<"B">` makes `perform "B" ()` skip the innermost `"B"` handler (`B(_) k => k 1`), so the
+    **outer** handler (`B(_) k => k 2`) answers and the program reduces in `Steps` to `.lit 2`. -/
+theorem mask_skips_inner_handler_example :
+    Steps maskedBExpr (.lit 2) := by
+  unfold maskedBExpr
+  refine .head
+    (.handlePerform
+      (ctx := .handleCtx "B" (.maskCtx "B" .hole) (.lam (.var 0)) (.lam (.lam (.app (.var 0) (.lit 1)))))
+      .unit (by decide)) ?_
+  dsimp only [EvalCtx.shift, EvalCtx.plug, rename, liftRen]
+  refine .head (.appL (.beta .unit)) ?_
+  dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
+  refine .head (.beta (.lam _)) ?_
+  dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
+  refine .head (.beta (.lit 2)) ?_
+  dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
+  refine .head (.handleStep (.handleStep (.maskRet (.lit 2)))) ?_
+  refine .head (.handleStep (.handleRet (.lit 2))) ?_
+  refine .head (.handleStep (.beta (.lit 2))) ?_
+  dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
+  refine .head (.handleRet (.lit 2)) ?_
+  refine .head (.beta (.lit 2)) ?_
+  dsimp only [subst0, subst, liftSubst, singleSubst, rename, liftRen]
+  exact .refl (.lit 2)
+
+/-- A `mask` cannot skip the last handler: with a single `"B"` handler the masked `perform` would
+    escape a pure program, so the term has no type under `/ {}` (user labels form a multiset). -/
+theorem mask_past_last_handler_ill_typed {S : StoreCtx} {retCl opCl : CoreExpr} {τ : CoreTy} :
+    ¬ HasType sigAB S [] .empty
+        (.handle "B" (.mask "B" (.perform "B" .unit)) retCl opCl) τ := by
+  intro ht
+  exact pure_no_unhandled_perform (n := 0)
+    (ctx := .handleCtx "B" (.maskCtx "B" .hole) retCl opCl) (eff := "B") (v := .unit)
+    (by simp [EvalCtx.free, handlerDepth]) ht
+
 /-! ### 9.2 Scoped Row Polymorphism Examples (Records, Row Quantifiers & Variants) -/
 
 /-- Scoped duplicate-label record `{ x = 10 | { x = true | {} } }`. -/

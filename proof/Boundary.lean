@@ -47,8 +47,9 @@ theorem theorem_progress :
 
 /-- Closed pure (`/ {}`) expressions never perform an unhandled user algebraic effect. -/
 theorem theorem_pure_effect_safety :
-    ∀ {sig : EffSig} {S : StoreCtx} {ctx : EvalCtx} {eff : String} {v : CoreExpr} {τ : CoreTy},
-      ctx.handles eff = false →
+    ∀ {sig : EffSig} {S : StoreCtx} {ctx : EvalCtx} {eff : String} {v : CoreExpr} {τ : CoreTy}
+      {n : Nat},
+      ctx.free eff 0 = some n →
       HasType sig S [] .empty (ctx.plug (.perform eff v)) τ →
       False :=
   @Rowa.Soundness.pure_no_unhandled_perform
@@ -58,7 +59,7 @@ theorem theorem_spawn_isolation :
     ∀ {sig : EffSig} {S : StoreCtx} {ε : Row CoreTy} {sc : CoreExpr}
       {ctx : EvalCtx} {eff : String} {v : CoreExpr} {τ : CoreTy},
       (sig eff).mode = .control →
-      ctx.handles eff = false →
+      ∀ {n : Nat}, ctx.free eff 0 = some n →
       HasType sig S [] ε (.spawn sc (.lam (ctx.plug (.perform eff v)))) τ →
       False :=
   @Rowa.Soundness.control_effect_never_crosses_spawn
@@ -420,6 +421,39 @@ private def fixtureLetMutCounter : DumpProgram := mkCounterProg (.lit (.int 5)) 
 
 private def fixtureLetMutWrongWrite : DumpProgram := mkCounterProg (.lit (.str "five")) .str
 
+private def progTy : DumpTy := .arrow [] .int (.var 7)
+
+private def callProg : DumpExpr := .app (.var "prog" progTy) [] (.var 7) .int
+
+private def mkOpenRowProg (name : String) (body : DumpExpr) : DumpProgram :=
+  {
+    enums := []
+    effects := [askEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := name
+      tyVars := []
+      rowVars := [7]
+      constraints := []
+      params := [("prog", progTy)]
+      ret := .int
+      eff := .var 7
+      body := body
+    }]
+  }
+
+private def fixtureOpenRowLetMut : DumpProgram :=
+  mkOpenRowProg "withCell"
+    (.letMut "n" (.lit (.int 0)) .int
+      (.letIn "_" (.mutSet "n" callProg .int) .unit (.mutGet "n" .int) .int) .int)
+
+private def fixtureOpenRowHandle : DumpProgram :=
+  mkOpenRowProg "withAsk"
+    (.handle ["Ask"] (.letIn "x" callProg .int (.perform "Ask" "ask" [] .int) .int)
+      [("Ask", "ask", [], .int, .resume (.lit (.int 1)) .int)] (.var 7) .int)
+
 /-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
 theorem tamper_forged_coercion_rejected :
     (certifyDumpProgram fixtureForgedCoercion).isOk = false :=
@@ -450,11 +484,15 @@ theorem tamper_negative_tvar_rejected :
    the declaration-derived unfold interface (`nominalElim`), so it is tier B with no gap. -/
 #guard (certifyDumpProgram fixtureExhaustiveMatch).toOption.map (fun r => (r.tierB, r.tierC)) == some (1, 0)
 
+-- Reducing the whole certifier on the two `match` fixtures needs slightly more than the default
+-- heartbeat budget.
+set_option maxHeartbeats 400000 in
 /-- A `match` that omits a constructor has no kernel term and is rejected. -/
 theorem tamper_missing_ctor_match_rejected :
     (certifyDumpProgram fixtureMissingCtorMatch).isOk = false :=
   rfl
 
+set_option maxHeartbeats 400000 in
 /-- A constructor covered only by a guarded arm is not exhaustive and is rejected. -/
 theorem tamper_guard_only_match_rejected :
     (certifyDumpProgram fixtureGuardOnlyMatch).isOk = false :=
@@ -478,9 +516,26 @@ theorem tamper_let_mut_wrong_write_rejected :
     (certifyDumpProgram fixtureLetMutWrongWrite).isOk = false :=
   rfl
 
-/- Build-time evaluated controls for `checkRowSub`: a duplicated label is still absorbed
-   (`RowSub.drop_dup`), and a label missing on the right is refused. -/
-#guard checkRowSub (.extend "a" .unit (.extend "a" .unit .empty)) (.extend "a" .unit .empty)
+/- Build-time evaluated controls for `checkRowSub`: user effect labels form a multiset, so a
+   duplicated user label is not absorbed (it is one more handler frame, crossed with `mask`);
+   a duplicated region label still is (`RowSub.drop_dup`); a label missing on the right is refused. -/
+#guard !checkRowSub (.extend "a" .unit (.extend "a" .unit .empty)) (.extend "a" .unit .empty)
+#guard checkRowSub (.extend (effSt 0) (.region 0) (.extend (effSt 0) (.region 0) .empty))
+  (.extend (effSt 0) (.region 0) .empty)
 #guard !checkRowSub (.extend "a" .unit (.extend "b" .unit .empty)) (.extend "a" .unit .empty)
+
+/- Build-time evaluated positive controls for `mask`: a `let mut` scope and a handler body that
+   call a function of an open row `e` run under the row `{L | e}`, which no weakening reaches from
+   `e`. The lowering wraps the call in `mask L`, so both are certified by the kernel checker with
+   no assumption (tier A) instead of falling back to a gap. -/
+#guard (certifyDumpProgram fixtureOpenRowLetMut).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+#guard (certifyDumpProgram fixtureOpenRowHandle).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+
+/- Controls for the kernel checker on `mask`: it consumes exactly one occurrence of its label, so
+   a masked perform is accepted under two occurrences and refused under one (the term
+   `handle L (mask L (perform L ()))` would otherwise be typed as pure and get stuck). -/
+#guard (checkCalculusExpr sigAB [] (.extend "B" .unit (.extend "B" .unit .empty))
+  (.mask "B" (.perform "B" .unit))).isOk
+#guard !(checkCalculusExpr sigAB [] (.extend "B" .unit .empty) (.mask "B" (.perform "B" .unit))).isOk
 
 end Rowa.Boundary

@@ -6,7 +6,8 @@ import Bridge
 
 1. **Kernel-Proved Calculus Certifier (`checkCalculusExpr`, `checkCalculusExpr_sound`, `checkCalculusExpr_effect_soundness`)**:
    A total, terminating executable typechecker over `AnnotatedExpr` (including `strLit`, `ifElse`,
-   scoped row projections/restrictions/variants, delimited `handle`/`handleTail`, polymorphism,
+   scoped row projections/restrictions/variants, delimited `handle`/`handleTail`, scoped row
+   masking `mask`, polymorphism,
    and Leijen row-permutation `conv` backed by `checkTyEquiv_sound`) whose `.ok τ` result is
    mechanically proved (`0` unproven assumptions) to imply `HasType sig emptyStore Γ ε e.erase τ`.
 2. **Whole-Program `rowac dump-core` Translation Validator (`certifyDumpProgram`)**:
@@ -16,6 +17,9 @@ import Bridge
    therefore relative to `Γ_ext`. `classifyTier` reports per function whether `Γ_ext` is empty
    (tier A), holds only declaration/link interface assumptions `Δ` (tier B), or still holds
    undischarged core-semantics gaps `Ω` such as `handleElim` / `effectOp` (tier C).
+   User effect labels form a multiset in a row, and the calculus has no weakening for a row
+   with a variable tail: a call made under more handler frames than the callee's row names is
+   wrapped in `mask` (`callMasks`), which skips exactly the surplus frames.
    The lowering itself is not proved to preserve the meaning of the dumped function.
 -/
 
@@ -256,9 +260,12 @@ theorem checkTyEquiv_sound : ∀ {t₁ t₂ : CoreTy}, checkTyEquiv t₁ t₂ = 
       simp only [checkTyEquiv] at h
       exact .forallRow (checkTyEquiv_sound h)
 
-/-- The last alternative keeps `l` in `r₂` (`RowSub.drop_dup`). It can succeed where the deleting
-    alternative fails only if `l` occurs again in `tl`, so it is tried only then: trying both
-    unconditionally makes a failing check exponential in the number of labels. -/
+/-- User effect labels are matched as a multiset: each occurrence on the left consumes one on the
+    right, because a duplicate is one more handler frame to cross (`mask`). The last alternative
+    keeps `l` in `r₂` (`RowSub.drop_dup`) and applies to built-in region labels only. It can
+    succeed where the deleting alternative fails only if `l` occurs again in `tl`, so it is tried
+    only then: trying both unconditionally makes a failing check exponential in the number of
+    labels. -/
 def checkRowSub : Row CoreTy → Row CoreTy → Bool
   | .empty, _ => true
   | .var rv, r₂ => rowCoreTyEq (.var rv) r₂
@@ -267,7 +274,7 @@ def checkRowSub : Row CoreTy → Row CoreTy → Bool
       (match deleteFirst l r₂ with
        | some (v₂, r₂') => coreTyEq v v₂ && checkRowSub tl r₂'
        | none => false) ||
-      ((lookupRowDec l tl).isSome &&
+      (!IsUserEff l && (lookupRowDec l tl).isSome &&
        (match lookupRowDec l r₂ with
         | some v₂ => coreTyEq v v₂ && checkRowSub tl r₂
         | none => false))
@@ -294,7 +301,8 @@ theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = 
             have hRem : RemoveRow l r₂ v r₂' := RemoveRow.iff_deleteFirst.mpr hd
             have hEquiv : RowEquiv (.extend l v r₂') r₂ := .symm (RowEquiv.from_remove hRem)
             exact .trans (.lift (ih hDel.2)) (.equiv hEquiv)
-      · rw [Bool.and_eq_true] at hDup
+      · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hDup
+        have hnu : IsUserEff l = false := hDup.1.1
         replace hDup := hDup.2
         cases hlk : lookupRowDec l r₂ with
         | none => simp [hlk] at hDup
@@ -302,7 +310,7 @@ theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = 
             simp only [hlk, Bool.and_eq_true] at hDup
             have hvEq : v = v₂ := coreTyEq_sound hDup.1
             subst hvEq
-            exact .trans (.lift (ih hDup.2)) (.drop_dup (lookupRowDec_sound hlk))
+            exact .trans (.lift (ih hDup.2)) (.drop_dup hnu (lookupRowDec_sound hlk))
 
 def checkFiberHandlerSafe (sig : EffSig) : Row CoreTy → Bool
   | .empty => true
@@ -354,6 +362,7 @@ inductive AnnotatedExpr where
   | perform    (eff : String) (arg : AnnotatedExpr)
   | handle     (eff : String) (τ : CoreTy) (body retClause opClause : AnnotatedExpr)
   | handleTail (eff : String) (ε_cl : Row CoreTy) (body opClause : AnnotatedExpr)
+  | mask       (eff : String) (body : AnnotatedExpr)
   | subEff     (ε₁ : Row CoreTy) (inner : AnnotatedExpr)
   | conv       (τ_target : CoreTy) (inner : AnnotatedExpr)
   deriving Repr
@@ -389,8 +398,15 @@ def AnnotatedExpr.erase : AnnotatedExpr → CoreExpr
   | .perform eff a => .perform eff a.erase
   | .handle eff _ b retCl opCl => .handle eff b.erase retCl.erase opCl.erase
   | .handleTail eff _ b opCl => .handleTail eff b.erase opCl.erase
+  | .mask eff b => .mask eff b.erase
   | .subEff _ e => e.erase
   | .conv _ e => e.erase
+
+/-- Diagnostic for a rejected application; it plays no part in what the checker accepts. -/
+def appMismatchMsg (ta dom : CoreTy) (fnEff ε : Row CoreTy) : String :=
+  if checkTyEquiv ta dom then
+    s!"app effect mismatch: {repr fnEff} is not a sub-row of {repr ε}"
+  else s!"app domain mismatch: {repr ta} is not {repr dom}"
 
 def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExpr → Except String CoreTy
   | .unit => .ok .unit
@@ -441,7 +457,7 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
       match checkCalculusExpr sig Γ ε f, checkCalculusExpr sig Γ ε a with
       | .ok (.arrow dom cod fnEff), .ok ta =>
           if checkTyEquiv ta dom && checkRowSub fnEff ε then .ok cod
-          else .error "app domain or effect mismatch"
+          else .error (appMismatchMsg ta dom fnEff ε)
       | .ok _, .ok _ => .error "app expects arrow"
       | .error msg, _ => .error msg
       | _, .error msg => .error msg
@@ -567,6 +583,15 @@ def checkCalculusExpr (sig : EffSig) (Γ : Ctx) (ε : Row CoreTy) : AnnotatedExp
         | _, .error msg => .error msg
       else
         .error "handleTail expects portable oneShotTail effect"
+  | .mask eff body =>
+      if IsUserEff eff && ((sig eff).mode == .control) then
+        match deleteFirst eff ε with
+        | some (p, ε') =>
+            if coreTyEq p .unit then checkCalculusExpr sig Γ ε' body
+            else .error "mask effect payload mismatch"
+        | none => .error s!"mask of effect '{eff}' absent from the effect row"
+      else
+        .error "mask expects user control effect"
   | .subEff ε₁ inner =>
       if checkRowSub ε₁ ε then
         checkCalculusExpr sig Γ ε₁ inner
@@ -910,6 +935,24 @@ theorem checkCalculusExpr_sound
                     (checkFiberHandlerSafe_sound hC0.1.2)
                     (checkRowSub_sound hC0.2)
                     (ihb hb) (iho ho)
+  | mask eff body ih =>
+      simp only [checkCalculusExpr] at hOk
+      cases hC0 : (IsUserEff eff && ((sig eff).mode == .control))
+      · simp [hC0] at hOk
+      · simp only [hC0, ↓reduceIte] at hOk
+        simp only [Bool.and_eq_true, beq_iff_eq] at hC0
+        cases hd : deleteFirst eff ε with
+        | none => simp [hd] at hOk
+        | some pair =>
+            rcases pair with ⟨p, ε'⟩
+            simp only [hd] at hOk
+            cases hp : coreTyEq p .unit
+            · simp [hp] at hOk
+            · simp only [hp, ↓reduceIte] at hOk
+              have hpEq := coreTyEq_sound hp; subst hpEq
+              have hRem : RemoveRow eff ε .unit ε' := RemoveRow.iff_deleteFirst.mpr hd
+              exact .subEff (.equiv (.symm (RowEquiv.from_remove hRem)))
+                (.mask hC0.1 hC0.2 (ih hOk))
   | subEff ε₁ inner ih =>
       simp only [checkCalculusExpr] at hOk
       cases hSub : checkRowSub ε₁ ε
@@ -2443,8 +2486,12 @@ structure LowerEnv where
   /-- When `true`, `let mut` and `handle` are lowered to kernel `handle`. When `false` they are
       lowered through the `lexicalMutCap` / `handleElim` / `resumeCont` gap assumptions.
       `certifyDumpFn` lowers a function in kernel mode first and re-lowers it in gap mode only
-      if the kernel checker rejects the kernel-mode term. -/
+      if the kernel-mode lowering fails or the kernel checker rejects its term. -/
   kernelScopes  : Bool := true
+  /-- Kernel labels of the handler nest whose operation clause is being lowered, innermost
+      first: the frames between the clause and the source handler's outer row. A `perform` or a
+      call inside the clause that names one of them is masked past it. -/
+  nestLabels    : List String := []
 
 def LowerEnv.toValidatorCtx (env : LowerEnv) : ValidatorCtx :=
   {
@@ -2497,10 +2544,106 @@ def allocVerifiedVar (dLen : Nat) (a : VerifiedAssumption) : LowerM AnnotatedExp
   let k ← allocVerifiedSlot a
   return .var (dLen + k)
 
+/-! ### Insertion of `mask` at call sites
+
+A call is typed in the callee's effect row, and the caller's row may hold more user effect labels
+than that: the label of an enclosing `let mut` cell, the labels of an enclosing handler, or the
+outer kernel labels of the handler nest whose clause is being lowered. The calculus has no
+weakening for a row with a variable tail, and a silent weakening of a closed row would bind a
+label of the callee to the wrong kernel frame. The lowering therefore closes the difference with
+`mask`: `mask<l> e` types `e` in the row without the first `l` and makes its `perform l` skip the
+innermost `l` handler. The function and its arguments are bound outside the masks, since they are
+evaluated in the caller's row. -/
+
+/-- Shifts the free De Bruijn indices `≥ c` of an annotated term by `n`. -/
+def AnnotatedExpr.shiftFrom (n : Nat) : Nat → AnnotatedExpr → AnnotatedExpr
+  | c, .var i => .var (if i < c then i else i + n)
+  | _, .unit => .unit
+  | _, .lit k => .lit k
+  | _, .int64Lit s => .int64Lit s
+  | _, .floatLit s => .floatLit s
+  | _, .boolLit b => .boolLit b
+  | _, .strLit s => .strLit s
+  | _, .recEmpty => .recEmpty
+  | c, .add a b => .add (a.shiftFrom n c) (b.shiftFrom n c)
+  | c, .ifElse a b d => .ifElse (a.shiftFrom n c) (b.shiftFrom n c) (d.shiftFrom n c)
+  | c, .pair a b => .pair (a.shiftFrom n c) (b.shiftFrom n c)
+  | c, .fst a => .fst (a.shiftFrom n c)
+  | c, .snd a => .snd (a.shiftFrom n c)
+  | c, .lam d ef b => .lam d ef (b.shiftFrom n (c + 1))
+  | c, .app f a => .app (f.shiftFrom n c) (a.shiftFrom n c)
+  | c, .letIn v b => .letIn (v.shiftFrom n c) (b.shiftFrom n (c + 1))
+  | c, .tailBind ev v b => .tailBind ev (v.shiftFrom n c) (b.shiftFrom n (c + 1))
+  | c, .tyLam b => .tyLam (b.shiftFrom n c)
+  | c, .tyApp t a => .tyApp t (a.shiftFrom n c)
+  | c, .rowLam b => .rowLam (b.shiftFrom n c)
+  | c, .rowApp r a => .rowApp r (a.shiftFrom n c)
+  | c, .recExtend l v r => .recExtend l (v.shiftFrom n c) (r.shiftFrom n c)
+  | c, .recSelect r l => .recSelect (r.shiftFrom n c) l
+  | c, .recRestrict r l => .recRestrict (r.shiftFrom n c) l
+  | c, .inj rr l v => .inj rr l (v.shiftFrom n c)
+  | c, .matchVar sc l br rest =>
+      .matchVar (sc.shiftFrom n c) l (br.shiftFrom n (c + 1)) (rest.shiftFrom n (c + 1))
+  | c, .absurdVar t sc => .absurdVar t (sc.shiftFrom n c)
+  | c, .perform eff a => .perform eff (a.shiftFrom n c)
+  | c, .handle eff t b r o => .handle eff t (b.shiftFrom n c) (r.shiftFrom n c) (o.shiftFrom n c)
+  | c, .handleTail eff ec b o => .handleTail eff ec (b.shiftFrom n c) (o.shiftFrom n (c + 1))
+  | c, .mask eff b => .mask eff (b.shiftFrom n c)
+  | c, .subEff e₁ a => .subEff e₁ (a.shiftFrom n c)
+  | c, .conv t a => .conv t (a.shiftFrom n c)
+
+/-- Explicit labels of a row, head first, and whether its tail is a row variable. -/
+def rowLabelsAndOpen : Row CoreTy → List String × Bool
+  | .empty => ([], false)
+  | .var _ => ([], true)
+  | .extend l _ tl =>
+      let (ls, isOpen) := rowLabelsAndOpen tl
+      (l :: ls, isOpen)
+
+/-- Labels to mask, innermost first, around a call to a function of effect row `callee` in the
+    effect row `active`. For a user label that occurs more often in `active` than in `callee`:
+    - the callee has a variable tail: every surplus occurrence is masked, as typing requires;
+    - the callee is closed and does not name the label: nothing (closed-row weakening is exact);
+    - the callee is closed and names the label: the occurrences that belong to the kernel frames
+      of the handler nest being lowered (`nestLabels`), which the source handler does not have. -/
+def callMasks (nestLabels : List String) (active callee : Row CoreTy) : List String :=
+  -- Outside a handler nest, a call that the kernel accepts as it stands needs no mask.
+  if nestLabels.isEmpty && checkRowSub callee active then [] else
+  let (actLs, _) := rowLabelsAndOpen active
+  let (calLs, calOpen) := rowLabelsAndOpen callee
+  let cnt (ls : List String) (l : String) : Nat := (ls.filter (· == l)).length
+  let need (l : String) : Nat :=
+    if !IsUserEff l then 0
+    else
+      let surplus := cnt actLs l - cnt calLs l
+      if calOpen then surplus
+      else if cnt calLs l == 0 then 0
+      else min surplus (cnt nestLabels l)
+  let (masksRev, _) := actLs.foldl (fun (acc : List String × List String) l =>
+      let (out, seen) := acc
+      if cnt seen l < need l then (l :: out, l :: seen) else (out, l :: seen)) ([], [])
+  masksRev.reverse
+
+def maskWrap (masks : List String) (e : AnnotatedExpr) : AnnotatedExpr :=
+  masks.foldr (fun l acc => .mask l acc) e
+
+/-- `let f = fn; let a₁ = arg₁; …; mask<…> (f (a₁, …))`, or the plain call without masks. -/
+def maskedCallAnn (masks : List String) (fnAnn : AnnotatedExpr) (args : List AnnotatedExpr) :
+    AnnotatedExpr :=
+  if masks.isEmpty then .app fnAnn (tupleAnnExpr args)
+  else
+    let n := args.length
+    let call := AnnotatedExpr.app (.var n) (tupleAnnExpr ((List.range n).map (fun i => .var (n - 1 - i))))
+    let rec bindArgs : Nat → List AnnotatedExpr → AnnotatedExpr
+      | _, [] => maskWrap masks call
+      | k, a :: rest => .letIn (a.shiftFrom k 0) (bindArgs (k + 1) rest)
+    .letIn fnAnn (bindArgs 1 args)
+
 /-- Pure, assumption-free kernel coercion (`Except String AnnotatedExpr` — cannot access `StateM`
     or fabricate external assumptions!). Succeeds **only** via exact equality (`coreTyEq`),
     proved Leijen scoped row permutation (`checkTyEquiv` -> `.conv`), or kernel-checked
-    higher-order arrow/pair eta-expansion (`checkRowSub` -> `.letIn` + `.lam` + `.app`). -/
+    higher-order arrow/pair eta-expansion (`checkRowSub` -> `.letIn` + `.lam` + `.app`), where a
+    wider effect row of the expected arrow is reached by `mask` around the inner call. -/
 def coerceAnn : Nat → CoreTy → CoreTy → AnnotatedExpr → Except String AnnotatedExpr
   | _, actual, expected, e =>
       if coreTyEq actual expected then
@@ -2521,10 +2664,13 @@ where
         else
           match actual, expected with
           | .arrow d₁ c₁ ef₁, .arrow d₂ c₂ ef₂ => do
-              if !checkRowSub ef₁ ef₂ then
+              let masks := callMasks [] ef₂ ef₁
+              let inner := masks.foldl (fun (acc : Option (Row CoreTy)) l =>
+                acc.bind (fun r => (deleteFirst l r).map Prod.snd)) (some ef₂)
+              if !(match inner with | some r => checkRowSub ef₁ r | none => false) then
                 .error s!"arrow effect mismatch: {repr ef₁} is not a sub-row of {repr ef₂}"
               let argCoerced ← coerceEta fuel' d₂ d₁ (.var 0)
-              let rawCall := AnnotatedExpr.app (.var 1) argCoerced
+              let rawCall := maskWrap masks (AnnotatedExpr.app (.var 1) argCoerced)
               let resCoerced ← coerceEta fuel' c₁ c₂ rawCall
               return .letIn e (.lam d₂ ef₂ resCoerced)
           | .pair a₁ b₁, .pair a₂ b₂ => do
@@ -2944,10 +3090,12 @@ kernel `handle` in state-passing style, so a mutable cell needs no assumption:
   is applied to the initial value;
 - a read is `perform (get ())` and a write is `perform (set v)`.
 
-The calculus has no effect weakening for rows with a variable tail, so a scope that calls an
-open-row function under the cell's label is not kernel-typable. `certifyDumpFn` therefore lowers
-a function in kernel mode first and, only if the kernel checker rejects that term, re-lowers it
-in gap mode, where the cell is the `lexicalMutCap` assumption and its label is erased. -/
+The calculus has no effect weakening for rows with a variable tail, so a call made inside the
+scope to a function whose row does not name the cell's label is wrapped in `mask` for that
+label (`callMasks`): the callee runs past the state handler, exactly as it cannot touch the
+cell. A scope that is still not kernel-typable (a closure that reads the cell while its dumped
+row lacks the label) makes `certifyDumpFn` re-lower the function in gap mode, where the cell is
+the `lexicalMutCap` assumption and its label is erased. -/
 
 def mutCellParamTy (cellTy : CoreTy) : CoreTy :=
   .variant (.extend "get" .unit (.extend "set" cellTy .empty))
@@ -3030,19 +3178,24 @@ The kernel `handle` discharges one effect label, and each operation of each hand
 instance is its own label (`effOpLabel`). A source handler is therefore lowered to one kernel
 `handle` per operation, nested with the first operation outermost and an identity return clause.
 The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` that the kernel
-rule requires, so `resume` is the lambda-bound continuation and needs no assumption. -/
+rule requires, so `resume` is the lambda-bound continuation and needs no assumption.
+
+The clause of an inner label is typed under the outer labels of the same nest. The source clause
+runs outside its whole handler, so whatever it performs or calls is masked past those frames
+(`LowerEnv.nestLabels`, `callMasks`); only `resume` is typed in the clause's own row. -/
 
 structure HandleOpSpec where
   label    : String
-  /-- Builds the operation clause lambda for the effect row `ε` outside this kernel `handle`. -/
-  mkClause : Row CoreTy → LowerM AnnotatedExpr
+  /-- Builds the operation clause lambda for the effect row `ε` outside this kernel `handle`,
+      given the labels of the enclosing kernel frames of the same nest, innermost first. -/
+  mkClause : List String → Row CoreTy → LowerM AnnotatedExpr
 
 def lowerHandleNest (resTy : CoreTy) (mkBody : Row CoreTy → LowerM AnnotatedExpr) :
-    List HandleOpSpec → Row CoreTy → LowerM AnnotatedExpr
-  | [], ε => mkBody ε
-  | sp :: rest, ε => do
-      let inner ← lowerHandleNest resTy mkBody rest (.extend sp.label .unit ε)
-      let opCl ← sp.mkClause ε
+    List HandleOpSpec → List String → Row CoreTy → LowerM AnnotatedExpr
+  | [], _, ε => mkBody ε
+  | sp :: rest, outer, ε => do
+      let inner ← lowerHandleNest resTy mkBody rest (sp.label :: outer) (.extend sp.label .unit ε)
+      let opCl ← sp.mkClause outer ε
       return .handle sp.label resTy inner (.lam resTy ε (.var 0)) opCl
 
 def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM (AnnotatedExpr × CoreTy × DumpTy)
@@ -3176,11 +3329,11 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
                   let domTy := tupleCoreTy (cPs.map (fun (_, c, _) => c))
                   cPs.reverse ++ [("_tup", domTy, .unit)] ++ env.locals
             let (_, _, inferredBodyDump) ← lowerExprInfer fuel' g
-              { env with locals := probeLocs, activeEff := cEff, activeDumpEff := eff } b
+              { env with locals := probeLocs, activeEff := cEff, activeDumpEff := eff, nestLabels := [] } b
             set stBefore
             let cCod := lTy inferredBodyDump
             let builtLam ← wrapLamParams cPs cEff env.locals (fun locs' =>
-                chk { env with locals := locs', activeEff := cEff, activeDumpEff := eff } b cCod inferredBodyDump
+                chk { env with locals := locs', activeEff := cEff, activeDumpEff := eff, nestLabels := [] } b cCod inferredBodyDump
               )
             pure (builtLam, inferredBodyDump)
           let _ := bDumpRef
@@ -3196,7 +3349,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
             throw s!"[{env.fnName}] app effect row not covered by active effect row"
           let (lf, tfCore, tfDump) ← lowerExprInfer fuel' g env f
           match tfDump, tfCore with
-          | .arrow psDump retDump fnEffDump, .arrow _ cRet _ =>
+          | .arrow psDump retDump fnEffDump, .arrow _ cRet cFnEff =>
               if psDump.length != args.length then
                 throw s!"[{env.fnName}] app argument count mismatch"
               if !effCoversRow env.activeDumpEff fnEffDump || !dumpTyEq 128 retDump t then
@@ -3205,7 +3358,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               let lArgs ← (args.zip (cPs.zip psDump)).mapM (fun (a, (pCore, pDump)) =>
                   chk env a pCore pDump
                 )
-              let callAnn := AnnotatedExpr.app lf (tupleAnnExpr lArgs)
+              let callAnn := maskedCallAnn (callMasks env.nestLabels env.activeEff cFnEff) lf lArgs
               let ct := lTy t
               let out ← liftPure (coerceAnn 16 cRet ct callAnn)
               return (out, ct, retDump)
@@ -3360,7 +3513,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let verifiedRetCore := lTy expRetDump
           let cEf := lEff expEffDump
           let trFn ← allocVerifiedVar dLen (.traitMethod tr mn (.arrow domCore verifiedRetCore cEf))
-          let rawCall := AnnotatedExpr.app trFn (tupleAnnExpr coercedArgs)
+          let rawCall := maskedCallAnn (callMasks env.nestLabels env.activeEff cEf) trFn coercedArgs
           let ct := lTy t
           let out ← liftPure (coerceAnn 16 verifiedRetCore ct rawCall)
           return (out, ct, expRetDump)
@@ -3397,16 +3550,21 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
             let argKeys := effArgs.map (fun a => encodeCoreTyKey 32 (lTy a))
             let label := effOpLabel ef argKeys op
             let ct := lTy t
+            -- Inside a clause of a handler nest, the source `perform` leaves the whole handler.
+            let masks := env.nestLabels.filter (· == label)
+            let performAnn :=
+              if masks.isEmpty then AnnotatedExpr.perform label (tupleAnnExpr lArgs)
+              else .letIn (tupleAnnExpr lArgs) (maskWrap masks (.perform label (.var 0)))
             if neverRet then
               registerEffSig label { paramTy := tupleCoreTy pCores, retTy := .variant .empty, mode := .control }
-              return (.absurdVar ct (.perform label (tupleAnnExpr lArgs)), ct, t)
+              return (.absurdVar ct performAnn, ct, t)
             else
               let retDump := substDumpTy 128 tm [] opInfo.ret
               if !dumpTyEq 128 retDump t then
                 throw s!"[{env.fnName}] perform '{ef}.{op}' result annotation does not match its declaration"
               let retCore := lTy retDump
               registerEffSig label { paramTy := tupleCoreTy pCores, retTy := retCore, mode := .control }
-              return (.perform label (tupleAnnExpr lArgs), retCore, t)
+              return (performAnn, retCore, t)
           let lowered ← tryCatch (kernelPerform.map some) (fun _ => do
             set saved
             return none)
@@ -3453,7 +3611,6 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
             if !env.kernelScopes then
               throw s!"[{env.fnName}] kernel handle disabled in gap mode"
             let cOutK := withAmbientLocals env.activeEff cOut
-            let (outItems, _) := flattenDumpRow outEff
             let specLists ← effPayloads.mapM (fun (en, pay) => do
               let eInfo ← match g.effects.find? (fun ei => ei.name == en) with
                 | some i => pure i
@@ -3488,7 +3645,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
                 registerEffSig label { paramTy := paramTy, retTy := retTy, mode := .control }
                 let psInfo := (ps.map Prod.fst).zip (pCores.zip pDumps)
                 let resumeName := s!"$resume{dLen}"
-                let mkClause := fun (ε : Row CoreTy) => do
+                let mkClause := fun (outer : List String) (ε : Row CoreTy) => do
                   let kTy := CoreTy.arrow retTy ct ε
                   let clBody ← unpackTupleParams psInfo (fun locs' =>
                     chk {
@@ -3498,20 +3655,18 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
                       activeDumpEff := outEff
                       resumeOpt := some (retTy, retDump, ct, t, ε, 0)
                       resumeLocal := some resumeName
+                      nestLabels := outer
                     } cb ct t
                   ) ((resumeName, kTy, .unit) :: ("$hp", paramTy, .unit) :: env.locals) 1
                   return AnnotatedExpr.lam paramTy ε (.lam kTy ε (.conv ct clBody))
                 return ({ label := label, mkClause := mkClause } : HandleOpSpec)))
             let specs := specLists.flatten
-            -- With several kernel labels, the clause of an inner label is typed under the outer
-            -- labels of the same handler. That is faithful only if no clause can perform a handled
-            -- effect, which holds when the handler's outer row does not name one.
-            if specs.length > 1 && handled.any (fun en => outItems.any (fun (l, _) => l == en)) then
-              throw s!"[{env.fnName}] multi-operation handler whose outer row names a handled effect is not lowered"
             let tree ← lowerHandleNest ct (fun ε => do
-              let b ← chk { env with activeEff := ε, activeDumpEff := innerDump } body ct t
-              return .conv ct b) specs cOutK
-            return (.subEff cOutK tree, ct, t)
+              let b ← chk { env with activeEff := ε, activeDumpEff := innerDump, nestLabels := [] } body ct t
+              return .conv ct b) specs [] cOutK
+            -- A handler inside a clause of an enclosing nest sits under that nest's outer frames.
+            let masks := callMasks env.nestLabels env.activeEff cOutK
+            return (maskWrap masks (.subEff cOutK tree), ct, t)
           let lowered ← tryCatch (kernelHandle.map some) (fun err => do
             -- In kernel mode a failure aborts the whole pass (`certifyDumpFn` then reruns the
             -- function in gap mode); falling back locally would re-lower nested scopes
@@ -3559,7 +3714,10 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
                     | some (i, _, _) => pure (AnnotatedExpr.var i)
                     | none => throw s!"[{env.fnName}] resume continuation out of scope"
                 | none => pure (AnnotatedExpr.var (dLen + resSlot))
-              let raw := AnnotatedExpr.app kVar larg
+              let raw := match env.resumeOpt, env.resumeLocal with
+                | some (_, _, _, _, kEff, _), some _ =>
+                    maskedCallAnn (callMasks [] env.activeEff kEff) kVar [larg]
+                | _, _ => AnnotatedExpr.app kVar larg
               let ct := lTy t
               let out ← liftPure (coerceAnn 16 cRes ct raw)
               return (out, ct, dRes)
@@ -3672,9 +3830,9 @@ theorem kernelAccept_bind_sound {fnName : String} {x : Except String LoweredFn} 
   | ok c₀ => exact kernelAccept_sound (fnName := fnName) (c := c₀) h
 
 /-- Certifies `decl` and returns the accepted lowering. Kernel mode first: `let mut` and `handle`
-    as kernel `handle`. A nest or state scope that the calculus cannot type (no weakening for rows
-    with a variable tail) makes the kernel checker reject the term; the function is then
-    re-lowered in gap mode and reported as tier C. Every `.ok` result has passed `kernelAccept`. -/
+    as kernel `handle`, with `mask` at the calls that run under more handler frames than their
+    row names. If that lowering fails (an operation-polymorphic effect) or the kernel checker
+    rejects its term, the function is re-lowered in gap mode and reported as tier C. Every `.ok` result has passed `kernelAccept`. -/
 def certifyDumpFnCert (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String LoweredFn :=
   match lowerDumpFn g decl with
   | .error e => .error e

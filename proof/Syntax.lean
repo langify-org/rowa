@@ -68,12 +68,6 @@ theorem effSt_ne_effScope (h₁ h₂ : Nat) : effSt h₁ ≠ effScope h₂ := by
   rw [effSt_toList, effScope_toList] at hL
   cases hL
 
-/-- User-declared algebraic effect names are disjoint from built-in `St#...` and `AS#...` region tags. -/
-def IsUserEff (l : String) : Bool :=
-  match l.toList with
-  | 'S' :: 't' :: '#' :: _ => false
-  | 'A' :: 'S' :: '#' :: _ => false
-  | _                      => true
 
 theorem not_isUserEff_effSt (h : Nat) : IsUserEff (effSt h) = false := by
   simp [IsUserEff, effSt_toList]
@@ -173,6 +167,24 @@ theorem WfEffRow.lookup_if_not_notIn {r : Row CoreTy} (l : String)
       simp only [RowNotIn, hneB, Bool.true_and] at hIn
       exact .there hEq (ih hc hwfTl hIn)
 
+theorem WfEffRow.remove {r r' : Row CoreTy} {l : String} {p : CoreTy}
+    (hwf : WfEffRow r) (hrem : RemoveRow l r p r') : WfEffRow r' := by
+  induction hrem with
+  | here => exact hwf.2
+  | there _ _ ih => exact ⟨hwf.1, ih hwf.2⟩
+
+theorem RemoveRow.lookup_other {α : Type} {l l' : String} {r r' : Row α} {v w : α}
+    (hrem : RemoveRow l r v r') (hne : l' ≠ l) (hlk : LookupRow l' r w) : LookupRow l' r' w := by
+  induction hrem with
+  | here =>
+    cases hlk with
+    | here => exact False.elim (hne rfl)
+    | there _ htl => exact htl
+  | there _ _ ih =>
+    cases hlk with
+    | here => exact .here
+    | there hne' htl => exact .there hne' (ih htl)
+
 theorem RowSub.step_wfEffRow {r : Row CoreTy} (l : String)
     (hc : RowClosed r = true) (hwf : WfEffRow r) :
     RowSub r (.extend l (effPayload l) r) := by
@@ -207,30 +219,6 @@ theorem RowSub.append_right_wfEffRow {r₁ r₂ : Row CoreTy}
     obtain ⟨rfl, hwTl⟩ := hw₁
     exact .trans (ih hc₁ hwTl)
       (RowSub.step_wfEffRow l (RowClosed.append hc₁ hc₂) (WfEffRow.append hc₁ hwTl hw₂))
-
-theorem RowSub.append_lub_wfEffRow {r₁ r₂ r₃ : Row CoreTy}
-    (hc₁ : RowClosed r₁ = true) (hw₁ : WfEffRow r₁)
-    (h₁ : RowSub r₁ r₃) (h₂ : RowSub r₂ r₃) :
-    RowSub (appendRow r₁ r₂) r₃ := by
-  induction r₁ with
-  | empty => exact h₂
-  | var _ => cases hc₁
-  | extend l p tl ih =>
-    obtain ⟨rfl, hwTl⟩ := hw₁
-    have hLkL : LookupRow l r₃ (effPayload l) := h₁.lookup .here
-    have hSubTl : RowSub tl r₃ :=
-      .trans (RowSub.step_wfEffRow l hc₁ hwTl) h₁
-    exact .trans (.lift (ih hc₁ hwTl hSubTl)) (.drop_dup hLkL)
-
-theorem RowSub.append_mono_left_wfEffRow {r₁ r₂ r₃ : Row CoreTy}
-    (hc₁ : RowClosed r₁ = true) (hw₁ : WfEffRow r₁)
-    (hc₂ : RowClosed r₂ = true) (hw₂ : WfEffRow r₂)
-    (hc₃ : RowClosed r₃ = true) (hw₃ : WfEffRow r₃)
-    (h : RowSub r₁ r₂) :
-    RowSub (appendRow r₁ r₃) (appendRow r₂ r₃) :=
-  RowSub.append_lub_wfEffRow hc₁ hw₁
-    (.trans h (RowSub.append_left_closed hc₂ r₃))
-    (RowSub.append_right_wfEffRow hc₂ hw₂ hc₃ hw₃)
 
 /-! ### Fixed `RegionFreeTy` / `RegionFreeRow` & Region Well-Formedness (`WfTy` / `WfRow`) -/
 
@@ -837,7 +825,7 @@ theorem RowSub.substTyRow {r₁ r₂ : Row CoreTy}
     exact .step_closed (RowClosed.substTyRow σ_ty σ_row hc)
       (RowNotIn.substTyRow_closed σ_ty σ_row hc hni)
   | step_dup hlk => exact .step_dup (hlk.substTyRow σ_ty σ_row)
-  | drop_dup hlk => exact .drop_dup (hlk.substTyRow σ_ty σ_row)
+  | drop_dup hnu hlk => exact .drop_dup hnu (hlk.substTyRow σ_ty σ_row)
 
 theorem TyEquiv.substTyRow {t₁ t₂ : CoreTy}
     (σ_ty : Nat → CoreTy) (σ_row : Nat → Row CoreTy)
@@ -1083,6 +1071,15 @@ theorem SpawnSafe.not_control_lookup {sig : EffSig} {r : Row CoreTy} {eff : Stri
       · rw [hu] at hNotU; cases hNotU
     | there _ htl => exact ih htl
 
+theorem SpawnSafe.rowCount_control {sig : EffSig} {r : Row CoreTy} {eff : String}
+    (hs : SpawnSafe sig r) (hu : IsUserEff eff = true) (hMode : (sig eff).mode = .control) :
+    rowCount eff r = 0 := by
+  cases hc : rowCount eff r with
+  | zero => rfl
+  | succ n =>
+    obtain ⟨p, hlk⟩ := rowCount_pos_lookup (l := eff) (r := r) (by omega)
+    exact False.elim (hs.not_control_lookup hu hMode hlk)
+
 private theorem substTy_effPayload (σ_ty : Nat → CoreTy) (σ_row : Nat → Row CoreTy) (l : String) :
     substTy σ_ty σ_row (effPayload l) = effPayload l := by
   unfold effPayload
@@ -1192,6 +1189,7 @@ inductive CoreExpr where
   | perform     (eff : String) (arg : CoreExpr)
   | handle      (eff : String) (body retClause opClause : CoreExpr)
   | handleTail  (eff : String) (body opClause : CoreExpr)
+  | mask        (eff : String) (body : CoreExpr)
   | runSt       (fnExpr : CoreExpr)
   | stToken     (h : Nat)
   | refLoc      (h : Nat) (addr : Nat)
@@ -1274,6 +1272,7 @@ def rename (ρ : Nat → Nat) : CoreExpr → CoreExpr
   | .perform eff a            => .perform eff (rename ρ a)
   | .handle eff b retCl opCl  => .handle eff (rename ρ b) (rename ρ retCl) (rename ρ opCl)
   | .handleTail eff b opCl    => .handleTail eff (rename ρ b) (rename (liftRen ρ) opCl)
+  | .mask eff b               => .mask eff (rename ρ b)
   | .runSt f                  => .runSt (rename ρ f)
   | .stToken h                => .stToken h
   | .refLoc h a               => .refLoc h a
@@ -1323,6 +1322,7 @@ def subst (σs : Nat → CoreExpr) : CoreExpr → CoreExpr
   | .perform eff a            => .perform eff (subst σs a)
   | .handle eff b retCl opCl  => .handle eff (subst σs b) (subst σs retCl) (subst σs opCl)
   | .handleTail eff b opCl    => .handleTail eff (subst σs b) (subst (liftSubst σs) opCl)
+  | .mask eff b               => .mask eff (subst σs b)
   | .runSt f                  => .runSt (subst σs f)
   | .stToken h                => .stToken h
   | .refLoc h a               => .refLoc h a
@@ -1395,7 +1395,7 @@ theorem subst_id (e : CoreExpr) {σs : Nat → CoreExpr} (hσ : ∀ i, σs i = .
     rename_i iha ihb
     simp [subst, iha hσ, ihb hσ]
   | fst p | snd p | tyLam p | tyApp p | rowLam p | rowApp p | recSelect p _ | recRestrict p _
-  | inj _ p | absurdVar p | perform _ p | runSt p | refGet p | stFrame _ p
+  | inj _ p | absurdVar p | perform _ p | mask _ p | runSt p | refGet p | stFrame _ p
   | asyncScope p | awaitTask p | scopeFrame _ p =>
     rename_i ih
     simp [subst, ih hσ]
@@ -1440,7 +1440,7 @@ theorem subst_rename (e : CoreExpr) (ρ : Nat → Nat) (σs : Nat → CoreExpr) 
     rename_i iha ihb
     simp [rename, subst, iha, ihb]
   | fst p | snd p | tyLam p | tyApp p | rowLam p | rowApp p | recSelect p _ | recRestrict p _
-  | inj _ p | absurdVar p | perform _ p | runSt p | refGet p | stFrame _ p
+  | inj _ p | absurdVar p | perform _ p | mask _ p | runSt p | refGet p | stFrame _ p
   | asyncScope p | awaitTask p | scopeFrame _ p =>
     rename_i ih
     simp [rename, subst, ih]

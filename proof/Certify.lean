@@ -80,7 +80,17 @@ def main (args : List String) : IO UInt32 := do
           for decl in prog.fns.filter (fun d => only.isEmpty || only.contains d.name) do
             let t0 ← IO.monoMsNow
             let tier ← match certifyDumpFn g decl with
-              | .ok assumptions => pure (if assumptions.any (·.isGap) then "C" else "ok")
+              | .ok assumptions =>
+                  if assumptions.any (·.isGap) then
+                    -- Why the kernel-syntax lowering was refused before the gap-mode fallback.
+                    let why := match lowerDumpFn g decl with
+                      | .error e => e
+                      | .ok passes =>
+                          match (passes true).bind (kernelAccept decl.name) with
+                          | .ok _ => "kernel lowering accepted"
+                          | .error e => e
+                    pure s!"C ({why.take 1500})"
+                  else pure "ok"
               | .error err => pure s!"ERR {err.take 80}"
             let t1 ← IO.monoMsNow
             if t1 - t0 ≥ 200 || tier != "ok" then

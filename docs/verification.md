@@ -54,8 +54,10 @@ The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so
 
 - `perform` is lowered to the kernel construct `perform`. An operation of the form `op<a>(..) -> a` is treated as returning the empty variant, and its perform site is wrapped in `absurdVar`.
 - `handle` is lowered to nested kernel `handle` constructs, one per operation. The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` required by the kernel rule, and `resume` is the lambda-bound continuation.
-- The clause of an inner operation is typed under a row containing the outer labels, and the core calculus has no weakening rule for rows with a variable tail. A function is first lowered entirely into kernel constructs and passed to `checkCalculusExpr`; only if that is rejected is the whole function re-lowered using `handleElim` / `resumeCont` / `lexicalMutCap`. Tiers are per function, so the latter is always tier C.
-- Operations that are themselves type- or row-polymorphic (other than the empty-variant form above), and multi-label handlers whose outer row names a handled effect, are not lowered and remain undischarged gaps.
+- An effect row of the core calculus is a multiset over user labels: a duplicated label is not absorbed (only a duplicated region label is). The calculus has no weakening rule for rows with a variable tail either. A call made inside a handler to a function whose row lacks the handled label is wrapped in the kernel construct `mask`. `mask<L>` skips the innermost handler frame for `L` and adds one `L` to the row of its body. Calls and performs that the clause of an inner operation makes under the outer labels are typed the same way.
+- A function is first lowered entirely into kernel constructs and passed to `checkCalculusExpr`; only if it cannot be lowered or is rejected is the whole function re-lowered using `handleElim` / `resumeCont` / `lexicalMutCap`. Tiers are per function, so the latter is always tier C.
+- Operations that are themselves type- or row-polymorphic (other than the empty-variant form above) are not lowered and remain undischarged gaps.
+- Semantic difference: at run time and in the reference evaluator, the innermost handler is selected by effect name. When a function whose row variable is instantiated with the handled effect is called inside the handler, that handler captures the effect at run time, whereas in the kernel term with `mask` inserted it passes through to the outer handler. Type and effect soundness hold for the kernel term, but the lowering does not preserve meaning in this case.
 - `Boundary.tamper_resume_wrong_type_rejected`: Kernel-computed proof that a `resume` with a value of a type other than the declared one is rejected
 
 ### Lowering of `let mut`
@@ -65,7 +67,8 @@ The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so
 - The scope is wrapped in the kernel construct `handle` with answer type `cellTy -> τ / ε` and operation parameter type `[get(()) | set(cellTy)]`. The whole handler is applied to the initial value.
 - A read is `perform (get ())` and a write is `perform (set v)`; no assumption about the mutable cell is introduced.
 - A cell captured by a closure appears as a label in that closure's effect row. The kernel checker rejects a call from a context whose row lacks the label.
-- A function containing a scope the core calculus cannot type, such as a call to a function with a variable-tailed row inside the cell's scope, falls back to the lowering that uses `lexicalMutCap` and is tier C.
+- A call made inside the scope to a function whose row lacks the cell's label is wrapped in `mask`. At run time the mutable cell is a real cell that the callee cannot touch either, so this insertion agrees with the run-time meaning.
+- A function containing a scope the core calculus cannot type, such as a closure that reads or writes the cell while its row does not record the label, falls back to the lowering that uses `lexicalMutCap` and is tier C.
 - Semantic difference: at run time and in the reference evaluator, a mutable cell outside a multi-shot handler is restored to its value at capture time on every `resume`. In the state-passing handler the state carries over between branches. The cell has the same type in both, so type and effect soundness are unaffected, but the lowering does not preserve meaning here.
 - `Boundary.tamper_let_mut_wrong_write_rejected`: Kernel-computed proof that writing a value of a type other than the cell's type is rejected
 

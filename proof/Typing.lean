@@ -221,6 +221,11 @@ inductive HasType : EffSig → StoreCtx → Ctx → Row CoreTy → CoreExpr → 
       HasType sig S Γ (.extend eff .unit ε) body τ →
       HasType sig S ((sig eff).paramTy :: Γ) ε_cl opCl (sig eff).retTy →
       HasType sig S Γ ε (.handleTail eff body opCl) τ
+  | mask {sig S Γ ε eff body τ} :
+      IsUserEff eff = true →
+      (sig eff).mode = .control →
+      HasType sig S Γ ε body τ →
+      HasType sig S Γ (.extend eff .unit ε) (.mask eff body) τ
   | runSt {sig S Γ ε fnExpr τ} :
       SpawnSafe sig ε →
       WfTy S.regs τ = true →
@@ -350,6 +355,7 @@ theorem HasType.weakenStore {sig : EffSig} {S₁ S₂ : StoreCtx} {Γ : Ctx} {ε
     exact .matchVar (ihs hext) (ihbr hext) (ihrest hext)
   | absurdVar _ ih => exact .absurdVar (ih hext)
   | perform hu hlk _ iha => exact .perform hu hlk (iha hext)
+  | mask hu hm _ ih => exact .mask hu hm (ih hext)
   | handle hu hm _ _ _ ihb ihr iho =>
     exact .handle hu hm (ihb hext) (ihr hext) (iho hext)
   | handleTail hu hm hf hsub _ _ ihb iho =>
@@ -489,7 +495,7 @@ def NoActiveFrames : CoreExpr → Bool
       NoActiveFrames a && NoActiveFrames b
   | .fst p | .snd p | .lam p | .tyLam p | .tyApp p | .rowLam p | .rowApp p
   | .recSelect p _ | .recRestrict p _ | .inj _ p | .absurdVar p
-  | .perform _ p | .runSt p | .refGet p | .asyncScope p | .awaitTask p =>
+  | .perform _ p | .mask _ p | .runSt p | .refGet p | .asyncScope p | .awaitTask p =>
       NoActiveFrames p
   | .ifElse s br rest | .matchVar s _ br rest | .handle _ s br rest =>
       NoActiveFrames s && NoActiveFrames br && NoActiveFrames rest
@@ -714,6 +720,8 @@ theorem HasType.substTyRow {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε : Row Co
     exact .absurdVar (ih σ_ty σ_row hWfTy hWfRow)
   | perform hu hlk _ iha =>
     exact .perform hu (hlk.substTyRow σ_ty σ_row) (iha σ_ty σ_row hWfTy hWfRow)
+  | mask hu hm _ ih =>
+    exact .mask hu hm (ih σ_ty σ_row hWfTy hWfRow)
   | handle hu hm _ _ _ ihb ihr iho =>
     exact .handle hu hm
       (ihb σ_ty σ_row hWfTy hWfRow)
@@ -923,7 +931,7 @@ theorem value_any_eff {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε ε' : Row Cor
   | conv heq _ ih => exact .conv heq (ih hv)
   | add _ _ | ifElse _ _ _ | var _ | fst _ | snd _ | app _ _ _ | letIn _ _ | tailBind _ _ _ _ | tyApp _ _ _ | rowApp _ _ _
   | recSelect _ _ | recRestrict _ _ | matchVar _ _ _ | absurdVar _
-  | perform _ _ _ | handle _ _ _ _ _ | handleTail _ _ _ _ _ _
+  | perform _ _ _ | handle _ _ _ _ _ | handleTail _ _ _ _ _ _ | mask _ _ _
   | runSt _ _ _ _ | refNew _ _ _ | refGet _ _ | refSet _ _ _ | stFrame _ _ _
   | asyncScope _ _ _ _ | spawn _ _ _ _ _ | awaitTask _ _ | scopeFrame _ _ _ =>
     cases hv
@@ -1540,6 +1548,7 @@ theorem rename_typing {sig : EffSig} {S : StoreCtx} {Γ Γ' : Ctx} {ε : Row Cor
       | succ n => exact hρ n t hlk
   | absurdVar _ ih => exact .absurdVar (ih hρ)
   | perform hu hlk _ iha => exact .perform hu hlk (iha hρ)
+  | mask hu hm _ ih => exact .mask hu hm (ih hρ)
   | handle hu hm _ _ _ ihb ihr iho =>
     exact .handle hu hm (ihb hρ) (ihr hρ) (iho hρ)
   | handleTail hu hm hf hsub _ _ ihb iho =>
@@ -1660,7 +1669,7 @@ theorem RowSub.renameTyRow {r₁ r₂ : Row CoreTy}
   | step_closed hc hni =>
     exact .step_closed (RowClosed.renameTyRow ξ_ty ξ_row hc) (RowNotIn.renameTyRow ξ_ty ξ_row hni)
   | step_dup hlk => exact .step_dup (hlk.renameTyRow ξ_ty ξ_row)
-  | drop_dup hlk => exact .drop_dup (hlk.renameTyRow ξ_ty ξ_row)
+  | drop_dup hnu hlk => exact .drop_dup hnu (hlk.renameTyRow ξ_ty ξ_row)
 
 theorem TyEquiv.renameTyRow {t₁ t₂ : CoreTy}
     (ξ_ty ξ_row : Nat → Nat) (heq : TyEquiv t₁ t₂) :
@@ -1768,6 +1777,7 @@ theorem HasType.renameTyRow {sig : EffSig} {S : StoreCtx} {Γ : Ctx} {ε : Row C
     exact .matchVar (ihs ξ_ty ξ_row) (ihbr ξ_ty ξ_row) (ihrest ξ_ty ξ_row)
   | absurdVar _ ih => exact .absurdVar (ih ξ_ty ξ_row)
   | perform hu hlk _ iha => exact .perform hu (hlk.renameTyRow ξ_ty ξ_row) (iha ξ_ty ξ_row)
+  | mask hu hm _ ih => exact .mask hu hm (ih ξ_ty ξ_row)
   | handle hu hm _ _ _ ihb ihr iho =>
     exact .handle hu hm (ihb ξ_ty ξ_row) (ihr ξ_ty ξ_row) (iho ξ_ty ξ_row)
   | handleTail hu hm hf hsub _ _ ihb iho =>
@@ -1932,6 +1942,7 @@ theorem subst_typing {sig : EffSig} {S : StoreCtx} {Γ Γ' : Ctx} {ε : Row Core
         exact rename_typing (hσ n t hlk hext ε') (fun _ _ hlj => hlj)
   | absurdVar _ ih => exact .absurdVar (ih hσ)
   | perform hu hlk _ iha => exact .perform hu hlk (iha hσ)
+  | mask hu hm _ ih => exact .mask hu hm (ih hσ)
   | handle hu hm _ _ _ ihb ihr iho =>
     exact .handle hu hm (ihb hσ) (ihr hσ) (iho hσ)
   | handleTail hu hm hf hsub _ _ ihb iho =>

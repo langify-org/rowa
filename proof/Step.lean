@@ -30,6 +30,7 @@ inductive EvalCtx where
   | performArg      (eff : String) (ctx : EvalCtx)
   | handleCtx       (eff : String) (ctx : EvalCtx) (retClause opClause : CoreExpr)
   | handleTailCtx   (eff : String) (ctx : EvalCtx) (opClause : CoreExpr)
+  | maskCtx         (eff : String) (ctx : EvalCtx)
   | refNewL         (ctx : EvalCtx) (init : CoreExpr)
   | refNewR         (st : CoreExpr) (hv : IsValue st) (ctx : EvalCtx)
   | refGetCtx       (ctx : EvalCtx)
@@ -66,6 +67,7 @@ def EvalCtx.plug : EvalCtx → CoreExpr → CoreExpr
   | .performArg eff c, focus               => .perform eff (c.plug focus)
   | .handleCtx eff c retCl opCl, focus     => .handle eff (c.plug focus) retCl opCl
   | .handleTailCtx eff c opCl, focus       => .handleTail eff (c.plug focus) opCl
+  | .maskCtx eff c, focus                  => .mask eff (c.plug focus)
   | .refNewL c init, focus                 => .refNew (c.plug focus) init
   | .refNewR st _ c, focus                 => .refNew st (c.plug focus)
   | .refGetCtx c, focus                    => .refGet (c.plug focus)
@@ -103,6 +105,7 @@ def EvalCtx.comp : EvalCtx → EvalCtx → EvalCtx
   | .performArg eff c₁, c₂            => .performArg eff (c₁.comp c₂)
   | .handleCtx eff c₁ retCl opCl, c₂  => .handleCtx eff (c₁.comp c₂) retCl opCl
   | .handleTailCtx eff c₁ opCl, c₂    => .handleTailCtx eff (c₁.comp c₂) opCl
+  | .maskCtx eff c₁, c₂               => .maskCtx eff (c₁.comp c₂)
   | .refNewL c₁ init, c₂              => .refNewL (c₁.comp c₂) init
   | .refNewR st hv c₁, c₂             => .refNewR st hv (c₁.comp c₂)
   | .refGetCtx c₁, c₂                 => .refGetCtx (c₁.comp c₂)
@@ -122,7 +125,7 @@ theorem EvalCtx.comp_plug (c₁ c₂ : EvalCtx) (focus : CoreExpr) :
   | appL _ _ ih | appR _ _ _ ih | letL _ _ ih | tailBindL _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
-  | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
+  | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih | maskCtx _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
   | refGetCtx _ ih | refSetL _ _ ih | refSetR _ _ _ ih | stFrameCtx _ _ ih
   | spawnL _ _ ih | spawnR _ _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp [EvalCtx.comp, EvalCtx.plug, ih]
@@ -154,6 +157,7 @@ def EvalCtx.shift (ρ : Nat → Nat) : EvalCtx → EvalCtx
   | .performArg eff c               => .performArg eff (c.shift ρ)
   | .handleCtx eff c retCl opCl     => .handleCtx eff (c.shift ρ) (rename ρ retCl) (rename ρ opCl)
   | .handleTailCtx eff c opCl       => .handleTailCtx eff (c.shift ρ) (rename (liftRen ρ) opCl)
+  | .maskCtx eff c                  => .maskCtx eff (c.shift ρ)
   | .refNewL c init                 => .refNewL (c.shift ρ) (rename ρ init)
   | .refNewR st hv c                => .refNewR (rename ρ st) (isValue_rename ρ hv) (c.shift ρ)
   | .refGetCtx c                    => .refGetCtx (c.shift ρ)
@@ -173,7 +177,7 @@ theorem EvalCtx.rename_plug (ρ : Nat → Nat) (ctx : EvalCtx) (focus : CoreExpr
   | appL _ _ ih | appR _ _ _ ih | letL _ _ ih | tailBindL _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | matchVarCtx _ _ _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
-  | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
+  | handleCtx _ _ _ _ ih | handleTailCtx _ _ _ ih | maskCtx _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
   | refGetCtx _ ih | refSetL _ _ ih | refSetR _ _ _ ih | stFrameCtx _ _ ih
   | spawnL _ _ ih | spawnR _ _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp [EvalCtx.plug, EvalCtx.shift, rename, ih]
@@ -187,7 +191,7 @@ theorem EvalCtx.subst0_shift_plug (w : CoreExpr) (ctx : EvalCtx) (focus : CoreEx
   | appL _ _ ih | appR _ _ _ ih | tyAppCtx _ ih | rowAppCtx _ ih
   | recExtendVal _ _ _ ih | recExtendTail _ _ _ _ ih | recSelectCtx _ _ ih | recRestrictCtx _ _ ih
   | injCtx _ _ ih | absurdVarCtx _ ih | performArg _ _ ih
-  | handleCtx _ _ _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
+  | handleCtx _ _ _ _ ih | maskCtx _ _ ih | refNewL _ _ ih | refNewR _ _ _ ih
   | refGetCtx _ ih | refSetL _ _ ih | refSetR _ _ _ ih | stFrameCtx _ _ ih
   | spawnL _ _ ih | spawnR _ _ _ ih | awaitCtx _ ih | scopeFrameCtx _ _ ih =>
     simp only [subst0] at ih ⊢
@@ -202,42 +206,104 @@ theorem EvalCtx.subst0_shift_plug (w : CoreExpr) (ctx : EvalCtx) (focus : CoreEx
     simp only [subst0] at ih ⊢
     simp [EvalCtx.shift, EvalCtx.plug, subst, ih, subst_liftSubst_shift]
 
-/-- Whether `ctx` already intercepts `eff` via an inner `handle` or `handleTail` frame. -/
-def EvalCtx.handles : EvalCtx → String → Bool
-  | .hole, _                        => false
-  | .addL c _, e                    => c.handles e
-  | .addR _ _ c, e                  => c.handles e
-  | .ifCtx c _ _, e                 => c.handles e
-  | .pairL c _, e                   => c.handles e
-  | .pairR _ _ c, e                 => c.handles e
-  | .fstCtx c, e                    => c.handles e
-  | .sndCtx c, e                    => c.handles e
-  | .appL c _, e                    => c.handles e
-  | .appR _ _ c, e                  => c.handles e
-  | .letL c _, e                    => c.handles e
-  | .tailBindL c _, e               => c.handles e
-  | .tyAppCtx c, e                  => c.handles e
-  | .rowAppCtx c, e                 => c.handles e
-  | .recExtendVal _ c _, e          => c.handles e
-  | .recExtendTail _ _ _ c, e       => c.handles e
-  | .recSelectCtx c _, e            => c.handles e
-  | .recRestrictCtx c _, e          => c.handles e
-  | .injCtx _ c, e                  => c.handles e
-  | .matchVarCtx c _ _ _, e         => c.handles e
-  | .absurdVarCtx c, e              => c.handles e
-  | .performArg _ c, e              => c.handles e
-  | .handleCtx hEff c _ _, e        => (hEff == e) || c.handles e
-  | .handleTailCtx hEff c _, e      => (hEff == e) || c.handles e
-  | .refNewL c _, e                 => c.handles e
-  | .refNewR _ _ c, e               => c.handles e
-  | .refGetCtx c, e                 => c.handles e
-  | .refSetL c _, e                 => c.handles e
-  | .refSetR _ _ c, e               => c.handles e
-  | .stFrameCtx _ c, e              => c.handles e
-  | .spawnL c _, e                  => c.handles e
-  | .spawnR _ _ c, e                => c.handles e
-  | .awaitCtx c, e                  => c.handles e
-  | .scopeFrameCtx _ c, e           => c.handles e
+/-- Effect of a `handle` / `handleTail` frame on the number `n` of handler frames a `perform`
+    still has to skip: a frame for the same label captures it at depth `0` and is skipped otherwise. -/
+def handlerDepth (hit : Bool) : Nat → Option Nat
+  | 0     => if hit then none else some 0
+  | n + 1 => if hit then some n else some (n + 1)
+
+/-- `ctx.free eff k`: a `perform eff` that enters the hole of `ctx` with `k` handler frames still
+    to skip leaves `ctx` with `some k'` frames to skip, or is captured inside `ctx` (`none`).
+    A `mask eff` frame adds one frame to skip; a `handle eff` / `handleTail eff` frame captures at
+    depth `0` and otherwise consumes one. The handler rules fire on `ctx.free eff 0 = some 0`. -/
+def EvalCtx.free : EvalCtx → String → Nat → Option Nat
+  | .hole, _, k                        => some k
+  | .addL c _, e, k                  => c.free e k
+  | .addR _ _ c, e, k                => c.free e k
+  | .ifCtx c _ _, e, k               => c.free e k
+  | .pairL c _, e, k                 => c.free e k
+  | .pairR _ _ c, e, k               => c.free e k
+  | .fstCtx c, e, k                  => c.free e k
+  | .sndCtx c, e, k                  => c.free e k
+  | .appL c _, e, k                  => c.free e k
+  | .appR _ _ c, e, k                => c.free e k
+  | .letL c _, e, k                  => c.free e k
+  | .tailBindL c _, e, k             => c.free e k
+  | .tyAppCtx c, e, k                => c.free e k
+  | .rowAppCtx c, e, k               => c.free e k
+  | .recExtendVal _ c _, e, k        => c.free e k
+  | .recExtendTail _ _ _ c, e, k     => c.free e k
+  | .recSelectCtx c _, e, k          => c.free e k
+  | .recRestrictCtx c _, e, k        => c.free e k
+  | .injCtx _ c, e, k                => c.free e k
+  | .matchVarCtx c _ _ _, e, k       => c.free e k
+  | .absurdVarCtx c, e, k            => c.free e k
+  | .performArg _ c, e, k            => c.free e k
+  | .handleCtx hEff c _ _, e, k        => (c.free e k).bind (handlerDepth (hEff == e))
+  | .handleTailCtx hEff c _, e, k      => (c.free e k).bind (handlerDepth (hEff == e))
+  | .maskCtx mEff c, e, k              => (c.free e k).map (fun n => if mEff == e then n + 1 else n)
+  | .refNewL c _, e, k               => c.free e k
+  | .refNewR _ _ c, e, k             => c.free e k
+  | .refGetCtx c, e, k               => c.free e k
+  | .refSetL c _, e, k               => c.free e k
+  | .refSetR _ _ c, e, k             => c.free e k
+  | .stFrameCtx _ c, e, k            => c.free e k
+  | .spawnL c _, e, k                => c.free e k
+  | .spawnR _ _ c, e, k              => c.free e k
+  | .awaitCtx c, e, k                => c.free e k
+  | .scopeFrameCtx _ c, e, k         => c.free e k
+
+theorem handlerDepth_false (n : Nat) : handlerDepth false n = some n := by
+  cases n <;> rfl
+
+theorem EvalCtx.free_handleCtx_inv {hEff : String} {c : EvalCtx} {retCl opCl : CoreExpr}
+    {e : String} {k k' : Nat}
+    (h : (EvalCtx.handleCtx hEff c retCl opCl).free e k = some k') :
+    ∃ n, c.free e k = some n ∧ handlerDepth (hEff == e) n = some k' := by
+  simp only [EvalCtx.free] at h
+  cases hc : c.free e k with
+  | none => rw [hc] at h; cases h
+  | some n => rw [hc] at h; exact ⟨n, rfl, h⟩
+
+theorem EvalCtx.free_handleTailCtx_inv {hEff : String} {c : EvalCtx} {opCl : CoreExpr}
+    {e : String} {k k' : Nat}
+    (h : (EvalCtx.handleTailCtx hEff c opCl).free e k = some k') :
+    ∃ n, c.free e k = some n ∧ handlerDepth (hEff == e) n = some k' := by
+  simp only [EvalCtx.free] at h
+  cases hc : c.free e k with
+  | none => rw [hc] at h; cases h
+  | some n => rw [hc] at h; exact ⟨n, rfl, h⟩
+
+theorem EvalCtx.free_maskCtx_inv {mEff : String} {c : EvalCtx} {e : String} {k k' : Nat}
+    (h : (EvalCtx.maskCtx mEff c).free e k = some k') :
+    ∃ n, c.free e k = some n ∧ k' = (if mEff == e then n + 1 else n) := by
+  simp only [EvalCtx.free] at h
+  cases hc : c.free e k with
+  | none => rw [hc] at h; cases h
+  | some n =>
+    rw [hc] at h
+    simp only [Option.map_some, Option.some.injEq] at h
+    exact ⟨n, rfl, h.symm⟩
+
+/-- A handler frame that lets a `perform` through leaves one occurrence less to account for. -/
+theorem handlerDepth_rowCount {α : Type} {hEff e : String} {n k' : Nat} {p : α} {r : Row α}
+    (h : handlerDepth (hEff == e) n = some k')
+    (hlt : n < rowCount e (.extend hEff p r)) :
+    k' < rowCount e r := by
+  by_cases hEq : hEff = e
+  · subst hEq
+    simp only [rowCount, ↓reduceIte] at hlt
+    cases n with
+    | zero => simp [handlerDepth] at h
+    | succ m =>
+      simp only [handlerDepth, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at h
+      omega
+  · have hne : e ≠ hEff := fun h' => hEq h'.symm
+    have hb : (hEff == e) = false := by simpa using hEq
+    rw [hb, handlerDepth_false] at h
+    simp only [Option.some.injEq] at h
+    simp only [rowCount, hne, ↓reduceIte, Nat.zero_add] at hlt
+    omega
 
 /-- Whether `ctx` crosses an active linear region delimiter (`stFrameCtx` or `scopeFrameCtx`). -/
 def EvalCtx.crossesRegionFrame : EvalCtx → Bool
@@ -265,6 +331,7 @@ def EvalCtx.crossesRegionFrame : EvalCtx → Bool
   | .performArg _ c            => c.crossesRegionFrame
   | .handleCtx _ c _ _         => c.crossesRegionFrame
   | .handleTailCtx _ c _       => c.crossesRegionFrame
+  | .maskCtx _ c               => c.crossesRegionFrame
   | .refNewL c _               => c.crossesRegionFrame
   | .refNewR _ _ c             => c.crossesRegionFrame
   | .refGetCtx c               => c.crossesRegionFrame
@@ -277,7 +344,8 @@ def EvalCtx.crossesRegionFrame : EvalCtx → Bool
   | .scopeFrameCtx _ _         => true
 
 /-- Wrap a newly spawned fiber expression in the enclosing 1-shot tail-resumptive (`handleTail`)
-    handlers from its `spawn` call site, preserving outside-in lexical handler order. -/
+    handlers from its `spawn` call site, preserving outside-in lexical handler order.
+    `mask` frames are dropped: they mask `.control` labels only, which a fiber cannot perform. -/
 def EvalCtx.wrapTailHandlers : EvalCtx → CoreExpr → CoreExpr
   | .hole, d                        => d
   | .addL c _, d                    => c.wrapTailHandlers d
@@ -303,6 +371,7 @@ def EvalCtx.wrapTailHandlers : EvalCtx → CoreExpr → CoreExpr
   | .performArg _ c, d              => c.wrapTailHandlers d
   | .handleCtx _ c _ _, d           => c.wrapTailHandlers d
   | .handleTailCtx eff c opCl, d    => .handleTail eff (c.wrapTailHandlers d) opCl
+  | .maskCtx _ c, d                 => c.wrapTailHandlers d
   | .refNewL c _, d                 => c.wrapTailHandlers d
   | .refNewR _ _ c, d               => c.wrapTailHandlers d
   | .refGetCtx c, d                 => c.wrapTailHandlers d
@@ -377,7 +446,7 @@ inductive Step : CoreExpr → CoreExpr → Prop where
       Step (.handle eff v retCl opCl) (.app retCl v)
   | handlePerform {eff : String} {ctx : EvalCtx} {v retCl opCl : CoreExpr} :
       IsValue v →
-      ctx.handles eff = false →
+      ctx.free eff 0 = some 0 →
       Step (.handle eff (ctx.plug (.perform eff v)) retCl opCl)
            (.app (.app opCl v)
                  (.lam (.handle eff ((ctx.shift (· + 1)).plug (.var 0))
@@ -388,11 +457,14 @@ inductive Step : CoreExpr → CoreExpr → Prop where
       Step (.handleTail eff v opCl) v
   | handleTailPerform {eff : String} {ctx : EvalCtx} {v opCl : CoreExpr} :
       IsValue v →
-      ctx.handles eff = false →
+      ctx.free eff 0 = some 0 →
       Step (.handleTail eff (ctx.plug (.perform eff v)) opCl)
            (.tailBind (subst0 v opCl)
                       (.handleTail eff ((ctx.shift (· + 1)).plug (.var 0))
                                    (rename (liftRen (· + 1)) opCl)))
+  | maskRet {eff : String} {v : CoreExpr} :
+      IsValue v →
+      Step (.mask eff v) v
   -- Call-by-value congruence rules
   | addL {e₁ e₁' e₂} : Step e₁ e₁' → Step (.add e₁ e₂) (.add e₁' e₂)
   | addR {v₁ e₂ e₂'} : IsValue v₁ → Step e₂ e₂' → Step (.add v₁ e₂) (.add v₁ e₂')
@@ -420,6 +492,7 @@ inductive Step : CoreExpr → CoreExpr → Prop where
       Step b b' → Step (.handle eff b retCl opCl) (.handle eff b' retCl opCl)
   | handleTailStep {eff b b' opCl} :
       Step b b' → Step (.handleTail eff b opCl) (.handleTail eff b' opCl)
+  | maskStep {eff b b'} : Step b b' → Step (.mask eff b) (.mask eff b')
   | refNewL {st st' init} : Step st st' → Step (.refNew st init) (.refNew st' init)
   | refNewR {st init init'} : IsValue st → Step init init' → Step (.refNew st init) (.refNew st init')
   | refGetStep {r r'} : Step r r' → Step (.refGet r) (.refGet r')
@@ -469,6 +542,7 @@ theorem EvalCtx.plug_step (ctx : EvalCtx) {e e' : CoreExpr} (hs : Step e e') :
   | performArg _ _ ih => exact .performArg ih
   | handleCtx _ _ _ _ ih => exact .handleStep ih
   | handleTailCtx _ _ _ ih => exact .handleTailStep ih
+  | maskCtx _ _ ih => exact .maskStep ih
   | refNewL _ _ ih => exact .refNewL ih
   | refNewR _ hv _ ih => exact .refNewR hv ih
   | refGetCtx _ ih => exact .refGetStep ih

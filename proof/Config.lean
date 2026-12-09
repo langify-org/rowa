@@ -1759,21 +1759,22 @@ private theorem threadStep_preservation {sig S cfg st' τ rank rankBound}
       have hNe : (h, nt) ≠ k := by intro hbad; rw [← hbad] at hLt; exact Nat.lt_irrefl _ hLt
       simp [S', lookupAssoc, hNe, hlk]
     have hMapEmpty : ∀ l, IsUserEff l = true → (sig l).mode = .oneShotTail →
-        LookupRow l ε_thr CoreTy.unit → LookupRow l (.extend (effScope h) (CoreTy.region h) .empty) CoreTy.unit := by
-      intro l huL _ hlkOut
+        rowCount l ε_thr ≤ rowCount l (.extend (effScope h) (CoreTy.region h) .empty) := by
+      intro l huL _
       cases owner with
-      | none => rw [hOwner.2.1] at hlkOut; cases hlkOut
+      | none => rw [hOwner.2.1]; exact Nat.zero_le _
       | some tid =>
         obtain ⟨t, _, _, hε, _⟩ := hOwner
-        rw [hε] at hlkOut
-        rcases LookupRow.extend_inv hlkOut with ⟨hStr, _⟩ | ⟨_, hEmp⟩
-        · exact False.elim (userEff_ne_effScope huL t.region hStr)
-        · cases hEmp
+        rw [hε]
+        simp only [rowCount, userEff_ne_effScope huL t.region, ↓reduceIte, Nat.add_zero]
+        exact Nat.zero_le _
+    have hWfTgt : WfEffRow (.extend (effScope h) (CoreTy.region h) .empty) :=
+      ⟨(effPayload_effScope h).symm, trivial⟩
     have hAppTy : HasType sig S' [] ε_th (.app vThunk .unit) τ_val :=
       .app (.refl ε_th) ((value_any_eff hvThunk hvThunkTy).weakenStore hext) .unit
     have hNewTaskTy : HasType sig S' [] (.extend (effScope h) (.region h) .empty) newExpr τ_val :=
       hd.wrapTail h (.extend (effScope h) (.region h) .empty) ε_th S' (.app vThunk .unit) τ_val
-        rfl hext .here hMapEmpty hsFor hsubTh hAppTy
+        rfl hext .here hWfTgt hMapEmpty hsFor hsubTh hAppTy
     have hFocusRefTy : HasType sig S' [] ε_in (.taskRef h nt) τ_in :=
       .conv hTaskEq (.taskRef hInRegs (by simp [S', lookupAssoc]))
     have ht' := hd.replug hext hFocusRefTy
