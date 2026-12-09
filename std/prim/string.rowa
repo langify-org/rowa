@@ -1,6 +1,7 @@
 import { Eq, Ord } from "../trait/cmp.rowa"
-import { Hash } from "../trait/hash.rowa"
 import { Display, Debug } from "../trait/fmt.rowa"
+import { Opt(..) } from "../control/option.rowa"
+import { Result } from "../control/result.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
 
 // std/prim/string.rowa — Core UTF-8 `String` methods and trait implementations
@@ -91,9 +92,156 @@ fn cmpStrBytes(a: String, b: String) -> Int {
   cmpStrBytesAt(a, b, minLen, lenCmp, 0)
 }
 
+fn lastIndexOfLoop(s: String, needle: String, firstByte: Int, nLen: Int, i: Int) -> Int {
+  if i < 0 {
+    -1
+  } else if strByteAtOf(s, i) == firstByte && rangeEqLoop(s, i, needle, nLen, 1) {
+    i
+  } else {
+    lastIndexOfLoop(s, needle, firstByte, nLen, i - 1)
+  }
+}
+
+fn asciiLowerByte(b: Int) -> Int / {} {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn asciiUpperByte(b: Int) -> Int / {} {
+  if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+fn hasUpperAscii(b: Bytes, n: Int) -> Bool / {} {
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(false)
+      } else {
+        let c = b.at(i)
+        if c >= 65 && c <= 90 { Done(true) } else { Next(i + 1) }
+      }
+  })
+}
+
+fn hasLowerAscii(b: Bytes, n: Int) -> Bool / {} {
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(false)
+      } else {
+        let c = b.at(i)
+        if c >= 97 && c <= 122 { Done(true) } else { Next(i + 1) }
+      }
+  })
+}
+
+fn isUtf8Cont(b: Int) -> Bool / {} {
+  b >= 128 && b <= 191
+}
+
+fn decodeScalarAt(raw: Bytes, n: Int, i: Int) -> Opt<{ codePoint: Int, nextIdx: Int }> / {} {
+  if i < 0 || i >= n {
+    None
+  } else {
+    let b0 = raw.at(i)
+    if b0 <= 127 {
+      Some({ codePoint: b0, nextIdx: i + 1 })
+    } else if b0 >= 194 && b0 <= 223 {
+      if i + 1 < n {
+        let b1 = raw.at(i + 1)
+        if isUtf8Cont(b1) {
+          Some({ codePoint: ((b0 & 31) << 6) | (b1 & 63), nextIdx: i + 2 })
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    } else if b0 >= 224 && b0 <= 239 {
+      if i + 2 < n {
+        let b1 = raw.at(i + 1)
+        let b2 = raw.at(i + 2)
+        let validB1 = if b0 == 224 {
+          b1 >= 160 && b1 <= 191
+        } else if b0 == 237 {
+          b1 >= 128 && b1 <= 159
+        } else {
+          isUtf8Cont(b1)
+        }
+        if validB1 && isUtf8Cont(b2) {
+          Some({
+              codePoint: ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63),
+              nextIdx: i + 3
+          })
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    } else if b0 >= 240 && b0 <= 244 {
+      if i + 3 < n {
+        let b1 = raw.at(i + 1)
+        let b2 = raw.at(i + 2)
+        let b3 = raw.at(i + 3)
+        let validB1 = if b0 == 240 {
+          b1 >= 144 && b1 <= 191
+        } else if b0 == 244 {
+          b1 >= 128 && b1 <= 143
+        } else {
+          isUtf8Cont(b1)
+        }
+        if validB1 && isUtf8Cont(b2) && isUtf8Cont(b3) {
+          Some({
+              codePoint: ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63),
+              nextIdx: i + 4
+          })
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  }
+}
+
 pub impl String {
   pub fn fromByte(b: Int) -> String { Bytes.one(b).toStr() }
   pub fn fromBytes(b: Bytes) -> String { b.toStr() }
+  pub fn tryFromBytes(b: Bytes) -> Result<String, String> { b.tryToStr() }
+  pub fn tryFromCodePoint(cp: Int) -> Opt<String> {
+    if cp < 0 || (cp >= 55296 && cp <= 57343) || cp > 1114111 {
+      None
+    } else if cp <= 127 {
+      Some(Bytes.one(cp).toStr())
+    } else if cp <= 2047 {
+      Some(Bytes.tabulate(2, fn(i) => {
+            if i == 0 { 192 | (cp >> 6) } else { 128 | (cp & 63) }
+        }).toStr())
+    } else if cp <= 65535 {
+      Some(Bytes.tabulate(3, fn(i) => {
+            if i == 0 {
+              224 | (cp >> 12)
+            } else if i == 1 {
+              128 | ((cp >> 6) & 63)
+            } else {
+              128 | (cp & 63)
+            }
+        }).toStr())
+    } else {
+      Some(Bytes.tabulate(4, fn(i) => {
+            if i == 0 {
+              240 | (cp >> 18)
+            } else if i == 1 {
+              128 | ((cp >> 12) & 63)
+            } else if i == 2 {
+              128 | ((cp >> 6) & 63)
+            } else {
+              128 | (cp & 63)
+            }
+        }).toStr())
+    }
+  }
   pub fn repeatByte(byteVal: Int, count: Int) -> String {
     if count <= 0 { "" } else { repeatStrLoop(Bytes.one(byteVal).toStr(), count, "") }
   }
@@ -126,6 +274,17 @@ pub impl String {
       indexOfLoop(self, needle, strByteAtOf(needle, 0), strLenOf(self) - nLen, nLen, 0)
     }
   }
+  pub fn lastIndexOf(self, needle: String) -> Int {
+    let sLen = strLenOf(self)
+    let nLen = strLenOf(needle)
+    if nLen == 0 {
+      sLen
+    } else if nLen > sLen {
+      -1
+    } else {
+      lastIndexOfLoop(self, needle, strByteAtOf(needle, 0), nLen, sLen - nLen)
+    }
+  }
   pub fn contains(self, needle: String) -> Bool {
     let nLen = strLenOf(needle)
     if nLen == 0 {
@@ -133,6 +292,44 @@ pub impl String {
     } else {
       indexOfLoop(self, needle, strByteAtOf(needle, 0), strLenOf(self) - nLen, nLen, 0) >= 0
     }
+  }
+  pub fn toAsciiLower(self) -> String {
+    let raw = rawStrToBytes(self)
+    let n = raw.len()
+    if !hasUpperAscii(raw, n) {
+      self
+    } else {
+      Bytes.tabulate(n, fn(i) => asciiLowerByte(raw.at(i))).toStr()
+    }
+  }
+  pub fn toAsciiUpper(self) -> String {
+    let raw = rawStrToBytes(self)
+    let n = raw.len()
+    if !hasLowerAscii(raw, n) {
+      self
+    } else {
+      Bytes.tabulate(n, fn(i) => asciiUpperByte(raw.at(i))).toStr()
+    }
+  }
+  pub fn eqIgnoreAsciiCase(self, other: String) -> Bool {
+    let n = strLenOf(self)
+    if n != strLenOf(other) {
+      false
+    } else {
+      loop(0, fn(i) => {
+          if i >= n {
+            Done(true)
+          } else if asciiLowerByte(strByteAtOf(self, i)) != asciiLowerByte(strByteAtOf(other, i)) {
+            Done(false)
+          } else {
+            Next(i + 1)
+          }
+      })
+    }
+  }
+  pub fn decodeUtf8At(self, byteIdx: Int) -> Opt<{ codePoint: Int, nextIdx: Int }> {
+    let raw = rawStrToBytes(self)
+    decodeScalarAt(raw, raw.len(), byteIdx)
   }
   pub fn repeat(self, count: Int) -> String {
     if count <= 0 || strLenOf(self) == 0 { "" } else { repeatStrLoop(self, count, "") }
@@ -145,19 +342,6 @@ pub impl Eq for String {
 
 pub impl Ord for String {
   fn cmp(self, other: String) -> Int { cmpStrBytes(self, other) }
-}
-
-pub impl Hash for String {
-  fn hash(self) -> Int {
-    let n = strLenOf(self)
-    loop({ i: 0, h: -2128831035 }, fn(st) => {
-        if st.i >= n {
-          Done(st.h)
-        } else {
-          Next({ i: st.i + 1, h: (st.h ^ strByteAtOf(self, st.i)) * 16777619 })
-        }
-    })
-  }
 }
 
 pub impl Display for String {

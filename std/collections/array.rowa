@@ -1,7 +1,7 @@
 import { Eq, Ord } from "../trait/cmp.rowa"
-import { Hash } from "../trait/hash.rowa"
 import { Debug } from "../trait/fmt.rowa"
 import { Opt(..) } from "../control/option.rowa"
+import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
 
 // std/collections/array.rowa — Immutable WasmGC Array methods and trait implementations
@@ -239,8 +239,51 @@ fn mergeSort(xs: Array<a>, lt: (a, a) -> Bool) -> Array<a> {
   }
 }
 
+fn tabulateLoop<a>(count: Int, f, i: Int, acc: Array<a>) -> Array<a> {
+  if i >= count {
+    acc
+  } else {
+    tabulateLoop(count, f, i + 1, arrayPush(acc, f(i)))
+  }
+}
+
+fn flatMapLoop<a, b>(xs: Array<a>, f, i: Int, acc: Array<b>) -> Array<b> {
+  if i >= rawArrLen(xs) {
+    acc
+  } else {
+    flatMapLoop(xs, f, i + 1, arrayConcat(acc, f(xs[i])))
+  }
+}
+
+fn zipLoop<a, b>(xs: Array<a>, ys: Array<b>, limit: Int, i: Int, acc: Array<(a, b)>) -> Array<(a, b)> / {} {
+  if i >= limit {
+    acc
+  } else {
+    zipLoop(xs, ys, limit, i + 1, arrayPush(acc, (xs[i], ys[i])))
+  }
+}
+
+fn binarySearchLoop<a: Ord>(xs: Array<a>, target: a, lo: Int, hi: Int) -> Result<Int, Int> {
+  if lo >= hi {
+    Err(lo)
+  } else {
+    let mid = lo + ((hi - lo) >> 1)
+    let c = xs[mid].cmp(target)
+    if c == 0 {
+      Ok(mid)
+    } else if c < 0 {
+      binarySearchLoop(xs, target, mid + 1, hi)
+    } else {
+      binarySearchLoop(xs, target, lo, mid)
+    }
+  }
+}
+
 pub impl<a> Array<a> {
   pub fn fill(count: Int, elem: a) -> Array<a> { arrayFill(count, elem) }
+  pub fn tabulate(count: Int, f) -> Array<a> {
+    if count <= 0 { [] } else { tabulateLoop(count, f, 0, []) }
+  }
   pub fn len(self) -> Int { rawArrLen(self) }
   pub fn isEmpty(self) -> Bool { rawArrLen(self) == 0 }
   pub fn push(self, item: a) -> Array<a> { arrayPush(self, item) }
@@ -253,6 +296,13 @@ pub impl<a> Array<a> {
   }
   pub fn map(self, f) { mapLoop(self, f, 0, []) }
   pub fn mapIdx(self, f) { mapIdxLoop(self, f, 0, []) }
+  pub fn flatMap(self, f) { flatMapLoop(self, f, 0, []) }
+  pub fn zip<b>(self, other: Array<b>) -> Array<(a, b)> {
+    let na = rawArrLen(self)
+    let nb = rawArrLen(other)
+    let lim = if na < nb { na } else { nb }
+    zipLoop(self, other, lim, 0, [])
+  }
   pub fn filter(self, pred) { filterLoop(self, pred, 0, []) }
   pub fn fold(self, init, f) { foldLoop(self, init, f, 0) }
   pub fn each(self, f) -> Unit { eachLoop(self, f, 0) }
@@ -277,6 +327,9 @@ pub impl<a> Array<a> {
   }
   pub fn sortBy(self, lt: (a, a) -> Bool) -> Array<a> {
     mergeSort(self, lt)
+  }
+  pub fn binarySearch<a: Ord>(self, target: a) -> Result<Int, Int> {
+    binarySearchLoop(self, target, 0, rawArrLen(self))
   }
 }
 
@@ -317,19 +370,6 @@ fn arrCmpAt(a: Array<a>, b: Array<a>, na: Int, nb: Int, i: Int) -> Int {
 pub impl<a: Ord> Ord for Array<a> {
   fn cmp(self, other: Array<a>) -> Int {
     arrCmpAt(self, other, rawArrLen(self), rawArrLen(other), 0)
-  }
-}
-
-pub impl<a: Hash> Hash for Array<a> {
-  fn hash(self) -> Int {
-    let n = rawArrLen(self)
-    loop({ i: 0, h: -2128831035 ^ n }, fn(st) => {
-        if st.i >= n {
-          Done(st.h)
-        } else {
-          Next({ i: st.i + 1, h: (st.h * 16777619) ^ self[st.i].hash() })
-        }
-    })
   }
 }
 

@@ -1,5 +1,6 @@
 import { Opt(..), Result(..), Step(..), loop, ByteSeq, Map } from "std"
 import {
+  spawnBackground,
   both,
   getArgs,
   getEnvVar,
@@ -20,6 +21,14 @@ import {
   insecureSeed,
   readFile,
   writeFile,
+  writeBytesNoFollow,
+  pathExists,
+  fileSize,
+  createDir,
+  createDirAll,
+  removeFile,
+  removeDir,
+  renameFile,
   isDirectory,
   readDir,
   collectFilesWithExt
@@ -29,9 +38,12 @@ import {
   HttpResponseSpec,
   specText,
   intoWasiResponse,
+  openStreamingResponse,
   readWasiResponse,
+  readWasiResponseBounded,
   withResponseHeaders,
-  sendHttpRequest
+  sendHttpRequest,
+  sendStreamingHttpRequest
 } from "std/wasi/http"
 import {
   withVirtualClock,
@@ -181,6 +193,22 @@ pub fn testMemFsAndChaosFaultInjection() -> Bool {
           let srcIsDir = isDirectory("src").unwrapOr(false)
           let topEntries = readDir(".").unwrapOr([])
           let rowaFiles = collectFilesWithExt(["src"], ".rowa").unwrapOr([])
+
+          // Atomic vault-style persistence workflow: createDirAll -> writeBytesNoFollow (.tmp) -> renameFile -> fileSize -> removeFile -> removeDir
+          let atomicOk =
+          createDirAll("vault/sub").isOk() &&
+          createDirAll("vault/sub").isOk() &&
+          writeBytesNoFollow("vault/sub/state.sealed.tmp", Bytes.fromStr("OBV1-SEALED")).isOk() &&
+          renameFile("vault/sub/state.sealed.tmp", "vault/sub/state.sealed").isOk() &&
+          !pathExists("vault/sub/state.sealed.tmp") &&
+          pathExists("vault/sub/state.sealed") &&
+          fileSize("vault/sub/state.sealed") == Ok(11L) &&
+          readFile("vault/sub/state.sealed") == Ok("OBV1-SEALED") &&
+          removeFile("vault/sub/state.sealed").isOk() &&
+          !pathExists("vault/sub/state.sealed") &&
+          createDir("vault/empty_dir").isOk() &&
+          removeDir("vault/empty_dir").isOk()
+
           {
             mainOk: mainTxt == "pub fn a() -> Int { 1 }",
             writeOk: writeOk,
@@ -190,7 +218,8 @@ pub fn testMemFsAndChaosFaultInjection() -> Bool {
             missingErr: missingErr,
             srcIsDir: srcIsDir,
             topCount: topEntries.len(),
-            discovered: String.join(rowaFiles, ",")
+            discovered: String.join(rowaFiles, ","),
+            atomicOk: atomicOk
           }
       })
   })
@@ -211,6 +240,7 @@ pub fn testMemFsAndChaosFaultInjection() -> Bool {
       r.srcIsDir &&
       r.topCount >= 3 &&
       r.discovered == "src/gen/out.rowa,src/main.rowa,src/sub/util.rowa" &&
+      r.atomicOk &&
       persisted
     }
   }
@@ -275,7 +305,32 @@ pub fn testMockHttpChaosRetryAndVirtualBackoff() -> Bool {
               }
             }
           }
-          (finalResp, augOk)
+          // Verify streaming SSE-style response writer, bounded body rejection, and streaming client reader
+          let streamAndBoundedOk = match openStreamingResponse(200, [("content-type", "text/event-stream")]) {
+            Err(_) => false,
+            Ok(sw) => {
+              spawnBackground(fn() => {
+                  let _ = sw.bodyTx.writeBytes(Bytes.fromStr("data: one\n\n"))
+                  let _ = sw.bodyTx.writeBytes(Bytes.fromStr("data: two\n\n"))
+                  sw.finish()
+              })
+              match readWasiResponseBounded(sw.response, 64) {
+                Err(_) => false,
+                Ok(sp) => sp.status == 200 && sp.body.toStr() == "data: one\n\ndata: two\n\n"
+              }
+            }
+          } && (match intoWasiResponse(specText(200, "0123456789abcdef")) {
+              Err(_) => false,
+              Ok(bigResp) => readWasiResponseBounded(bigResp, 8).isErr()
+          }) && (match sendStreamingHttpRequest(postSpec) {
+              Err(_) => false,
+              Ok(stResp) => {
+                let firstChunk = stResp.bodyRx.readBytes(1024).toStr()
+                let finOk = stResp.finish().isOk()
+                stResp.status == 201 && firstChunk.startsWith("accepted:") && finOk
+              }
+          })
+          (finalResp, augOk && streamAndBoundedOk)
         }
       )
   })
@@ -290,13 +345,13 @@ pub fn testMockHttpChaosRetryAndVirtualBackoff() -> Bool {
     },
     Err(_) => false
   }
-  // Virtual elapsed time: 120ms + 500ms + 80ms + 1000ms + 35ms = 1735ms (1,735,000,000ns)
+  // Virtual elapsed time: 120ms + 500ms + 80ms + 1000ms + 35ms + 35ms (streaming call #3) = 1770ms (1,770,000,000ns)
   clientOk &&
   httpRun.result.1 &&
-  httpRun.requests.len() == 3 &&
+  httpRun.requests.len() == 4 &&
   httpRun.requests[0].authorityOpt == Some("api.virtual.internal") &&
   httpRun.requests[2].body.toStr() == "payload-42" &&
-  clockRun.elapsedNs == 1735000000L
+  clockRun.elapsedNs == 1770000000L
 }
 
 pub fn testUnifiedChannelsAndMethods() -> Bool {

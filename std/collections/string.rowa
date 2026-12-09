@@ -1,4 +1,7 @@
-// std/collections/string.rowa — Array-backed UTF-8 String methods (`join`, `split`)
+import { Opt(..) } from "../control/option.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// std/collections/string.rowa — Array-backed UTF-8 String methods (`join`, `split`, `lines`, `codePoints`)
 
 fn joinRange(xs: Array<String>, sep: String, lo: Int, hi: Int) -> String {
   let count = hi - lo
@@ -62,5 +65,47 @@ pub impl String {
     } else {
       splitSepLoop(self, sep, sep.byteAt(0), self.len(), sepLen, 0, 0, [])
     }
+  }
+  pub fn splitOnce(self, sep: String) -> Opt<(String, String)> {
+    let idx = self.indexOf(sep)
+    if idx < 0 {
+      None
+    } else {
+      Some((self.slice(0, idx), self.slice(idx + sep.len(), self.len())))
+    }
+  }
+  pub fn lines(self) -> Array<String> {
+    let n = self.len()
+    if n == 0 {
+      []
+    } else {
+      loop({ start: 0, i: 0, acc: [] }, fn(st) => {
+          if st.i >= n {
+            if st.start < n {
+              Done(st.acc.push(self.slice(st.start, n)))
+            } else {
+              Done(st.acc)
+            }
+          } else if self.byteAt(st.i) == 10 {
+            let lineEnd = if st.i > st.start && self.byteAt(st.i - 1) == 13 { st.i - 1 } else { st.i }
+            Next({ start: st.i + 1, i: st.i + 1, acc: st.acc.push(self.slice(st.start, lineEnd)) })
+          } else {
+            Next({ ...st, i: st.i + 1 })
+          }
+      })
+    }
+  }
+  pub fn codePoints(self) -> Array<Int> {
+    let n = self.len()
+    loop({ i: 0, acc: [] }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else {
+          match self.decodeUtf8At(st.i) {
+            Some(dec) => Next({ i: dec.nextIdx, acc: st.acc.push(dec.codePoint) }),
+            None => Next({ i: st.i + 1, acc: st.acc.push(65533) })
+          }
+        }
+    })
   }
 }

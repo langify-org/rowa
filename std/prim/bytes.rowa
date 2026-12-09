@@ -1,5 +1,5 @@
 import { Eq, Ord } from "../trait/cmp.rowa"
-import { Hash } from "../trait/hash.rowa"
+import { Result(..) } from "../control/result.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
 
 // std/prim/bytes.rowa — Core immutable WasmGC `Bytes` (`(array (mut i8))`) primitives and builders
@@ -97,6 +97,81 @@ fn cmpBytesAt(a: Bytes, b: Bytes, la: Int, lb: Int, i: Int) -> Int {
   }
 }
 
+fn isContByte(b: Int) -> Bool / {} {
+  b >= 128 && b <= 191
+}
+
+fn validateUtf8At(b: Bytes, n: Int) -> Bool / {} {
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(true)
+      } else {
+        let b0 = rawBytesGet(b, i)
+        if b0 <= 127 {
+          Next(i + 1)
+        } else if b0 >= 194 && b0 <= 223 {
+          if i + 1 < n && isContByte(rawBytesGet(b, i + 1)) {
+            Next(i + 2)
+          } else {
+            Done(false)
+          }
+        } else if b0 == 224 {
+          if i + 2 < n {
+            let b1 = rawBytesGet(b, i + 1)
+            let b2 = rawBytesGet(b, i + 2)
+            if b1 >= 160 && b1 <= 191 && isContByte(b2) { Next(i + 3) } else { Done(false) }
+          } else {
+            Done(false)
+          }
+        } else if (b0 >= 225 && b0 <= 236) || (b0 >= 238 && b0 <= 239) {
+          if i + 2 < n && isContByte(rawBytesGet(b, i + 1)) && isContByte(rawBytesGet(b, i + 2)) {
+            Next(i + 3)
+          } else {
+            Done(false)
+          }
+        } else if b0 == 237 {
+          if i + 2 < n {
+            let b1 = rawBytesGet(b, i + 1)
+            let b2 = rawBytesGet(b, i + 2)
+            if b1 >= 128 && b1 <= 159 && isContByte(b2) { Next(i + 3) } else { Done(false) }
+          } else {
+            Done(false)
+          }
+        } else if b0 == 240 {
+          if i + 3 < n {
+            let b1 = rawBytesGet(b, i + 1)
+            if b1 >= 144 && b1 <= 191 && isContByte(rawBytesGet(b, i + 2)) && isContByte(rawBytesGet(b, i + 3)) {
+              Next(i + 4)
+            } else {
+              Done(false)
+            }
+          } else {
+            Done(false)
+          }
+        } else if b0 >= 241 && b0 <= 243 {
+          if i + 3 < n && isContByte(rawBytesGet(b, i + 1)) && isContByte(rawBytesGet(b, i + 2)) && isContByte(rawBytesGet(b, i + 3)) {
+            Next(i + 4)
+          } else {
+            Done(false)
+          }
+        } else if b0 == 244 {
+          if i + 3 < n {
+            let b1 = rawBytesGet(b, i + 1)
+            if b1 >= 128 && b1 <= 143 && isContByte(rawBytesGet(b, i + 2)) && isContByte(rawBytesGet(b, i + 3)) {
+              Next(i + 4)
+            } else {
+              Done(false)
+            }
+          } else {
+            Done(false)
+          }
+        } else {
+          Done(false)
+        }
+      }
+  })
+}
+
 pub impl Bytes {
   pub fn empty() -> Bytes { bytesEmpty() }
   pub fn one(byteVal: Int) -> Bytes { bytesOne(byteVal) }
@@ -143,6 +218,14 @@ pub impl Bytes {
   pub fn slice(self, startIdx: Int, endIdx: Int) -> Bytes { bytesSlice(self, startIdx, endIdx) }
   pub fn concat(self, other: Bytes) -> Bytes { bytesConcat(self, other) }
   pub fn toStr(self) -> String { rawBytesToStr(self) }
+  pub fn isValidUtf8(self) -> Bool { validateUtf8At(self, rawBytesLen(self)) }
+  pub fn tryToStr(self) -> Result<String, String> {
+    if validateUtf8At(self, rawBytesLen(self)) {
+      Ok(rawBytesToStr(self))
+    } else {
+      Err("invalid UTF-8 byte sequence")
+    }
+  }
 }
 
 pub impl Eq for Bytes {
@@ -152,18 +235,5 @@ pub impl Eq for Bytes {
 pub impl Ord for Bytes {
   fn cmp(self, other: Bytes) -> Int {
     cmpBytesAt(self, other, rawBytesLen(self), rawBytesLen(other), 0)
-  }
-}
-
-pub impl Hash for Bytes {
-  fn hash(self) -> Int {
-    let n = rawBytesLen(self)
-    loop({ i: 0, h: -2128831035 }, fn(st) => {
-        if st.i >= n {
-          Done(st.h)
-        } else {
-          Next({ i: st.i + 1, h: (st.h ^ rawBytesGet(self, st.i)) * 16777619 })
-        }
-    })
   }
 }

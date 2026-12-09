@@ -1,6 +1,6 @@
 # rowa
 
-> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language.md`](./docs/language.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Agents: [`AGENTS.md`](./AGENTS.md)
+> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language.md`](./docs/language.md) | Stdlib: [`docs/stdlib.md`](./docs/stdlib.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Agents: [`AGENTS.md`](./AGENTS.md)
 
 Self-hosted language unifying data structures and direct-style algebraic effects under Scoped Row Polymorphism, compiling directly to Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) and WebAssembly Component Model / WASI 0.3 (`@0.3.0`) components.
 
@@ -45,9 +45,9 @@ nix flake check
 .
 ├── flake.nix                     # Entrypoint for `lib` (Nix build system), `packages` (`rowac`), `apps` (`promote`, `sync-wit`), parallel `checks.*`, and `devShells`
 ├── nix/                          # Declarative build system and verification DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `stages.nix`, `checks.nix`)
-├── docs/                         # Domain philosophies and trust boundary (language, verification, documentation)
+├── docs/                         # Domain philosophies and trust boundary (language, stdlib, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
-├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`, `sha256.rowa`)
+├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
 ├── src/                          # Self-hosted compiler, linker, and tooling (27 modules, Layer 0 -> Layer 7 unidirectional DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag effect, demangler
 │   ├── frontend/                 # Layer 1: Surface AST, shared lexer primitives, parser
@@ -82,14 +82,15 @@ nix flake check
 │   │   ├── fmt.rowa              #   Comment-preserving, idempotent formatter (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
 │   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` entrypoint
-├── std/                          # Self-contained standard library (6-layer unidirectional DAG; public entrypoints: "std", "std/encoding/json", "std/wasi", "std/wasi/http", "std/wasi/sockets", "std/wasi/mock")
+├── std/                          # Pure-Rowa standard library over 48 single-use Wasm primitives (unidirectional DAG + on-demand loading)
 │   ├── mod.rowa                  #   "std" re-export entrypoint
-│   ├── trait/                    #   Layer 1: Core trait contracts (`cmp.rowa`, `hash.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
-│   ├── prim/                     #   Layer 2: Scalar implementations (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
-│   ├── control/                  #   Layer 3: Control, state, reader, and coinductive loops (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `state.rowa`, `reader.rowa`)
-│   ├── collections/              #   Layer 4: Collections (`array.rowa`, `bytes.rowa`, `string.rowa`, `map.rowa`, `set.rowa`)
-│   ├── encoding/                 #   Layer 5: Data encodings (`json.rowa` — "std/encoding/json")
-│   └── wasi/                     #   Layer 6: WASI 0.3 and pure virtualization kit (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)
+│   ├── trait/                    #   Layer 1: Core trait contracts (`cmp.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Display`, `Debug`)
+│   ├── prim/                     #   Layer 2: Primitive implementations (`unit.rowa`, `bool.rowa`, `bytes.rowa`, `string.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
+│   ├── control/                  #   Layer 3: Control, scoped regions, and cleanup (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `st.rowa`, `state.rowa`, `reader.rowa`)
+│   ├── collections/              #   Layer 4: Persistent collections (`array.rowa`, `bytes.rowa`, `string.rowa`, `deque.rowa`, `map.rowa`, `set.rowa`)
+│   ├── encoding/                 #   Layer 5a: Frozen RFC data formats (`hex.rowa`, `base64.rowa`, `json.rowa`)
+│   ├── crypto/                   #   Layer 5b: Pure-Rowa ARX cryptography and hashing (`subtle.rowa`, `sha256.rowa`, `hmac.rowa`, `hkdf.rowa`, `chacha20poly1305.rowa`)
+│   └── wasi/                     #   Layer 6: Thin WASI 0.3 bindings and pure virtualization kit (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)
 ├── examples/                     # Showcase, algebraic-effect & model-checking patterns, WASI 0.3 HTTP service + middleware, webapp examples
 └── tests/                        # 100% Pure Rowa verification suite (executed in parallel by `nix/checks.nix`)
     ├── unit/                     #   Language, standard library, and `std/wasi/mock` unit tests (`rowac test`)

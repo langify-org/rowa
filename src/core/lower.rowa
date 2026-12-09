@@ -24,7 +24,7 @@ import {
 //
 // Responsibilities:
 // 1. Desugars `TProgram` into `CoreProgram` (`TEBuiltin(String)` -> `PrimOp`, operators -> `CPrim`).
-// 2. Resolves concrete `TETraitCall`s and synthesizes structural `Eq`/`Ord`/`Hash`/`Debug` derivations
+// 2. Resolves concrete `TETraitCall`s and synthesizes structural `Eq`/`Ord`/`Debug` derivations
 //    for closed records, tuples, and variants right in `src/core/`, keeping `src/codegen/` trait-free.
 // 3. Performs Leijen's Row-Polymorphic Slack Elimination (`stripSlackRowVarsCore`) at the Core level.
 // 4. Serializes `CoreProgram` into deterministic JSON (`coreProgramToJson`) for `rowac dump-core` -> Lean 4.
@@ -153,14 +153,6 @@ fn buildStructuralTraitCoreExpr(
             CLet(cv, cmpF, TInt, CIf(CPrim(PBin(OpNeq), [CVar(cv, TInt), CLit(CLInt(0))], TBool), CVar(cv, TInt), rest, TInt), TInt)
         })
         CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, body, TInt), TInt)
-      } else if trName == "Hash" && mName == "hash" && args.len() == 1 {
-        let v0 = freshCoreVar("__sr0")
-        let e0 = CVar(v0, closedSelf)
-        let body = fields.fold(CLit(CLInt(5381)), fn(acc, f) => {
-            let hF = resolveOrDeferTraitCall("Hash", "hash", f.ty, [], [], [CField(e0, f.label, f.ty)], REmpty, TInt)
-            CPrim(PBin(OpBitXor), [CPrim(PBin(OpMul), [acc, CLit(CLInt(33))], TInt), hF], TInt)
-        })
-        CLet(v0, args[0], closedSelf, body, TInt)
       } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
         let v0 = freshCoreVar("__sr0")
         let e0 = CVar(v0, closedSelf)
@@ -198,8 +190,6 @@ fn buildStructuralTraitCoreExpr(
         } else if trName == "Ord" && mName == "cmp" && args.len() == 2 {
           let v1 = freshCoreVar("__sv1")
           CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CLit(CLInt(0)), TInt), TInt)
-        } else if trName == "Hash" && mName == "hash" && args.len() == 1 {
-          CLet(v0, args[0], closedSelf, CLit(CLInt(0)), TInt)
         } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
           CLet(v0, args[0], closedSelf, CLit(CLStr("[]")), TStr)
         } else {
@@ -250,17 +240,6 @@ fn buildStructuralTraitCoreExpr(
             }
         })
         CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CMatch(e0, arms, TInt), TInt), TInt)
-      } else if trName == "Hash" && mName == "hash" && args.len() == 1 {
-        let v0 = freshCoreVar("__sv0")
-        let e0 = CVar(v0, closedSelf)
-        let arms = cases.mapIdx(fn(idx, c) => {
-            let p0 = freshCoreVar("__svp0")
-            let tagHash = CPrim(PBin(OpBitXor), [CPrim(PBin(OpMul), [CLit(CLInt(5381)), CLit(CLInt(33))], TInt), CLit(CLInt(idx + 1))], TInt)
-            let hP = resolveOrDeferTraitCall("Hash", "hash", c.ty, [], [], [CVar(p0, c.ty)], REmpty, TInt)
-            let bodyH = CPrim(PBin(OpBitXor), [CPrim(PBin(OpMul), [tagHash, CLit(CLInt(33))], TInt), hP], TInt)
-            { pat: CPVariant(closedSelf, c.label, CPVar(p0, c.ty), c.ty), guard: None, body: bodyH }
-        })
-        CLet(v0, args[0], closedSelf, CMatch(e0, arms, TInt), TInt)
       } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
         let v0 = freshCoreVar("__sv0")
         let e0 = CVar(v0, closedSelf)

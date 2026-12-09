@@ -1,4 +1,4 @@
-import { Eq } from "../trait/cmp.rowa"
+import { Eq, Ord } from "../trait/cmp.rowa"
 import { Debug } from "../trait/fmt.rowa"
 import { Fail } from "./fail.rowa"
 import { Opt(..) } from "./option.rowa"
@@ -15,6 +15,33 @@ pub fn tryResult(f) {
     Ok(f())
   } with {
     Fail.fail(err) => Err(err)
+  }
+}
+
+pub fn bracket(acquire, release, use) {
+  let resource = acquire()
+  match tryResult(fn() => use(resource)) {
+    Ok(val) => {
+      release(resource)
+      val
+    },
+    Err(err) => {
+      release(resource)
+      Fail.fail(err)
+    }
+  }
+}
+
+pub fn ensuring(body, cleanup) {
+  match tryResult(body) {
+    Ok(val) => {
+      cleanup()
+      val
+    },
+    Err(err) => {
+      cleanup()
+      Fail.fail(err)
+    }
   }
 }
 
@@ -93,6 +120,17 @@ pub impl<a: Eq, e: Eq> Eq for Result<a, e> {
       (Ok(x), Ok(y)) => x.eq(y),
       (Err(e1), Err(e2)) => e1.eq(e2),
       _ => false
+    }
+  }
+}
+
+pub impl<a: Ord, e: Ord> Ord for Result<a, e> {
+  fn cmp(self, other: Result<a, e>) -> Int {
+    match (self, other) {
+      (Ok(x), Ok(y)) => x.cmp(y),
+      (Ok(_), Err(_)) => -1,
+      (Err(_), Ok(_)) => 1,
+      (Err(e1), Err(e2)) => e1.cmp(e2)
     }
   }
 }

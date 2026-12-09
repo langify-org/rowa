@@ -2,6 +2,7 @@ import { Environment } from "wasi:cli@0.3.0"
 import { Preopens } from "wasi:filesystem@0.3.0"
 import {
   Descriptor,
+  DescriptorStat,
   DescriptorType,
   ErrorCode as FsError,
   PathFlags,
@@ -218,6 +219,166 @@ pub fn writeBytes(path: String, data: Bytes) -> Result<Unit, String> {
 
 pub fn writeFile(path: String, content: String) -> Result<Unit, String> {
   writeBytes(path, content.toBytes())
+}
+
+pub fn writeBytesNoFollow(path: String, data: Bytes) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot write '" ++ path ++ "': no matching WASI preopen directory (pass '--dir=. --dir=/')"),
+    Some((dirDesc, relPath)) => {
+      let pf: PathFlags = { symlinkFollow: false }
+      let of: OpenFlags = { create: true, directory: false, exclusive: false, truncate: true }
+      let df: DescriptorFlags = {
+        read: false,
+        write: true,
+        fileIntegritySync: false,
+        dataIntegritySync: false,
+        requestedWriteSync: false,
+        mutateDirectory: false
+      }
+      let openRes = dirDesc.openAt(pf, relPath, of, df)
+      dirDesc.drop()
+      match openRes {
+        Err(fe) => Err("cannot open '" ++ path ++ "' for writing: " ++ fsErrorToStr(fe)),
+        Ok(fileDesc) => {
+          let (rx, tx) = Stream.new()
+          let fut = fileDesc.writeViaStream(rx, 0L)
+          let _ = tx.writeBytes(data)
+          tx.drop()
+          let ioRes = fut.intoVal()
+          fileDesc.drop()
+          match ioRes {
+            Ok(_) => Ok(()),
+            Err(fe) => Err("write error on '" ++ path ++ "': " ++ fsErrorToStr(fe))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn statPathInternal(path: String, followSymlinks: Bool) -> Result<DescriptorStat, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot access '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let stRes = if relPath == "." {
+        dirDesc.stat()
+      } else {
+        let pf: PathFlags = { symlinkFollow: followSymlinks }
+        dirDesc.statAt(pf, relPath)
+      }
+      dirDesc.drop()
+      match stRes {
+        Ok(st) => Ok(st),
+        Err(fe) => Err("cannot stat '" ++ path ++ "': " ++ fsErrorToStr(fe))
+      }
+    }
+  }
+}
+
+pub fn pathExists(path: String) -> Bool {
+  statPathInternal(path, true).isOk()
+}
+
+pub fn fileSize(path: String) -> Result<Int64, String> {
+  match statPathInternal(path, true) {
+    Ok(st) => Ok(st.size),
+    Err(e) => Err(e)
+  }
+}
+
+pub fn createDir(path: String) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot create directory '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let res = dirDesc.createDirectoryAt(relPath)
+      dirDesc.drop()
+      match res {
+        Ok(_) => Ok(()),
+        Err(fe) => Err("cannot create directory '" ++ path ++ "': " ++ fsErrorToStr(fe))
+      }
+    }
+  }
+}
+
+pub fn createDirAll(path: String) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot create directory '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      if relPath == "." || relPath.isEmpty() {
+        dirDesc.drop()
+        Ok(())
+      } else {
+        let segs = relPath.split("/").filter(fn(s) => !s.isEmpty() && s != ".")
+        let n = segs.len()
+        let out = loop({ i: 0, prefix: "" }, fn(st) => {
+            if st.i >= n {
+              Done(Ok(()))
+            } else {
+              let cur = if st.prefix.isEmpty() { segs[st.i] } else { st.prefix ++ "/" ++ segs[st.i] }
+              match dirDesc.createDirectoryAt(cur) {
+                Ok(_) => Next({ i: st.i + 1, prefix: cur }),
+                Err(FsError.Exist) => Next({ i: st.i + 1, prefix: cur }),
+                Err(FsError.IsDirectory) => Next({ i: st.i + 1, prefix: cur }),
+                Err(fe) => Done(Err("cannot create directory '" ++ path ++ "': " ++ fsErrorToStr(fe)))
+              }
+            }
+        })
+        dirDesc.drop()
+        out
+      }
+    }
+  }
+}
+
+pub fn removeFile(path: String) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot remove '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let res = dirDesc.unlinkFileAt(relPath)
+      dirDesc.drop()
+      match res {
+        Ok(_) => Ok(()),
+        Err(fe) => Err("cannot remove '" ++ path ++ "': " ++ fsErrorToStr(fe))
+      }
+    }
+  }
+}
+
+pub fn removeDir(path: String) -> Result<Unit, String> {
+  match selectPreopenForPath(path) {
+    None => Err("cannot remove directory '" ++ path ++ "': no matching WASI preopen directory"),
+    Some((dirDesc, relPath)) => {
+      let res = dirDesc.removeDirectoryAt(relPath)
+      dirDesc.drop()
+      match res {
+        Ok(_) => Ok(()),
+        Err(fe) => Err("cannot remove directory '" ++ path ++ "': " ++ fsErrorToStr(fe))
+      }
+    }
+  }
+}
+
+pub fn renameFile(oldPath: String, newPath: String) -> Result<Unit, String> {
+  match selectPreopenForPath(oldPath) {
+    None => Err("cannot rename '" ++ oldPath ++ "': no matching WASI preopen directory"),
+    Some((oldDir, oldRel)) => {
+      match selectPreopenForPath(newPath) {
+        None => {
+          oldDir.drop()
+          Err("cannot rename to '" ++ newPath ++ "': no matching WASI preopen directory")
+        },
+        Some((newDir, newRel)) => {
+          let res = oldDir.renameAt(oldRel, newDir, newRel)
+          oldDir.drop()
+          newDir.drop()
+          match res {
+            Ok(_) => Ok(()),
+            Err(fe) => Err("cannot rename '" ++ oldPath ++ "' to '" ++ newPath ++ "': " ++ fsErrorToStr(fe))
+          }
+        }
+      }
+    }
+  }
 }
 
 pub type DirEntry = {

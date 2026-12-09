@@ -143,6 +143,100 @@ pub fn requestHeader(req: Request, name: String) -> Opt<String> {
   }
 }
 
+pub type HttpBodyStream = {
+  bodyRx: Stream<Int>,
+  finish: () -> Result<Unit, ErrorCode> / { Fields, Async },
+  abort: (ErrorCode) -> Unit / { Async }
+}
+
+pub type HttpResponseStream = {
+  status: Int,
+  headers: Array<(String, String)>,
+  bodyRx: Stream<Int>,
+  finish: () -> Result<Unit, ErrorCode> / { Fields, Async },
+  abort: (ErrorCode) -> Unit / { Async }
+}
+
+pub type HttpStreamingWriter = {
+  response: Response,
+  bodyTx: StreamWriter<Int>,
+  finish: () -> Unit / { Async }
+}
+
+pub fn openRequestBodyStream(req: Request) -> HttpBodyStream / { Fields, Request, Async } {
+  let (resRx, resTx) = Future.new()
+  let (bodyRx, trailersFut) = Request.consumeBody(req, resRx)
+  {
+    bodyRx: bodyRx,
+    finish: fn() => {
+      bodyRx.drop()
+      let trRes = trailersFut.intoVal()
+      spawnBackground(fn() => {
+          let _ = resTx.write(Ok(()))
+          resTx.drop()
+      })
+      match trRes {
+        Ok(Some(tr)) => {
+          tr.drop()
+          Ok(())
+        },
+        Ok(None) => Ok(()),
+        Err(err) => Err(err)
+      }
+    },
+    abort: fn(abortErr) => {
+      let err: ErrorCode = abortErr
+      bodyRx.drop()
+      trailersFut.drop()
+      spawnBackground(fn() => {
+          let _ = resTx.write(Err(err))
+          resTx.drop()
+      })
+    }
+  }
+}
+
+fn readStreamBounded(
+  bodyRx: Stream<Int>,
+  finishFn: () -> Result<Unit, ErrorCode> / { Fields, Async },
+  abortFn: (ErrorCode) -> Unit / { Async },
+  maxBytes: Int,
+  tooLargeErr: ErrorCode
+) -> Result<Bytes, ErrorCode> / { Fields, Async } {
+  let limit = if maxBytes < 0 { 0 } else { maxBytes }
+  let outcome = loop({ seq: ByteSeq.empty(), total: 0 }, fn(st) => {
+      let chunk = bodyRx.readBytes(16384)
+      if chunk.isEmpty() {
+        Done(Ok(st.seq))
+      } else {
+        let nextTotal = st.total + chunk.len()
+        if nextTotal > limit {
+          Done(Err(tooLargeErr))
+        } else {
+          Next({ seq: st.seq.concat(ByteSeq.fromBytes(chunk)), total: nextTotal })
+        }
+      }
+  })
+  match outcome {
+    Err(limitErr) => {
+      abortFn(limitErr)
+      Err(limitErr)
+    },
+    Ok(seq) => {
+      match finishFn() {
+        Ok(_) => Ok(seq.toBytes()),
+        Err(err) => Err(err)
+      }
+    }
+  }
+}
+
+pub fn readRequestBodyBounded(req: Request, maxBytes: Int) -> Result<Bytes, ErrorCode> / { Fields, Request, Async } {
+  let s = openRequestBodyStream(req)
+  let limit64 = (if maxBytes < 0 { 0 } else { maxBytes }).toInt64()
+  readStreamBounded(s.bodyRx, s.finish, s.abort, maxBytes, ErrorCode.HttpRequestBodySize(Some(limit64)))
+}
+
 pub fn readRequestBodyBytes(req: Request) -> Result<Bytes, ErrorCode> {
   let (resRx, resTx) = Future.new()
   let (bodyRx, trailersFut) = Request.consumeBody(req, resRx)
@@ -174,6 +268,38 @@ pub fn readRequestBodyStr(req: Request) -> Result<String, ErrorCode> {
   match readRequestBodyBytes(req) {
     Ok(bs) => Ok(bs.toStr()),
     Err(err) => Err(err)
+  }
+}
+
+pub fn openStreamingResponse(
+  status: Int,
+  headers: Array<(String, String)>
+) -> Result<HttpStreamingWriter, ErrorCode> / { Fields, Response, Async } {
+  match buildFields(headers) {
+    Err(_) => Err(ErrorCode.InternalError(Some("invalid HTTP response headers"))),
+    Ok(hdrs) => {
+      let (trailersRx, trailersTx) = Future.new()
+      let (bodyRx, bodyTx) = Stream.new()
+      let (resp, txFut) = Response.new(hdrs, Some(bodyRx), trailersRx)
+      if status != 200 {
+        match resp.setStatusCode(status) {
+          Ok(_) => (),
+          Err(_) => ()
+        }
+      } else { () }
+      Ok({
+          response: resp,
+          bodyTx: bodyTx,
+          finish: fn() => {
+            bodyTx.drop()
+            spawnBackground(fn() => {
+                let _ = trailersTx.write(Ok(None))
+                trailersTx.drop()
+                txFut.drop()
+            })
+          }
+      })
+    }
   }
 }
 
@@ -319,6 +445,67 @@ pub fn readWasiResponse(resp: Response) -> Result<HttpResponseSpec, ErrorCode> /
     },
     Ok(None) => Ok({ status: status, headers: headers, body: buf.toBytes() }),
     Err(err) => Err(err)
+  }
+}
+
+pub fn openResponseBodyStream(resp: Response) -> HttpResponseStream / { Fields, Response, Async } {
+  let status = resp.getStatusCode()
+  let hdrsRes = resp.getHeaders()
+  let rawPairs = hdrsRes.copyAll()
+  hdrsRes.drop()
+  let headers = rawPairs.map(fn(kv) => (kv.0, kv.1.toStr()))
+  let (resRx, resTx) = Future.new()
+  let (bodyRx, trailersFut) = Response.consumeBody(resp, resRx)
+  {
+    status: status,
+    headers: headers,
+    bodyRx: bodyRx,
+    finish: fn() => {
+      bodyRx.drop()
+      let trRes = trailersFut.intoVal()
+      spawnBackground(fn() => {
+          let _ = resTx.write(Ok(()))
+          resTx.drop()
+      })
+      match trRes {
+        Ok(Some(tr)) => {
+          tr.drop()
+          Ok(())
+        },
+        Ok(None) => Ok(()),
+        Err(err) => Err(err)
+      }
+    },
+    abort: fn(abortErr) => {
+      let err: ErrorCode = abortErr
+      bodyRx.drop()
+      trailersFut.drop()
+      spawnBackground(fn() => {
+          let _ = resTx.write(Err(err))
+          resTx.drop()
+      })
+    }
+  }
+}
+
+pub fn readWasiResponseBounded(resp: Response, maxBytes: Int) -> Result<HttpResponseSpec, ErrorCode> / { Fields, Response, Async } {
+  let s = openResponseBodyStream(resp)
+  let limit64 = (if maxBytes < 0 { 0 } else { maxBytes }).toInt64()
+  match readStreamBounded(s.bodyRx, s.finish, s.abort, maxBytes, ErrorCode.HttpResponseBodySize(Some(limit64))) {
+    Ok(body) => Ok({ status: s.status, headers: s.headers, body: body }),
+    Err(err) => Err(err)
+  }
+}
+
+pub fn sendStreamingHttpRequest(spec: HttpRequestSpec) -> Result<HttpResponseStream, ErrorCode> / { Fields, Request, Response, Client, Async } {
+  match intoWasiRequest(spec) {
+    Err(err) => Err(err),
+    Ok(req) => {
+      match Client.send(req) {
+        Err(err) => Err(err),
+        Ok(resp) => Ok(openResponseBodyStream(resp))
+      }
+    }
   }
 }
 

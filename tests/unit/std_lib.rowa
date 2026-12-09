@@ -1,4 +1,4 @@
-import { Result(..), ByteSeq(..), Map, Set, Hash } from "std"
+import { Opt(..), Result(..), Fail, tryResult, bracket, ensuring, ByteSeq(..), Deque, Map, Set } from "std"
 
 // tests/unit/std_lib.rowa — E2E verification of official `std/` modules & O(log N) AVL Map/Set!
 
@@ -90,12 +90,13 @@ pub fn testMapSetExtendedAndHash() -> Bool {
   let s2 = Set.fromArray([3, 4, 5])
   let sUnion = s1.union(s2)
 
-  let hashOk =
-  42.hash() == 42.hash() &&
-  42.hash() != 43.hash() &&
-  "rowa".hash() == "rowa".hash() &&
-  "rowa".hash() != "wasm".hash() &&
-  [1, 2, 3].hash() == [1, 2, 3].hash()
+  let nestedSets = Set.fromArray([Set.fromArray([2, 1]), Set.fromArray([1, 2]), Set.fromArray([3])])
+  let resKeyMap = Map.empty().set(Ok(1), "ok1").set(Err("e"), "erre").set(Ok(2), "ok2")
+  let nestedOrdOk =
+  nestedSets.size() == 2 &&
+  resKeyMap.size() == 3 &&
+  resKeyMap.keys() == [Ok(1), Ok(2), Err("e")] &&
+  m < mUpdated
 
   m.size() == 3 &&
   mUpdated.size() == 2 &&
@@ -109,7 +110,7 @@ pub fn testMapSetExtendedAndHash() -> Bool {
   sUnion.has(1) &&
   sUnion.has(4) &&
   !s1.has(4) &&
-  hashOk
+  nestedOrdOk
 }
 
 pub fn testStaticAssociatedFunctions() -> Bool {
@@ -121,4 +122,145 @@ pub fn testStaticAssociatedFunctions() -> Bool {
 pub fn testStdCollectionsAndResultBool() -> Bool / {} {
   testAvlMapsAndSets() == "198|19900|apple,banana,pear|10:20,20:40,30:60,40:80,50:100" &&
   testStringsArraysAndResult() == "alpha/beta/gamma|42:-1|Hi! Wasm"
+}
+
+pub fn testPrimTryParseAndUtf8BoundariesBool() -> Bool / {} {
+  let intOk =
+  Int.tryParse("0") == Some(0) &&
+  Int.tryParse("+42") == Some(42) &&
+  Int.tryParse("2147483647") == Some(2147483647) &&
+  Int.tryParse("-2147483648") == Some(-2147483647 - 1) &&
+  Int.tryParse("2147483648") == None &&
+  Int.tryParse("-2147483649") == None &&
+  Int.tryParse("") == None &&
+  Int.tryParse("-") == None &&
+  Int.tryParse("12x") == None
+
+  let min64 = (0L - 9223372036854775807L) - 1L
+  let int64Ok =
+  Int64.tryParse("9223372036854775807") == Some(9223372036854775807L) &&
+  Int64.tryParse("-9223372036854775808") == Some(min64) &&
+  Int64.tryParse("9223372036854775808") == None &&
+  Int64.tryParse("-9223372036854775809") == None &&
+  10L.clamp(0L, 5L) == 5L &&
+  (-3L).max(2L) == 2L &&
+  9L.min(4L) == 4L
+
+  let floatOk =
+  Float.tryParse("3.25") == Some(3.25) &&
+  Float.tryParse("-1.5e2") == Some(-150.0) &&
+  Float.tryParse(".5") == Some(0.5) &&
+  Float.tryParse("Infinity").map(fn(x) => x.isInfinite()).unwrapOr(false) &&
+  Float.tryParse("NaN").map(fn(x) => x.isNaN()).unwrapOr(false) &&
+  Float.tryParse("") == None &&
+  Float.tryParse(".") == None &&
+  Float.tryParse("1.2.3") == None &&
+  2.6.round() == 3.0 &&
+  (-2.6).round() == -3.0 &&
+  5.0.clamp(0.0, 3.5) == 3.5
+
+  // RFC 3629 UTF-8 validation: reject overlong (0xC0 0xAF), UTF-16 surrogate (0xED 0xA0 0x80), > U+10FFFF (0xF4 0x90 0x80 0x80), truncated
+  let validUtf8 = "Rowa🚀言語".toBytes()
+  let overlong = Bytes.fromArray([192, 175])
+  let surrogate = Bytes.fromArray([237, 160, 128])
+  let aboveMax = Bytes.fromArray([244, 144, 128, 128])
+  let truncated = Bytes.fromArray([226, 130])
+  let utf8Ok =
+  validUtf8.isValidUtf8() &&
+  validUtf8.tryToStr() == Ok("Rowa🚀言語") &&
+  !overlong.isValidUtf8() &&
+  overlong.tryToStr().isErr() &&
+  !surrogate.isValidUtf8() &&
+  !aboveMax.isValidUtf8() &&
+  !truncated.isValidUtf8() &&
+  String.tryFromCodePoint(128640) == Some("🚀") &&
+  String.tryFromCodePoint(55296) == None &&
+  String.tryFromCodePoint(1114112) == None &&
+  "A🚀あ".codePoints() == [65, 128640, 12354]
+
+  let strHelpersOk =
+  "a/b/c".lastIndexOf("/") == 3 &&
+  "Content-Type".toAsciiLower() == "content-type" &&
+  "Content-Type".toAsciiUpper() == "CONTENT-TYPE" &&
+  "Content-Length".eqIgnoreAsciiCase("content-length") &&
+  "key=val=2".splitOnce("=") == Some(("key", "val=2")) &&
+  "a\r\nb\nc\n".lines() == ["a", "b", "c"]
+
+  intOk && int64Ok && floatOk && utf8Ok && strHelpersOk
+}
+
+pub fn testDequeArraySetAndBracketBool() -> Bool / {} {
+  // Persistent amortized O(1) Deque under alternating front/back push & pop + fork persistence
+  let d0 = Deque.empty().pushBack(2).pushFront(1).pushBack(3).pushFront(0)
+  let forkA = d0.pushBack(4)
+  let forkB = match d0.popFront() {
+    Some((v, rest)) => if v == 0 { rest } else { Deque.empty() },
+    None => Deque.empty()
+  }
+  let poppedBack = match forkB.popBack() {
+    Some((v, rest)) => v == 3 && rest.toArray() == [1, 2],
+    None => false
+  }
+  let dequeOk =
+  d0.toArray() == [0, 1, 2, 3] &&
+  forkA.toArray() == [0, 1, 2, 3, 4] &&
+  d0 < forkA &&
+  Deque.fromArray([10, 20, 30]).peekFront() == Some(10) &&
+  Deque.fromArray([10, 20, 30]).peekBack() == Some(30) &&
+  poppedBack
+
+  // Array.{tabulate, flatMap, zip, binarySearch} & Set.{intersect, diff, isSubset, isDisjoint}
+  let sq = Array.tabulate(4, fn(i) => i * i)
+  let fm = [1, 2, 3].flatMap(fn(x) => [x, x * 10])
+  let zp = [1, 2, 3].zip(["a", "b"])
+  let sorted = [10, 20, 30, 40]
+  let arrOk =
+  sq == [0, 1, 4, 9] &&
+  fm == [1, 10, 2, 20, 3, 30] &&
+  zp == [(1, "a"), (2, "b")] &&
+  sorted.binarySearch(30) == Ok(2) &&
+  sorted.binarySearch(25) == Err(2) &&
+  sorted.binarySearch(5) == Err(0) &&
+  sorted.binarySearch(99) == Err(4)
+
+  let sa = Set.fromArray([1, 2, 3, 4])
+  let sb = Set.fromArray([3, 4, 5])
+  let setOk =
+  sa.intersect(sb).toArray() == [3, 4] &&
+  sa.diff(sb).toArray() == [1, 2] &&
+  Set.fromArray([3, 4]).isSubset(sa) &&
+  !sb.isSubset(sa) &&
+  Set.fromArray([1, 2]).isDisjoint(Set.fromArray([3, 4])) &&
+  !sa.isDisjoint(sb)
+
+  // Fail-safe deterministic resource cleanup (`bracket` & `ensuring`)
+  let mut log: Array<String> = []
+  let okRes = tryResult(fn() => {
+      bracket(
+        fn() => { log = log.push("acq1"); "h1" },
+        fn(h) => { log = log.push("rel:" ++ h) },
+        fn(h) => { log = log.push("use:" ++ h); 99 }
+      )
+  })
+  let errRes: Result<Int, String> = tryResult(fn() => {
+      bracket(
+        fn() => { log = log.push("acq2"); "h2" },
+        fn(h) => { log = log.push("rel:" ++ h) },
+        fn(h) => {
+          ensuring(
+            fn() => {
+              log = log.push("use:" ++ h)
+              Fail.fail("boom")
+            },
+            fn() => { log = log.push("ensure:" ++ h) }
+          )
+        }
+      )
+  })
+  let bracketOk =
+  okRes == Ok(99) &&
+  errRes == Err("boom") &&
+  log == ["acq1", "use:h1", "rel:h1", "acq2", "use:h2", "ensure:h2", "rel:h2"]
+
+  dequeOk && arrOk && setOk && bracketOk
 }

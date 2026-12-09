@@ -1,6 +1,6 @@
 # rowa
 
-> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language.ja.md`](./docs/language.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発案内: [`AGENTS.md`](./AGENTS.md)
+> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language.ja.md`](./docs/language.ja.md) | 標準ライブラリ思想: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発案内: [`AGENTS.md`](./AGENTS.md)
 
 Scoped Row Polymorphism によってデータ構造と代数的エフェクトを統一し、Pure Core WebAssembly 3.0（`WasmGC` + `Exception Handling` + `Tail Calls`）および WebAssembly Component Model / WASI 0.3（`@0.3.0`）へ直接コンパイルするセルフホスト言語。
 
@@ -45,9 +45,9 @@ nix flake check
 .
 ├── flake.nix                     # `lib` (Nix ビルド系), `packages` (`rowac`), `apps` (`promote`, `sync-wit`), 並列 `checks.*`, `devShells` の入口
 ├── nix/                          # 宣言的ビルド系と検証 DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `stages.nix`, `checks.nix`)
-├── docs/                         # 領域別の設計思想と信頼境界 (language, verification, documentation)
+├── docs/                         # 領域別の設計思想と信頼境界 (language, stdlib, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
-├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`, `sha256.rowa`)
+├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
 ├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (27 モジュール, Layer 0 -> Layer 7 単方向 DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag エフェクト, デマングラ
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
@@ -82,14 +82,15 @@ nix flake check
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
 │   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
 │   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` エントリポイント
-├── std/                          # 自己完結した標準ライブラリ (6 層単方向 DAG; 公開入口: "std", "std/encoding/json", "std/wasi", "std/wasi/http", "std/wasi/sockets", "std/wasi/mock")
+├── std/                          # 単一利用 48 Wasm 命令上の純 Rowa 標準ライブラリ (単方向 DAG + オンデマンド読み込み)
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
-│   ├── trait/                    #   Layer 1: 基本トレイト契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
-│   ├── prim/                     #   Layer 2: スカラ型実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
-│   ├── control/                  #   Layer 3: 制御・状態・環境・余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `state.rowa`, `reader.rowa`)
-│   ├── collections/              #   Layer 4: コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, `map.rowa`, `set.rowa`)
-│   ├── encoding/                 #   Layer 5: データ形式 (`json.rowa` — "std/encoding/json")
-│   └── wasi/                     #   Layer 6: WASI 0.3 と純粋仮想化キット (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)
+│   ├── trait/                    #   Layer 1: 基本トレイト契約 (`cmp.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Display`, `Debug`)
+│   ├── prim/                     #   Layer 2: プリミティブ実装 (`unit.rowa`, `bool.rowa`, `bytes.rowa`, `string.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
+│   ├── control/                  #   Layer 3: 制御・リージョン状態・後始末 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `st.rowa`, `state.rowa`, `reader.rowa`)
+│   ├── collections/              #   Layer 4: 永続コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, `deque.rowa`, `map.rowa`, `set.rowa`)
+│   ├── encoding/                 #   Layer 5a: RFC データ形式 (`hex.rowa`, `base64.rowa`, `json.rowa`)
+│   ├── crypto/                   #   Layer 5b: 純 Rowa ARX 暗号・ハッシュ (`subtle.rowa`, `sha256.rowa`, `hmac.rowa`, `hkdf.rowa`, `chacha20poly1305.rowa`)
+│   └── wasi/                     #   Layer 6: WASI 0.3 薄い境界と純粋仮想化キット (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)
 ├── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
 └── tests/                        # 100% Pure Rowa 検証スイート (`nix/checks.nix` が並列実行)
     ├── unit/                     #   言語・標準ライブラリ・`std/wasi/mock` 単体テスト (`rowac test`)
