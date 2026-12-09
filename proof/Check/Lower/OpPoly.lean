@@ -50,6 +50,14 @@ end
 def unshiftAssumption (nTy nRow : Nat) : VerifiedAssumption → Except String VerifiedAssumption :=
   VerifiedAssumption.mapTyM (unshiftCoreTy 0 nTy 0 nRow)
 
+def shiftSigEntry (nTy nRow : Nat) (entry : String × EffEntry) : String × EffEntry :=
+  let (lbl, e) := entry
+  (lbl, {
+    e with
+    paramTy := renameTy (· + nTy) (· + nRow) e.paramTy
+    retTy   := renameTy (· + nTy) (· + nRow) e.retTy
+  })
+
 def unshiftSigEntry (nTy nRow : Nat) (entry : String × EffEntry) : Except String (String × EffEntry) := do
   let (lbl, e) := entry
   let p ← unshiftCoreTy 0 nTy 0 nRow e.paramTy
@@ -344,8 +352,9 @@ def lowerOpPolyClause (rec : LowerRec) (env : LowerEnv) (ct : CoreTy) (cOutK : R
   let retDump := substDumpTy dumpTyFuel opTm opRm opInfo.ret
   let innerCfg : LowerConfig := {
     env.cfg with
-    tyVars := skTvs.reverse ++ env.cfg.tyVars
+    tyBinders := (skTvs.reverse.map TyBinder.tyVar) ++ env.cfg.tyBinders
     rowVars := skRvs.reverse ++ env.cfg.rowVars
+    regQuantStack := List.replicate nTy false ++ env.cfg.regQuantStack
   }
   let shiftT (τ : CoreTy) : CoreTy := renameTy (· + nTy) (· + nRow) τ
   let shiftR (r : Row CoreTy) : Row CoreTy := renameRow (· + nTy) (· + nRow) r
@@ -363,7 +372,8 @@ def lowerOpPolyClause (rec : LowerRec) (env : LowerEnv) (ct : CoreTy) (cOutK : R
   let resumeName := s!"$presume{curLocs.length}"
   let stBeforeCl ← get
   let aLen0 := stBeforeCl.assumptions.length
-  let sLen0 := stBeforeCl.sigEntries.length
+  if nTy > 0 || nRow > 0 then
+    set { stBeforeCl with sigEntries := stBeforeCl.sigEntries.map (shiftSigEntry nTy nRow) }
   let clBody ← unpackTupleParams params (fun locs' =>
     rec.check {
       env with
@@ -379,10 +389,11 @@ def lowerOpPolyClause (rec : LowerRec) (env : LowerEnv) (ct : CoreTy) (cOutK : R
   if nTy > 0 || nRow > 0 then
     let stAfterCl ← get
     let newAs ← liftPure ((stAfterCl.assumptions.drop aLen0).mapM (unshiftAssumption nTy nRow))
-    let newSigs ← liftPure ((stAfterCl.sigEntries.drop sLen0).mapM (unshiftSigEntry nTy nRow))
+    let allSigs ← liftPure (stAfterCl.sigEntries.mapM (unshiftSigEntry nTy nRow))
     set ({
+      stAfterCl with
       assumptions := stAfterCl.assumptions.take aLen0 ++ newAs
-      sigEntries := stAfterCl.sigEntries.take sLen0 ++ newSigs
+      sigEntries := allSigs
     } : LowerState)
   let monoLam := AnnotatedExpr.lam paramTyInner εInner (.lam kTyInner εInner (.conv ctInner clBody))
   let monoTy := CoreTy.arrow paramTyInner (.arrow kTyInner ctInner εInner) εInner

@@ -229,18 +229,31 @@ def packRecUpdateLet : AnnotatedExpr → List (String × AnnotatedExpr × Nat ×
         ) innerCoerced
       return .letIn lbase wrappedUps
 
-def primCoreEffect (env : LowerEnv) (op : String) : Row CoreTy :=
-  match op with
-  | "runSt" | "asyncScope" | "asyncSpawn" | "asyncAwait" | "asyncCancel" | "asyncRaceIndex" =>
+def primCoreEffect (env : LowerEnv) (op : String) (argDumps : List DumpTy) (retDump : DumpTy) :
+    Row CoreTy :=
+  match op, argDumps, retDump with
+  | "refNew", _, .ref hTy _ =>
+      .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
+  | "refGet", [.ref hTy _], _
+  | "refSet", [.ref hTy _, _], _ =>
+      .extend (stRegionLabel env.cfg.keepStRegions hTy) .unit .empty
+  | "asyncSpawn", [.enumTy "AsyncScope" [hTy], _], _ =>
+      .extend (scopeRegionLabel env.cfg.keepScopeRegions hTy) .unit .empty
+  | "asyncAwait", [.enumTy "Task" [hTy, _]], _
+  | "asyncCancel", [.enumTy "Task" [hTy, _]], _
+  | "asyncRaceIndex", [.enumTy "Task" [hTy, _], _], _ =>
+      .extend (scopeRegionLabel env.cfg.keepScopeRegions hTy) .unit .empty
+  | "runSt", _, _ | "asyncScope", _, _ =>
       env.activeEff
-  | "asyncSpawnBg"
-  | "streamNew" | "streamReadBytes" | "streamWriteBytes" | "streamReadOne"
-  | "streamWriteOne" | "streamDropReadable" | "streamDropWritable"
-  | "futureNew" | "futureAwait" | "futureWrite" | "futureDropReadable" | "futureDropWritable" =>
+  | "asyncSpawnBg", _, _
+  | "streamNew", _, _ | "streamReadBytes", _, _ | "streamWriteBytes", _, _ | "streamReadOne", _, _
+  | "streamWriteOne", _, _ | "streamDropReadable", _, _ | "streamDropWritable", _, _
+  | "futureNew", _, _ | "futureAwait", _, _ | "futureWrite", _, _
+  | "futureDropReadable", _, _ | "futureDropWritable", _, _ =>
       if checkRowSub (.extend "Async" .unit .empty) env.activeEff then
         .extend "Async" .unit .empty
       else
         env.activeEff
-  | _ => .empty
+  | _, _, _ => .empty
 
 end Rowa.Check

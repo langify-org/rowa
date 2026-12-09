@@ -72,7 +72,7 @@ nix flake check
 │   │   ├── compose.rowa          #   `rowac compose` component binary linker
 │   │   ├── cps.rowa              #   3-tier selective CPS + prompts
 │   │   ├── layout.rowa           #   Lossless 32-bit `Int` boxing and Persistent Append-Owning Slice WasmGC layouts
-│   │   ├── inline.rowa           #   General immediate-lambda beta-inliner, `match` simplifier, tail-recursion-to-loop pass
+│   │   ├── inline.rowa           #   General immediate-lambda beta-inliner, tail-resumptive handler specializer, `match` simplifier, tail-recursion-to-loop pass
 │   │   ├── runtime.rowa          #   WasmGC fibers, `$StreamQueue`/`$TaskCell` channels, `waitable-set` scheduler
 │   │   ├── abi.rowa              #   Canonical ABI marshalling and lazy host boundary bridges
 │   │   ├── wasi.rowa             #   Polymorphic channel & WIT host op dispatch and reachability analysis
@@ -86,7 +86,7 @@ nix flake check
 │   ├── mod.rowa                  #   "std" re-export entrypoint
 │   ├── trait/                    #   Layer 1: Core trait contracts (`cmp.rowa`, `hash.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
 │   ├── prim/                     #   Layer 2: Scalar implementations (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
-│   ├── control/                  #   Layer 3: Control and coinductive loops (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
+│   ├── control/                  #   Layer 3: Control, state, reader, and coinductive loops (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `state.rowa`, `reader.rowa`)
 │   ├── collections/              #   Layer 4: Collections (`array.rowa`, `bytes.rowa`, `string.rowa`, `map.rowa`, `set.rowa`)
 │   ├── encoding/                 #   Layer 5: Data encodings (`json.rowa` — "std/encoding/json")
 │   └── wasi/                     #   Layer 6: WASI 0.3 and pure virtualization kit (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)

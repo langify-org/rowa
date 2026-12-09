@@ -14,9 +14,29 @@ namespace Rowa.Check
 open Rowa.Soundness
 open Rowa.Bridge
 
+inductive TyBinder where
+  | tyVar  (id : Int)
+  | region (id : Int)
+  deriving DecidableEq, Repr
+
+def findBinderIdx : List TyBinder → TyBinder → Option Nat
+  | [], _ => none
+  | x :: xs, target => if x == target then some 0 else (findBinderIdx xs target).map (· + 1)
+
 def findIntIdx : List Int → Int → Option Nat
   | [], _ => none
   | x :: xs, target => if x == target then some 0 else (findIntIdx xs target).map (· + 1)
+
+def regionPaySuffix (keepRegs : List Int) : DumpTy → String
+  | .region h => if keepRegs.contains h then s!"r{h}" else s!"escaped_r{h}"
+  | .var tv   => s!"tv{tv}"
+  | _         => "other"
+
+def stRegionLabel (keepRegs : List Int) (hTy : DumpTy) : String :=
+  s!"Region(St)${regionPaySuffix keepRegs hTy}"
+
+def scopeRegionLabel (keepRegs : List Int) (hTy : DumpTy) : String :=
+  s!"Region(AsyncScope)${regionPaySuffix keepRegs hTy}"
 
 def tupleCoreTy : List CoreTy → CoreTy
   | [] => .unit
@@ -69,13 +89,26 @@ mutual
 end
 
 structure LowerConfig where
-  tyVars  : List Int
-  rowVars : List Int
+  tyBinders        : List TyBinder
+  /-- Root function-level type binders, kept fixed across inner `tyLam` scopes so effect
+      operation label keys (`effOpLabel`) remain invariant under inner binders. -/
+  keyTyBinders     : List TyBinder
+  rowVars          : List Int
   /-- Operation names of every declared effect, in declaration order. -/
-  effOps  : List (String × List String) := []
+  effOps           : List (String × List String) := []
   /-- Lexical `let mut` capture labels (`Local(x)$id`) discharged by an enclosing kernel `handle`.
-      Only these are kept in lowered effect rows; every other phantom label is erased. -/
-  keepLocals : List String := []
+      Only these are kept in lowered effect rows; every other local phantom label is erased. -/
+  keepLocals       : List String := []
+  /-- Enclosing `runSt` region ids whose capability labels `Region(St)$r<h>` are in scope. -/
+  keepStRegions    : List Int := []
+  /-- Enclosing `asyncScope` region ids whose capability labels `Region(AsyncScope)$r<h>` are in scope. -/
+  keepScopeRegions : List Int := []
+  /-- Innermost-first stack of enclosing `tyLam` scopes (`true` for a `runSt` / `asyncScope`
+      region quantifier, `false` for an operation-polymorphic handler clause quantifier). -/
+  regQuantStack    : List Bool := []
+
+def LowerConfig.forKey (cfg : LowerConfig) : LowerConfig :=
+  { cfg with tyBinders := cfg.keyTyBinders }
 
 /-- Kernel effect label of one effect instance `E<args>` that declares no operation. -/
 def effInstLabel (eff : String) (argKeys : List String) : String :=
@@ -101,23 +134,25 @@ mutual
         | .str => .str
         | .bytes => .bytes
         | .var id =>
-            match findIntIdx cfg.tyVars id with
+            match findBinderIdx cfg.tyBinders (.tyVar id) with
             | some idx => .tvar idx
             | none => if id < 0 then .nominal s!"?w{id}" else .nominal s!"?u{id}"
-        | .region h => .region h.toNat
+        | .region h =>
+            match findBinderIdx cfg.tyBinders (.region h) with
+            | some idx => .tvar idx
+            | none => .region h.toNat
         | .array el => .array (lowerDumpTyFull fuel' cfg el)
-        | .ref (.region h) el =>
-            if h ≥ 0 then .ref h.toNat (lowerDumpTyFull fuel' cfg el)
-            else .nominal s!"Ref({h},{encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg el)})"
         | .ref hTy el =>
-            .nominal s!"Ref({encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg hTy)},{encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg el)})"
+            .variant (.extend "$Ref"
+              (.pair (lowerDumpTyFull fuel' cfg hTy) (lowerDumpTyFull fuel' cfg el)) .empty)
         | .enumTy "Stream" [el] => .chanR (lowerDumpTyFull fuel' cfg el)
         | .enumTy "StreamWriter" [el] => .chanW (lowerDumpTyFull fuel' cfg el)
         | .enumTy "Future" [el] => .chanR (lowerDumpTyFull fuel' cfg el)
         | .enumTy "FutureWriter" [el] => .chanW (lowerDumpTyFull fuel' cfg el)
+        | .enumTy nm [] => .nominal nm
         | .enumTy nm args =>
-            let argKeys := args.map (fun a => encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg a))
-            .nominal (nm ++ "<" ++ String.intercalate "," argKeys ++ ">")
+            .variant (.extend s!"$Enum:{nm}"
+              (tupleCoreTy (args.map (lowerDumpTyFull fuel' cfg))) .empty)
         | .arrow ps ret eff =>
             .arrow
               (tupleCoreTy (ps.map (lowerDumpTyFull fuel' cfg)))
@@ -156,20 +191,27 @@ mutual
         let labels := items.flatMap (fun (n, pay) =>
           if hasLocalPrefix n then
             if cfg.keepLocals.contains n then [n] else []
+          else if n == "St" then
+            [stRegionLabel cfg.keepStRegions pay]
+          else if n == "AsyncScope" then
+            [scopeRegionLabel cfg.keepScopeRegions pay]
           else if isPhantomEffName n || !IsUserEff n then []
           else
             let argKeys := match pay with
-              | .enumTy "$args" as => as.map (fun a => encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg a))
+              | .enumTy "$args" as => as.map (fun a => encodeCoreTyKey tyKeyFuel (lowerDumpTyFull fuel' cfg.forKey a))
               | _ => []
             match cfg.effOps.find? (fun (en, _) => en == n) with
             | some (_, ops) =>
                 if ops.isEmpty then [effInstLabel n argKeys] else ops.map (effOpLabel n argKeys)
             | none => [effInstLabel n argKeys])
         let multiset := labels.foldl (fun acc n =>
-          if hasLocalPrefix n && acc.contains n then acc else acc ++ [n]) []
+          if (hasLocalPrefix n || hasRegionPrefix n) && acc.contains n then acc else acc ++ [n]) []
         let sorted := sortStrings multiset
         sorted.foldr (fun l acc => .extend l .unit acc) base
 end
+
+def encodeDumpTyKey (cfg : LowerConfig) (t : DumpTy) : String :=
+  encodeCoreTyKey tyKeyFuel (lowerDumpTyFull tyWalkFuel cfg.forKey t)
 
 def collectPatVars (fuel : Nat) (p : DumpPat) (tvs rvs : List Int) : List Int × List Int :=
   match fuel with

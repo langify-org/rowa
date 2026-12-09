@@ -99,6 +99,11 @@ def hasLocalPrefix (l : String) : Bool :=
   | 'L' :: 'o' :: 'c' :: 'a' :: 'l' :: '(' :: _ => true
   | _ => false
 
+def hasRegionPrefix (l : String) : Bool :=
+  match l.toList with
+  | 'R' :: 'e' :: 'g' :: 'i' :: 'o' :: 'n' :: '(' :: _ => true
+  | _ => false
+
 def isPhantomEffName (l : String) : Bool :=
   l == "St" || l == "AsyncScope" || hasLocalPrefix l
 

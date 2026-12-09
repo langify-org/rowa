@@ -48,11 +48,14 @@ def mutCellOpClause (cellTy resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :=
 def mutCellRetClause (cellTy resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :=
   .lam resTy ε (.lam cellTy ε (.var 1))
 
-/-- `let mut` labels of an effect row. A `handle` is not a closure boundary, so its body and
-    clauses may read and write the enclosing mutable cells directly: these labels of the ambient
-    row are carried into the handler's outer row. -/
+/-- Ambient lexical `let mut` and `Region(...)` capability labels of an effect row. A `handle`
+    is not a closure boundary, so its body and clauses may touch enclosing mutable cells and
+    enclosing `runSt` / `asyncScope` regions directly: these labels of the ambient row are carried
+    into the handler's outer row. -/
 def ambientLocalLabels : Row CoreTy → List String
-  | .extend l _ tl => if hasLocalPrefix l then l :: ambientLocalLabels tl else ambientLocalLabels tl
+  | .extend l _ tl =>
+      if hasLocalPrefix l || hasRegionPrefix l then l :: ambientLocalLabels tl
+      else ambientLocalLabels tl
   | _ => []
 
 def withAmbientLocals (ambient base : Row CoreTy) : Row CoreTy :=
@@ -132,7 +135,9 @@ def lowerLetMut (rec : LowerRec) (env : LowerEnv) (x : String) (v : DumpExpr) (v
   let ct := env.lowerTy t
   let lv ← rec.check env v cvt
   let label ← match localMutLabelIds x b with
-    | [] => pure s!"Local({x})$direct"
+    | [] => do
+        let did ← freshDirectMutId
+        pure s!"Local({x})$direct_{did}"
     | [id] => pure s!"Local({x})${id}"
     | _ => throw s!"[{env.fnName}] 'let mut {x}' scope names several capture labels"
   let ε := env.activeEff

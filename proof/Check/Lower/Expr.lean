@@ -106,19 +106,151 @@ def lowerTraitCall (rec : LowerRec) (g : ValidatorGlobal) (env : LowerEnv) (tr m
   let call := maskedCallAnn (callMasks env.nestLabels env.activeEff cEff) method lArgs
   (⟨call, retCore⟩ : Lowered).coerceTo env t
 
-/-- A primitive is an application of its `primIntrinsic` contract. The thunk of an inline region
-    (`runSt`, `asyncScope`) is no closure boundary: it runs in the ambient mutable cells. -/
+/-- Operation clause `λ_: Unit. λk: (Unit -> τ / ε). k ()` of a region-capability `handle` frame. -/
+def regionNoopOpClause (resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :=
+  .lam .unit ε (.lam (.arrow .unit resTy ε) ε (.app (.var 0) .unit))
+
+/-- Extracts the newly introduced region id `h` for `"St"` or `"AsyncScope"` from a row. -/
+def findFreshRegionInRow (effName : String) (alreadyBound : List Int) (r : DumpRow DumpTy) : Option Int :=
+  let (items, _) := flattenDumpRow r
+  items.findSome? (fun (l, p) =>
+    if l == effName then
+      match p with
+      | .region h => if alreadyBound.contains h then none else some h
+      | _ => none
+    else none)
+
+/-- Runs `kBody` inside a System F `tyLam` quantifying over region `h`, paired with a scoped
+    kernel `handle` discharging capability label `regLabel`, and eliminates the `tyLam` + thunk
+    via `(.tyApp .unit (.tyLam (.lam .unit εOuter (handle regLabel ...)))) ()`.
+    Because `checkCalculusExpr` shifts the outer return type `ct` under `tyLam` (`shiftTy ct`),
+    any `Ref<h, _>`, `AsyncScope<h>`, `Task<h, _>`, or `{ St<h> }` / `{ AsyncScope<h> }` closure
+    attempting to escape into `t` is rejected by the proved kernel checker (`tvar 0 ≠ shiftTy ct`
+    or unhandled `regLabel`). -/
+def lowerInRegionScope (env : LowerEnv) (h : Int) (isScope : Bool) (regLabel : String)
+    (innerDumpEff : DumpRow DumpTy) (t : DumpTy)
+    (kBody : LowerEnv → CoreTy → LowerM AnnotatedExpr) : LowerM Lowered := do
+  let ct := env.lowerTy t
+  let shiftT (τ : CoreTy) : CoreTy := renameTy (· + 1) id τ
+  let shiftR (r : Row CoreTy) : Row CoreTy := renameRow (· + 1) id r
+  let ctInner := shiftT ct
+  let εOuter := shiftR env.activeEff
+  let εBody := Row.extend regLabel .unit εOuter
+  let innerCfg : LowerConfig := {
+    env.cfg with
+    tyBinders        := (.region h) :: env.cfg.tyBinders
+    keepStRegions    := if isScope then env.cfg.keepStRegions else h :: env.cfg.keepStRegions
+    keepScopeRegions := if isScope then h :: env.cfg.keepScopeRegions else env.cfg.keepScopeRegions
+    regQuantStack    := true :: env.cfg.regQuantStack
+  }
+  let shiftedLocs : Locals :=
+    ⟨"$regUnit", .unit, .unit⟩ :: env.locals.map (fun b => { b with core := shiftT b.core })
+  let shiftedMuts := env.muts.map (fun m => { m with cellTy := shiftT m.cellTy })
+  let stBefore ← get
+  let aLen0 := stBefore.assumptions.length
+  set { stBefore with sigEntries := stBefore.sigEntries.map (shiftSigEntry 1 0) }
+  registerEffSig regLabel { paramTy := .unit, retTy := .unit, mode := .control }
+  let innerEnv : LowerEnv := {
+    env with
+    cfg           := innerCfg
+    locals        := shiftedLocs
+    muts          := shiftedMuts
+    activeEff     := εBody
+    activeDumpEff := innerDumpEff
+  }
+  let bodyAnn ← kBody innerEnv ctInner
+  let stAfter ← get
+  let wrappedNewAs := (stAfter.assumptions.drop aLen0).map (fun a => a.mapTy CoreTy.forallTy)
+  let unshiftedSigs ← liftPure (stAfter.sigEntries.mapM (unshiftSigEntry 1 0))
+  set {
+    stAfter with
+    assumptions := stAfter.assumptions.take aLen0 ++ wrappedNewAs
+    sigEntries  := unshiftedSigs
+  }
+  let handled := AnnotatedExpr.handle regLabel ctInner (.conv ctInner bodyAnn)
+    (.lam ctInner εOuter (.var 0)) (regionNoopOpClause ctInner εOuter)
+  let polyThunk := AnnotatedExpr.tyLam (.lam .unit εOuter handled)
+  return ⟨.app (.tyApp .unit polyThunk) .unit, ct⟩
+
+def lowerRunSt (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t : DumpTy) :
+    LowerM Lowered := do
+  match args with
+  | [.lam [] b eff _] =>
+      let h := (findFreshRegionInRow "St" env.cfg.keepStRegions eff).getD (-1)
+      let regLabel := s!"Region(St)$r{h}"
+      lowerInRegionScope env h false regLabel (.extend "St" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => rec.check innerEnv b ctInner)
+  | [thunkExpr] =>
+      let eff ← match dumpExprTy thunkExpr with
+        | .arrow [] _ eff => pure eff
+        | _ => throw s!"[{env.fnName}] runSt expects thunk argument"
+      let h := (findFreshRegionInRow "St" env.cfg.keepStRegions eff).getD (-1)
+      let regLabel := s!"Region(St)$r{h}"
+      lowerInRegionScope env h false regLabel (.extend "St" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => do
+          let lth ← rec.infer innerEnv thunkExpr
+          match lth.ty with
+          | .arrow _ cRet cFnEff =>
+              let call := maskedCallAnn (callMasks innerEnv.nestLabels innerEnv.activeEff cFnEff) lth.ann []
+              liftPure (coerceAnn coerceFuel cRet ctInner call)
+          | _ => throw s!"[{env.fnName}] runSt lowered operand is not an arrow")
+  | _ => throw s!"[{env.fnName}] runSt expects 1 thunk argument"
+
+def lowerAsyncScope (rec : LowerRec) (env : LowerEnv) (args : List DumpExpr) (t : DumpTy) :
+    LowerM Lowered := do
+  match args with
+  | [.lam [(sNm, sDumpTy)] b eff _] =>
+      let hFromParam := match sDumpTy with
+        | .enumTy "AsyncScope" [.region r] =>
+            if env.cfg.keepScopeRegions.contains r then none else some r
+        | _ => none
+      let h := (hFromParam.orElse (fun () => findFreshRegionInRow "AsyncScope" env.cfg.keepScopeRegions eff)).getD (-1)
+      let regLabel := s!"Region(AsyncScope)$r{h}"
+      lowerInRegionScope env h true regLabel (.extend "AsyncScope" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => do
+          let sCoreTy := innerEnv.lowerTy sDumpTy
+          let mkScopeTy := CoreTy.arrow .unit sCoreTy (.extend regLabel .unit .empty)
+          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic "asyncScope" mkScopeTy)
+          let bodyAnn ← rec.check (innerEnv.bind ⟨sNm, sCoreTy, sDumpTy⟩) b ctInner
+          return .letIn (.app mkScope .unit) bodyAnn)
+  | [cbExpr] =>
+      let (sDumpTy, eff) ← match dumpExprTy cbExpr with
+        | .arrow [sDumpTy] _ eff => pure (sDumpTy, eff)
+        | _ => throw s!"[{env.fnName}] asyncScope expects (AsyncScope<h>) -> T callback"
+      let hFromParam := match sDumpTy with
+        | .enumTy "AsyncScope" [.region r] =>
+            if env.cfg.keepScopeRegions.contains r then none else some r
+        | _ => none
+      let h := (hFromParam.orElse (fun () => findFreshRegionInRow "AsyncScope" env.cfg.keepScopeRegions eff)).getD (-1)
+      let regLabel := s!"Region(AsyncScope)$r{h}"
+      lowerInRegionScope env h true regLabel (.extend "AsyncScope" (.region h) env.activeDumpEff) t
+        (fun innerEnv ctInner => do
+          let sCoreTy := innerEnv.lowerTy sDumpTy
+          let mkScopeTy := CoreTy.arrow .unit sCoreTy (.extend regLabel .unit .empty)
+          let mkScope ← allocVerifiedVar innerEnv (.primIntrinsic "asyncScope" mkScopeTy)
+          let lcb ← rec.infer innerEnv cbExpr
+          match lcb.ty with
+          | .arrow _ cRet cFnEff =>
+              let call := maskedCallAnn (callMasks innerEnv.nestLabels innerEnv.activeEff cFnEff)
+                lcb.ann [.app mkScope .unit]
+              liftPure (coerceAnn coerceFuel cRet ctInner call)
+          | _ => throw s!"[{env.fnName}] asyncScope lowered operand is not an arrow")
+  | _ => throw s!"[{env.fnName}] asyncScope expects 1 callback argument"
+
+/-- A primitive is an application of its `primIntrinsic` contract; `runSt` and `asyncScope` are
+    lowered to Rank-2 `tyLam` + scoped region-capability `handle` scopes above. -/
 def lowerPrim (rec : LowerRec) (env : LowerEnv) (op : String) (args : List DumpExpr) (t : DumpTy) :
     LowerM Lowered := do
-  let lArgs ← match op, args with
-    | "runSt", [.lam ps b eff _]
-    | "asyncScope", [.lam ps b eff _] =>
-        pure [← lowerLamIn rec env ps b eff (withAmbientLocals env.activeEff (env.lowerEff eff))]
-    | _, _ => args.mapM (rec.infer env)
-  let retCore := env.lowerTy t
-  let contract := CoreTy.arrow (tupleCoreTy (lArgs.map (·.ty))) retCore (primCoreEffect env op)
-  let prim ← allocVerifiedVar env (.primIntrinsic op contract)
-  return ⟨.app prim (tupleAnnExpr (lArgs.map (·.ann))), retCore⟩
+  match op with
+  | "runSt" => lowerRunSt rec env args t
+  | "asyncScope" => lowerAsyncScope rec env args t
+  | _ =>
+      let lArgs ← args.mapM (rec.infer env)
+      let retCore := env.lowerTy t
+      let primEff := primCoreEffect env op (args.map dumpExprTy) t
+      let contract := CoreTy.arrow (tupleCoreTy (lArgs.map (·.ty))) retCore primEff
+      let prim ← allocVerifiedVar env (.primIntrinsic op contract)
+      return ⟨.app prim (tupleAnnExpr (lArgs.map (·.ann))), retCore⟩
 
 def lowerIntAdd (rec : LowerRec) (env : LowerEnv) (a b : DumpExpr) : LowerM Lowered := do
   let la ← rec.check env a .int
@@ -228,7 +360,7 @@ def lowerPerform (rec : LowerRec) (g : ValidatorGlobal) (env : LowerEnv) (ef op 
   let tm := eInfo.tyParams.zip effArgs
   let paramCores := opInfo.params.map (fun p => env.lowerTy (substDumpTy dumpTyFuel tm [] p))
   let lArgs ← (args.zip paramCores).mapM (fun (a, pc) => rec.check env a pc)
-  let label := effOpLabel ef (effArgs.map (fun a => encodeCoreTyKey tyKeyFuel (env.lowerTy a))) op
+  let label := effOpLabel ef (effArgs.map (encodeDumpTyKey env.cfg)) op
   let masks := env.nestLabels.filter (· == label)
   let performAnn :=
     if masks.isEmpty then AnnotatedExpr.perform label (tupleAnnExpr lArgs)
@@ -271,7 +403,7 @@ def lowerMask (rec : LowerRec) (env : LowerEnv) (ef : String) (body : DumpExpr) 
   let (pay, maskedDumpEff) ← match deleteFirstDumpRow ef env.activeDumpEff with
     | some hit => pure hit
     | none => throw s!"[{env.fnName}] mask of effect '{ef}' absent from active effect row"
-  let argKeys := (effArgsOfPayload pay).map (fun a => encodeCoreTyKey tyKeyFuel (env.lowerTy a))
+  let argKeys := (effArgsOfPayload pay).map (encodeDumpTyKey env.cfg)
   let opLabels := match env.cfg.effOps.find? (fun (en, _) => en == ef) with
     | some (_, ops) =>
         if ops.isEmpty then [effInstLabel ef argKeys] else ops.map (effOpLabel ef argKeys)

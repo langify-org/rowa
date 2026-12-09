@@ -56,7 +56,7 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
               else none
             )
           let escaped := stRegs.any (fun h =>
-              !dumpRegionFreeTy dumpTyFuel h t && !(
+              (!dumpRegionFreeTy dumpTyFuel h ret || !dumpRegionFreeTy dumpTyFuel h t) && !(
                 let (outItems, _) := flattenDumpRow ctx.activeEff
                 outItems.any (fun (l, p) =>
                     l == "St" && (match p with | .region h' => h' == h | _ => false)
@@ -91,7 +91,7 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
             .error s!"[{ctx.fnName}] asyncScope return type mismatch"
           match hTy with
           | .region h =>
-              if !dumpRegionFreeTy dumpTyFuel h t then
+              if !dumpRegionFreeTy dumpTyFuel h ret || !dumpRegionFreeTy dumpTyFuel h t then
                 .error s!"[{ctx.fnName}] asyncScope Rank-2 region escape detected"
               else .ok ret
           | _ => .ok ret

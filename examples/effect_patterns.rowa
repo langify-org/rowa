@@ -8,8 +8,13 @@
 // 6. Dry-run infrastructure plan extraction
 // 7. In-process middleware composition (`link(up, down)` === `rowac compose`)
 // 8. Exact Bayesian inference in 15 lines
+// 9. Nested `State` + `Reader` (`localReader`) with explicit `mask<State>` audit tunneling
 
-import { Debug, Fail, Map, Result(..), range, tryResult } from "std"
+import {
+  Debug, Fail, Map, Result(..), range, tryResult,
+  State, modifyState, runState,
+  Reader, withReader, localReader
+} from "std"
 
 // --- 1. Zero-Declaration Open-Variant Error Composition ---
 
@@ -301,4 +306,35 @@ pub fn demoBayes() -> Int / {} {
   let rainy = dist.fold(0.0, fn(acc, x) => if x.v { acc + x.w } else { acc })
   // P(rain | wet) ~= 0.380736 -> scaled by 10000 => 3807
   ((rainy / total) * 10000.0).toInt()
+}
+
+// --- 9. Nested `State` + `Reader` (`localReader`) with `mask<State>` Audit Tunneling ---
+
+fn emitScopedEntry(label: String) -> String / { State<Int>, Reader<{ ns: String, step: Int }> } {
+  let cfg = Reader.ask()
+  let next = modifyState(fn(cur) => cur + cfg.step)
+  `${cfg.ns}=${next}(${label})`
+}
+
+pub fn demoScopedMaskAndReader() -> String / {} {
+  let (summary, outerTotal) = withReader({ ns: "root", step: 10 }, fn() => {
+      runState(0, fn() => {
+          let head = emitScopedEntry("init")
+          let (innerSummary, innerTotal) = localReader(
+            fn(cfg) => { ns: `${cfg.ns}.tx`, step: 1 },
+            fn() => {
+              runState(0, fn() => {
+                  let e1 = emitScopedEntry("a")
+                  let e2 = emitScopedEntry("b")
+                  // Commit inner delta directly into the outer `State<Int>` while still inside the inner state handler
+                  let curInner: Int = State.get()
+                  let _ = mask<State<Int>> { modifyState(fn(outer) => outer + curInner) }
+                  `${e1},${e2}`
+              })
+            }
+          )
+          `${head}|${innerSummary}#${innerTotal}`
+      })
+  })
+  `${summary}@outer=${outerTotal}`
 }

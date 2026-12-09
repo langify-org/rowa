@@ -18,8 +18,9 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
 3. **Adversarial Tamper-Rejection Proofs**: Proves by kernel definitional reduction (`rfl`) that forged
    compiler annotations on coercions, `perform`, `recUpdate`, `traitCall`, a negative type
    variable id outside a handler clause that binds it, a handler clause that rebinds a rigid
-   variable of an enclosing clause, non-exhaustive `match` expressions, and ill-typed `resume`
-   are rejected by `certifyDumpProgram`.
+   variable of an enclosing clause, non-exhaustive `match` expressions, ill-typed `resume`,
+   Rank-2 region escapes from `runSt` and `asyncScope`, and non-portable or `mask`-tunneled
+   handlers crossing `spawn` fiber boundaries are rejected by `certifyDumpProgram`.
 4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
    public declaration in this file and every `` `Boundary.<ident>` `` reference in both
    `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
@@ -668,6 +669,216 @@ private def fixtureClauseSkolemShadow : DumpProgram := mkNestedOpPolyProg (-101)
     two variables indistinguishable; it is rejected. -/
 theorem tamper_clause_skolem_shadow_rejected :
     (certifyDumpProgram fixtureClauseSkolemShadow).isOk = false :=
+  rfl
+
+private def st0Eff : DumpRow DumpTy := .extend "St" (.region 0) .empty
+private def ref0IntTy : DumpTy := .ref (.region 0) .int
+
+private def fixtureRunStPureOk : DumpProgram :=
+  mkSingleFnProg {
+    isPub := true
+    name := "runStPureOk"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := []
+    ret := .int
+    eff := .empty
+    body := .prim "runSt" none
+      [.lam [] (.lit (.int 42)) st0Eff (.arrow [] .int st0Eff)] .int
+  }
+
+private def fixtureRunStRefOk : DumpProgram :=
+  mkSingleFnProg {
+    isPub := true
+    name := "runStRefOk"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := []
+    ret := .int
+    eff := .empty
+    body := .prim "runSt" none
+      [.lam []
+        (.letIn "r" (.prim "refNew" none [.lit (.int 21)] ref0IntTy) ref0IntTy
+          (.prim "refGet" none [.var "r" ref0IntTy] .int) .int)
+        st0Eff (.arrow [] .int st0Eff)] .int
+  }
+
+/-- Forged `runSt` leaking a stateful `{ St<0> }` closure disguised under a stripped `() -> Int / {}`
+    return annotation. -/
+private def fixtureRunStClosureEscape : DumpProgram :=
+  let innerClosTy : DumpTy := .arrow [] .int st0Eff
+  let forgedPureClosTy : DumpTy := .arrow [] .int .empty
+  mkSingleFnProg {
+    isPub := true
+    name := "runStClosureEscape"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := []
+    ret := forgedPureClosTy
+    eff := .empty
+    body := .prim "runSt" none
+      [.lam []
+        (.letIn "r" (.prim "refNew" none [.lit (.int 1)] ref0IntTy) ref0IntTy
+          (.lam [] (.prim "refGet" none [.var "r" ref0IntTy] .int) st0Eff innerClosTy)
+          innerClosTy)
+        st0Eff (.arrow [] innerClosTy st0Eff)]
+      forgedPureClosTy
+  }
+
+private def asyncScopeEnums : List DumpEnumInfo := [
+  { name := "AsyncScope", tyVars := [1], ctors := [{ name := "__AsyncScope", fields := [] }] },
+  { name := "Task", tyVars := [1, 2], ctors := [{ name := "__Task", fields := [] }] }
+]
+
+private def scope0Ty : DumpTy := .enumTy "AsyncScope" [.region 0]
+private def task0IntTy : DumpTy := .enumTy "Task" [.region 0, .int]
+private def scope0Eff : DumpRow DumpTy := .extend "AsyncScope" (.region 0) .empty
+
+private def fixtureAsyncScopeOk : DumpProgram :=
+  {
+    enums := asyncScopeEnums
+    effects := []
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "asyncScopeOk"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .prim "asyncScope" none
+        [.lam [("s", scope0Ty)]
+          (.letIn "t"
+            (.prim "asyncSpawn" none
+              [.var "s" scope0Ty, .lam [] (.lit (.int 42)) .empty (.arrow [] .int .empty)]
+              task0IntTy)
+            task0IntTy
+            (.prim "asyncAwait" none [.var "t" task0IntTy] .int)
+            .int)
+          scope0Eff (.arrow [scope0Ty] .int scope0Eff)]
+        .int
+    }]
+  }
+
+private def fixtureAsyncScopeTaskEscape : DumpProgram :=
+  {
+    enums := asyncScopeEnums
+    effects := []
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "asyncScopeTaskEscape"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := task0IntTy
+      eff := .empty
+      body := .prim "asyncScope" none
+        [.lam [("s", scope0Ty)]
+          (.prim "asyncSpawn" none
+            [.var "s" scope0Ty, .lam [] (.lit (.int 42)) .empty (.arrow [] .int .empty)]
+            task0IntTy)
+          scope0Eff (.arrow [scope0Ty] task0IntTy scope0Eff)]
+        task0IntTy
+    }]
+  }
+
+private def mkSpawnHandlerProg (name : String) (outerClauseBody : DumpExpr)
+    (wrapInnerMask : Bool) : DumpProgram :=
+  let askEff : DumpRow DumpTy := .extend "Ask" .unit .empty
+  let innerAskEff : DumpRow DumpTy :=
+    if wrapInnerMask then .extend "Ask" .unit askEff else askEff
+  let scopeWithAsk : DumpRow DumpTy := .extend "AsyncScope" (.region 0) innerAskEff
+  let performExpr : DumpExpr :=
+    if wrapInnerMask then .mask "Ask" (.perform "Ask" "ask" [] .int) .int
+    else .perform "Ask" "ask" [] .int
+  let scopeCall : DumpExpr :=
+    .prim "asyncScope" none
+      [.lam [("s", scope0Ty)]
+        (.letIn "t"
+          (.prim "asyncSpawn" none
+            [.var "s" scope0Ty, .lam [] performExpr innerAskEff (.arrow [] .int innerAskEff)]
+            task0IntTy)
+          task0IntTy
+          (.prim "asyncAwait" none [.var "t" task0IntTy] .int)
+          .int)
+        scopeWithAsk (.arrow [scope0Ty] .int scopeWithAsk)]
+      .int
+  let handledBody : DumpExpr :=
+    if wrapInnerMask then
+      .handle ["Ask"] scopeCall
+        [{ eff := "Ask", op := "ask", tyVars := [], rowVars := [], params := [], ret := .int,
+           body := .resume (.lit (.int 1)) .int }]
+        askEff .int
+    else
+      scopeCall
+  {
+    enums := asyncScopeEnums
+    effects := [askEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := name
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .handle ["Ask"] handledBody
+        [{ eff := "Ask", op := "ask", tyVars := [], rowVars := [], params := [], ret := .int,
+           body := outerClauseBody }]
+        .empty .int
+    }]
+  }
+
+private def fixtureSpawnTailHandlerOk : DumpProgram :=
+  mkSpawnHandlerProg "spawnTailOk" (.resume (.lit (.int 7)) .int) false
+
+private def fixtureSpawnControlEscape : DumpProgram :=
+  mkSpawnHandlerProg "spawnAbortBad" (.lit (.int 0)) false
+
+private def fixtureSpawnMaskedEscape : DumpProgram :=
+  mkSpawnHandlerProg "spawnMaskedAbortBad" (.lit (.int 0)) true
+
+/- Positive controls for Rank-2 `runSt`, `asyncScope`, and 1-shot tail-resumptive `handle` across
+   `asyncSpawn`: a pure `runSt` lowers to `tyLam` + scoped `handle` with zero assumptions (tier A),
+   while `refNew`/`refGet` and `asyncScope`/`asyncSpawn` use only primitive contracts (tier B). -/
+#guard (certifyDumpProgram fixtureRunStPureOk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+#guard (certifyDumpProgram fixtureRunStRefOk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (0, 1, 0)
+#guard (certifyDumpProgram fixtureAsyncScopeOk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (0, 1, 0)
+#guard (certifyDumpProgram fixtureSpawnTailHandlerOk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (0, 1, 0)
+
+/-- Leaking a stateful `{ St<h> }` closure out of `runSt` (even under a stripped `/ {}` annotation)
+    is rejected. -/
+theorem tamper_runSt_region_escape_rejected :
+    (certifyDumpProgram fixtureRunStClosureEscape).isOk = false :=
+  rfl
+
+/-- Leaking a region-scoped `Task<h, Int>` handle out of `asyncScope` is rejected. -/
+theorem tamper_asyncScope_region_escape_rejected :
+    (certifyDumpProgram fixtureAsyncScopeTaskEscape).isOk = false :=
+  rfl
+
+/-- Intercepting an operation across `asyncSpawn` with a non-tail-resumptive (0-shot aborting)
+    handler is rejected by `Check/Spawn.lean`. -/
+theorem tamper_spawn_control_escape_rejected :
+    (certifyDumpProgram fixtureSpawnControlEscape).isOk = false :=
+  rfl
+
+/-- Tunneling past an inner tail-resumptive handler via `mask` to an outer aborting handler across
+    `asyncSpawn` is rejected by `Check/Spawn.lean`. -/
+theorem tamper_spawn_masked_escape_rejected :
+    (certifyDumpProgram fixtureSpawnMaskedEscape).isOk = false :=
   rfl
 
 end Rowa.Boundary

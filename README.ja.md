@@ -72,7 +72,7 @@ nix flake check
 │   │   ├── compose.rowa          #   `rowac compose` コンポーネントバイナリリンカ
 │   │   ├── cps.rowa              #   3-Tier 選択的 CPS + プロンプト変換
 │   │   ├── layout.rowa           #   無損失 32-bit `Int` ボックス化・Persistent Append-Owning Slice WasmGC レイアウト
-│   │   ├── inline.rowa           #   汎用即時ラムダ β インライン化, 既知 `match` 簡約, 自己末尾再帰ループ変換
+│   │   ├── inline.rowa           #   汎用即時ラムダ β インライン化, 末尾再開ハンドラ特殊化, 既知 `match` 簡約, 自己末尾再帰ループ変換
 │   │   ├── runtime.rowa          #   WasmGC ファイバ, `$StreamQueue`/`$TaskCell` チャネル, `waitable-set` スケジューラ
 │   │   ├── abi.rowa              #   Canonical ABI 直列化と遅延ホスト境界ブリッジ
 │   │   ├── wasi.rowa             #   多相チャネル・WIT ホスト操作ディスパッチと到達可能性解析
@@ -86,7 +86,7 @@ nix flake check
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
 │   ├── trait/                    #   Layer 1: 基本トレイト契約 (`cmp.rowa`, `hash.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Hash`, `Display`, `Debug`)
 │   ├── prim/                     #   Layer 2: スカラ型実装 (`unit.rowa`, `bool.rowa`, `int.rowa`, `float.rowa`, `char.rowa`)
-│   ├── control/                  #   Layer 3: 制御と余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`)
+│   ├── control/                  #   Layer 3: 制御・状態・環境・余帰納反復 (`fail.rowa`, `option.rowa`, `result.rowa`, `loop.rowa`, `state.rowa`, `reader.rowa`)
 │   ├── collections/              #   Layer 4: コレクション (`array.rowa`, `bytes.rowa`, `string.rowa`, `map.rowa`, `set.rowa`)
 │   ├── encoding/                 #   Layer 5: データ形式 (`json.rowa` — "std/encoding/json")
 │   └── wasi/                     #   Layer 6: WASI 0.3 と純粋仮想化キット (`async`, `cli`, `clocks`, `fs`, `http`, `sockets`, `random`, `mock`, `wit/*.wit`)

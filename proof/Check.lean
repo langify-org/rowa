@@ -4,6 +4,7 @@ import Check.DumpTy
 import Check.Decl
 import Check.Prim
 import Check.Validate
+import Check.Spawn
 import Check.Assumption
 import Check.Lower.Ty
 import Check.Lower.Monad
@@ -22,6 +23,7 @@ Umbrella of `namespace Rowa.Check`. The import graph is the trust structure:
 
     Config ─ Check/RowDec ─ Check/Kernel ────────────────────────────┐
     Bridge ─ Check/DumpTy ─ Check/Decl ─┬─ Check/Prim ─ Check/Validate ─┤
+                                        ├─ Check/Spawn ─────────────────┤
                                         └─ Check/Lower/* ───────────────┴─ Check/Pipeline
 
 1. **Proved kernel** (`RowDec`, `Kernel`; imports `Config` only, never `Bridge`):

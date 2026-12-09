@@ -1,5 +1,7 @@
 // rowa showcase: Records, Variants, and Algebraic Effects unified by Row Polymorphism
 
+import { State, modifyState, runState, Reader, withReader, localReader } from "std"
+
 effect Store {
   fn load(id: Int)
   fn save(todo) -> Unit
@@ -54,7 +56,7 @@ pub fn demoRecords() -> String {
 
 // Demo 2: Direct-style `Store` + `Auth` effects with `resume(...)` continuation
 pub fn demoEffectsOk() -> String {
-  let seed = { id: 1, title: "Write rowa in Lean 4", done: false }
+  let seed = { id: 1, title: "Self-host rowac on WasmGC", done: false }
   let res = handle markDone("admin", 1) with {
     Auth.checkRole(role) =>
     if role == "admin" {
@@ -75,7 +77,7 @@ pub fn demoEffectsOk() -> String {
 
 // Demo 3: Same `markDone` aborts early via Wasm `try_table`/`throw` when handler skips `resume`!
 pub fn demoEffectsAbort() -> String {
-  let seed = { id: 1, title: "Write rowa in Lean 4", done: false }
+  let seed = { id: 1, title: "Self-host rowac on WasmGC", done: false }
   let res = handle markDone("guest", 1) with {
     Auth.checkRole(role) =>
     if role == "admin" {
@@ -101,4 +103,28 @@ pub fn demoClosuresAndRec() -> Int {
   let offset = 10
   let bump = fn(x) => x + offset
   applyTwice(bump, fact(5))
+}
+
+// Demo 5: Dual `handle` / `mask<E>` with zero-cost `State` and `Reader` (`localReader`)
+fn evalWithPrefix(item: String) -> String / { State<Int>, Reader<String> } {
+  let n = modifyState(fn(c) => c + 1)
+  `${Reader.ask()}#${n}:${item}`
+}
+
+pub fn demoStateAndMask() -> String / {} {
+  let ((outerOut, innerPair), outerCount) = withReader("prod", fn() => {
+      runState(100, fn() => {
+          let a = evalWithPrefix("boot")
+          let sub = localReader(fn(env) => `${env}/sandbox`, fn() => {
+              runState(0, fn() => {
+                  let b = evalWithPrefix("draft")
+                  // `mask<State>` tunnels one level out to increment the outer `State<Int>` counter!
+                  let _ = mask<State> { modifyState(fn(c) => c + 10) }
+                  b
+              })
+          })
+          (a, sub)
+      })
+  })
+  `${outerOut} | ${innerPair._0} (inner=${innerPair._1}, outer=${outerCount})`
 }

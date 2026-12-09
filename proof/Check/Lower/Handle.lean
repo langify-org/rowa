@@ -45,7 +45,7 @@ def monoHandleOpSpec (rec : LowerRec) (env : LowerEnv) (ct : CoreTy) (outEff : D
   let retTy :=
     if isNeverRetOp op.opInfo then CoreTy.variant .empty
     else env.lowerTy (substDumpTy dumpTyFuel op.effTm [] op.opInfo.ret)
-  let argKeys := op.effArgs.map (fun a => encodeCoreTyKey tyKeyFuel (env.lowerTy a))
+  let argKeys := op.effArgs.map (encodeDumpTyKey env.cfg)
   let label := effOpLabel op.effName argKeys op.opInfo.name
   registerEffSig label { paramTy := paramTy, retTy := retTy, mode := .control }
   let params : Locals :=

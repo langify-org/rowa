@@ -266,10 +266,10 @@ def compileMatchRows
                       if !coreTyEq nominalCore oCt then
                         throw s!"[{env.fnName}] enum occurrence type does not match its declaration instance"
                       let variantCore := CoreTy.variant (variantRowOfCtorSpecs .empty specs)
-                      let slot ← allocVerifiedSlot (.nominalElim en (.arrow nominalCore variantCore .empty))
+                      let elimRef ← allocVerifiedVar env (.nominalElim en (.arrow nominalCore variantCore .empty))
                       let chain ← lowerCtorChain resTy .empty onCtor onOpenTail specs
                         (⟨"$var", variantCore, .unit⟩ :: env.locals)
-                      return .letIn (.app (.var (base + slot)) (.var oIdx)) chain
+                      return .letIn (.app elimRef (.var oIdx)) chain
                   | .variant _ _ _ _ => do
                       let dumpCases := match oDt with
                         | .variant row => canonDumpRowFields row

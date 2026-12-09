@@ -1,4 +1,5 @@
 import Check.Validate
+import Check.Spawn
 import Check.Lower.Expr
 
 /-!
@@ -41,8 +42,10 @@ def lowerDumpFn (g : ValidatorGlobal) (v : ValidatedFn g) : Except String Lowere
   let rvs0 := decl.params.foldl (fun a (_, pt) => collectRowVarsInTy tyWalkFuel pt a) decl.rowVars
   let rvs1 := collectRowVarsInTy tyWalkFuel decl.ret (collectRowVarsInRow tyWalkFuel decl.eff rvs0)
   let (allTvs, allRvs) := collectExprVars lowerFuel decl.body tvs1 rvs1
+  let rootBinders := allTvs.map TyBinder.tyVar
   let lcfg : LowerConfig := {
-    tyVars := allTvs
+    tyBinders := rootBinders
+    keyTyBinders := rootBinders
     rowVars := allRvs
     effOps := g.effects.map (fun ei => (ei.name, ei.ops.map (fun o => o.name)))
   }
@@ -130,6 +133,7 @@ def certifyDumpProgram (prog : DumpProgram) : Except String CertReport := do
     fns := prog.fns
   }
   checkDeclIds g
+  checkProgramSpawnSafety g
   let mut report : CertReport := {}
   for decl in prog.fns do
     let assumptions ← certifyDumpFn g decl

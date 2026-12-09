@@ -33,6 +33,14 @@ def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
   | .traitMethod _ _ t => t
 
 /-- Rebuilds an assumption with its type transformed by `f`. -/
+def VerifiedAssumption.mapTy (f : CoreTy → CoreTy) : VerifiedAssumption → VerifiedAssumption
+  | .topFnRef nm t => .topFnRef nm (f t)
+  | .primIntrinsic op t => .primIntrinsic op (f t)
+  | .nominalIntro en cn t => .nominalIntro en cn (f t)
+  | .nominalElim en t => .nominalElim en (f t)
+  | .traitMethod tr mn t => .traitMethod tr mn (f t)
+
+/-- Rebuilds an assumption with its type transformed monadically by `f`. -/
 def VerifiedAssumption.mapTyM {m : Type → Type} [Monad m] (f : CoreTy → m CoreTy) :
     VerifiedAssumption → m VerifiedAssumption
   | .topFnRef nm t => return .topFnRef nm (← f t)
