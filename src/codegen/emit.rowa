@@ -2,7 +2,7 @@ import { Opt(..), Step(..), loop, repeat, range, ByteSeq(..), Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
 import { flattenRow, ppTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
-import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, collectCorePatBoundVars, closeTy, closeRow, canonRowFields, canonEffNames, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
+import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, collectCorePatBoundVars, closeTy, closeRow, canonRowFields, canonEffNames, multisetEffNames, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
 import { specializeCoreBody } from "../core/lower.rowa"
 import { LowRtOp(..), LowOp(..), LowExpr(..), LowClause(..), lowExprTy, coreToLowExpr } from "./ir.rowa"
 import { encodeModuleWithMemAndGlobals, insUnreachable, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32RemS, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64RemS, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefIsNull, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insRefCastNonNull, insRefCastNull, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
@@ -32,12 +32,25 @@ fn emitExpr(cg: CGState, fnSt: FnCG, e: LowExpr) -> ByteSeq {
   emitExprAt(cg, fnSt, false, e)
 }
 
-fn buildInitEvMapLoop(effNames: Array<String>, baseIdx: Int, i: Int, acc: Map<String, Int>) -> Map<String, Int> {
+fn buildInitEvMapLoop(effNames: Array<String>, baseIdx: Int, i: Int, acc: Map<String, Array<Int>>) -> Map<String, Array<Int>> {
   if i >= effNames.len() {
     acc
   } else {
-    buildInitEvMapLoop(effNames, baseIdx, i + 1, acc.set(effNames[i], baseIdx + i))
+    let en = effNames[i]
+    let prev = acc.getOr(en, [])
+    buildInitEvMapLoop(effNames, baseIdx, i + 1, acc.set(en, prev.push(baseIdx + i)))
   }
+}
+
+fn flattenEvStackCaptures(
+  cg: CGState,
+  parentEvs: Map<String, Array<Int>>
+) -> Array<{ effName: String, locIdx: Int, vt: ValType }> {
+  parentEvs.entries().fold([], fn(acc, kv) => {
+      let oEvLay = getEvStructLayout(cg, kv.k)
+      let vt = VTRefNull(oEvLay.structTypeIdx)
+      kv.v.fold(acc, fn(a2, locIdx) => a2.push({ effName: kv.k, locIdx: locIdx, vt: vt }))
+  })
 }
 
 fn buildInitParamLocalsLoop(
@@ -88,7 +101,7 @@ fn emitLambdaClosure(
 ) -> ByteSeq {
   let paramTys = params.map(fn(p) => p.ty)
   let retTy = lowExprTy(body)
-  let effNames = canonEffNames(eff)
+  let effNames = multisetEffNames(eff)
   let closLay = getClosureLayout(cg, paramTys, retTy, eff)
 
   let parentLocals = refGet(parentSt.localMap)
@@ -96,10 +109,7 @@ fn emitLambdaClosure(
   let parentEvs = refGet(parentSt.evMap)
   let isKCont = params.len() == 1 && params[0].name.startsWith("__kc$")
   let capEvs = if isKCont {
-    parentEvs.entries().map(fn(kv) => {
-        let oEvLay = getEvStructLayout(cg, kv.k)
-        { effName: kv.k, locIdx: kv.v, vt: VTRefNull(oEvLay.structTypeIdx) }
-    })
+    flattenEvStackCaptures(cg, parentEvs)
   } else {
     []
   }
@@ -602,7 +612,8 @@ fn unpackHandlerEvLoop(
   } else {
     let ce = capEvs[ei]
     let el = allocTempLocal(fnSt, ce.vt)
-    refSet(fnSt.evMap, refGet(fnSt.evMap).set(ce.effName, el))
+    let prev = refGet(fnSt.evMap).getOr(ce.effName, [])
+    refSet(fnSt.evMap, refGet(fnSt.evMap).set(ce.effName, prev.push(el)))
     let step = ByteSeq.concatAll([insLocalGet(typedEnv), insStructGet(closSubIdx, baseFieldOff + ei), insLocalSet(el)])
     unpackHandlerEvLoop(fnSt, typedEnv, closSubIdx, baseFieldOff, capEvs, ei + 1, accCode.concat(step))
   }
@@ -1119,7 +1130,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             other => fail("codegen error: calling non-function type " ++ ppTy(other))
           }
           let effNames = match fnTy {
-            TArrow(_, _, eff) => canonEffNames(eff),
+            TArrow(_, _, eff) => multisetEffNames(eff),
             _ => []
           }
           let fnLocal = allocTempLocal(fnSt, VTRefNull(closLay.closBaseIdx))
@@ -1252,7 +1263,13 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       } else {
         let opLay = evLay.ops[opIdx]
         let evLocal = match refGet(fnSt.evMap).get(effName) {
-          Some(l) => l,
+          Some(locs) => {
+            if locs.len() > 0 {
+              locs[0]
+            } else {
+              fail("codegen internal error: empty evidence stack for '" ++ effName ++ "' at perform")
+            }
+          },
           None => fail("codegen internal error: unhandled effect '" ++ effName ++ "' at perform")
         }
         let closLocal = allocTempLocal(fnSt, VTRefNull(opLay.closLayout.closBaseIdx))
@@ -1290,11 +1307,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       let parentLocals = refGet(fnSt.localMap)
       let parentCells = refGet(fnSt.cellMap)
       let parentEvs = refGet(fnSt.evMap)
-      let outerEffNames = if isDeepHandle {
-        parentEvs.keys()
-      } else {
-        canonEffNames(outerEff)
-      }
+      let _ = outerEff
 
       let builtEv = handledEffs.fold({ setupCode: BEmpty, evBinds: parentEvs }, fn(acc, effName) => {
           let evLay = getEvStructLayout(cg, effName)
@@ -1307,11 +1320,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
                 LClause(_, _, cParams, _, cBody) => {
                   let rawFree = collectFreeLocals(cParams.map(fn(p) => p.name), cBody, [])
                   let capLocals = rawFree.filter(fn(v) => parentLocals.has(v.name))
-                  let capEvs = outerEffNames.map(fn(oEff) => {
-                      let oEvLay = getEvStructLayout(cg, oEff)
-                      let oEvLoc = parentEvs.getOr(oEff, 0)
-                      { effName: oEff, locIdx: oEvLoc, vt: VTRefNull(oEvLay.structTypeIdx) }
-                  })
+                  let capEvs = flattenEvStackCaptures(cg, parentEvs)
                   let closFields =
                   [{ vt: VTRefNonNull(opLay.closLayout.codeSigIdx), isMut: false }].concat(
 
@@ -1368,7 +1377,8 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
           })
           let evLocal = allocTempLocal(fnSt, VTRefNull(evLay.structTypeIdx))
           let stepSetup = ByteSeq.concatAll([acc.setupCode, pushOpsCode, insStructNew(evLay.structTypeIdx), insLocalSet(evLocal)])
-          { setupCode: stepSetup, evBinds: acc.evBinds.set(effName, evLocal) }
+          let prevStack = acc.evBinds.getOr(effName, [])
+          { setupCode: stepSetup, evBinds: acc.evBinds.set(effName, [evLocal].concat(prevStack)) }
       })
 
       refSet(fnSt.evMap, builtEv.evBinds)
@@ -1386,6 +1396,21 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
     },
 
     LResume(_, _) => fail("codegen error: misplaced resume(...) outside handler clause"),
+
+    LMask(maskedEff, body, _) => {
+      let prevEvs = refGet(fnSt.evMap)
+      let maskedEvs = match prevEvs.get(maskedEff) {
+        Some(locs) => {
+          let popped = locs.drop(1)
+          if popped.len() == 0 { prevEvs.remove(maskedEff) } else { prevEvs.set(maskedEff, popped) }
+        },
+        None => prevEvs
+      }
+      refSet(fnSt.evMap, maskedEvs)
+      let code = emitExprAt(cg, fnSt, inTail, body)
+      refSet(fnSt.evMap, prevEvs)
+      code
+    },
 
     LTailLoop(loopId, loopParams, loopBody, resTy) => {
       let resVt = toValType(cg, resTy)

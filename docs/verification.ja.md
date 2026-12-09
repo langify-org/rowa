@@ -34,31 +34,28 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 ### 外部仮定と検証段階
 
-関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
+関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 5 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを分類し、`Boundary.theorem_zero_gap_assumptions` により未降下ギャップ（`undischargedGap`）に属するコンストラクタが 0 個であることを型レベルで証明している。
 
 - **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。名目 `enum` は構築子 `nominalIntro` と、宣言表のみから型が決まる 1 段展開 `nominalElim`（`Enum<args> -> [C1(..) | ... | Cn(..)]`）を備えた抽象データ型として扱う。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
-- **未降下ギャップ**（`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`）: 降下がカーネル構文で表現できなかった制御・状態の意味論。該当箇所では、エフェクトの送出と除去・継続の再開・可変セルの読み書きそのものが仮定であり、証明の対象外。削減対象であり、コンストラクタの追加は行わない。
 - **組み込みバックエンド契約**（`trustedBackendPrimitive`: `primIntrinsic`）: ワイルドカード抜け穴を持たない閉じた `PrimOp` 型規則
 
-`Boundary.certificationTier` は各関数を `Γ_ext` のみから次の 3 段階に分類し、`rowa-certify check` が段階別の関数数を報告する。
+`Boundary.certificationTier` は各関数を `Γ_ext` のみから次の段階に分類し、`rowa-certify check` が段階別の関数数を報告する。
 
 - **A**（`closed`）: 仮定なし。`Boundary.theorem_certified_effect_soundness` が直接適用できる。
 - **B**（`declOnly`）: 宣言インターフェースと組み込み契約のみを仮定した `HasType`
-- **C**（`hasGap`）: 未降下ギャップを 1 つ以上含む。`Boundary.tier_hasGap_iff` がこの判定を固定し、`Boundary.gap_classification_agrees` が報告側の判定と `Boundary.classifyAssumption` の一致を固定する。
+- **C**（`hasGap`）: 未降下ギャップを含む段階。`Boundary.tier_hasGap_iff` と `Boundary.gap_classification_agrees` が判定条件の一致を固定し、`Boundary.theorem_zero_gap_assumptions` によって到達不能（常に `0`）であることが保証される。
 
-`nix/checks.nix` の `certifyMaxGap` が C の関数数の上限を固定し、超過すると `checks.certify` が失敗する。
+`nix/checks.nix` の `certifyMaxGap = 0` が CI・ローカル検証でも `C = 0` を固定する。
 
 ### エフェクトの降下
 
-核計算はエフェクトラベル 1 個に `(paramTy, retTy)` を 1 組だけ与えるため、エフェクト行は操作単位のラベル `E<args>::op` へ符号化し、各ラベルのシグネチャを宣言表から構築する。
+核計算はエフェクトラベル 1 個に `(paramTy, retTy)` を 1 組だけ与えるため、単相操作のエフェクト行は操作単位のラベル `E<args>::op` へ符号化し、各ラベルのシグネチャを宣言表から構築する。
 
-- `perform` はカーネル構文 `perform` へ降下する。`op<a>(..) -> a` 形の操作は空バリアントを返す操作として扱い、送出箇所を `absurdVar` で包む。
-- `handle` は操作ごとのカーネル構文 `handle` の入れ子へ降下する。操作節はカーネル規則が要求するカリー化ラムダ `paramTy -> (retTy -> τ / ε) -> τ / ε` であり、`resume` はラムダ束縛された継続となる。
-- 核計算のエフェクト行はユーザラベルについて多重集合であり、同じラベルの重複は吸収されない（領域ラベルの重複のみ吸収される）。行変数を尾に持つ行の弱化規則も持たない。ハンドラの内側から、そのラベルを行に持たない関数を呼び出す箇所は、カーネル構文 `mask` で包む。`mask<L>` は最内の `L` のハンドラフレームを 1 つ飛ばし、本体の行に `L` を 1 つ加える。入れ子の内側の操作節が外側のラベルの下で行う呼び出しと送出も同じ方法で型付けされる。
-- 関数はまず全体をカーネル構文で降下して `checkCalculusExpr` にかけ、降下できないか拒否された場合に限り関数全体を `handleElim` / `resumeCont` / `lexicalMutCap` を用いて降下し直す。段階は関数単位であるため、後者は必ず C となる。
-- 操作自体が型多相・行多相であるもの（上記の空バリアント形を除く）は降下せず、未降下ギャップに残る。
-- 意味論上の差分: 実行時および参照評価器はエフェクト名で最内のハンドラを選ぶ。行変数が被処理エフェクトで具体化された関数をハンドラの内側から呼び出すと、実行時はそのハンドラが捕捉し、`mask` を挿入した核計算の項では外側のハンドラへ素通しされる。型とエフェクトの健全性は核計算の項について成り立つが、この場合に降下は意味を保存しない。
-- `Boundary.tamper_resume_wrong_type_rejected`: 宣言と異なる型の値による `resume` が拒否されることのカーネル計算証明
+- `perform` はカーネル構文 `perform` へ降下する。引数に現れない型変数のみを返す `op<a>(..) -> a` 形の操作は空バリアントを返す操作として扱い、送出箇所を `absurdVar` で包む。
+- 単相操作の `handle` は操作ごとのカーネル構文 `handle` の入れ子へ降下する。操作節はカーネル規則が要求するカリー化ラムダ `paramTy -> (retTy -> τ / ε) -> τ / ε` であり、`resume` はラムダ束縛された継続となる。
+- 操作自体が型多相・行多相である `handle`（`op<a, r>(..) -> ..`）は、各操作節を System F・行多相の `tyLam` / `rowLam` で量化された継続渡しハンドラ関数として `letIn` 束縛し、被処理本体を局所選択的 CPS で降下して各 `perform` 箇所で `tyApp` / `rowApp` により具体化する。これによりスコーレム変数がハンドラ結果型・外側エフェクト行・外部仮定へ漏洩しないことをカーネル検査器が強制する。
+- 核計算のエフェクト行はユーザラベルについて多重集合であり、同じラベルの重複は吸収されない（領域ラベルの重複のみ吸収される）。行変数を尾に持つ行の弱化規則も持たない。開放行を持つ呼び出しにおいて周囲の活性エフェクト行が余剰のユーザエフェクトラベルを持つ場合、`src/core/lower.rowa`（`insertScopedMasksCore`）が `CMask` を挿入し、核計算の `mask<L>`・WasmGC 3 層ランタイム（`LMask` によるエビデンススタック先頭のポップおよびマスク対象中断ハンドラのフレーム単位プロンプト確保）・参照評価器 `Eval.lean`（`Outcome.underMask`）の三者すべてが同一のレキシカルスコープ付きトンネリング意味論（最内の `L` ハンドラを 1 段飛ばして外側のハンドラへ解決）を実行する。
+- `Boundary.tamper_resume_wrong_type_rejected` / `Boundary.tamper_op_poly_skolem_escape_rejected`: 宣言と異なる型の値による `resume`、および操作多相スコーレム変数をハンドラ節の結果型へ漏洩させる改ざんが拒否されることのカーネル計算証明
 
 ### `let mut` の降下
 
@@ -66,9 +63,8 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 - スコープはカーネル構文 `handle` で包まれ、答えの型は `cellTy -> τ / ε`、操作の引数型は `[get(()) | set(cellTy)]` となる。ハンドラ全体を初期値に適用する。
 - 読み出しは `perform (get ())`、書き込みは `perform (set v)` であり、可変セルに関する仮定を導入しない。
-- クロージャが捕捉したセルは、そのクロージャのエフェクト行にラベルとして現れる。ラベルを含まない文脈からの呼び出しはカーネル検査器が拒否する。
+- クロージャが捕捉したセルは、そのクロージャのエフェクト行にラベルとして現れる。クロージャ境界を作らないインライン `runSt` / `asyncScope` リージョンサンクおよび `handle` は外側の活性セルラベルを引き継ぎ、ラベルを含まない文脈からの呼び出しはカーネル検査器が拒否する。
 - セルのラベルを行に持たない関数をスコープ内で呼び出す箇所は `mask` で包む。可変セルは実行時にも呼び出し先から触れられない実セルであるため、この挿入は実行時の意味と一致する。
-- セルを読み書きするクロージャの行にラベルが記録されていない場合など、核計算で型付けできないスコープを含む関数は `lexicalMutCap` を用いた降下に退避し、C となる。
 - 意味論上の差分: 実行時および参照評価器では、multi-shot ハンドラの外側にある可変セルは `resume` ごとに捕捉時点の値へ復元される。状態渡しハンドラでは、分岐間で状態が引き継がれる。セルの型は両者で同じであり型とエフェクトの健全性には影響しないが、降下は意味を保存しない。
 - `Boundary.tamper_let_mut_wrong_write_rejected`: セルの型と異なる型の値の書き込みが拒否されることのカーネル計算証明
 

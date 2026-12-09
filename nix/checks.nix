@@ -388,6 +388,13 @@ let
       expected = "true";
     }
     {
+      coreJson = deepCoreJson;
+      wasm = wtDeepWasm;
+      export = "testLexicalScopedMaskBool";
+      isBool = true;
+      expected = "true";
+    }
+    {
       coreJson = mutCoreJson;
       wasm = wtMutWasm;
       export = "testUserDefinedCombinatorBool";
@@ -504,10 +511,8 @@ let
   lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
     ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=/ --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
-  # Upper bound on tier C: functions whose kernel `HasType` still relies on undischarged
-  # core-semantics gap assumptions (`handleElim` / `effectOp` / `resumeCont` / `lexicalMutCap`).
-  # Lower it whenever the lowering in `proof/Check.lean` discharges more.
-  certifyMaxGap = 4;
+  # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
+  certifyMaxGap = 0;
 in
 {
   seed = seedTc.runComponent {

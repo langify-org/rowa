@@ -79,6 +79,7 @@ inductive DumpExpr where
               (clauses : List (String × String × List (String × DumpTy) × DumpTy × DumpExpr))
               (outerEff : DumpRow DumpTy) (ty : DumpTy)
   | resume    (arg : DumpExpr) (ty : DumpTy)
+  | mask      (eff : String) (body : DumpExpr) (ty : DumpTy)
   deriving Repr, Inhabited
 
 structure DumpEnumCtor where
@@ -429,6 +430,11 @@ def parseExpr (fuel : Nat) (j : Json) : Except String DumpExpr :=
           let arg ← parseExpr fuel' (← jField j "arg")
           let t ← parseTy fuel' (← jField j "ty")
           return .resume arg t
+      | "mask" =>
+          let ef ← jStr j "eff"
+          let body ← parseExpr fuel' (← jField j "body")
+          let t ← parseTy fuel' (← jField j "ty")
+          return .mask ef body t
       | other => .error s!"unknown expr tag '{other}'"
 
 def parseDumpProgram (rawJson : String) : Except String DumpProgram := do

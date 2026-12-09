@@ -58,11 +58,13 @@ structure HandlerData where
 /-- Strictly-positive Freer-Monad interaction tree for deep algebraic effects & reified continuations. -/
 inductive Outcome where
   | done         (v : Val) (st : EvalStore)
-  | eff          (ef op : String) (args : List Val) (st : EvalStore)
+  | eff          (ef op : String) (depth : Nat) (args : List Val) (st : EvalStore)
                  (k : Val → EvalStore → Except String Outcome)
   | invokeCont   (rid : Nat) (arg : Val) (st : EvalStore)
                  (k : Val → EvalStore → Except String Outcome)
   | underHandler (h : HandlerData) (inner : Outcome)
+                 (k : Val → EvalStore → Except String Outcome)
+  | underMask    (maskedEff : String) (inner : Outcome)
                  (k : Val → EvalStore → Except String Outcome)
   | restoreMuts  (pid : Nat) (saved : List (Nat × Nat × Val)) (inner : Outcome)
                  (k : Val → EvalStore → Except String Outcome)
@@ -75,12 +77,14 @@ def bindOutcome (fuel : Nat) (m : EvalM) (f : Val → EvalStore → EvalM) : Eva
   | fuel' + 1 => do
       match ← m with
       | .done v st => f v st
-      | .eff ef op args st k =>
-          .ok (.eff ef op args st (fun rVal st' => bindOutcome fuel' (k rVal st') f))
+      | .eff ef op depth args st k =>
+          .ok (.eff ef op depth args st (fun rVal st' => bindOutcome fuel' (k rVal st') f))
       | .invokeCont rid arg st k =>
           .ok (.invokeCont rid arg st (fun rVal st' => bindOutcome fuel' (k rVal st') f))
       | .underHandler h inner k =>
           .ok (.underHandler h inner (fun rVal st' => bindOutcome fuel' (k rVal st') f))
+      | .underMask maskedEff inner k =>
+          .ok (.underMask maskedEff inner (fun rVal st' => bindOutcome fuel' (k rVal st') f))
       | .restoreMuts pid saved inner k =>
           .ok (.restoreMuts pid saved inner (fun rVal st' => bindOutcome fuel' (k rVal st') f))
 
@@ -565,7 +569,7 @@ mutual
               evalDynamicTraitCall fuel' prog env.curPrompt tr mn vargs st₁
         | .perform ef op argEs _ =>
             evalList fuel' prog env argEs st fun vargs st₁ =>
-              .ok (.eff ef op vargs st₁ (fun rVal st' => .ok (.done rVal st')))
+              .ok (.eff ef op 0 vargs st₁ (fun rVal st' => .ok (.done rVal st')))
         | .handle handled body clauses _ _ =>
             let pid := st.nextPrompt
             let st₀ := { st with nextPrompt := pid + 1 }
@@ -584,6 +588,9 @@ mutual
             | some rid =>
                 bindOutcome fuel' (evalExpr fuel' prog env argE st) fun varg st₁ =>
                   .ok (.invokeCont rid varg st₁ (fun rVal st' => .ok (.done rVal st')))
+        | .mask ef body _ => do
+            let bodyOut ← evalExpr fuel' prog env body st
+            .ok (.underMask ef bodyOut (fun v st' => .ok (.done v st')))
 
   def evalList (fuel : Nat) (prog : DumpProgram) (env : EvalEnv) (es : List DumpExpr)
       (st : EvalStore) (k : List Val → EvalStore → EvalM) : EvalM :=
@@ -701,7 +708,7 @@ private def stepOutcome (fuel : Nat) (prog : DumpProgram)
   | fuel' + 1 =>
       match out with
       | .done v st => .ok (.done v st, conts)
-      | .eff ef op args st k => .ok (.eff ef op args st k, conts)
+      | .eff ef op depth args st k => .ok (.eff ef op depth args st k, conts)
       | .invokeCont rid arg st k =>
           if h : rid < conts.size then
             let cont := conts[rid]
@@ -717,10 +724,10 @@ private def stepOutcome (fuel : Nat) (prog : DumpProgram)
               do
                 let nextOut ← k v stRestored
                 .ok (nextOut, conts)
-          | .eff ef op args st kPerf =>
+          | .eff ef op depth args st kPerf =>
               let innerSnap := snapshotMutsFrom pid st.mutCells
               let stForOuter := { st with mutCells := restoreMutSnapshots saved st.mutCells }
-              let wrapped : Outcome := .eff ef op args stForOuter (fun rVal stAtOuterRes => do
+              let wrapped : Outcome := .eff ef op depth args stForOuter (fun rVal stAtOuterRes => do
                   let nextCaller := snapshotMutsFrom pid stAtOuterRes.mutCells
                   let stForInner := { stAtOuterRes with mutCells := restoreMutSnapshots innerSnap stAtOuterRes.mutCells }
                   let subOut ← kPerf rVal stForInner
@@ -730,14 +737,35 @@ private def stepOutcome (fuel : Nat) (prog : DumpProgram)
           | _ => do
               let (inner', conts') ← stepOutcome fuel' prog conts inner
               .ok (.restoreMuts pid saved inner' k, conts')
+      | .underMask maskedEff inner k =>
+          match inner with
+          | .done v st => do
+              let nextOut ← k v st
+              .ok (nextOut, conts)
+          | .eff ef op depth vargs stAtPerf kPerf =>
+              let depth' := if ef == maskedEff then depth + 1 else depth
+              let bubbled : Outcome := .eff ef op depth' vargs stAtPerf (fun rVal st' => do
+                  let subOut ← kPerf rVal st'
+                  .ok (.underMask maskedEff subOut k)
+                )
+              .ok (bubbled, conts)
+          | _ => do
+              let (inner', conts') ← stepOutcome fuel' prog conts inner
+              .ok (.underMask maskedEff inner' k, conts')
       | .underHandler hData inner k =>
           match inner with
           | .done v st => do
               let nextOut ← k v st
               .ok (nextOut, conts)
-          | .eff ef op vargs stAtPerf kPerf =>
+          | .eff ef op depth vargs stAtPerf kPerf =>
               if !hData.handled.contains ef then
-                let bubbled : Outcome := .eff ef op vargs stAtPerf (fun rVal st' => do
+                let bubbled : Outcome := .eff ef op depth vargs stAtPerf (fun rVal st' => do
+                    let subOut ← kPerf rVal st'
+                    .ok (.underHandler hData subOut k)
+                  )
+                .ok (bubbled, conts)
+              else if depth > 0 then
+                let bubbled : Outcome := .eff ef op (depth - 1) vargs stAtPerf (fun rVal st' => do
                     let subOut ← kPerf rVal st'
                     .ok (.underHandler hData subOut k)
                   )
@@ -778,7 +806,7 @@ private def driveConts (fuel : Nat) (prog : DumpProgram)
   | fuel' + 1 =>
       match out with
       | .done v st => .ok (v, st)
-      | .eff ef op _ _ _ => .error s!"unhandled algebraic effect '{ef}.{op}' at top level"
+      | .eff ef op _ _ _ _ => .error s!"unhandled algebraic effect '{ef}.{op}' at top level"
       | _ => do
           let (out', conts') ← stepOutcome fuel' prog conts out
           driveConts fuel' prog conts' out'

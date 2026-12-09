@@ -130,7 +130,7 @@ fn containsResumeOrDeep(cpsSt: CpsState, e: LowExpr) -> Bool {
     LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) => false,
     LResume(_, _) => true,
     LLam(_, body, eff, _) => rowHasDeepEff(cpsSt, eff) || containsResumeOrDeep(cpsSt, body),
-    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LMask(_, x, _) => {
       containsResumeOrDeep(cpsSt, x)
     },
     LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
@@ -186,7 +186,7 @@ fn containsResumeOrDeep(cpsSt: CpsState, e: LowExpr) -> Bool {
 fn astSize(e: LowExpr) -> Int {
   match e {
     LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) => 1,
-    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LLam(_, x, _, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LLam(_, x, _, _) | LMask(_, x, _) => {
       1 + astSize(x)
     },
     LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
@@ -264,6 +264,7 @@ fn alphaRenameExpr(cpsSt: CpsState, ren: Map<String, String>, e: LowExpr) -> Low
     LField(x, lbl, t) => LField(alphaRenameExpr(cpsSt, ren, x), lbl, t),
     LVariant(c, x, t) => LVariant(c, alphaRenameExpr(cpsSt, ren, x), t),
     LResume(x, t) => LResume(alphaRenameExpr(cpsSt, ren, x), t),
+    LMask(ef, x, t) => LMask(ef, alphaRenameExpr(cpsSt, ren, x), t),
     LLet(x, v, vt, b, t) => {
       let fx = freshInlVar(cpsSt, x)
       LLet(fx, alphaRenameExpr(cpsSt, ren, v), vt, alphaRenameExpr(cpsSt, ren.set(x, fx), b), t)
@@ -335,7 +336,7 @@ fn containsFnRef(targetFn: String, e: LowExpr) -> Bool {
   match e {
     LTopFn(nm, _, _, _) => nm == targetFn,
     LLit(_) | LVar(_, _) | LMutGet(_, _) => false,
-    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LLam(_, x, _, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LLam(_, x, _, _) | LMask(_, x, _) => {
       containsFnRef(targetFn, x)
     },
     LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
@@ -390,6 +391,7 @@ fn checkSelfTailOnly(
     LTopFn(nm, _, _, _) => if nm == calleeName { bad } else { okZero },
     LLit(_) | LVar(_, _) | LMutGet(_, _) => okZero,
     LLam(_, body, _, _) => if containsFnRef(calleeName, body) { bad } else { okZero },
+    LMask(_, body, _) => if containsFnRef(calleeName, body) { bad } else { okZero },
     LHandle(_, body, cs, _, _) => {
       if containsFnRef(calleeName, body) || cs.any(fn(cl) => match cl { LClause(_, _, _, _, cb) => containsFnRef(calleeName, cb) }) {
         bad
@@ -487,7 +489,7 @@ fn containsLocalVar(varName: String, e: LowExpr) -> Bool {
     LVar(x, _) | LMutGet(x, _) => x == varName,
     LMutSet(x, rhs, _) => x == varName || containsLocalVar(varName, rhs),
     LLit(_) | LTopFn(_, _, _, _) => false,
-    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) => containsLocalVar(varName, x),
+    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => containsLocalVar(varName, x),
     LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
       containsLocalVar(varName, v) || (x != varName && containsLocalVar(varName, b))
     },
@@ -551,7 +553,7 @@ fn checkCallbackUsage(
         bad
       }
     },
-    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => {
       checkCallbackUsage(cbName, selfTailOpt, x)
     },
     LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
@@ -694,6 +696,7 @@ fn rewriteInlinedBody(
     LField(x, l, t) => LField(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), l, t),
     LVariant(c, x, t) => LVariant(c, rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
     LResume(x, t) => LResume(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
+    LMask(ef, x, t) => LMask(ef, rewriteInlinedBody(cpsSt, cbMap, None, false, x), t),
     LLet(x, v, vt, b, t) => {
       LLet(
         x,
@@ -1305,6 +1308,7 @@ fn inlineExpr(
     LField(x, l, t) => LField(inlineExpr(cpsSt, fnMap, implMap, depth, x), l, t),
     LVariant(c, x, t) => LVariant(c, inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LResume(x, t) => LResume(inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
+    LMask(ef, x, t) => LMask(ef, inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LLet(x, v, vt, b, t) => {
       LLet(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
     },
@@ -1464,6 +1468,7 @@ fn renameFreeLocalsOnly(ren: Map<String, String>, e: LowExpr) -> LowExpr {
       LField(x, l, t) => LField(renameFreeLocalsOnly(ren, x), l, t),
       LVariant(c, x, t) => LVariant(c, renameFreeLocalsOnly(ren, x), t),
       LResume(x, t) => LResume(renameFreeLocalsOnly(ren, x), t),
+      LMask(ef, x, t) => LMask(ef, renameFreeLocalsOnly(ren, x), t),
       LLet(x, v, vt, b, t) => {
         let ren1 = ren.remove(x)
         LLet(x, renameFreeLocalsOnly(ren, v), vt, renameFreeLocalsOnly(ren1, b), t)

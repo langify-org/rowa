@@ -114,7 +114,8 @@ pub enum CoreExpr {
   CTraitCall(String, String, Ty, Array<Ty>, Array<Row>, Array<CoreExpr>, Row, Ty),
   CPerform(String, String, Array<CoreExpr>, Ty),
   CHandle(Array<String>, CoreExpr, Array<CoreClause>, Row, Ty),
-  CResume(CoreExpr, Ty)
+  CResume(CoreExpr, Ty),
+  CMask(String, CoreExpr, Ty)
 }
 
 pub enum CoreClause {
@@ -324,7 +325,8 @@ pub fn coreExprTy(e: CoreExpr) -> Ty {
     CTraitCall(_, _, _, _, _, _, _, t) => t,
     CPerform(_, _, _, t) => t,
     CHandle(_, _, _, _, t) => t,
-    CResume(_, t) => t
+    CResume(_, t) => t,
+    CMask(_, _, t) => t
   }
 }
 
@@ -408,7 +410,8 @@ pub fn mapChildrenCoreExpr(
       })
       CHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
     },
-    CResume(arg, t) => CResume(fExpr(arg), fTy(t))
+    CResume(arg, t) => CResume(fExpr(arg), fTy(t)),
+    CMask(ef, body, t) => CMask(ef, fExpr(body), fTy(t))
   }
 }
 
@@ -426,7 +429,7 @@ pub fn containsCoreResume(e: CoreExpr) -> Bool {
   match e {
     CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CMutGet(_, _) => false,
     CResume(_, _) => true,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CLam(_, x, _, _) => containsCoreResume(x),
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CLam(_, x, _, _) | CMask(_, x, _) => containsCoreResume(x),
     CLet(_, v, _, b, _) | CLetMut(_, v, _, b, _) => containsCoreResume(v) || containsCoreResume(b),
     CIf(c, tb, eb, _) => containsCoreResume(c) || containsCoreResume(tb) || containsCoreResume(eb),
     CApp(f, args, _, _) => containsCoreResume(f) || args.any(containsCoreResume),
@@ -510,6 +513,27 @@ pub fn canonEffNames(r: Row) -> Array<String> {
   canonRowFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
 }
 
+pub fn multisetRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
+  let items = flattenRow(r).items
+  items.fold([], fn(acc, it) => {
+      let n = acc.len()
+      let insPos = loop(0, fn(i) => {
+          if i >= n {
+            Done(n)
+          } else if it.label.cmp(acc[i].label) < 0 {
+            Done(i)
+          } else {
+            Next(i + 1)
+          }
+      })
+      acc.slice(0, insPos).push(it).concat(acc.slice(insPos, n))
+  })
+}
+
+pub fn multisetEffNames(r: Row) -> Array<String> {
+  multisetRowFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
+}
+
 pub fn tyKey(t: Ty) -> String {
   match t {
     TInt => "i",
@@ -525,7 +549,7 @@ pub fn tyKey(t: Ty) -> String {
     TEnum(n, as) => `enum:${n}<${String.join(as.map(tyKey), ",")}>`,
     TVar(id) => `?${id}`,
     TArrow(ps, ret, eff) => {
-      `fn(${String.join(ps.map(tyKey), ",")})->${tyKey(ret)}/[${String.join(canonEffNames(eff), ",")}]`
+      `fn(${String.join(ps.map(tyKey), ",")})->${tyKey(ret)}/[${String.join(multisetEffNames(eff), ",")}]`
     },
     TRecord(r) => {
       let fs = canonRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
@@ -539,7 +563,7 @@ pub fn tyKey(t: Ty) -> String {
 }
 
 pub fn rowKey(r: Row) -> String {
-  let fs = canonRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
+  let fs = multisetRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
   `{${String.join(fs, ",")}}`
 }
 

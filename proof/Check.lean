@@ -1035,8 +1035,28 @@ def applyDumpRecUpdates : DumpRow DumpTy → List (String × DumpTy) → Option 
         ) rBase
       return ups.foldr (fun (l, ut) acc => .extend l ut acc) stripped
 
+def insertSortedString (item : String) : List String → List String
+  | [] => [item]
+  | hd :: tl =>
+      if decide (item ≤ hd) then item :: hd :: tl
+      else hd :: insertSortedString item tl
+
+def sortStrings : List String → List String
+  | [] => []
+  | hd :: tl => insertSortedString hd (sortStrings tl)
+
+def hasCharPrefix : List Char → List Char → Option (List Char)
+  | [], rest => some rest
+  | p :: ps, c :: cs => if p == c then hasCharPrefix ps cs else none
+  | _ :: _, [] => none
+
+def hasLocalPrefix (l : String) : Bool :=
+  match l.toList with
+  | 'L' :: 'o' :: 'c' :: 'a' :: 'l' :: '(' :: _ => true
+  | _ => false
+
 def isPhantomEffName (l : String) : Bool :=
-  l == "St" || l == "AsyncScope" || l.startsWith "Local("
+  l == "St" || l == "AsyncScope" || hasLocalPrefix l
 
 mutual
   def dumpTyEq (fuel : Nat) (t₁ t₂ : DumpTy) : Bool :=
@@ -1196,7 +1216,7 @@ def dumpExprTy : DumpExpr → DumpTy
   | .app _ _ _ t | .recLit _ t | .recUpdate _ _ t | .field _ _ t
   | .variant _ _ t | .enumCtor _ _ _ t | .matchExpr _ _ t
   | .traitCall _ _ _ _ _ _ _ t | .perform _ _ _ t | .handle _ _ _ _ t
-  | .resume _ t => t
+  | .resume _ t | .mask _ _ t => t
   | .mutSet _ _ _ => .unit
 
 def isNumericDumpTy : DumpTy → Bool
@@ -1721,8 +1741,8 @@ def verifyHandleClausesAndPayloads (g : ValidatorGlobal) (fnName : String)
             | none => .error s!"[{fnName}] handler for '{en}' has unknown operation '{on}'"
           if ps.length != opInfo.params.length then
             .error s!"[{fnName}] handler clause '{en}.{on}' arity mismatch"
-          let opRigidTm := opInfo.tyVars.map (fun tv => (tv, DumpTy.var (-1)))
-          let opRigidRm := opInfo.rowVars.map (fun rv => (rv, DumpRow.empty))
+          let opRigidTm := (opInfo.tyVars.zipIdx).map (fun (tv, i) => (tv, DumpTy.var (-100 - Int.ofNat i)))
+          let opRigidRm := (opInfo.rowVars.zipIdx).map (fun (rv, j) => (rv, DumpRow.var (-100 - Int.ofNat j)))
           let (tmOut, _) ← unifySchemeTys 128 eInfo.tyParams []
             (opInfo.params ++ [opInfo.ret]) (ps.map Prod.snd ++ [ort])
             (curEffTm ++ opRigidTm, opRigidRm)
@@ -2044,6 +2064,13 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
               let tArg ← checkDumpExpr fuel' g ctx arg
               if dumpTyEq 128 tArg opRet && dumpTyEq 128 hRes t then .ok hRes
               else .error s!"[{ctx.fnName}] resume argument or result type mismatch"
+      | .mask ef body t => do
+          let (_, maskedEff) ← match deleteFirstDumpRow ef ctx.activeEff with
+            | some hit => .ok hit
+            | none => .error s!"[{ctx.fnName}] mask of effect '{ef}' absent from active effect row"
+          let tb ← checkDumpExpr fuel' g { ctx with activeEff := maskedEff } body
+          if dumpTyEq 128 tb t then .ok tb
+          else .error s!"[{ctx.fnName}] mask body type mismatch"
 
 /-! ### Universal Lowering of Every `DumpFnDecl` into `AnnotatedExpr` (`checkCalculusExpr`) -/
 
@@ -2134,11 +2161,9 @@ mutual
         | .str => .str
         | .bytes => .bytes
         | .var id =>
-            if id < 0 then .nominal s!"?w{id}"
-            else
-              match findIntIdx cfg.tyVars id with
-              | some idx => .tvar idx
-              | none => .nominal s!"?u{id}"
+            match findIntIdx cfg.tyVars id with
+            | some idx => .tvar idx
+            | none => if id < 0 then .nominal s!"?w{id}" else .nominal s!"?u{id}"
         | .region h => .region h.toNat
         | .array el => .array (lowerDumpTyFull fuel' cfg el)
         | .ref (.region h) el =>
@@ -2189,7 +2214,7 @@ mutual
               | some idx => .var idx
               | none => .empty
         let labels := items.flatMap (fun (n, pay) =>
-          if n.startsWith "Local(" then
+          if hasLocalPrefix n then
             if cfg.keepLocals.contains n then [n] else []
           else if isPhantomEffName n || !IsUserEff n then []
           else
@@ -2200,8 +2225,9 @@ mutual
             | some (_, ops) =>
                 if ops.isEmpty then [effInstLabel n argKeys] else ops.map (effOpLabel n argKeys)
             | none => [effInstLabel n argKeys])
-        let dedup := labels.foldl (fun acc n => if acc.contains n then acc else acc ++ [n]) []
-        let sorted := dedup.mergeSort (fun a b => a < b)
+        let multiset := labels.foldl (fun acc n =>
+          if hasLocalPrefix n && acc.contains n then acc else acc ++ [n]) []
+        let sorted := sortStrings multiset
         sorted.foldr (fun l acc => .extend l .unit acc) base
 end
 
@@ -2354,6 +2380,7 @@ def collectExprVars (fuel : Nat) (e : DumpExpr) (tvs rvs : List Int) : List Int 
             ) p1
           addTy t (addRow outEff p2)
       | .resume arg t => addTy t (collectExprVars fuel' arg tvs rvs)
+      | .mask _ body t => addTy t (collectExprVars fuel' body tvs rvs)
 
 def collectPatBindings : Nat → DumpPat → List (String × DumpTy)
   | 0, _ => []
@@ -2374,11 +2401,7 @@ inductive VerifiedAssumption where
   | primIntrinsic (opName : String) (ty : CoreTy)
   | nominalIntro  (enumName ctorName : String) (ty : CoreTy)
   | nominalElim   (enumName : String) (ty : CoreTy)
-  | effectOp      (effName opName : String) (ty : CoreTy)
-  | handleElim    (handled : List String) (ty : CoreTy)
-  | resumeCont    (opRetTy resTy : CoreTy) (ty : CoreTy)
   | traitMethod   (traitName methodName : String) (ty : CoreTy)
-  | lexicalMutCap (varName : String) (isSet : Bool) (ty : CoreTy)
   deriving Repr
 
 def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
@@ -2386,21 +2409,12 @@ def VerifiedAssumption.ty : VerifiedAssumption → CoreTy
   | .primIntrinsic _ t
   | .nominalIntro _ _ t
   | .nominalElim _ t
-  | .effectOp _ _ t
-  | .handleElim _ t
-  | .resumeCont _ _ t
-  | .traitMethod _ _ t
-  | .lexicalMutCap _ _ t => t
+  | .traitMethod _ _ t => t
 
-/-- `true` for the undischarged-gap constructors (`Ω`): core control/state semantics that the
-    lowering has not yet expressed in kernel syntax and therefore still assumes. `false` for the
-    declaration/link interface constructors (`Δ`): other certified functions, nominal constructors,
-    trait methods and backend primitive contracts. -/
+/-- `true` for undischarged core-semantics gap constructors (`Ω`). Every `VerifiedAssumption`
+    constructor is now a declaration/link interface (`Δ`) or backend primitive contract, so no
+    undischarged gap constructor remains in the algebra (`∀ a, a.isGap = false`). -/
 def VerifiedAssumption.isGap : VerifiedAssumption → Bool
-  | .handleElim _ _
-  | .effectOp _ _ _
-  | .resumeCont _ _ _
-  | .lexicalMutCap _ _ _ => true
   | .topFnRef _ _
   | .primIntrinsic _ _
   | .nominalIntro _ _ _
@@ -2409,8 +2423,8 @@ def VerifiedAssumption.isGap : VerifiedAssumption → Bool
 
 /-- Certification tier of one `CoreFnDecl`, determined solely by its assumption context.
     - `closed`   (A): no assumptions at all; `HasType` holds in the empty external context.
-    - `declOnly` (B): only `Δ` interface assumptions; `HasType` holds relative to declarations.
-    - `hasGap`   (C): at least one `Ω` gap assumption; core semantics is assumed, not proved. -/
+    - `declOnly` (B): only `Δ`/primitive assumptions; `HasType` holds relative to declarations.
+    - `hasGap`   (C): unreachable (`0` gap constructors remain in `VerifiedAssumption`). -/
 inductive CertTier where
   | closed
   | declOnly
@@ -2422,17 +2436,12 @@ def classifyTier (assumptions : List VerifiedAssumption) : CertTier :=
   else if assumptions.any VerifiedAssumption.isGap then .hasGap
   else .declOnly
 
-/-- Whole-program certification report. Function counts per tier, plus the number of functions
-    that use each `Ω` gap constructor at least once (a function may appear under several). -/
+/-- Whole-program certification report: function counts per tier (`tierC` is provably `0`). -/
 structure CertReport where
-  total            : Nat := 0
-  tierA            : Nat := 0
-  tierB            : Nat := 0
-  tierC            : Nat := 0
-  fnsWithHandleElim : Nat := 0
-  fnsWithEffectOp  : Nat := 0
-  fnsWithResumeCont : Nat := 0
-  fnsWithMutCap    : Nat := 0
+  total : Nat := 0
+  tierA : Nat := 0
+  tierB : Nat := 0
+  tierC : Nat := 0
   deriving Repr, DecidableEq
 
 def CertReport.add (a b : CertReport) : CertReport :=
@@ -2441,10 +2450,6 @@ def CertReport.add (a b : CertReport) : CertReport :=
     tierA := a.tierA + b.tierA
     tierB := a.tierB + b.tierB
     tierC := a.tierC + b.tierC
-    fnsWithHandleElim := a.fnsWithHandleElim + b.fnsWithHandleElim
-    fnsWithEffectOp := a.fnsWithEffectOp + b.fnsWithEffectOp
-    fnsWithResumeCont := a.fnsWithResumeCont + b.fnsWithResumeCont
-    fnsWithMutCap := a.fnsWithMutCap + b.fnsWithMutCap
   }
 
 def CertReport.record (r : CertReport) (assumptions : List VerifiedAssumption) : CertReport :=
@@ -2455,21 +2460,13 @@ def CertReport.record (r : CertReport) (assumptions : List VerifiedAssumption) :
     tierA := r.tierA + b2n (tier == .closed)
     tierB := r.tierB + b2n (tier == .declOnly)
     tierC := r.tierC + b2n (tier == .hasGap)
-    fnsWithHandleElim := r.fnsWithHandleElim + b2n (assumptions.any (fun a => match a with | .handleElim _ _ => true | _ => false))
-    fnsWithEffectOp := r.fnsWithEffectOp + b2n (assumptions.any (fun a => match a with | .effectOp _ _ _ => true | _ => false))
-    fnsWithResumeCont := r.fnsWithResumeCont + b2n (assumptions.any (fun a => match a with | .resumeCont _ _ _ => true | _ => false))
-    fnsWithMutCap := r.fnsWithMutCap + b2n (assumptions.any (fun a => match a with | .lexicalMutCap _ _ _ => true | _ => false))
   }
 
 structure MutCellCap where
-  name   : String
-  cellTy : CoreTy
-  dumpTy : DumpTy
-  getIdx : Nat
-  setIdx : Nat
-  /-- When set, the cell is the state of a kernel `handle` for this effect label and is read and
-      written with kernel `perform`; `getIdx` / `setIdx` are then unused. -/
-  effLabel : Option String := none
+  name     : String
+  cellTy   : CoreTy
+  dumpTy   : DumpTy
+  effLabel : String
 
 structure LowerEnv where
   fnName        : String
@@ -2479,15 +2476,8 @@ structure LowerEnv where
   muts          : List MutCellCap
   activeEff     : Row CoreTy
   activeDumpEff : DumpRow DumpTy
-  resumeOpt     : Option (CoreTy × DumpTy × CoreTy × DumpTy × Row CoreTy × Nat)
-  /-- When set, `resume` is the named local continuation bound by a kernel `handle` clause
-      instead of a `resumeCont` assumption slot. -/
+  resumeOpt     : Option (CoreTy × DumpTy × CoreTy × DumpTy × Row CoreTy)
   resumeLocal   : Option String := none
-  /-- When `true`, `let mut` and `handle` are lowered to kernel `handle`. When `false` they are
-      lowered through the `lexicalMutCap` / `handleElim` / `resumeCont` gap assumptions.
-      `certifyDumpFn` lowers a function in kernel mode first and re-lowers it in gap mode only
-      if the kernel-mode lowering fails or the kernel checker rejects its term. -/
-  kernelScopes  : Bool := true
   /-- Kernel labels of the handler nest whose operation clause is being lowered, innermost
       first: the frames between the clause and the source handler's outer row. A `perform` or a
       call inside the clause that names one of them is masked past it. -/
@@ -2500,7 +2490,7 @@ def LowerEnv.toValidatorCtx (env : LowerEnv) : ValidatorCtx :=
     locals := env.locals.map (fun (nm, _, dt) => (nm, dt))
     muts := env.muts.map (fun m => (m.name, m.dumpTy))
     activeEff := env.activeDumpEff
-    resumeOpt := env.resumeOpt.map (fun (_, dOrt, _, dRes, _, _) => (dOrt, dRes))
+    resumeOpt := env.resumeOpt.map (fun (_, dOrt, _, dRes, _) => (dOrt, dRes))
   }
 
 /-- Lowering state: the assumption context `Γ_ext` and the effect signature entries of every
@@ -3120,7 +3110,7 @@ def mutCellRetClause (cellTy resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :
     clauses may read and write the enclosing mutable cells directly: these labels of the ambient
     row are carried into the handler's outer row. -/
 def ambientLocalLabels : Row CoreTy → List String
-  | .extend l _ tl => if l.startsWith "Local(" then l :: ambientLocalLabels tl else ambientLocalLabels tl
+  | .extend l _ tl => if hasLocalPrefix l then l :: ambientLocalLabels tl else ambientLocalLabels tl
   | _ => []
 
 def withAmbientLocals (ambient base : Row CoreTy) : Row CoreTy :=
@@ -3131,10 +3121,11 @@ def withAmbientLocals (ambient base : Row CoreTy) : Row CoreTy :=
 def rowLocalIds (pre : String) : DumpRow DumpTy → List String → List String
   | .extend l _ tl, acc =>
       let acc' :=
-        if l.startsWith pre then
-          let id := (l.drop pre.length).toString
-          if acc.contains id then acc else acc ++ [id]
-        else acc
+        match hasCharPrefix pre.toList l.toList with
+        | some rest =>
+            let id := String.ofList rest
+            if acc.contains id then acc else acc ++ [id]
+        | none => acc
       rowLocalIds pre tl acc'
   | _, acc => acc
 
@@ -3149,7 +3140,9 @@ def exprLocalIds (pre : String) : Nat → DumpExpr → List String → List Stri
       match e with
       | .lit _ | .var _ _ | .topFn _ _ _ _ | .mutGet _ _ => acc
       | .prim _ _ args _ => goL args acc
-      | .letIn _ v _ b _ | .letMut _ v _ b _ => go b (go v acc)
+      | .letIn _ v _ b _ => go b (go v acc)
+      | .letMut y v _ b _ =>
+          if s!"Local({y})$" == pre then go v acc else go b (go v acc)
       | .mutSet _ v _ => go v acc
       | .ifElse c tb eb _ => go eb (go tb (go c acc))
       | .lam _ b eff _ => go b (rowLocalIds pre eff acc)
@@ -3167,6 +3160,7 @@ def exprLocalIds (pre : String) : Nat → DumpExpr → List String → List Stri
       | .handle _ body clauses outEff _ =>
           clauses.foldl (fun a (_, _, _, _, cb) => go cb a) (go body (rowLocalIds pre outEff acc))
       | .resume arg _ => go arg acc
+      | .mask _ body _ => go body acc
 
 /-- Distinct capture ids `id` of the labels `Local(x)$id` that occur in the dumped scope `body`. -/
 def localMutLabelIds (x : String) (body : DumpExpr) : List String :=
@@ -3197,6 +3191,340 @@ def lowerHandleNest (resTy : CoreTy) (mkBody : Row CoreTy → LowerM AnnotatedEx
       let inner ← lowerHandleNest resTy mkBody rest (sp.label :: outer) (.extend sp.label .unit ε)
       let opCl ← sp.mkClause outer ε
       return .handle sp.label resTy inner (.lam resTy ε (.var 0)) opCl
+
+def isNeverRetOp (opInfo : DumpEffectOp) : Bool :=
+  match opInfo.tyVars, opInfo.ret with
+  | [v], .var r =>
+      v == r && !(opInfo.params.foldl (fun acc pt => collectTyVarsInTy 64 pt acc) []).contains v
+  | _, _ => false
+
+mutual
+  def unshiftCoreTy (cTy nTy cRow nRow : Nat) : CoreTy → Except String CoreTy
+    | .tvar α =>
+        if α < cTy then .ok (.tvar α)
+        else if α < cTy + nTy then .error "operation-polymorphic type variable escaped into external assumption"
+        else .ok (.tvar (α - nTy))
+    | .pair a b => return .pair (← unshiftCoreTy cTy nTy cRow nRow a) (← unshiftCoreTy cTy nTy cRow nRow b)
+    | .arrow d c ef =>
+        return .arrow (← unshiftCoreTy cTy nTy cRow nRow d) (← unshiftCoreTy cTy nTy cRow nRow c)
+          (← unshiftCoreRow cTy nTy cRow nRow ef)
+    | .record r => return .record (← unshiftCoreRow cTy nTy cRow nRow r)
+    | .variant r => return .variant (← unshiftCoreRow cTy nTy cRow nRow r)
+    | .array t => return .array (← unshiftCoreTy cTy nTy cRow nRow t)
+    | .chanR t => return .chanR (← unshiftCoreTy cTy nTy cRow nRow t)
+    | .chanW t => return .chanW (← unshiftCoreTy cTy nTy cRow nRow t)
+    | .ref h t => return .ref h (← unshiftCoreTy cTy nTy cRow nRow t)
+    | .task h t => return .task h (← unshiftCoreTy cTy nTy cRow nRow t)
+    | .forallTy b => return .forallTy (← unshiftCoreTy (cTy + 1) nTy cRow nRow b)
+    | .forallRow b => return .forallRow (← unshiftCoreTy cTy nTy (cRow + 1) nRow b)
+    | other => .ok other
+
+  def unshiftCoreRow (cTy nTy cRow nRow : Nat) : Row CoreTy → Except String (Row CoreTy)
+    | .empty => .ok .empty
+    | .var rv =>
+        if rv < cRow then .ok (.var rv)
+        else if rv < cRow + nRow then .error "operation-polymorphic row variable escaped into external assumption"
+        else .ok (.var (rv - nRow))
+    | .extend l p tl =>
+        return .extend l (← unshiftCoreTy cTy nTy cRow nRow p) (← unshiftCoreRow cTy nTy cRow nRow tl)
+end
+
+def unshiftAssumption (nTy nRow : Nat) : VerifiedAssumption → Except String VerifiedAssumption
+  | .topFnRef nm t => return .topFnRef nm (← unshiftCoreTy 0 nTy 0 nRow t)
+  | .primIntrinsic op t => return .primIntrinsic op (← unshiftCoreTy 0 nTy 0 nRow t)
+  | .nominalIntro en cn t => return .nominalIntro en cn (← unshiftCoreTy 0 nTy 0 nRow t)
+  | .nominalElim en t => return .nominalElim en (← unshiftCoreTy 0 nTy 0 nRow t)
+  | .traitMethod tr mn t => return .traitMethod tr mn (← unshiftCoreTy 0 nTy 0 nRow t)
+
+def unshiftSigEntry (nTy nRow : Nat) (entry : String × EffEntry) : Except String (String × EffEntry) := do
+  let (lbl, e) := entry
+  let p ← unshiftCoreTy 0 nTy 0 nRow e.paramTy
+  let r ← unshiftCoreTy 0 nTy 0 nRow e.retTy
+  return (lbl, { e with paramTy := p, retTy := r })
+
+def applyPolySubst (instTys : List CoreTy) (instRows : List (Row CoreTy)) (t : CoreTy) : CoreTy :=
+  let wrapped :=
+    (List.range instTys.length).foldr (fun _ acc => CoreTy.forallTy acc)
+      ((List.range instRows.length).foldr (fun _ acc => CoreTy.forallRow acc) t)
+  let afterTys := instTys.foldl (fun acc τ =>
+      match acc with | .forallTy b => substTy0 τ b | other => other
+    ) wrapped
+  instRows.foldl (fun acc r =>
+      match acc with | .forallRow b => substRowInTy0 r b | other => other
+    ) afterTys
+
+structure OpPolyClauseSpec where
+  effName     : String
+  opName      : String
+  clVarName   : String
+  opInfo      : DumpEffectOp
+  neverRet    : Bool
+  pDumpsRaw   : List DumpTy
+  retDumpRaw  : DumpTy
+  pCoresInner : List CoreTy
+  retCoreInner : CoreTy
+
+def exprUsesHandled (handled : List String) : Nat → DumpExpr → Bool
+  | 0, _ => true
+  | _ + 1, .lit _ | _ + 1, .var _ _ | _ + 1, .topFn _ _ _ _ | _ + 1, .mutGet _ _ | _ + 1, .lam _ _ _ _ => false
+  | fuel + 1, .perform ef _ args _ =>
+      handled.contains ef || args.any (exprUsesHandled handled fuel)
+  | fuel + 1, .mask ef body _ =>
+      let handled' := handled.erase ef
+      !handled'.isEmpty && exprUsesHandled handled' fuel body
+  | fuel + 1, .prim _ _ args _ | fuel + 1, .enumCtor _ _ args _ =>
+      args.any (exprUsesHandled handled fuel)
+  | fuel + 1, .letIn _ v _ b _ | fuel + 1, .letMut _ v _ b _ =>
+      exprUsesHandled handled fuel v || exprUsesHandled handled fuel b
+  | fuel + 1, .mutSet _ v _ | fuel + 1, .field v _ _ | fuel + 1, .variant _ v _ | fuel + 1, .resume v _ =>
+      exprUsesHandled handled fuel v
+  | fuel + 1, .ifElse c tb eb _ =>
+      exprUsesHandled handled fuel c || exprUsesHandled handled fuel tb || exprUsesHandled handled fuel eb
+  | fuel + 1, .app f args eff _ =>
+      let (items, _) := flattenDumpRow eff
+      items.any (fun (l, _) => handled.contains l) ||
+        exprUsesHandled handled fuel f || args.any (exprUsesHandled handled fuel)
+  | fuel + 1, .traitCall _ _ _ _ _ args eff _ =>
+      let (items, _) := flattenDumpRow eff
+      items.any (fun (l, _) => handled.contains l) || args.any (exprUsesHandled handled fuel)
+  | fuel + 1, .recLit fs _ => fs.any (fun (_, fe) => exprUsesHandled handled fuel fe)
+  | fuel + 1, .recUpdate base ups _ =>
+      exprUsesHandled handled fuel base || ups.any (fun (_, ue) => exprUsesHandled handled fuel ue)
+  | fuel + 1, .matchExpr scr arms _ =>
+      exprUsesHandled handled fuel scr || arms.any (fun (_, gOpt, b) =>
+        (match gOpt with | some ge => exprUsesHandled handled fuel ge | none => false) ||
+          exprUsesHandled handled fuel b)
+  | fuel + 1, .handle innerH body cs _ _ =>
+      let rem := handled.filter (fun en => !innerH.contains en)
+      (!rem.isEmpty && exprUsesHandled rem fuel body) ||
+        cs.any (fun (_, _, _, _, cb) => exprUsesHandled handled fuel cb)
+
+def lowerOpPolyBody
+    (lowerDirect : LowerEnv → DumpExpr → LowerM (AnnotatedExpr × CoreTy × DumpTy))
+    (g : ValidatorGlobal) (clSpecs : List OpPolyClauseSpec)
+    (ct : CoreTy) (resDump : DumpTy) (cOutK : Row CoreTy) (outEff : DumpRow DumpTy) :
+    Nat → List String → LowerEnv → DumpExpr →
+    (LowerEnv → AnnotatedExpr → CoreTy → DumpTy → LowerM AnnotatedExpr) →
+    LowerM AnnotatedExpr
+  | 0, _, curEnv, _, _ =>
+      throw s!"[{curEnv.fnName}] operation-polymorphic handler CPS fuel exhausted"
+  | cFuel' + 1, curH, curEnv, subE, k => do
+      let directInOut (dEnv : LowerEnv) (de : DumpExpr) :=
+        lowerDirect { dEnv with activeEff := cOutK, activeDumpEff := outEff, nestLabels := [] } de
+      if curH.isEmpty || !exprUsesHandled curH 512 subE then
+        let (ann, actC, actD) ← directInOut curEnv subE
+        k curEnv ann actC actD
+      else
+        let evalList (lEnv0 : LowerEnv) (es : List DumpExpr)
+            (after : LowerEnv → List (String × CoreTy × DumpTy) → LowerM AnnotatedExpr) :
+            LowerM AnnotatedExpr :=
+          let chain := es.foldr
+            (fun a nextStep => fun curLEnv revBs =>
+              lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH curLEnv a
+                (fun lEnv1 la ca da => do
+                  let vNm := s!"$opa{lEnv1.locals.length}"
+                  let lEnv2 := { lEnv1 with locals := (vNm, ca, da) :: lEnv1.locals }
+                  let restAnn ← nextStep lEnv2 ((vNm, ca, da) :: revBs)
+                  return .letIn la restAnn))
+            (fun finalLEnv revBs => after finalLEnv revBs.reverse)
+          chain lEnv0 []
+        match subE with
+        | .perform ef op pArgs pt =>
+            if !curH.contains ef then
+              evalList curEnv pArgs (fun lEnvF bs => do
+                let vEs := bs.map (fun (nm, _, dt) => DumpExpr.var nm dt)
+                let (ann, actC, actD) ← directInOut lEnvF (.perform ef op vEs pt)
+                k lEnvF ann actC actD)
+            else
+              evalList curEnv pArgs (fun lEnvF bs => do
+                let sp ← match clSpecs.find? (fun s => s.effName == ef && s.opName == op) with
+                  | some s => pure s
+                  | none => throw s!"[{lEnvF.fnName}] missing op-poly clause spec for '{ef}.{op}'"
+                if bs.length != sp.pDumpsRaw.length then
+                  throw s!"[{lEnvF.fnName}] perform '{ef}.{op}' arity mismatch"
+                let flexTvs := if sp.neverRet then [] else sp.opInfo.tyVars
+                let flexRvs := sp.opInfo.rowVars
+                let initTm := if sp.neverRet then sp.opInfo.tyVars.map (fun tv => (tv, pt)) else []
+                let (tmOut, rmOut) ← liftPure (unifySchemeTys 128 flexTvs flexRvs
+                  (sp.pDumpsRaw ++ [sp.retDumpRaw]) (bs.map (·.2.2) ++ [pt]) (initTm, []))
+                let instTys ← flexTvs.mapM (fun tv => do
+                  let dt ← match tmOut.find? (fun (v, _) => v == tv) with
+                    | some (_, bTy) => pure bTy
+                    | none => pure .unit
+                  let ctArg := lowerDumpTyFull 64 lEnvF.cfg dt
+                  if !WfTy [] ctArg then
+                    throw s!"[{lEnvF.fnName}] region-scoped type cannot instantiate op-poly '{ef}.{op}'"
+                  return ctArg)
+                let instRows ← flexRvs.mapM (fun rv => do
+                  let dr ← match rmOut.find? (fun (v, _) => v == rv) with
+                    | some (_, bRow) => pure bRow
+                    | none => pure .empty
+                  let crArg := lowerDataRowFull 64 lEnvF.cfg dr
+                  if !WfRow [] crArg then
+                    throw s!"[{lEnvF.fnName}] region-scoped row cannot instantiate op-poly '{ef}.{op}'"
+                  return crArg)
+                let instParams := sp.pCoresInner.map (applyPolySubst instTys instRows)
+                let instRet :=
+                  if sp.neverRet then CoreTy.variant .empty
+                  else applyPolySubst instTys instRows sp.retCoreInner
+                let coercedArgs ← (bs.zip instParams).mapM (fun ((nm, actC, _), expC) => do
+                  let vIdx ← match findLocalVar lEnvF.locals nm with
+                    | some (i, _, _) => pure i
+                    | none => throw s!"[{lEnvF.fnName}] op-poly arg temporary out of scope"
+                  liftPure (coerceAnn 16 actC expC (.var vIdx)))
+                let clIdx ← match findLocalVar lEnvF.locals sp.clVarName with
+                  | some (i, _, _) => pure i
+                  | none => throw s!"[{lEnvF.fnName}] op-poly clause binding out of scope"
+                let withTys := instTys.foldl (fun acc τ => AnnotatedExpr.tyApp τ acc) (.var clIdx)
+                let polyInst := instRows.foldl (fun acc r => AnnotatedExpr.rowApp r acc) withTys
+                let contLam ←
+                  if sp.neverRet then
+                    pure (AnnotatedExpr.lam (.variant .empty) cOutK (.absurdVar ct (.var 0)))
+                  else do
+                    let retTarget := lowerDumpTyFull 64 lEnvF.cfg pt
+                    let coercedRes ← liftPure (coerceAnn 16 instRet retTarget (.var 0))
+                    let vResNm := s!"$opres{lEnvF.locals.length}"
+                    let envK := {
+                      lEnvF with
+                      locals := (vResNm, retTarget, pt) :: ("$opraw", instRet, pt) :: lEnvF.locals
+                    }
+                    let kBody ← k envK (.var 0) retTarget pt
+                    pure (AnnotatedExpr.lam instRet cOutK (.letIn coercedRes (.conv ct kBody)))
+                return .app (.app polyInst (tupleAnnExpr coercedArgs)) contLam)
+        | .letIn x v vt b _ =>
+            lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH curEnv v
+              (fun env1 lv vc _ => do
+                let cvt := lowerDumpTyFull 64 env1.cfg vt
+                let lvC ← liftPure (coerceAnn 16 vc cvt lv)
+                let env2 := { env1 with locals := (x, cvt, vt) :: env1.locals }
+                let bAnn ← lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH env2 b k
+                return .letIn lvC bAnn)
+        | .ifElse c tb eb it =>
+            lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH curEnv c
+              (fun env1 lc cc _ => do
+                let lcB ← liftPure (coerceAnn 16 cc .bool lc)
+                let itCore := lowerDumpTyFull 64 env1.cfg it
+                let kJoinNm := s!"$kif{env1.locals.length}"
+                let kJoinTy := CoreTy.arrow itCore ct cOutK
+                let kJoinArgNm := s!"$kifv{env1.locals.length}"
+                let kJoinBody ← k { env1 with locals := (kJoinArgNm, itCore, it) :: env1.locals }
+                  (.var 0) itCore it
+                let envJ := { env1 with locals := (kJoinNm, kJoinTy, .unit) :: env1.locals }
+                let callJoin := fun (jEnv : LowerEnv) (brAnn : AnnotatedExpr) (brC : CoreTy) (_ : DumpTy) => do
+                  let brC' ← liftPure (coerceAnn 16 brC itCore brAnn)
+                  match findLocalVar jEnv.locals kJoinNm with
+                  | some (ji, _, _) => return AnnotatedExpr.app (.var ji) brC'
+                  | none => throw s!"[{jEnv.fnName}] op-poly if join continuation out of scope"
+                let tbAnn ← lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH envJ tb callJoin
+                let ebAnn ← lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH envJ eb callJoin
+                return .letIn (.lam itCore cOutK kJoinBody) (.ifElse lcB tbAnn ebAnn))
+        | .prim pop elOpt pArgs pt =>
+            evalList curEnv pArgs (fun lEnvF bs => do
+              let vEs := bs.map (fun (nm, _, dt) => DumpExpr.var nm dt)
+              let (ann, actC, actD) ← directInOut lEnvF (.prim pop elOpt vEs pt)
+              k lEnvF ann actC actD)
+        | .app f aArgs aEff at_ =>
+            let (efItems, _) := flattenDumpRow aEff
+            if efItems.any (fun (l, _) => curH.contains l) then
+              throw s!"[{curEnv.fnName}] indirect call with operation-polymorphic effect"
+            evalList curEnv (f :: aArgs) (fun lEnvF bs => do
+              match bs with
+              | (fnm, _, fdt) :: argBs =>
+                  let vEs := argBs.map (fun (nm, _, dt) => DumpExpr.var nm dt)
+                  let (ann, actC, actD) ← directInOut lEnvF (.app (.var fnm fdt) vEs aEff at_)
+                  k lEnvF ann actC actD
+              | [] => throw s!"[{lEnvF.fnName}] unreachable empty app evalList")
+        | .traitCall tr mn stTy exTys rArgs tArgs tEf tt =>
+            let (efItems, _) := flattenDumpRow tEf
+            if efItems.any (fun (l, _) => curH.contains l) then
+              throw s!"[{curEnv.fnName}] traitCall with operation-polymorphic effect"
+            evalList curEnv tArgs (fun lEnvF bs => do
+              let vEs := bs.map (fun (nm, _, dt) => DumpExpr.var nm dt)
+              let (ann, actC, actD) ← directInOut lEnvF (.traitCall tr mn stTy exTys rArgs vEs tEf tt)
+              k lEnvF ann actC actD)
+        | .field tg lbl ft =>
+            evalList curEnv [tg] (fun lEnvF bs => do
+              match bs with
+              | [(nm, _, dt)] =>
+                  let (ann, actC, actD) ← directInOut lEnvF (.field (.var nm dt) lbl ft)
+                  k lEnvF ann actC actD
+              | _ => throw s!"[{lEnvF.fnName}] unreachable field evalList")
+        | .variant ctor pay vt =>
+            evalList curEnv [pay] (fun lEnvF bs => do
+              match bs with
+              | [(nm, _, dt)] =>
+                  let (ann, actC, actD) ← directInOut lEnvF (.variant ctor (.var nm dt) vt)
+                  k lEnvF ann actC actD
+              | _ => throw s!"[{lEnvF.fnName}] unreachable variant evalList")
+        | .enumCtor en cn cArgs et =>
+            evalList curEnv cArgs (fun lEnvF bs => do
+              let vEs := bs.map (fun (nm, _, dt) => DumpExpr.var nm dt)
+              let (ann, actC, actD) ← directInOut lEnvF (.enumCtor en cn vEs et)
+              k lEnvF ann actC actD)
+        | .recLit fs rt =>
+            evalList curEnv (fs.map Prod.snd) (fun lEnvF bs => do
+              let vFs := (fs.map Prod.fst).zip (bs.map (fun (nm, _, dt) => DumpExpr.var nm dt))
+              let (ann, actC, actD) ← directInOut lEnvF (.recLit vFs rt)
+              k lEnvF ann actC actD)
+        | .recUpdate base ups rt =>
+            evalList curEnv (base :: ups.map Prod.snd) (fun lEnvF bs => do
+              match bs with
+              | (bnm, _, bdt) :: upBs =>
+                  let vUps := (ups.map Prod.fst).zip (upBs.map (fun (nm, _, dt) => DumpExpr.var nm dt))
+                  let (ann, actC, actD) ← directInOut lEnvF (.recUpdate (.var bnm bdt) vUps rt)
+                  k lEnvF ann actC actD
+              | [] => throw s!"[{lEnvF.fnName}] unreachable recUpdate evalList")
+        | .mutSet x v vt =>
+            evalList curEnv [v] (fun lEnvF bs => do
+              match bs with
+              | [(nm, _, dt)] =>
+                  let (ann, actC, actD) ← directInOut lEnvF (.mutSet x (.var nm dt) vt)
+                  k lEnvF ann actC actD
+              | _ => throw s!"[{lEnvF.fnName}] unreachable mutSet evalList")
+        | .mask mef mbody _ =>
+            lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' (curH.erase mef) curEnv mbody k
+        | .matchExpr scr arms mt =>
+            lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH curEnv scr
+              (fun env1 lscr scrC scrD => do
+                if arms.isEmpty then
+                  throw s!"[{env1.fnName}] match must have at least one arm"
+                let mtCore := lowerDumpTyFull 64 env1.cfg mt
+                let kJoinNm := s!"$kmat{env1.locals.length}"
+                let kJoinTy := CoreTy.arrow mtCore ct cOutK
+                let kJoinArgNm := s!"$kmatv{env1.locals.length}"
+                let kJoinBody ← k { env1 with locals := (kJoinArgNm, mtCore, mt) :: env1.locals }
+                  (.var 0) mtCore mt
+                let envWithJ := { env1 with locals := (kJoinNm, kJoinTy, .unit) :: env1.locals }
+                let scrOcc := s!"$ops{envWithJ.locals.length}"
+                let armData ← (arms.zipIdx).mapM (fun ((pat, gOpt, armBody), i) => do
+                  let verifiedBinds ← liftPure (checkDumpPat 128 g scrD pat)
+                  let binds := verifiedBinds.map (fun (nm, pt) => (nm, lowerDumpTyFull 64 envWithJ.cfg pt, pt))
+                  let jn := s!"$opj{envWithJ.locals.length}_{i}"
+                  let jTy := CoreTy.arrow (tupleCoreTy (binds.map (fun (_, c, _) => c))) ct cOutK
+                  let mkLam := fun (locs : List (String × CoreTy × DumpTy)) =>
+                    wrapLamParams binds cOutK locs (fun locs' =>
+                      lowerOpPolyBody lowerDirect g clSpecs ct resDump cOutK outEff cFuel' curH
+                        { envWithJ with locals := locs' } armBody
+                        (fun jEnv brAnn brC _ => do
+                          let brC' ← liftPure (coerceAnn 16 brC mtCore brAnn)
+                          match findLocalVar jEnv.locals kJoinNm with
+                          | some (ji, _, _) => return AnnotatedExpr.app (.var ji) brC'
+                          | none => throw s!"[{jEnv.fnName}] op-poly match join continuation out of scope"))
+                  let row : MatchRow :=
+                    { pats := [(scrOcc, pat)], binds := [], guard := gOpt, join := jn,
+                      joinArgs := binds.map (fun (nm, _, _) => nm) }
+                  return ((jn, jTy, mkLam), row))
+                let guardChk := fun (gEnv : LowerEnv) (ge : DumpExpr) (expC : CoreTy) (expD : DumpTy) => do
+                  let (ga, gc, gd) ← directInOut gEnv ge
+                  if !dumpTyEq 128 gd expD then
+                    throw s!"[{gEnv.fnName}] match guard DumpTy mismatch"
+                  liftPure (coerceAnn 16 gc expC ga)
+                let tree ← bindArmJoins (armData.map Prod.fst) ((scrOcc, scrC, scrD) :: envWithJ.locals)
+                  (fun locs' => compileMatchRows guardChk g ct resDump 256
+                    { envWithJ with locals := locs', activeEff := cOutK, activeDumpEff := outEff } (armData.map Prod.snd))
+                return .letIn (.lam mtCore cOutK kJoinBody) (.letIn lscr tree))
+        | _ =>
+            throw s!"[{curEnv.fnName}] unsupported construct inside operation-polymorphic handle body"
 
 def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM (AnnotatedExpr × CoreTy × DumpTy)
   | 0, _, env, _ =>
@@ -3233,10 +3561,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               if !dumpTyEq 128 m.dumpTy t then
                 throw s!"[{env.fnName}] mutGet '{x}' annotation mismatch"
               let ct := lTy t
-              let raw := match m.effLabel with
-                | some label =>
-                    AnnotatedExpr.perform label (.inj (.extend "set" m.cellTy .empty) "get" .unit)
-                | none => AnnotatedExpr.app (.var (dLen + m.getIdx)) .unit
+              let raw := AnnotatedExpr.perform m.effLabel (.inj (.extend "set" m.cellTy .empty) "get" .unit)
               let c ← liftPure (coerceAnn 16 m.cellTy ct raw)
               return (c, ct, m.dumpTy)
           | none =>
@@ -3247,13 +3572,9 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               if !dumpTyEq 128 m.dumpTy vt then
                 throw s!"[{env.fnName}] mutSet '{x}' type mismatch"
               let lv ← chk env v m.cellTy m.dumpTy
-              match m.effLabel with
-              | some label =>
-                  let req := AnnotatedExpr.conv (mutCellParamTy m.cellTy)
-                    (.inj (.extend "get" .unit .empty) "set" lv)
-                  return (.letIn (.perform label req) .unit, .unit, .unit)
-              | none =>
-                  return (.app (.var (dLen + m.setIdx)) lv, .unit, .unit)
+              let req := AnnotatedExpr.conv (mutCellParamTy m.cellTy)
+                (.inj (.extend "get" .unit .empty) "set" lv)
+              return (.letIn (.perform m.effLabel req) .unit, .unit, .unit)
           | none =>
               throw s!"[{env.fnName}] unbound mutable variable '{x}' in mutSet"
       | .letIn x v vt b t =>
@@ -3266,49 +3587,25 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let cvt := lTy vt
           let ct := lTy t
           let lv ← chk env v cvt vt
-          let saved ← get
-          let kernelCell : LowerM (AnnotatedExpr × CoreTy × DumpTy) := do
-            if !env.kernelScopes then
-              throw s!"[{env.fnName}] kernel state handler disabled in gap mode"
-            let label ← match localMutLabelIds x b with
-              | [] => pure s!"Local({x})$direct"
-              | [id] => pure s!"Local({x})${id}"
-              | _ => throw s!"[{env.fnName}] 'let mut {x}' scope names several capture labels"
-            let ε := env.activeEff
-            registerEffSig label { paramTy := mutCellParamTy cvt, retTy := cvt, mode := .control }
-            let initName := s!"$mutInit{dLen}"
-            let env' := {
-              env with
-              locals := (initName, cvt, vt) :: env.locals
-              muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := 0, setIdx := 0, effLabel := some label } :: env.muts
-              activeEff := .extend label .unit ε
-              cfg := { env.cfg with keepLocals := label :: env.cfg.keepLocals }
-            }
-            let lb ← chk env' b (lowerDumpTyFull 64 env'.cfg t) t
-            let answerTy := CoreTy.arrow cvt ct ε
-            let handled := AnnotatedExpr.handle label answerTy (.conv ct lb)
-              (mutCellRetClause cvt ct ε) (mutCellOpClause cvt ct ε)
-            return (.letIn lv (.app handled (.var 0)), ct, t)
-          let loweredOpt ← tryCatch (kernelCell.map some) (fun err => do
-            -- In kernel mode a failure aborts the whole pass (`certifyDumpFn` then reruns the
-            -- function in gap mode); falling back locally would re-lower nested scopes
-            -- exponentially often.
-            if env.kernelScopes then throw err
-            set saved
-            return none)
-          match loweredOpt with
-          | some res => return res
-          | none =>
-              let getK ← allocVerifiedSlot (.lexicalMutCap x false (.arrow .unit cvt .empty))
-              let setK ← allocVerifiedSlot (.lexicalMutCap x true (.arrow cvt .unit .empty))
-              let setInit := AnnotatedExpr.app (.var (dLen + setK)) lv
-              let env' := {
-                env with
-                locals := ("_mutInit", .unit, .unit) :: env.locals
-                muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := getK, setIdx := setK } :: env.muts
-              }
-              let lb ← chk env' b ct t
-              return (.letIn setInit lb, ct, t)
+          let label ← match localMutLabelIds x b with
+            | [] => pure s!"Local({x})$direct"
+            | [id] => pure s!"Local({x})${id}"
+            | _ => throw s!"[{env.fnName}] 'let mut {x}' scope names several capture labels"
+          let ε := env.activeEff
+          registerEffSig label { paramTy := mutCellParamTy cvt, retTy := cvt, mode := .control }
+          let initName := s!"$mutInit{dLen}"
+          let env' := {
+            env with
+            locals := (initName, cvt, vt) :: env.locals
+            muts := { name := x, cellTy := cvt, dumpTy := vt, effLabel := label } :: env.muts
+            activeEff := .extend label .unit ε
+            cfg := { env.cfg with keepLocals := label :: env.cfg.keepLocals }
+          }
+          let lb ← chk env' b (lowerDumpTyFull 64 env'.cfg t) t
+          let answerTy := CoreTy.arrow cvt ct ε
+          let handled := AnnotatedExpr.handle label answerTy (.conv ct lb)
+            (mutCellRetClause cvt ct ε) (mutCellOpClause cvt ct ε)
+          return (.letIn lv (.app handled (.var 0)), ct, t)
       | .ifElse c tb eb t =>
           let ct := lTy t
           let lc ← chk env c .bool .bool
@@ -3488,7 +3785,31 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let lb ← chk env b .int .int
           return (.add la lb, .int, .int)
       | .prim op elOpt args t =>
-          let lArgs ← args.mapM (lowerExprInfer fuel' g env)
+          let lArgs ← match op, args with
+            | "runSt", [.lam ps b eff lamTy]
+            | "asyncScope", [.lam ps b eff lamTy] => do
+                let cPs := ps.map (fun (nm, pt) => (nm, lTy pt, pt))
+                let cEff := withAmbientLocals env.activeEff (lEff eff)
+                let stBefore ← get
+                let probeLocs := match cPs with
+                  | [] => ("_unit", .unit, .unit) :: env.locals
+                  | [(x, pct, pdt)] => (x, pct, pdt) :: env.locals
+                  | _ =>
+                      let domTy := tupleCoreTy (cPs.map (fun (_, c, _) => c))
+                      cPs.reverse ++ [("_tup", domTy, .unit)] ++ env.locals
+                let (_, _, inferredBodyDump) ← lowerExprInfer fuel' g
+                  { env with locals := probeLocs, activeEff := cEff, activeDumpEff := eff, nestLabels := [] } b
+                set stBefore
+                let cCod := lTy inferredBodyDump
+                let builtLam ← wrapLamParams cPs cEff env.locals (fun locs' =>
+                    chk { env with locals := locs', activeEff := cEff, activeDumpEff := eff, nestLabels := [] } b cCod inferredBodyDump
+                  )
+                let arrowDump := DumpTy.arrow (ps.map Prod.snd) inferredBodyDump eff
+                if !dumpTyEq 128 arrowDump lamTy then
+                  throw s!"[{env.fnName}] {op} thunk lam annotation does not match verified body type"
+                let builtCore := CoreTy.arrow (tupleCoreTy (cPs.map (fun (_, c, _) => c))) cCod cEff
+                pure [(builtLam, builtCore, arrowDump)]
+            | _, _ => args.mapM (lowerExprInfer fuel' g env)
           let argDumps := lArgs.map (fun (_, _, dt) => dt)
           let argCores := lArgs.map (fun (_, ct, _) => ct)
           let verifiedRetDump ← liftPure (checkDumpPrim env.toValidatorCtx op elOpt argDumps t)
@@ -3518,67 +3839,47 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let out ← liftPure (coerceAnn 16 verifiedRetCore ct rawCall)
           return (out, ct, expRetDump)
       | .perform ef op args t =>
-          let saved ← get
-          let kernelPerform : LowerM (AnnotatedExpr × CoreTy × DumpTy) := do
-            let eInfo ← match g.effects.find? (fun ei => ei.name == ef) with
-              | some i => pure i
-              | none => throw s!"[{env.fnName}] unknown effect '{ef}'"
-            let opInfo ← match eInfo.ops.find? (fun o => o.name == op) with
-              | some o => pure o
-              | none => throw s!"[{env.fnName}] unknown operation '{ef}.{op}'"
-            let (actItems, _) := flattenDumpRow env.activeDumpEff
-            let effArgs ← match actItems.find? (fun (l, _) => l == ef) with
-              | some (_, .enumTy "$args" as) => pure as
-              | some (_, _) => pure []
-              | none => throw s!"[{env.fnName}] effect '{ef}' is not an explicit label of the active effect row"
-            if effArgs.length != eInfo.tyParams.length then
-              throw s!"[{env.fnName}] effect '{ef}' type argument count mismatch"
-            if !opInfo.rowVars.isEmpty then
-              throw s!"[{env.fnName}] row-polymorphic operation '{ef}.{op}' is not lowered"
-            -- `op<a>(..) -> a` with `a` absent from the parameters is the empty-variant return.
-            let neverRet := match opInfo.tyVars, opInfo.ret with
-              | [v], .var r => v == r && !(opInfo.params.foldl (fun acc pt => collectTyVarsInTy 64 pt acc) []).contains v
-              | _, _ => false
-            if !opInfo.tyVars.isEmpty && !neverRet then
-              throw s!"[{env.fnName}] operation-polymorphic '{ef}.{op}' is not lowered"
-            if args.length != opInfo.params.length then
-              throw s!"[{env.fnName}] perform '{ef}.{op}' arity mismatch"
-            let tm := eInfo.tyParams.zip effArgs
-            let pDumps := opInfo.params.map (substDumpTy 128 tm [])
-            let pCores := pDumps.map lTy
-            let lArgs ← (args.zip (pCores.zip pDumps)).mapM (fun (a, (pc, pd)) => chk env a pc pd)
-            let argKeys := effArgs.map (fun a => encodeCoreTyKey 32 (lTy a))
-            let label := effOpLabel ef argKeys op
-            let ct := lTy t
-            -- Inside a clause of a handler nest, the source `perform` leaves the whole handler.
-            let masks := env.nestLabels.filter (· == label)
-            let performAnn :=
-              if masks.isEmpty then AnnotatedExpr.perform label (tupleAnnExpr lArgs)
-              else .letIn (tupleAnnExpr lArgs) (maskWrap masks (.perform label (.var 0)))
-            if neverRet then
-              registerEffSig label { paramTy := tupleCoreTy pCores, retTy := .variant .empty, mode := .control }
-              return (.absurdVar ct performAnn, ct, t)
-            else
-              let retDump := substDumpTy 128 tm [] opInfo.ret
-              if !dumpTyEq 128 retDump t then
-                throw s!"[{env.fnName}] perform '{ef}.{op}' result annotation does not match its declaration"
-              let retCore := lTy retDump
-              registerEffSig label { paramTy := tupleCoreTy pCores, retTy := retCore, mode := .control }
-              return (performAnn, retCore, t)
-          let lowered ← tryCatch (kernelPerform.map some) (fun _ => do
-            set saved
-            return none)
-          match lowered with
-          | some res => return res
-          | none =>
-              let lArgs ← args.mapM (lowerExprInfer fuel' g env)
-              let argDumps := lArgs.map (fun (_, _, dt) => dt)
-              let argCores := lArgs.map (fun (_, ct, _) => ct)
-              liftPure (verifyPerformAgainstDecl g env.toValidatorCtx ef op argDumps t)
-              let ct := lTy t
-              let domCore := tupleCoreTy argCores
-              let perfFn ← allocVerifiedVar dLen (.effectOp ef op (.arrow domCore ct env.activeEff))
-              return (.app perfFn (tupleAnnExpr (lArgs.map (fun (a, _, _) => a))), ct, t)
+          let eInfo ← match g.effects.find? (fun ei => ei.name == ef) with
+            | some i => pure i
+            | none => throw s!"[{env.fnName}] unknown effect '{ef}'"
+          let opInfo ← match eInfo.ops.find? (fun o => o.name == op) with
+            | some o => pure o
+            | none => throw s!"[{env.fnName}] unknown operation '{ef}.{op}'"
+          let (actItems, _) := flattenDumpRow env.activeDumpEff
+          let effArgs ← match actItems.find? (fun (l, _) => l == ef) with
+            | some (_, .enumTy "$args" as) => pure as
+            | some (_, _) => pure []
+            | none => throw s!"[{env.fnName}] effect '{ef}' is not an explicit label of the active effect row"
+          if effArgs.length != eInfo.tyParams.length then
+            throw s!"[{env.fnName}] effect '{ef}' type argument count mismatch"
+          if !opInfo.rowVars.isEmpty then
+            throw s!"[{env.fnName}] unhandled row-polymorphic operation '{ef}.{op}'"
+          let neverRet := isNeverRetOp opInfo
+          if !opInfo.tyVars.isEmpty && !neverRet then
+            throw s!"[{env.fnName}] unhandled operation-polymorphic '{ef}.{op}'"
+          if args.length != opInfo.params.length then
+            throw s!"[{env.fnName}] perform '{ef}.{op}' arity mismatch"
+          let tm := eInfo.tyParams.zip effArgs
+          let pDumps := opInfo.params.map (substDumpTy 128 tm [])
+          let pCores := pDumps.map lTy
+          let lArgs ← (args.zip (pCores.zip pDumps)).mapM (fun (a, (pc, pd)) => chk env a pc pd)
+          let argKeys := effArgs.map (fun a => encodeCoreTyKey 32 (lTy a))
+          let label := effOpLabel ef argKeys op
+          let ct := lTy t
+          let masks := env.nestLabels.filter (· == label)
+          let performAnn :=
+            if masks.isEmpty then AnnotatedExpr.perform label (tupleAnnExpr lArgs)
+            else .letIn (tupleAnnExpr lArgs) (maskWrap masks (.perform label (.var 0)))
+          if neverRet then
+            registerEffSig label { paramTy := tupleCoreTy pCores, retTy := .variant .empty, mode := .control }
+            return (.absurdVar ct performAnn, ct, t)
+          else
+            let retDump := substDumpTy 128 tm [] opInfo.ret
+            if !dumpTyEq 128 retDump t then
+              throw s!"[{env.fnName}] perform '{ef}.{op}' result annotation does not match its declaration"
+            let retCore := lTy retDump
+            registerEffSig label { paramTy := tupleCoreTy pCores, retTy := retCore, mode := .control }
+            return (performAnn, retCore, t)
       | .matchExpr scr arms t =>
           if arms.isEmpty then
             throw s!"[{env.fnName}] match must have at least one arm"
@@ -3606,11 +3907,14 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let innerDump := effPayloads.foldr (fun (en, pay) acc => DumpRow.extend en pay acc) outEff
           let ct := lTy t
           let cOut := lEff outEff
-          let saved ← get
-          let kernelHandle : LowerM (AnnotatedExpr × CoreTy × DumpTy) := do
-            if !env.kernelScopes then
-              throw s!"[{env.fnName}] kernel handle disabled in gap mode"
-            let cOutK := withAmbientLocals env.activeEff cOut
+          let cOutK := withAmbientLocals env.activeEff cOut
+          let hasOpPoly ← effPayloads.anyM (fun (en, _) => do
+            let eInfo ← match g.effects.find? (fun ei => ei.name == en) with
+              | some i => pure i
+              | none => throw s!"[{env.fnName}] handle references unknown effect '{en}'"
+            return eInfo.ops.any (fun opInfo =>
+              !opInfo.rowVars.isEmpty || (!opInfo.tyVars.isEmpty && !isNeverRetOp opInfo)))
+          if !hasOpPoly then
             let specLists ← effPayloads.mapM (fun (en, pay) => do
               let eInfo ← match g.effects.find? (fun ei => ei.name == en) with
                 | some i => pure i
@@ -3623,14 +3927,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               let tm := eInfo.tyParams.zip effArgs
               let argKeys := effArgs.map (fun a => encodeCoreTyKey 32 (lTy a))
               eInfo.ops.mapM (fun opInfo => do
-                if !opInfo.rowVars.isEmpty then
-                  throw s!"[{env.fnName}] row-polymorphic operation '{en}.{opInfo.name}' is not lowered"
-                let neverRet := match opInfo.tyVars, opInfo.ret with
-                  | [v], .var r =>
-                      v == r && !(opInfo.params.foldl (fun acc pt => collectTyVarsInTy 64 pt acc) []).contains v
-                  | _, _ => false
-                if !opInfo.tyVars.isEmpty && !neverRet then
-                  throw s!"[{env.fnName}] operation-polymorphic '{en}.{opInfo.name}' is not lowered"
+                let neverRet := isNeverRetOp opInfo
                 let (ps, cb) ← match clauses.find? (fun (ce, co, _, _, _) => ce == en && co == opInfo.name) with
                   | some (_, _, ps, _, cb) => pure (ps, cb)
                   | none => throw s!"[{env.fnName}] handler for '{en}' missing clause '{opInfo.name}'"
@@ -3653,7 +3950,7 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
                       locals := locs'
                       activeEff := ε
                       activeDumpEff := outEff
-                      resumeOpt := some (retTy, retDump, ct, t, ε, 0)
+                      resumeOpt := some (retTy, retDump, ct, t, ε)
                       resumeLocal := some resumeName
                       nestLabels := outer
                     } cb ct t
@@ -3664,65 +3961,155 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
             let tree ← lowerHandleNest ct (fun ε => do
               let b ← chk { env with activeEff := ε, activeDumpEff := innerDump, nestLabels := [] } body ct t
               return .conv ct b) specs [] cOutK
-            -- A handler inside a clause of an enclosing nest sits under that nest's outer frames.
             let masks := callMasks env.nestLabels env.activeEff cOutK
             return (maskWrap masks (.subEff cOutK tree), ct, t)
-          let lowered ← tryCatch (kernelHandle.map some) (fun err => do
-            -- In kernel mode a failure aborts the whole pass (`certifyDumpFn` then reruns the
-            -- function in gap mode); falling back locally would re-lower nested scopes
-            -- exponentially often.
-            if env.kernelScopes then throw err
-            set saved
-            return none)
-          match lowered with
-          | some res => return res
-          | none =>
-              let cInner := lEff innerDump
-              let bodyThunk ← wrapLamParams [] cInner env.locals (fun locs' =>
-                  chk { env with locals := locs', activeEff := cInner, activeDumpEff := innerDump } body ct t
-                )
-              let bodyThunkTy := CoreTy.arrow .unit ct cInner
-              let clauseLambdas ← clauses.mapM (fun (_, _, ps, ort, cb) => do
-                  let cPs := ps.map (fun (nm, pt) => (nm, lTy pt, pt))
-                  let cOrt := lTy ort
-                  let resSlot ← allocVerifiedSlot (.resumeCont cOrt ct (.arrow cOrt ct cOut))
-                  let clLam ← wrapLamParams cPs cOut env.locals (fun locs' =>
-                      chk {
-                        env with
-                        locals := locs'
-                        activeEff := cOut
-                        activeDumpEff := outEff
-                        resumeOpt := some (cOrt, ort, ct, t, cOut, resSlot)
-                        resumeLocal := none
-                      } cb ct t
-                    )
-                  let clTy := CoreTy.arrow (tupleCoreTy (cPs.map (fun (_, c, _) => c))) ct cOut
-                  return (clLam, clTy)
-                )
-              let dom := tupleCoreTy (bodyThunkTy :: clauseLambdas.map Prod.snd)
-              let hExt ← allocVerifiedVar dLen (.handleElim handled (.arrow dom ct cOut))
-              return (.app hExt (tupleAnnExpr (bodyThunk :: clauseLambdas.map Prod.fst)), ct, t)
+          else
+            let rawOps ← effPayloads.flatMapM (fun (en, pay) => do
+              let eInfo ← match g.effects.find? (fun ei => ei.name == en) with
+                | some i => pure i
+                | none => throw s!"[{env.fnName}] handle references unknown effect '{en}'"
+              let effArgs := match pay with
+                | .enumTy "$args" as => as
+                | _ => []
+              if effArgs.length != eInfo.tyParams.length then
+                throw s!"[{env.fnName}] effect '{en}' type argument count mismatch in handle"
+              return eInfo.ops.map (fun opInfo => (en, eInfo, effArgs, opInfo)))
+            let (finalLocs, clBindsRev, clSpecsRev) ← rawOps.foldlM
+              (fun (curLocs, bindsAcc, specsAcc) (en, eInfo, effArgs, opInfo) => do
+                let (ps, ort, cb) ← match clauses.find? (fun (ce, co, _, _, _) => ce == en && co == opInfo.name) with
+                  | some (_, _, ps, ort, cb) => pure (ps, ort, cb)
+                  | none => throw s!"[{env.fnName}] handler for '{en}' missing clause '{opInfo.name}'"
+                if ps.length != opInfo.params.length then
+                  throw s!"[{env.fnName}] handler clause '{en}.{opInfo.name}' arity mismatch"
+                let effTm := eInfo.tyParams.zip effArgs
+                let neverRet := isNeverRetOp opInfo
+                let skTvs : List Int :=
+                  if neverRet then []
+                  else (List.range opInfo.tyVars.length).map (fun i => -100 - Int.ofNat i)
+                let skRvs : List Int :=
+                  (List.range opInfo.rowVars.length).map (fun j => -100 - Int.ofNat j)
+                let nTy := skTvs.length
+                let nRow := skRvs.length
+                let opTm := effTm ++
+                  (if neverRet then opInfo.tyVars.map (fun tv => (tv, DumpTy.var (-100)))
+                   else opInfo.tyVars.zip (skTvs.map DumpTy.var))
+                let opRm := opInfo.rowVars.zip (skRvs.map DumpRow.var)
+                let pDumps := opInfo.params.map (substDumpTy 128 opTm opRm)
+                let retDump := substDumpTy 128 opTm opRm opInfo.ret
+                if !dumpTyListEq 128 pDumps (ps.map Prod.snd) || !dumpTyEq 128 retDump ort then
+                  throw s!"[{env.fnName}] operation-polymorphic clause '{en}.{opInfo.name}' signature mismatch"
+                let innerCfg : LowerConfig := {
+                  env.cfg with
+                  tyVars := skTvs.reverse ++ env.cfg.tyVars
+                  rowVars := skRvs.reverse ++ env.cfg.rowVars
+                }
+                let shiftT (τ : CoreTy) : CoreTy := renameTy (· + nTy) (· + nRow) τ
+                let shiftR (r : Row CoreTy) : Row CoreTy := renameRow (· + nTy) (· + nRow) r
+                let ctInner := shiftT ct
+                let εInner := shiftR cOutK
+                let pCoresInner := pDumps.map (lowerDumpTyFull 64 innerCfg)
+                let paramTyInner := tupleCoreTy pCoresInner
+                let retTyInner := if neverRet then CoreTy.variant .empty else lowerDumpTyFull 64 innerCfg retDump
+                let kTyInner := CoreTy.arrow retTyInner ctInner εInner
+                let shiftedLocs := curLocs.map (fun (nm, lct, ldt) => (nm, shiftT lct, ldt))
+                let shiftedMuts := env.muts.map (fun m => { m with cellTy := shiftT m.cellTy })
+                let psInfo := (ps.map Prod.fst).zip (pCoresInner.zip pDumps)
+                let resumeName := s!"$presume{curLocs.length}"
+                let stBeforeCl ← get
+                let aLen0 := stBeforeCl.assumptions.length
+                let sLen0 := stBeforeCl.sigEntries.length
+                let clBody ← unpackTupleParams psInfo (fun locs' =>
+                  chk {
+                    env with
+                    cfg := innerCfg
+                    locals := locs'
+                    muts := shiftedMuts
+                    activeEff := εInner
+                    activeDumpEff := outEff
+                    resumeOpt := some (retTyInner, retDump, ctInner, t, εInner)
+                    resumeLocal := some resumeName
+                    nestLabels := []
+                  } cb ctInner t
+                ) ((resumeName, kTyInner, .unit) :: ("$php", paramTyInner, .unit) :: shiftedLocs) 1
+                if nTy > 0 || nRow > 0 then
+                  let stAfterCl ← get
+                  let newAs ← liftPure ((stAfterCl.assumptions.drop aLen0).mapM (unshiftAssumption nTy nRow))
+                  let newSigs ← liftPure ((stAfterCl.sigEntries.drop sLen0).mapM (unshiftSigEntry nTy nRow))
+                  set ({
+                    assumptions := stAfterCl.assumptions.take aLen0 ++ newAs
+                    sigEntries := stAfterCl.sigEntries.take sLen0 ++ newSigs
+                  } : LowerState)
+                let monoLam := AnnotatedExpr.lam paramTyInner εInner (.lam kTyInner εInner (.conv ctInner clBody))
+                let monoTy := CoreTy.arrow paramTyInner (.arrow kTyInner ctInner εInner) εInner
+                let polyExpr :=
+                  (List.range nTy).foldr (fun _ acc => AnnotatedExpr.tyLam acc)
+                    ((List.range nRow).foldr (fun _ acc => AnnotatedExpr.rowLam acc) monoLam)
+                let polyTy :=
+                  (List.range nTy).foldr (fun _ acc => CoreTy.forallTy acc)
+                    ((List.range nRow).foldr (fun _ acc => CoreTy.forallRow acc) monoTy)
+                let clVarName := s!"$hcl_{en}_{opInfo.name}_{curLocs.length}"
+                let pDumpsRaw := opInfo.params.map (substDumpTy 128 effTm [])
+                let retDumpRaw := substDumpTy 128 effTm [] opInfo.ret
+                let spec : OpPolyClauseSpec := {
+                  effName := en
+                  opName := opInfo.name
+                  clVarName := clVarName
+                  opInfo := opInfo
+                  neverRet := neverRet
+                  pDumpsRaw := pDumpsRaw
+                  retDumpRaw := retDumpRaw
+                  pCoresInner := pCoresInner
+                  retCoreInner := retTyInner
+                }
+                return ((clVarName, polyTy, .unit) :: curLocs, polyExpr :: bindsAcc, spec :: specsAcc)
+              ) (env.locals, [], [])
+            let clSpecs := clSpecsRev.reverse
+            let cpsResult ← lowerOpPolyBody (lowerExprInfer fuel' g) g clSpecs ct t cOutK outEff
+              512 handled { env with locals := finalLocs } body
+              (fun _ bAnn bCore _ => liftPure (coerceAnn 16 bCore ct bAnn))
+            let withClauses := clBindsRev.reverse.foldr (fun clAnn acc => AnnotatedExpr.letIn clAnn acc) cpsResult
+            let masks := callMasks env.nestLabels env.activeEff cOutK
+            return (maskWrap masks (.subEff cOutK withClauses), ct, t)
       | .resume arg t =>
-          match env.resumeOpt with
-          | some (cOrt, dOrt, cRes, dRes, _, resSlot) =>
+          match env.resumeOpt, env.resumeLocal with
+          | some (cOrt, dOrt, cRes, dRes, kEff), some nm =>
               if !dumpTyEq 128 dRes t then
                 throw s!"[{env.fnName}] resume result type mismatch"
               let larg ← chk env arg cOrt dOrt
-              let kVar ← match env.resumeLocal with
-                | some nm =>
-                    match findLocalVar env.locals nm with
-                    | some (i, _, _) => pure (AnnotatedExpr.var i)
-                    | none => throw s!"[{env.fnName}] resume continuation out of scope"
-                | none => pure (AnnotatedExpr.var (dLen + resSlot))
-              let raw := match env.resumeOpt, env.resumeLocal with
-                | some (_, _, _, _, kEff, _), some _ =>
-                    maskedCallAnn (callMasks [] env.activeEff kEff) kVar [larg]
-                | _, _ => AnnotatedExpr.app kVar larg
+              let kVar ← match findLocalVar env.locals nm with
+                | some (i, _, _) => pure (AnnotatedExpr.var i)
+                | none => throw s!"[{env.fnName}] resume continuation out of scope"
+              let raw := maskedCallAnn (callMasks [] env.activeEff kEff) kVar [larg]
               let ct := lTy t
               let out ← liftPure (coerceAnn 16 cRes ct raw)
               return (out, ct, dRes)
-          | none =>
+          | _, _ =>
               throw s!"[{env.fnName}] resume outside handler clause"
+      | .mask ef body t =>
+          let (pay, maskedDumpEff) ← match deleteFirstDumpRow ef env.activeDumpEff with
+            | some hit => pure hit
+            | none => throw s!"[{env.fnName}] mask of effect '{ef}' absent from active effect row"
+          let argKeys := match pay with
+            | .enumTy "$args" as => as.map (fun a => encodeCoreTyKey 32 (lTy a))
+            | _ => []
+          let opLabels := match env.cfg.effOps.find? (fun (en, _) => en == ef) with
+            | some (_, ops) =>
+                if ops.isEmpty then [effInstLabel ef argKeys] else ops.map (effOpLabel ef argKeys)
+            | none => [effInstLabel ef argKeys]
+          let maskedCoreEff ← liftPure (opLabels.foldlM (fun cur l =>
+              match deleteFirst l cur with
+              | some (_, rest) => .ok rest
+              | none => .error s!"[{env.fnName}] mask kernel label '{l}' absent from lowered effect row"
+            ) env.activeEff)
+          let maskedNest := opLabels.foldl (fun cur l => cur.erase l) env.nestLabels
+          let ct := lTy t
+          let lb ← chk {
+            env with
+            activeEff := maskedCoreEff
+            activeDumpEff := maskedDumpEff
+            nestLabels := maskedNest
+          } body ct t
+          return (maskWrap opLabels lb, ct, t)
 
 def lowerExprChecked (fuel : Nat) (g : ValidatorGlobal) (env : LowerEnv)
     (e : DumpExpr) (expCore : CoreTy) (expDump : DumpTy) : LowerM AnnotatedExpr := do
@@ -3745,12 +4132,11 @@ def LoweredFn.sig (c : LoweredFn) : EffSig := effSigOfEntries c.sigEntries
 
 def LoweredFn.ctx (c : LoweredFn) : Ctx := c.params ++ c.assumptions.map VerifiedAssumption.ty
 
-/-- Validates `decl` via `checkDumpExpr` and prepares the lowering of its full body (including all
-    `match` arms and `handle` clauses) into `AnnotatedExpr` under the closed `VerifiedAssumption`
-    algebra. The result maps the lowering mode (`true`: kernel scopes, `false`: gap assumptions)
-    to the lowered function. Nothing here is trusted: `kernelAccept` judges the outcome. -/
-def lowerDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
-    Except String (Bool → Except String LoweredFn) := do
+/-- Validates `decl` via `checkDumpExpr` and lowers its full body (including all `match` arms,
+    `let mut` cells, and monomorphic or operation-polymorphic `handle` clauses) into `AnnotatedExpr`
+    under the closed 5-constructor `VerifiedAssumption` interface algebra (zero gap constructors).
+    Nothing here is trusted: `kernelAccept` judges the outcome. -/
+def lowerDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String LoweredFn := do
   let ctx : ValidatorCtx := {
     fnName := decl.name
     constraints := decl.constraints
@@ -3785,18 +4171,16 @@ def lowerDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
     activeDumpEff := decl.eff
     resumeOpt := none
   }
-  return fun kernelScopes => do
-    let env : LowerEnv := { initEnv with kernelScopes := kernelScopes }
-    let (resExcept, st) := (lowerExprChecked 2048 g env decl.body cRet decl.ret).run {}
-    let ann ← resExcept
-    return {
-      params := cParams.reverse.map (fun (_, c, _) => c)
-      assumptions := st.assumptions
-      sigEntries := st.sigEntries
-      eff := cEff
-      ret := cRet
-      term := ann
-    }
+  let (resExcept, st) := (lowerExprChecked 2048 g initEnv decl.body cRet decl.ret).run {}
+  let ann ← resExcept
+  return {
+    params := cParams.reverse.map (fun (_, c, _) => c)
+    assumptions := st.assumptions
+    sigEntries := st.sigEntries
+    eff := cEff
+    ret := cRet
+    term := ann
+  }
 
 /-- The only gate between the unproved lowering and a certificate: the proved checker must accept
     the lowered term under the certificate's own signature, context and effect row. -/
@@ -3829,17 +4213,10 @@ theorem kernelAccept_bind_sound {fnName : String} {x : Except String LoweredFn} 
   | error e => simp [Except.bind] at h
   | ok c₀ => exact kernelAccept_sound (fnName := fnName) (c := c₀) h
 
-/-- Certifies `decl` and returns the accepted lowering. Kernel mode first: `let mut` and `handle`
-    as kernel `handle`, with `mask` at the calls that run under more handler frames than their
-    row names. If that lowering fails (an operation-polymorphic effect) or the kernel checker
-    rejects its term, the function is re-lowered in gap mode and reported as tier C. Every `.ok` result has passed `kernelAccept`. -/
+/-- Certifies `decl` and returns the accepted kernel lowering (with zero gap fallback).
+    Every `.ok` result has passed `kernelAccept`. -/
 def certifyDumpFnCert (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String LoweredFn :=
-  match lowerDumpFn g decl with
-  | .error e => .error e
-  | .ok passes =>
-      match (passes true).bind (kernelAccept decl.name) with
-      | .ok c => .ok c
-      | .error _ => (passes false).bind (kernelAccept decl.name)
+  (lowerDumpFn g decl).bind (kernelAccept decl.name)
 
 /-- **Top-level connection theorem**: whatever the unproved validator and lowering did, a
     certificate returned by `certifyDumpFnCert` carries a term that satisfies `HasType` under its
@@ -3848,18 +4225,7 @@ theorem certifyDumpFnCert_sound {g : ValidatorGlobal} {decl : DumpFnDecl} {c : L
     (h : certifyDumpFnCert g decl = .ok c) :
     HasType c.sig emptyStore c.ctx c.eff c.term.erase c.ret := by
   unfold certifyDumpFnCert at h
-  cases hLow : lowerDumpFn g decl with
-  | error e => simp [hLow] at h
-  | ok passes =>
-      simp only [hLow] at h
-      cases hK : (passes true).bind (kernelAccept decl.name) with
-      | ok c₁ =>
-          simp only [hK, Except.ok.injEq] at h
-          subst h
-          exact kernelAccept_bind_sound hK
-      | error _ =>
-          simp only [hK] at h
-          exact kernelAccept_bind_sound h
+  exact kernelAccept_bind_sound h
 
 /-- The assumption context `Γ_ext` of the accepted lowering; `classifyTier` derives the
     function's `CertTier` from it. -/

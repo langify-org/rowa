@@ -297,3 +297,128 @@ pub fn testModelCheckerInterleavingsBool() -> Bool / {} {
   }
   finals == [2, 1, 1, 1, 1, 2]
 }
+
+effect MaskAsk {
+  fn ask() -> Int
+}
+
+effect MaskBail {
+  fn bail(v: Int) -> Int
+}
+
+effect MaskBranch {
+  fn choose() -> Int
+}
+
+fn maskAskInner(g: () -> Int / { e }) -> Int / { e } {
+  handle {
+    MaskAsk.ask() + g()
+  } with {
+    MaskAsk.ask() => resume(1)
+  }
+}
+
+fn maskAskOuter(f: () -> Int / { e }) -> Int / { e } {
+  handle {
+    let h = fn() => MaskAsk.ask() + f()
+    maskAskInner(h)
+  } with {
+    MaskAsk.ask() => resume(20)
+  }
+}
+
+fn maskAskWithArg(k: (Int) -> Int / { e }) -> Int / { e } {
+  handle {
+    k(MaskAsk.ask())
+  } with {
+    MaskAsk.ask() => resume(7)
+  }
+}
+
+fn recAbortTunnelAll(n: Int, f: () -> Int / { e }) -> Int / { e } {
+  if n == 0 {
+    f()
+  } else {
+    handle {
+      recAbortTunnelAll(n - 1, f) + 1000
+    } with {
+      MaskBail.bail(v) => v + n * 100
+    }
+  }
+}
+
+fn recAbortCaptureMid() -> Int / { MaskBail } {
+  handle {
+    let g = fn() => MaskBail.bail(50)
+    recAbortTunnelAll(2, g) + 5000
+  } with {
+    MaskBail.bail(v) => v + 700
+  }
+}
+
+fn maskMultiInner(f: () -> Int / { e }) -> Array<Int> / { e } {
+  handle {
+    let tunneled = f()
+    let localPick = MaskBranch.choose()
+    [tunneled + localPick]
+  } with {
+    MaskBranch.choose() => resume(1).concat(resume(2))
+  }
+}
+
+pub fn testLexicalScopedMaskBool() -> Bool / {} {
+  let t1Simple = handle {
+    maskAskInner(fn() => MaskAsk.ask())
+  } with {
+    MaskAsk.ask() => resume(100)
+  }
+
+  let t1ThreeLevel = handle {
+    maskAskOuter(fn() => MaskAsk.ask())
+  } with {
+    MaskAsk.ask() => resume(100)
+  }
+
+  let t1ClosedDynamic = handle {
+    let fClosed: () -> Int / { MaskAsk } = fn() => MaskAsk.ask()
+    handle {
+      fClosed()
+    } with {
+      MaskAsk.ask() => resume(20)
+    }
+  } with {
+    MaskAsk.ask() => resume(100)
+  }
+
+  let t1ArgOutsideMask = handle {
+    maskAskWithArg(fn(x) => x * 10 + MaskAsk.ask())
+  } with {
+    MaskAsk.ask() => resume(3)
+  }
+
+  let t2MidFrame = handle {
+    recAbortCaptureMid()
+  } with {
+    MaskBail.bail(v) => v + 9000
+  }
+
+  let t2TopFrame = handle {
+    recAbortTunnelAll(2, fn() => MaskBail.bail(5))
+  } with {
+    MaskBail.bail(v) => v + 9000
+  }
+
+  let t3Multi = handle {
+    maskMultiInner(fn() => MaskBranch.choose())
+  } with {
+    MaskBranch.choose() => resume(100).concat(resume(200))
+  }
+
+  t1Simple == 101 &&
+  t1ThreeLevel == 121 &&
+  t1ClosedDynamic == 20 &&
+  t1ArgOutsideMask == 73 &&
+  t2MidFrame == 750 &&
+  t2TopFrame == 9005 &&
+  t3Multi == [101, 102, 201, 202]
+}

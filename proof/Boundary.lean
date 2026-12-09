@@ -166,23 +166,25 @@ inductive TrustClass where
   | trustedBackendPrimitive
   deriving DecidableEq, Repr
 
-/-- Exhaustive classification of all 9 `VerifiedAssumption` constructors. Adding any new
+/-- Exhaustive classification of all 5 `VerifiedAssumption` constructors. Adding any new
     constructor to `VerifiedAssumption` forces a compile-time update here and in the docs. -/
 def classifyAssumption : VerifiedAssumption → TrustClass
   | .topFnRef _ _       => .declaredInterface
   | .nominalIntro _ _ _ => .declaredInterface
   | .nominalElim _ _    => .declaredInterface
   | .traitMethod _ _ _  => .declaredInterface
-  | .effectOp _ _ _     => .undischargedGap
-  | .handleElim _ _     => .undischargedGap
-  | .resumeCont _ _ _   => .undischargedGap
-  | .lexicalMutCap _ _ _ => .undischargedGap
   | .primIntrinsic _ _  => .trustedBackendPrimitive
 
 /-- `classifyAssumption` and the tier predicate `VerifiedAssumption.isGap` used by the
     `rowa-certify` report agree on which constructors are undischarged gaps. -/
 theorem gap_classification_agrees :
     ∀ a : VerifiedAssumption, a.isGap = (classifyAssumption a == .undischargedGap) := by
+  intro a; cases a <;> rfl
+
+/-- Universal zero-gap theorem: no `VerifiedAssumption` constructor is an undischarged gap,
+    so `certifyDumpFn` can never accept a function via an unproved core-semantics gap assumption. -/
+theorem theorem_zero_gap_assumptions :
+    ∀ a : VerifiedAssumption, a.isGap = false := by
   intro a; cases a <;> rfl
 
 /-- Per-function certification tier (A `closed` / B `declOnly` / C `hasGap`) derived from `Γ_ext`. -/
@@ -537,5 +539,66 @@ theorem tamper_let_mut_wrong_write_rejected :
 #guard (checkCalculusExpr sigAB [] (.extend "B" .unit (.extend "B" .unit .empty))
   (.mask "B" (.perform "B" .unit))).isOk
 #guard !(checkCalculusExpr sigAB [] (.extend "B" .unit .empty) (.mask "B" (.perform "B" .unit))).isOk
+
+private def polyPipeEffect : DumpEffectInfo :=
+  {
+    name := "PolyPipe"
+    tyParams := []
+    ops := [{ name := "bounce", tyVars := [10], rowVars := [], params := [.var 10], ret := .var 10 }]
+  }
+
+private def fixtureOpPolyBounce : DumpProgram :=
+  {
+    enums := []
+    effects := [polyPipeEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "polyBounceOk"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .handle ["PolyPipe"] (.perform "PolyPipe" "bounce" [.lit (.int 42)] .int)
+        [("PolyPipe", "bounce", [("v", .var (-100))], .var (-100), .resume (.var "v" (.var (-100))) .int)]
+        .empty .int
+    }]
+  }
+
+private def fixtureOpPolySkolemEscape : DumpProgram :=
+  {
+    enums := []
+    effects := [polyPipeEffect]
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "polyBounceEscape"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := [("z", .var (-100))]
+      ret := .var (-100)
+      eff := .empty
+      body := .handle ["PolyPipe"]
+        (.letIn "_" (.perform "PolyPipe" "bounce" [.lit (.int 42)] .int) .int
+          (.var "z" (.var (-100))) (.var (-100)))
+        [("PolyPipe", "bounce", [("v", .var (-100))], .var (-100), .var "v" (.var (-100)))]
+        .empty (.var (-100))
+    }]
+  }
+
+/- Positive control for operation-polymorphic `handle`: `PolyPipe.bounce<a>(a) -> a` is lowered via
+   System F `tyLam`/`tyApp` and local selective CPS with zero assumptions (tier A). -/
+#guard (certifyDumpProgram fixtureOpPolyBounce).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+
+/-- Leaking an operation-polymorphic skolem variable (`TVar(-100)`) into the handler answer type
+    without `resume` is rejected by System F `tyLam` scoping in the kernel checker. -/
+theorem tamper_op_poly_skolem_escape_rejected :
+    (certifyDumpProgram fixtureOpPolySkolemEscape).isOk = false :=
+  rfl
 
 end Rowa.Boundary

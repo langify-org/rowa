@@ -23,9 +23,7 @@ open Rowa.Check
 open Rowa.Eval
 
 private def fmtReport (r : CertReport) : String :=
-  s!"A(closed)={r.tierA} B(decl-only)={r.tierB} C(gap)={r.tierC} of {r.total}" ++
-  s!" | gap fns: handle={r.fnsWithHandleElim} perform={r.fnsWithEffectOp}" ++
-  s!" resume={r.fnsWithResumeCont} letMut={r.fnsWithMutCap}"
+  s!"A(closed)={r.tierA} B(decl-only)={r.tierB} C(gap)={r.tierC} of {r.total}"
 
 private def checkFiles (maxGap : Option Nat) (files : List String) : IO UInt32 := do
   if files.isEmpty then
@@ -81,17 +79,9 @@ def main (args : List String) : IO UInt32 := do
             let t0 ← IO.monoMsNow
             let tier ← match certifyDumpFn g decl with
               | .ok assumptions =>
-                  if assumptions.any (·.isGap) then
-                    -- Why the kernel-syntax lowering was refused before the gap-mode fallback.
-                    let why := match lowerDumpFn g decl with
-                      | .error e => e
-                      | .ok passes =>
-                          match (passes true).bind (kernelAccept decl.name) with
-                          | .ok _ => "kernel lowering accepted"
-                          | .error e => e
-                    pure s!"C ({why.take 1500})"
+                  if assumptions.any (·.isGap) then pure "C"
                   else pure "ok"
-              | .error err => pure s!"ERR {err.take 80}"
+              | .error err => pure s!"ERR {err.take 1500}"
             let t1 ← IO.monoMsNow
             if t1 - t0 ≥ 200 || tier != "ok" then
               IO.println s!"{t1 - t0}ms {tier} {decl.name}"

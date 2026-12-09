@@ -34,31 +34,28 @@ Bridges the declarative `HasType` judgment to a total, terminating executable ce
 
 ### External Assumptions and Certification Tiers
 
-Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalculusExpr` under an external context `Γ_ext`. The resulting `HasType` is relative to `Γ_ext`, whose entries are restricted to the closed 9-constructor `VerifiedAssumption` inductive. `Boundary.TrustClass` and `Boundary.classifyAssumption` partition them exhaustively into three classes.
+Each function body is lowered to an `AnnotatedExpr` and accepted by `checkCalculusExpr` under an external context `Γ_ext`. The resulting `HasType` is relative to `Γ_ext`, whose entries are restricted to the closed 5-constructor `VerifiedAssumption` inductive. `Boundary.TrustClass` and `Boundary.classifyAssumption` classify every constructor, and `Boundary.theorem_zero_gap_assumptions` proves at the type level that zero constructors belong to `undischargedGap`.
 
 - **Declared interfaces** (`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`): References unified against `CoreProgram`'s `fns`, `enums`, and `traits` tables. A nominal `enum` is treated as an abstract data type with constructors `nominalIntro` and a one-step unfold `nominalElim` (`Enum<args> -> [C1(..) | ... | Cn(..)]`) whose type is determined by the declaration table alone. These remain inherently in a function-at-a-time check, and the referenced function bodies are checked in the same pass.
-- **Undischarged gaps** (`undischargedGap`: `handleElim`, `effectOp`, `resumeCont`, `lexicalMutCap`): Control and state semantics that the lowering could not express in kernel syntax. At those sites, performing and discharging effects, continuation resumption, and mutable cell access themselves are assumed and lie outside the proof. They are to be eliminated, and no constructor is to be added.
 - **Trusted backend primitive contracts** (`trustedBackendPrimitive`: `primIntrinsic`): Closed `PrimOp` typing rules with zero wildcard fallthrough
 
-`Boundary.certificationTier` classifies each function from `Γ_ext` alone into three tiers, and `rowa-certify check` reports the function count per tier.
+`Boundary.certificationTier` classifies each function from `Γ_ext` alone into tiers, and `rowa-certify check` reports the function count per tier.
 
 - **A** (`closed`): No assumptions. `Boundary.theorem_certified_effect_soundness` applies directly.
 - **B** (`declOnly`): `HasType` assuming only declared interfaces and primitive contracts
-- **C** (`hasGap`): At least one undischarged gap. `Boundary.tier_hasGap_iff` pins this criterion, and `Boundary.gap_classification_agrees` pins the agreement between the reported criterion and `Boundary.classifyAssumption`.
+- **C** (`hasGap`): Tier for undischarged gaps. `Boundary.tier_hasGap_iff` and `Boundary.gap_classification_agrees` pin the classification criterion, while `Boundary.theorem_zero_gap_assumptions` guarantees that tier C is unreachable (always `0`).
 
-`certifyMaxGap` in `nix/checks.nix` pins an upper bound on the tier C function count; exceeding it fails `checks.certify`.
+`certifyMaxGap = 0` in `nix/checks.nix` locks `C = 0` across local and CI checks.
 
 ### Lowering of Effects
 
-The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so effect rows are encoded into per-operation labels `E<args>::op` whose signatures are built from the declaration table.
+The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so monomorphic effect rows are encoded into per-operation labels `E<args>::op` whose signatures are built from the declaration table.
 
-- `perform` is lowered to the kernel construct `perform`. An operation of the form `op<a>(..) -> a` is treated as returning the empty variant, and its perform site is wrapped in `absurdVar`.
-- `handle` is lowered to nested kernel `handle` constructs, one per operation. The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` required by the kernel rule, and `resume` is the lambda-bound continuation.
-- An effect row of the core calculus is a multiset over user labels: a duplicated label is not absorbed (only a duplicated region label is). The calculus has no weakening rule for rows with a variable tail either. A call made inside a handler to a function whose row lacks the handled label is wrapped in the kernel construct `mask`. `mask<L>` skips the innermost handler frame for `L` and adds one `L` to the row of its body. Calls and performs that the clause of an inner operation makes under the outer labels are typed the same way.
-- A function is first lowered entirely into kernel constructs and passed to `checkCalculusExpr`; only if it cannot be lowered or is rejected is the whole function re-lowered using `handleElim` / `resumeCont` / `lexicalMutCap`. Tiers are per function, so the latter is always tier C.
-- Operations that are themselves type- or row-polymorphic (other than the empty-variant form above) are not lowered and remain undischarged gaps.
-- Semantic difference: at run time and in the reference evaluator, the innermost handler is selected by effect name. When a function whose row variable is instantiated with the handled effect is called inside the handler, that handler captures the effect at run time, whereas in the kernel term with `mask` inserted it passes through to the outer handler. Type and effect soundness hold for the kernel term, but the lowering does not preserve meaning in this case.
-- `Boundary.tamper_resume_wrong_type_rejected`: Kernel-computed proof that a `resume` with a value of a type other than the declared one is rejected
+- `perform` is lowered to the kernel construct `perform`. An operation of the form `op<a>(..) -> a` whose type variable is absent from its parameters is treated as returning the empty variant, and its perform site is wrapped in `absurdVar`.
+- A `handle` over monomorphic operations is lowered to nested kernel `handle` constructs, one per operation. The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` required by the kernel rule, and `resume` is the lambda-bound continuation.
+- A `handle` with type- or row-polymorphic operations (`op<a, r>(..) -> ..`) binds each operation clause once via `letIn` as a System F / row-polymorphic continuation-passing handler quantified with `tyLam` / `rowLam`, and lowers the handled body via local selective CPS instantiating each `perform` site with `tyApp` / `rowApp`. The kernel checker mechanically enforces that operation-polymorphic skolem variables never escape into the handler answer type, outer effect row, or external assumptions.
+- An effect row of the core calculus is a multiset over user labels: a duplicated label is not absorbed (only a duplicated region label is). The calculus has no weakening rule for rows with a variable tail either. Whenever an open-row call runs under an active effect row containing surplus user effect labels, `src/core/lower.rowa` (`insertScopedMasksCore`) inserts `CMask`, and the kernel calculus (`mask<L>`), the 3-tier WasmGC runtime (`LMask` popping the per-effect evidence stack plus per-frame heap prompts for masked aborting handlers), and the reference evaluator `Eval.lean` (`Outcome.underMask`) all execute identical lexically scoped tunneling semantics (skipping one innermost `L` frame to resolve against the outer handler).
+- `Boundary.tamper_resume_wrong_type_rejected` / `Boundary.tamper_op_poly_skolem_escape_rejected`: Kernel-computed proofs that resuming with a value of the wrong type, or leaking an operation-polymorphic skolem variable into the handler answer type, is rejected
 
 ### Lowering of `let mut`
 
@@ -66,9 +63,8 @@ The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so
 
 - The scope is wrapped in the kernel construct `handle` with answer type `cellTy -> τ / ε` and operation parameter type `[get(()) | set(cellTy)]`. The whole handler is applied to the initial value.
 - A read is `perform (get ())` and a write is `perform (set v)`; no assumption about the mutable cell is introduced.
-- A cell captured by a closure appears as a label in that closure's effect row. The kernel checker rejects a call from a context whose row lacks the label.
+- A cell captured by a closure appears as a label in that closure's effect row. Inline `runSt` / `asyncScope` region thunks and `handle` blocks do not form closure boundaries and carry enclosing active cell labels; the kernel checker rejects any call from a context whose row lacks a required cell label.
 - A call made inside the scope to a function whose row lacks the cell's label is wrapped in `mask`. At run time the mutable cell is a real cell that the callee cannot touch either, so this insertion agrees with the run-time meaning.
-- A function containing a scope the core calculus cannot type, such as a closure that reads or writes the cell while its row does not record the label, falls back to the lowering that uses `lexicalMutCap` and is tier C.
 - Semantic difference: at run time and in the reference evaluator, a mutable cell outside a multi-shot handler is restored to its value at capture time on every `resume`. In the state-passing handler the state carries over between branches. The cell has the same type in both, so type and effect soundness are unaffected, but the lowering does not preserve meaning here.
 - `Boundary.tamper_let_mut_wrong_write_rejected`: Kernel-computed proof that writing a value of a type other than the cell's type is rejected
 

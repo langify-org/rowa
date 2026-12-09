@@ -33,20 +33,67 @@ import {
 
 // --- Deep & Multi-Shot Effect Discovery on `CoreExpr` ---
 
-fn collectDeepSeedExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
+fn collectMaskedEffsExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
+    CMask(en, x, _) => collectMaskedEffsExpr(x, acc.pushUnique(en)),
     CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) => {
-      collectDeepSeedExpr(x, acc)
+      collectMaskedEffsExpr(x, acc)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
-      collectDeepSeedExpr(r, collectDeepSeedExpr(l, acc))
+      collectMaskedEffsExpr(r, collectMaskedEffsExpr(l, acc))
     },
     CIf(c, tb, eb, _) => {
-      collectDeepSeedExpr(eb, collectDeepSeedExpr(tb, collectDeepSeedExpr(c, acc)))
+      collectMaskedEffsExpr(eb, collectMaskedEffsExpr(tb, collectMaskedEffsExpr(c, acc)))
     },
     CApp(f, args, _, _) => {
-      args.fold(collectDeepSeedExpr(f, acc), fn(a, x) => collectDeepSeedExpr(x, a))
+      args.fold(collectMaskedEffsExpr(f, acc), fn(a, x) => collectMaskedEffsExpr(x, a))
+    },
+    CPrim(_, args, _) | CEnum(_, _, args, _) |
+    CTraitCall(_, _, _, _, _, args, _, _) | CPerform(_, _, args, _) => {
+      args.fold(acc, fn(a, x) => collectMaskedEffsExpr(x, a))
+    },
+    CRecLit(fs, _) => fs.fold(acc, fn(a, f) => collectMaskedEffsExpr(f.expr, a)),
+    CRecUpdate(b, fs, _) => fs.fold(collectMaskedEffsExpr(b, acc), fn(a, f) => collectMaskedEffsExpr(f.expr, a)),
+    CMatch(s, arms, _) => {
+      let a1 = collectMaskedEffsExpr(s, acc)
+      arms.fold(a1, fn(a, arm) => {
+          let a2 = match arm.guard { Some(g) => collectMaskedEffsExpr(g, a), None => a }
+          collectMaskedEffsExpr(arm.body, a2)
+      })
+    },
+    CHandle(_, body, cs, _, _) => {
+      let a1 = collectMaskedEffsExpr(body, acc)
+      cs.fold(a1, fn(a, cl) => match cl { CClause(_, _, _, _, cb) => collectMaskedEffsExpr(cb, a) })
+    }
+  }
+}
+
+fn coreClauseCanAbort(e: CoreExpr) -> Bool {
+  match e {
+    CResume(_, _) => false,
+    CLet(_, _, _, b, _) | CLetMut(_, _, _, b, _) => coreClauseCanAbort(b),
+    CIf(_, tb, eb, _) => coreClauseCanAbort(tb) || coreClauseCanAbort(eb),
+    CMatch(_, arms, _) => arms.any(fn(a) => coreClauseCanAbort(a.body)),
+    CMask(_, b, _) => coreClauseCanAbort(b),
+    _ => true
+  }
+}
+
+fn collectDeepSeedExpr(maskedEffs: Array<String>, e: CoreExpr, acc: Array<String>) -> Array<String> {
+  match e {
+    CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
+      collectDeepSeedExpr(maskedEffs, x, acc)
+    },
+    CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
+      collectDeepSeedExpr(maskedEffs, r, collectDeepSeedExpr(maskedEffs, l, acc))
+    },
+    CIf(c, tb, eb, _) => {
+      collectDeepSeedExpr(maskedEffs, eb, collectDeepSeedExpr(maskedEffs, tb, collectDeepSeedExpr(maskedEffs, c, acc)))
+    },
+    CApp(f, args, _, _) => {
+      args.fold(collectDeepSeedExpr(maskedEffs, f, acc), fn(a, x) => collectDeepSeedExpr(maskedEffs, x, a))
     },
     CPrim(op, args, _) => {
       let a1 = match op {
@@ -56,28 +103,29 @@ fn collectDeepSeedExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
         },
         _ => acc
       }
-      args.fold(a1, fn(a, x) => collectDeepSeedExpr(x, a))
+      args.fold(a1, fn(a, x) => collectDeepSeedExpr(maskedEffs, x, a))
     },
     CEnum(_, _, args, _) |
     CTraitCall(_, _, _, _, _, args, _, _) | CPerform(_, _, args, _) => {
-      args.fold(acc, fn(a, x) => collectDeepSeedExpr(x, a))
+      args.fold(acc, fn(a, x) => collectDeepSeedExpr(maskedEffs, x, a))
     },
-    CRecLit(fs, _) => fs.fold(acc, fn(a, f) => collectDeepSeedExpr(f.expr, a)),
-    CRecUpdate(b, fs, _) => fs.fold(collectDeepSeedExpr(b, acc), fn(a, f) => collectDeepSeedExpr(f.expr, a)),
+    CRecLit(fs, _) => fs.fold(acc, fn(a, f) => collectDeepSeedExpr(maskedEffs, f.expr, a)),
+    CRecUpdate(b, fs, _) => fs.fold(collectDeepSeedExpr(maskedEffs, b, acc), fn(a, f) => collectDeepSeedExpr(maskedEffs, f.expr, a)),
     CMatch(s, arms, _) => {
-      let a1 = collectDeepSeedExpr(s, acc)
+      let a1 = collectDeepSeedExpr(maskedEffs, s, acc)
       arms.fold(a1, fn(a, arm) => {
-          let a2 = match arm.guard { Some(g) => collectDeepSeedExpr(g, a), None => a }
-          collectDeepSeedExpr(arm.body, a2)
+          let a2 = match arm.guard { Some(g) => collectDeepSeedExpr(maskedEffs, g, a), None => a }
+          collectDeepSeedExpr(maskedEffs, arm.body, a2)
       })
     },
     CHandle(_, body, cs, _, _) => {
-      let a1 = collectDeepSeedExpr(body, acc)
+      let a1 = collectDeepSeedExpr(maskedEffs, body, acc)
       cs.fold(a1, fn(a, cl) => {
           match cl {
             CClause(en, _, _, _, cb) => {
-              let a2 = if !isTailResumptiveCoreClause(cb) { a.pushUnique(en) } else { a }
-              collectDeepSeedExpr(cb, a2)
+              let needsPrompt = !isTailResumptiveCoreClause(cb) || (maskedEffs.contains(en) && coreClauseCanAbort(cb))
+              let a2 = if needsPrompt { a.pushUnique(en) } else { a }
+              collectDeepSeedExpr(maskedEffs, cb, a2)
             }
           }
       })
@@ -102,7 +150,7 @@ fn thunkArgHasOpenClosureCall(arg: CoreExpr) -> Bool {
 fn exprHasOpenClosureCall(e: CoreExpr) -> Bool {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) => false,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) => exprHasOpenClosureCall(x),
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CMask(_, x, _) => exprHasOpenClosureCall(x),
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => exprHasOpenClosureCall(l) || exprHasOpenClosureCall(r),
     CIf(c, tb, eb, _) => exprHasOpenClosureCall(c) || exprHasOpenClosureCall(tb) || exprHasOpenClosureCall(eb),
     CApp(f, args, callEff, _) => {
@@ -167,7 +215,7 @@ fn handleNeedsDeepPromotion(deep: Array<String>, body: CoreExpr, cs: Array<CoreC
 fn expandDeepHandlesExpr(e: CoreExpr, deep: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => deep,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
       expandDeepHandlesExpr(x, deep)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -213,7 +261,8 @@ fn expandDeepHandlesExpr(e: CoreExpr, deep: Array<String>) -> Array<String> {
 }
 
 pub fn computeDeepEffsOverExprs(exprs: Array<CoreExpr>, extraSeed: Array<String>) -> Array<String> {
-  let seed0 = exprs.fold(extraSeed, fn(acc, e) => collectDeepSeedExpr(e, acc))
+  let maskedEffs = exprs.fold([], fn(acc, e) => collectMaskedEffsExpr(e, acc))
+  let seed0 = exprs.fold(extraSeed, fn(acc, e) => collectDeepSeedExpr(maskedEffs, e, acc))
   if seed0.len() == 0 {
     []
   } else {
@@ -254,7 +303,7 @@ fn isAtMostOneShotLinearClause(e: CoreExpr) -> Bool {
     match e {
       CResume(arg, _) => !containsCoreResume(arg),
       CLam(_, _, _, _) | CHandle(_, _, _, _, _) => false,
-      CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) => {
+      CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CMask(_, x, _) => {
         isAtMostOneShotLinearClause(x)
       },
       CIf(c, tb, eb, _) => {
@@ -284,7 +333,7 @@ fn isAtMostOneShotLinearClause(e: CoreExpr) -> Bool {
 fn collectMultiShotSeedExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
       collectMultiShotSeedExpr(x, acc)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -554,7 +603,7 @@ fn exprCanPerformMultiShot(activeMulti: Array<String>, ctx: CpsCtx, e: LowExpr) 
           None => false
         }
       },
-      LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) => {
+      LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LMask(_, x, _) => {
         exprCanPerformMultiShot(activeMulti, ctx, x)
       },
       LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
@@ -687,7 +736,7 @@ fn exprCanPerformDeep(cg: CpsState, ctx: CpsCtx, e: LowExpr) -> Bool {
   match e {
     LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) | LLam(_, _, _, _) => false,
     LResume(_, _) => ctx.resumeOpt.isSome(),
-    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LMask(_, x, _) => {
       exprCanPerformDeep(cg, ctx, x)
     },
     LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
@@ -1126,6 +1175,9 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr) -> LowExpr {
     },
     LPerform(ef, op, args, t) => {
       LPerform(ef, op, args.map(fn(a) => directLowerExpr(cg, ctx, a)), cpsTy(cg, t))
+    },
+    LMask(ef, body, t) => {
+      LMask(ef, directLowerExpr(cg, ctx, body), cpsTy(cg, t))
     },
     LHandle(handledEffs, body, cs, outEff, resTy) => {
       if handledEffs.any(fn(en) => cg.deepEffs.contains(en)) {
@@ -1641,6 +1693,17 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr, k: CpsCont) -> Low
         } else {
           applyCont(k, directLowerExpr(cg, ctx, expr))
         }
+      },
+      LMask(ef, body, resTy) => {
+        let kOutVar = freshCpsName(cg, "__kmask")
+        let kOutClos = reifyCont(cg, k, cpsTy(cg, resTy))
+        LLet(
+          kOutVar,
+          kOutClos,
+          kClosureTy(),
+          LMask(ef, cpsLowerExpr(cg, ctx, body, KCallClos(LVar(kOutVar, kClosureTy()))), TVar(-1)),
+          TVar(-1)
+        )
       },
       LResume(arg, resTy) => {
         match ctx.resumeOpt {

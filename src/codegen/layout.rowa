@@ -3,7 +3,7 @@ import { fail, Span } from "../diag.rowa"
 import { flattenRow, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import {
   CoreFnDecl, CoreProgram, collectCorePatBoundVars,
-  closeTy, closeRow, canonRowFields, isPhantomLocalEff, canonEffNames,
+  closeTy, closeRow, canonRowFields, isPhantomLocalEff, canonEffNames, multisetEffNames,
   tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
 } from "../core/ir.rowa"
 import { LowExpr(..), LowClause(..) } from "./ir.rowa"
@@ -651,7 +651,7 @@ pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> Cl
       let codeSlot = reserveRecSlot(cg)
       let lay = { closBaseIdx: closSlot.typeIdx, codeSigIdx: codeSlot.typeIdx }
       refSet(cg.closCache, refGet(cg.closCache).set(key, lay))
-      let effNames = canonEffNames(eff)
+      let effNames = multisetEffNames(eff)
       let evVts = effNames.map(fn(en) => VTRefNull(getEvStructLayout(cg, en).structTypeIdx))
       let paramVts = params.map(fn(pt) => toValType(cg, pt))
       let retVt = toValType(cg, ret)
@@ -878,7 +878,7 @@ pub fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Arr
       let paramTys = decl.params.map(fn(p) => closeTy(substVarsTy(tm, rm, p.ty)))
       let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
       let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
-      let effNames = canonEffNames(effRow)
+      let effNames = multisetEffNames(effRow)
       let hasDeep = rowHasDeepEff(cg, effRow)
       let fIdx = allocFuncIdx(cg)
       let pending = {
@@ -918,7 +918,7 @@ pub fn collectFreeLocals(bound: Array<String>, e: LowExpr, acc: Array<{ name: St
     LOp(_, args, _) | LEnum(_, _, args, _) | LPerform(_, _, args, _) | LJump(_, args, _) => {
       args.fold(acc, fn(a, x) => collectFreeLocals(bound, x, a))
     },
-    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) => collectFreeLocals(bound, x, acc),
+    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => collectFreeLocals(bound, x, acc),
     LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
       collectFreeLocals(bound.push(x), b, collectFreeLocals(bound, v, acc))
     },
@@ -963,7 +963,7 @@ pub fn isCapturedByClosure(varName: String, inClos: Bool, e: LowExpr) -> Bool {
     LOp(_, args, _) | LEnum(_, _, args, _) | LPerform(_, _, args, _) | LJump(_, args, _) => {
       args.any(fn(a) => isCapturedByClosure(varName, inClos, a))
     },
-    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) => {
+    LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => {
       isCapturedByClosure(varName, inClos, x)
     },
     LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
@@ -1017,6 +1017,7 @@ pub fn clauseCanAbort(e: LowExpr) -> Bool {
     LResume(_, _) => false,
     LLet(_, _, _, b, _) => clauseCanAbort(b),
     LLetMut(_, _, _, b, _) => clauseCanAbort(b),
+    LMask(_, b, _) => clauseCanAbort(b),
     LIf(_, tb, eb, _) => clauseCanAbort(tb) || clauseCanAbort(eb),
     LMatch(_, arms, _) => arms.any(fn(a) => clauseCanAbort(a.body)),
     _ => true
@@ -1041,7 +1042,7 @@ pub type FnCG = {
   extraLocals: Ref<Array<ValType>>,
   localMap: Ref<Map<String, Int>>,
   cellMap: Ref<Map<String, Int>>,
-  evMap: Ref<Map<String, Int>>,
+  evMap: Ref<Map<String, Array<Int>>>,
   handlerTgt: Opt<HandlerTarget>,
   blockDepth: Ref<Int>,
   tailLoops: Ref<Array<TailLoopTarget>>
@@ -1063,12 +1064,21 @@ pub fn allocTempLocal(fnSt: FnCG, vt: ValType) -> Int {
 
 pub fn emitPushEvArgs(fnSt: FnCG, effNames: Array<String>) -> ByteSeq {
   let evs = refGet(fnSt.evMap)
-  effNames.fold(BEmpty, fn(code, en) => {
+  let initSt: { code: ByteSeq, counts: Map<String, Int> } = { code: BEmpty, counts: Map.empty() }
+  effNames.fold(initSt, fn(st, en) => {
+      let occ = st.counts.getOr(en, 0)
       match evs.get(en) {
-        Some(lIdx) => code.concat(insLocalGet(lIdx)),
+        Some(locs) => {
+          if locs.len() == 0 {
+            fail(`codegen internal error: empty evidence stack for effect '${en}'`)
+          } else {
+            let pick = if occ < locs.len() { locs[occ] } else { locs[locs.len() - 1] }
+            { code: st.code.concat(insLocalGet(pick)), counts: st.counts.set(en, occ + 1) }
+          }
+        },
         None => fail(`codegen internal error: missing active evidence for effect '${en}'`)
       }
-  })
+  }).code
 }
 
 pub fn emitRuntimeHelpers(cg: CGState) -> Unit {

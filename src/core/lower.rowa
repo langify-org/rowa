@@ -12,8 +12,8 @@ import {
 import {
   PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..),
   CoreFnDecl, CoreProgram,
-  primOpName, primOpFromBuiltinName, mapTypesCorePat, mapChildrenCoreExpr,
-  closeTy, closeRow, canonRowFields, zipSubstTyMap, zipSubstRowMap
+  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr,
+  closeTy, closeRow, canonRowFields, isPhantomLocalEff, zipSubstTyMap, zipSubstRowMap
 } from "./ir.rowa"
 
 // src/core/lower.rowa — Surface-to-Core Elaboration, Trait & Structural Row Synthesis, Slack Elimination & JSON Export
@@ -309,21 +309,7 @@ fn resolveOrDeferTraitCall(
           let tm = matchTargetTyVars(impInfo.targetTy, selfTy, Map.empty())
           let implTyArgs = impInfo.tyVars.map(fn(tv) => tm.getOr(tv, TUnit))
           let allTyArgs = implTyArgs.concat(extraTys)
-          let arrowTy = TArrow(args.map(fn(a) => match a {
-                CLit(CLInt(_)) => TInt,
-                CLit(CLInt64(_)) => TInt64,
-                CLit(CLFloat(_)) => TFloat,
-                CLit(CLBool(_)) => TBool,
-                CLit(CLStr(_)) => TStr,
-                CLit(CLUnit) => TUnit,
-                CVar(_, t) | CTopFn(_, _, _, t) | CPrim(_, _, t) | CLet(_, _, _, _, t) |
-                CLetMut(_, _, _, _, t) | CMutGet(_, t) | CIf(_, _, _, t) | CLam(_, _, _, t) |
-                CApp(_, _, _, t) | CRecLit(_, t) | CRecUpdate(_, _, t) | CField(_, _, t) |
-                CVariant(_, _, t) | CEnum(_, _, _, t) | CMatch(_, _, t) |
-                CTraitCall(_, _, _, _, _, _, _, t) | CPerform(_, _, _, t) |
-                CHandle(_, _, _, _, t) | CResume(_, t) => t,
-                CMutSet(_, _, _) => TUnit
-            }), resTy, eff)
+          let arrowTy = TArrow(args.map(coreExprTy), resTy, eff)
           let _ = fnSigMap
           CApp(CTopFn(implFnName, allTyArgs, rowArgs, arrowTy), args, eff, resTy)
         },
@@ -606,6 +592,156 @@ pub fn stripSlackRowVarsCore(cprog: CoreProgram) -> CoreProgram {
   { ...cprog, fns: newFns }
 }
 
+// --- Scoped Row-Polymorphic `CMask` Insertion on `CoreProgram` ---
+
+fn countUserEffInItems(items: Array<{ label: String, ty: Ty }>, target: String) -> Int {
+  items.fold(0, fn(n, it) => if it.label == target { n + 1 } else { n })
+}
+
+fn dropFirstEffFromRow(target: String, r: Row) -> Row {
+  match r {
+    REmpty => REmpty,
+    RVar(rv) => RVar(rv),
+    RExtend(l, t, tl) => {
+      if l == target { tl } else { RExtend(l, t, dropFirstEffFromRow(target, tl)) }
+    }
+  }
+}
+
+fn computeOpenCallMasks(activeEff: Row, calleeEff: Row) -> Array<String> {
+  let flatCal = flattenRow(calleeEff)
+  if flatCal.tail.isNone() {
+    []
+  } else {
+    let flatAct = flattenRow(activeEff)
+    let built = flatAct.items.fold({ masks: [], seen: [] }, fn(st, it) => {
+        let l = it.label
+        if isPhantomLocalEff(l) {
+          st
+        } else {
+          let actCnt = countUserEffInItems(flatAct.items, l)
+          let calCnt = countUserEffInItems(flatCal.items, l)
+          let need = if actCnt > calCnt { actCnt - calCnt } else { 0 }
+          let seenCnt = st.seen.fold(0, fn(n, s) => if s == l { n + 1 } else { n })
+          let nextMasks = if seenCnt < need { st.masks.push(l) } else { st.masks }
+          { masks: nextMasks, seen: st.seen.push(l) }
+        }
+    })
+    built.masks
+  }
+}
+
+fn isTrivialMaskOperand(e: CoreExpr) -> Bool {
+  match e {
+    CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) => true,
+    _ => false
+  }
+}
+
+fn wrapMaskedCoreCall(
+  masks: Array<String>,
+  preBinds: Array<{ name: String, val: CoreExpr, ty: Ty }>,
+  innerCall: CoreExpr,
+  resTy: Ty
+) -> CoreExpr {
+  let masked = masks.reverse().fold(innerCall, fn(acc, en) => CMask(en, acc, resTy))
+  preBinds.reverse().fold(masked, fn(acc, b) => CLet(b.name, b.val, b.ty, acc, resTy))
+}
+
+fn insertMasksInCoreExpr(counter: Ref<Int>, activeEff: Row, expr: CoreExpr) -> CoreExpr {
+  match expr {
+    CLam(ps, b, eff, t) => {
+      CLam(ps, insertMasksInCoreExpr(counter, eff, b), eff, t)
+    },
+    CHandle(efs, body, cs, outEff, t) => {
+      let innerEff = efs.reverse().fold(outEff, fn(r, en) => RExtend(en, TUnit, r))
+      let body1 = insertMasksInCoreExpr(counter, innerEff, body)
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            CClause(en, on, ps, ort, cb) => CClause(en, on, ps, ort, insertMasksInCoreExpr(counter, outEff, cb))
+          }
+      })
+      CHandle(efs, body1, cs1, outEff, t)
+    },
+    CMask(en, body, t) => {
+      CMask(en, insertMasksInCoreExpr(counter, dropFirstEffFromRow(en, activeEff), body), t)
+    },
+    CApp(f, args, callEff, resTy) => {
+      let f1 = insertMasksInCoreExpr(counter, activeEff, f)
+      let args1 = args.map(fn(a) => insertMasksInCoreExpr(counter, activeEff, a))
+      let calleeEff = match coreExprTy(f1) {
+        TArrow(_, _, fnEff) => fnEff,
+        _ => callEff
+      }
+      let masks = computeOpenCallMasks(activeEff, calleeEff)
+      if masks.len() == 0 {
+        CApp(f1, args1, callEff, resTy)
+      } else {
+        let initFn = if isTrivialMaskOperand(f1) {
+          { fnInside: f1, binds: [] }
+        } else {
+          let fv = freshCoreVar(counter, "__mf")
+          let ft = coreExprTy(f1)
+          { fnInside: CVar(fv, ft), binds: [{ name: fv, val: f1, ty: ft }] }
+        }
+        let prepArgs = args1.fold({ argsInside: [], binds: initFn.binds }, fn(acc, a) => {
+            if isTrivialMaskOperand(a) {
+              { argsInside: acc.argsInside.push(a), binds: acc.binds }
+            } else {
+              let av = freshCoreVar(counter, "__ma")
+              let at = coreExprTy(a)
+              {
+                argsInside: acc.argsInside.push(CVar(av, at)),
+                binds: acc.binds.push({ name: av, val: a, ty: at })
+              }
+            }
+        })
+        wrapMaskedCoreCall(masks, prepArgs.binds, CApp(initFn.fnInside, prepArgs.argsInside, callEff, resTy), resTy)
+      }
+    },
+    CTraitCall(tr, mn, stTy, exTys, rArgs, args, callEff, resTy) => {
+      let args1 = args.map(fn(a) => insertMasksInCoreExpr(counter, activeEff, a))
+      let masks = computeOpenCallMasks(activeEff, callEff)
+      if masks.len() == 0 {
+        CTraitCall(tr, mn, stTy, exTys, rArgs, args1, callEff, resTy)
+      } else {
+        let prepArgs = args1.fold({ argsInside: [], binds: [] }, fn(acc, a) => {
+            if isTrivialMaskOperand(a) {
+              { argsInside: acc.argsInside.push(a), binds: acc.binds }
+            } else {
+              let av = freshCoreVar(counter, "__ma")
+              let at = coreExprTy(a)
+              {
+                argsInside: acc.argsInside.push(CVar(av, at)),
+                binds: acc.binds.push({ name: av, val: a, ty: at })
+              }
+            }
+        })
+        wrapMaskedCoreCall(masks, prepArgs.binds, CTraitCall(tr, mn, stTy, exTys, rArgs, prepArgs.argsInside, callEff, resTy), resTy)
+      }
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(sub) => insertMasksInCoreExpr(counter, activeEff, sub),
+        fn(p) => p,
+        fn(t) => t,
+        fn(r) => r,
+        other
+      )
+    }
+  }
+}
+
+pub fn insertScopedMasksCore(cprog: CoreProgram) -> CoreProgram {
+  runSt(fn() => {
+      let counter = refNew(0)
+      let maskedFns = cprog.fns.map(fn(decl) => {
+          { ...decl, body: insertMasksInCoreExpr(counter, decl.effRow, decl.body) }
+      })
+      { ...cprog, fns: maskedFns }
+  })
+}
+
 pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
   let implMap = tprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
   let fnSigMap = tprog.fns.fold(Map.empty(), fn(m, f) => {
@@ -637,7 +773,7 @@ pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
         fns: cFns
       }
   })
-  stripSlackRowVarsCore(rawCore)
+  insertScopedMasksCore(stripSlackRowVarsCore(rawCore))
 }
 
 // --- Deterministic Core IR JSON Serializer (`rowac dump-core` -> Lean 4 Certifier & Evaluator) ---
@@ -865,7 +1001,13 @@ fn exprToJson(e: CoreExpr) -> Json {
         jkv("outerEff", rowToJson(outEff)),
         jkv("ty", tyToJson(t))
     ]),
-    CResume(arg, t) => JObj([jkv("tag", JStr("resume")), jkv("arg", exprToJson(arg)), jkv("ty", tyToJson(t))])
+    CResume(arg, t) => JObj([jkv("tag", JStr("resume")), jkv("arg", exprToJson(arg)), jkv("ty", tyToJson(t))]),
+    CMask(ef, body, t) => JObj([
+        jkv("tag", JStr("mask")),
+        jkv("eff", JStr(ef)),
+        jkv("body", exprToJson(body)),
+        jkv("ty", tyToJson(t))
+    ])
   }
 }
 
