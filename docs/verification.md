@@ -21,6 +21,7 @@ Bridges the declarative `HasType` judgment to a total, terminating executable ce
 
 - `Boundary.theorem_row_equiv_sound` / `Boundary.theorem_row_sub_sound`: Soundness of decidable Leijen scoped row-permutation equivalence (`checkTyEquiv`) and effect sub-row inclusion (`checkRowSub`)
 - `Boundary.theorem_kernel_checker_sound` / `Boundary.theorem_certified_effect_soundness`: Proof that every `AnnotatedExpr` accepted with `.ok τ` by `checkCalculusExpr` satisfies `HasType` and inherits full concurrent delimited-effect and region soundness
+- `Boundary.theorem_certified_fn_sound`: Theorem that for every function accepted by the per-function certifier `certifyDumpFn`, the lowered term satisfies `HasType` under the context "parameters + the reported assumption list `Γ_ext`". It holds for whatever the unproved validator and lowering produce. It does not state that the lowered term means the same as the source function.
 
 ## Zero-Trust Translation Validation
 
@@ -65,6 +66,7 @@ The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so
 - A read is `perform (get ())` and a write is `perform (set v)`; no assumption about the mutable cell is introduced.
 - A cell captured by a closure appears as a label in that closure's effect row. The kernel checker rejects a call from a context whose row lacks the label.
 - A function containing a scope the core calculus cannot type, such as a call to a function with a variable-tailed row inside the cell's scope, falls back to the lowering that uses `lexicalMutCap` and is tier C.
+- Semantic difference: at run time and in the reference evaluator, a mutable cell outside a multi-shot handler is restored to its value at capture time on every `resume`. In the state-passing handler the state carries over between branches. The cell has the same type in both, so type and effect soundness are unaffected, but the lowering does not preserve meaning here.
 - `Boundary.tamper_let_mut_wrong_write_rejected`: Kernel-computed proof that writing a value of a type other than the cell's type is rejected
 
 ### Decision-Tree Lowering of `match`

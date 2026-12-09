@@ -3573,13 +3573,26 @@ def lowerExprChecked (fuel : Nat) (g : ValidatorGlobal) (env : LowerEnv)
     throw s!"[{env.fnName}] function body DumpTy does not match declared return type"
   liftPure (coerceAnn 16 actCore expCore ann)
 
-/-- Certifies `decl` via `checkDumpExpr` AND lowers its full body (including all `match` arms and
-    `handle` clauses) into `AnnotatedExpr` under the closed `VerifiedAssumption` algebra (with
-    **zero** unverified coercions), requiring acceptance by the kernel-proved `checkCalculusExpr`
-    (`checkCalculusExpr_sound` -> `HasType`).
-    Returns the assumption context `Γ_ext`; `classifyTier` derives the function's `CertTier` from it. -/
-def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
-    Except String (List VerifiedAssumption) := do
+/-- A lowered function body together with everything the kernel checker needs to judge it. -/
+structure LoweredFn where
+  /-- Core types of the parameters, innermost first. -/
+  params      : List CoreTy
+  assumptions : List VerifiedAssumption
+  sigEntries  : List (String × EffEntry)
+  eff         : Row CoreTy
+  ret         : CoreTy
+  term        : AnnotatedExpr
+
+def LoweredFn.sig (c : LoweredFn) : EffSig := effSigOfEntries c.sigEntries
+
+def LoweredFn.ctx (c : LoweredFn) : Ctx := c.params ++ c.assumptions.map VerifiedAssumption.ty
+
+/-- Validates `decl` via `checkDumpExpr` and prepares the lowering of its full body (including all
+    `match` arms and `handle` clauses) into `AnnotatedExpr` under the closed `VerifiedAssumption`
+    algebra. The result maps the lowering mode (`true`: kernel scopes, `false`: gap assumptions)
+    to the lowered function. Nothing here is trusted: `kernelAccept` judges the outcome. -/
+def lowerDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
+    Except String (Bool → Except String LoweredFn) := do
   let ctx : ValidatorCtx := {
     fnName := decl.name
     constraints := decl.constraints
@@ -3614,25 +3627,87 @@ def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
     activeDumpEff := decl.eff
     resumeOpt := none
   }
-  let runPass : Bool → Except String (List VerifiedAssumption) := fun kernelScopes => do
+  return fun kernelScopes => do
     let env : LowerEnv := { initEnv with kernelScopes := kernelScopes }
     let (resExcept, st) := (lowerExprChecked 2048 g env decl.body cRet decl.ret).run {}
     let ann ← resExcept
-    let assumptions := st.assumptions
-    let fullCtx : Ctx := (cParams.reverse.map (fun (_, c, _) => c)) ++ (assumptions.map VerifiedAssumption.ty)
-    match checkCalculusExpr (effSigOfEntries st.sigEntries) fullCtx cEff ann with
-    | .ok checkedTy =>
-        if !checkTyEquiv checkedTy cRet then
-          throw s!"[{decl.name}] kernel calculus return type mismatch after lowering"
-        return assumptions
-    | .error msg =>
-        throw s!"[{decl.name}] kernel calculus checker rejected lowered body: {msg}"
-  -- Kernel mode first: `let mut` and `handle` as kernel `handle`. A nest or state scope that the
-  -- calculus cannot type (no weakening for rows with a variable tail) makes the kernel checker
-  -- reject the term; the function is then re-lowered in gap mode and reported as tier C.
-  match runPass true with
-  | .ok assumptions => return assumptions
-  | .error _ => runPass false
+    return {
+      params := cParams.reverse.map (fun (_, c, _) => c)
+      assumptions := st.assumptions
+      sigEntries := st.sigEntries
+      eff := cEff
+      ret := cRet
+      term := ann
+    }
+
+/-- The only gate between the unproved lowering and a certificate: the proved checker must accept
+    the lowered term under the certificate's own signature, context and effect row. -/
+def kernelAccept (fnName : String) (c : LoweredFn) : Except String LoweredFn :=
+  match checkCalculusExpr c.sig c.ctx c.eff c.term with
+  | .ok checkedTy =>
+      if checkTyEquiv checkedTy c.ret then .ok c
+      else .error s!"[{fnName}] kernel calculus return type mismatch after lowering"
+  | .error msg => .error s!"[{fnName}] kernel calculus checker rejected lowered body: {msg}"
+
+theorem kernelAccept_sound {fnName : String} {c c' : LoweredFn}
+    (h : kernelAccept fnName c = .ok c') :
+    HasType c'.sig emptyStore c'.ctx c'.eff c'.term.erase c'.ret := by
+  unfold kernelAccept at h
+  cases hChk : checkCalculusExpr c.sig c.ctx c.eff c.term with
+  | error msg => simp [hChk] at h
+  | ok τ =>
+      simp only [hChk] at h
+      cases hEq : checkTyEquiv τ c.ret with
+      | false => simp [hEq] at h
+      | true =>
+          simp only [hEq, ↓reduceIte, Except.ok.injEq] at h
+          subst h
+          exact .conv (checkTyEquiv_sound hEq) (checkCalculusExpr_sound hChk)
+
+theorem kernelAccept_bind_sound {fnName : String} {x : Except String LoweredFn} {c : LoweredFn}
+    (h : x.bind (kernelAccept fnName) = .ok c) :
+    HasType c.sig emptyStore c.ctx c.eff c.term.erase c.ret := by
+  cases x with
+  | error e => simp [Except.bind] at h
+  | ok c₀ => exact kernelAccept_sound (fnName := fnName) (c := c₀) h
+
+/-- Certifies `decl` and returns the accepted lowering. Kernel mode first: `let mut` and `handle`
+    as kernel `handle`. A nest or state scope that the calculus cannot type (no weakening for rows
+    with a variable tail) makes the kernel checker reject the term; the function is then
+    re-lowered in gap mode and reported as tier C. Every `.ok` result has passed `kernelAccept`. -/
+def certifyDumpFnCert (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String LoweredFn :=
+  match lowerDumpFn g decl with
+  | .error e => .error e
+  | .ok passes =>
+      match (passes true).bind (kernelAccept decl.name) with
+      | .ok c => .ok c
+      | .error _ => (passes false).bind (kernelAccept decl.name)
+
+/-- **Top-level connection theorem**: whatever the unproved validator and lowering did, a
+    certificate returned by `certifyDumpFnCert` carries a term that satisfies `HasType` under its
+    own effect signature and the context `params ++ assumptions`. -/
+theorem certifyDumpFnCert_sound {g : ValidatorGlobal} {decl : DumpFnDecl} {c : LoweredFn}
+    (h : certifyDumpFnCert g decl = .ok c) :
+    HasType c.sig emptyStore c.ctx c.eff c.term.erase c.ret := by
+  unfold certifyDumpFnCert at h
+  cases hLow : lowerDumpFn g decl with
+  | error e => simp [hLow] at h
+  | ok passes =>
+      simp only [hLow] at h
+      cases hK : (passes true).bind (kernelAccept decl.name) with
+      | ok c₁ =>
+          simp only [hK, Except.ok.injEq] at h
+          subst h
+          exact kernelAccept_bind_sound hK
+      | error _ =>
+          simp only [hK] at h
+          exact kernelAccept_bind_sound h
+
+/-- The assumption context `Γ_ext` of the accepted lowering; `classifyTier` derives the
+    function's `CertTier` from it. -/
+def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
+    Except String (List VerifiedAssumption) :=
+  (certifyDumpFnCert g decl).map (·.assumptions)
 
 def certifyDumpProgram (prog : DumpProgram) : Except String CertReport := do
   let g : ValidatorGlobal := {

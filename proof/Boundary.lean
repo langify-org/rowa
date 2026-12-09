@@ -115,6 +115,26 @@ theorem theorem_kernel_checker_sound :
       HasType sig emptyStore Γ ε e.erase τ :=
   @Rowa.Check.checkCalculusExpr_sound
 
+/-- Soundness of the per-function certifier: every function accepted by `certifyDumpFn` has a
+    lowered term that satisfies `HasType` under the context `params ++ Γ_ext`, where `Γ_ext` is
+    exactly the reported assumption list. The validator and the lowering are not trusted for
+    this: the statement holds for whatever they produce. It does not say that the term means the
+    same as the source function (`TrustedComponent.kernelLowering`). -/
+theorem theorem_certified_fn_sound :
+    ∀ {g : ValidatorGlobal} {decl : DumpFnDecl} {assumptions : List VerifiedAssumption},
+      certifyDumpFn g decl = .ok assumptions →
+      ∃ c : LoweredFn, c.assumptions = assumptions ∧
+        HasType (effSigOfEntries c.sigEntries) emptyStore
+          (c.params ++ assumptions.map VerifiedAssumption.ty) c.eff c.term.erase c.ret := by
+  intro g decl assumptions h
+  unfold certifyDumpFn at h
+  cases hC : certifyDumpFnCert g decl with
+  | error e => simp [hC, Except.map] at h
+  | ok c =>
+      simp only [hC, Except.map, Except.ok.injEq] at h
+      subst h
+      exact ⟨c, rfl, certifyDumpFnCert_sound hC⟩
+
 /-- End-to-end concurrent soundness for every closed program certified by `checkCalculusExpr`. -/
 theorem theorem_certified_effect_soundness :
     ∀ {sig : EffSig} {e : AnnotatedExpr} {cfg : Config} {τ : CoreTy},

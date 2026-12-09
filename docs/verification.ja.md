@@ -21,6 +21,7 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 
 - `Boundary.theorem_row_equiv_sound` / `Boundary.theorem_row_sub_sound`: Leijen スコープ付き行置換同値判定（`checkTyEquiv`）および部分エフェクト行包含判定（`checkRowSub`）がそれぞれ `TyEquiv` と `RowSub` を導くことの健全性定理
 - `Boundary.theorem_kernel_checker_sound` / `Boundary.theorem_certified_effect_soundness`: 実行可能検査器 `checkCalculusExpr` が `.ok τ` を返すすべての `AnnotatedExpr` が `HasType` を満たし、並行実行全体の健全性定理へ直結することの保証
+- `Boundary.theorem_certified_fn_sound`: 関数単位の認証器 `certifyDumpFn` が受理したすべての関数について、降下された項が「引数 + 報告された仮定リスト `Γ_ext`」の文脈で `HasType` を満たすことの定理。未証明の検証器と降下が何を生成しても成り立つ。降下された項が元の関数と同じ意味であることは述べない。
 
 ## ゼロトラスト翻訳検証
 
@@ -32,7 +33,6 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: 不正な型強制、`perform` の戻り値偽装、`recUpdate` の非更新フィールド型改ざん、`traitCall` の宣言不整合、および負の型変数（操作多相スコーレム `TVar(-1)`）をワイルドカードとして悪用する改ざん Core IR を検証器が確実に拒否することのカーネル計算証明
 
 ### 外部仮定と検証段階
-
 関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
 
 - **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。名目 `enum` は構築子 `nominalIntro` と、宣言表のみから型が決まる 1 段展開 `nominalElim`（`Enum<args> -> [C1(..) | ... | Cn(..)]`）を備えた抽象データ型として扱う。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
@@ -65,6 +65,7 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - 読み出しは `perform (get ())`、書き込みは `perform (set v)` であり、可変セルに関する仮定を導入しない。
 - クロージャが捕捉したセルは、そのクロージャのエフェクト行にラベルとして現れる。ラベルを含まない文脈からの呼び出しはカーネル検査器が拒否する。
 - 行変数を尾に持つ行の関数をセルのスコープ内で呼び出す場合など、核計算で型付けできないスコープを含む関数は `lexicalMutCap` を用いた降下に退避し、C となる。
+- 意味論上の差分: 実行時および参照評価器では、multi-shot ハンドラの外側にある可変セルは `resume` ごとに捕捉時点の値へ復元される。状態渡しハンドラでは、分岐間で状態が引き継がれる。セルの型は両者で同じであり型とエフェクトの健全性には影響しないが、降下は意味を保存しない。
 - `Boundary.tamper_let_mut_wrong_write_rejected`: セルの型と異なる型の値の書き込みが拒否されることのカーネル計算証明
 
 ### `match` の決定木降下
