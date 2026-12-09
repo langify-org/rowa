@@ -8,22 +8,31 @@ import {
 } from "../infer/types.rowa"
 import {
   PrimOp(..), CoreLit(..), CorePat(..), CoreFnDecl,
-  closeTy, closeRow, tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
+  closeTy, closeRow, multisetEffNames, tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
 } from "../core/ir.rowa"
 import { specializeCoreBody } from "../core/lower.rowa"
 import {
   LowRtOp(..), LowOp(..), LowExpr(..), LowClause(..),
-  lowExprTy, coreToLowExpr
+  lowExprTy, coreToLowExpr, containsLowResume
 } from "./ir.rowa"
 import { CpsState, rowHasDeepEffs, isKClosureTy } from "./cps.rowa"
 
 // src/codegen/inline.rowa — General Higher-Order Immediate-Lambda Beta-Inliner,
-// Case-of-Known-Constructor Simplifier & Self-Tail-Recursion-to-Loop Pass on `LowExpr`
+// Case-of-Known-Constructor Simplifier, Lexical Tail-Resumptive Handler Specializer
+// & Self-Tail-Recursion-to-Loop Pass on `LowExpr`
 //
-// Zero hardcoded stdlib function names: any idiomatic higher-order combinator
-// (`loop`, `repeat`, `whileDo`, `range`, `findRange`, `withBreak`, `Array.map`,
-// `Array.filter`, `Array.fold`, `Array.each`, `Array.any`, `Opt.map`, or user code)
-// applied to immediate lambdas lowers automatically to zero-allocation Wasm loops.
+// Design rationale:
+// 1. Zero hardcoded stdlib function names: higher-order combinators (`loop`, `range`,
+//    `withState`, `Array.map`, `Array.fold`, or user combinators) applied to immediate
+//    lambdas beta-inline and loopify into zero-allocation Wasm structured loops.
+// 2. Lexical tail-resumptive handler specialization: after higher-order inlining exposes
+//    `LHandle` + `LPerform` + `LMask` in a common scope, monomorphic 1-shot tail-resumptive
+//    clauses are hygienically beta-reduced at lexically resolved `LPerform` sites (tracking
+//    per-effect frame shifts across nested `LHandle` and `LMask` scopes). Unused `LHandle`
+//    frames and their paired depth-0 `LMask` shifts are then eliminated, allowing `let mut`
+//    state variables previously captured only by handler clauses to unbox automatically into
+//    raw Wasm locals (`local.get` / `local.set`). This pass is strictly a semantics-preserving
+//    compiler optimization rather than a language-level performance specification.
 
 fn rowHasDeepEff(cpsSt: CpsState, r: Row) -> Bool {
   rowHasDeepEffs(cpsSt.deepEffs, r)
@@ -125,27 +134,26 @@ fn isPureSimpleVal(e: LowExpr) -> Bool {
   }
 }
 
-fn containsResumeOrDeep(cpsSt: CpsState, e: LowExpr) -> Bool {
+fn containsDeepOnly(cpsSt: CpsState, e: LowExpr) -> Bool {
   match e {
     LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) => false,
-    LResume(_, _) => true,
-    LLam(_, body, eff, _) => rowHasDeepEff(cpsSt, eff) || containsResumeOrDeep(cpsSt, body),
-    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LMask(_, x, _) => {
-      containsResumeOrDeep(cpsSt, x)
+    LLam(_, body, eff, _) => rowHasDeepEff(cpsSt, eff) || containsDeepOnly(cpsSt, body),
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LMask(_, x, _) => {
+      containsDeepOnly(cpsSt, x)
     },
     LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
-      containsResumeOrDeep(cpsSt, l) || containsResumeOrDeep(cpsSt, r)
+      containsDeepOnly(cpsSt, l) || containsDeepOnly(cpsSt, r)
     },
     LIf(c, tb, eb, _) => {
-      containsResumeOrDeep(cpsSt, c) || containsResumeOrDeep(cpsSt, tb) || containsResumeOrDeep(cpsSt, eb)
+      containsDeepOnly(cpsSt, c) || containsDeepOnly(cpsSt, tb) || containsDeepOnly(cpsSt, eb)
     },
     LApp(f, args, callEff, _) => {
       rowHasDeepEff(cpsSt, callEff) ||
-      containsResumeOrDeep(cpsSt, f) ||
-      args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+      containsDeepOnly(cpsSt, f) ||
+      args.any(fn(a) => containsDeepOnly(cpsSt, a))
     },
     LPerform(en, _, args, _) => {
-      cpsSt.deepEffs.contains(en) || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+      cpsSt.deepEffs.contains(en) || args.any(fn(a) => containsDeepOnly(cpsSt, a))
     },
     LOp(op, args, _) => {
       let deepAsync = cpsSt.deepEffs.contains("Async")
@@ -159,28 +167,32 @@ fn containsResumeOrDeep(cpsSt: CpsState, e: LowExpr) -> Bool {
         LRt(LFutureAwaitCps) | LRt(LFutureWriteCps) => true,
         _ => false
       }
-      opDeep || args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+      opDeep || args.any(fn(a) => containsDeepOnly(cpsSt, a))
     },
     LEnum(_, _, args, _) | LJump(_, args, _) => {
-      args.any(fn(a) => containsResumeOrDeep(cpsSt, a))
+      args.any(fn(a) => containsDeepOnly(cpsSt, a))
     },
-    LRecLit(fs, _) => fs.any(fn(f) => containsResumeOrDeep(cpsSt, f.expr)),
-    LRecUpdate(b, fs, _) => containsResumeOrDeep(cpsSt, b) || fs.any(fn(f) => containsResumeOrDeep(cpsSt, f.expr)),
+    LRecLit(fs, _) => fs.any(fn(f) => containsDeepOnly(cpsSt, f.expr)),
+    LRecUpdate(b, fs, _) => containsDeepOnly(cpsSt, b) || fs.any(fn(f) => containsDeepOnly(cpsSt, f.expr)),
     LMatch(s, arms, _) => {
-      containsResumeOrDeep(cpsSt, s) || arms.any(fn(a) => {
-          let gDeep = match a.guard { Some(g) => containsResumeOrDeep(cpsSt, g), None => false }
-          gDeep || containsResumeOrDeep(cpsSt, a.body)
+      containsDeepOnly(cpsSt, s) || arms.any(fn(a) => {
+          let gDeep = match a.guard { Some(g) => containsDeepOnly(cpsSt, g), None => false }
+          gDeep || containsDeepOnly(cpsSt, a.body)
       })
     },
     LHandle(handledEffs, b, cs, _, _) => {
       handledEffs.any(fn(en) => cpsSt.deepEffs.contains(en)) ||
-      containsResumeOrDeep(cpsSt, b) ||
-      cs.any(fn(cl) => match cl { LClause(_, _, _, _, cb) => containsResumeOrDeep(cpsSt, cb) })
+      containsDeepOnly(cpsSt, b) ||
+      cs.any(fn(cl) => match cl { LClause(_, _, _, _, cb) => containsDeepOnly(cpsSt, cb) })
     },
     LTailLoop(_, ps, b, _) => {
-      ps.any(fn(p) => containsResumeOrDeep(cpsSt, p.init)) || containsResumeOrDeep(cpsSt, b)
+      ps.any(fn(p) => containsDeepOnly(cpsSt, p.init)) || containsDeepOnly(cpsSt, b)
     }
   }
+}
+
+fn containsResumeOrDeep(cpsSt: CpsState, e: LowExpr) -> Bool {
+  containsLowResume(e) || containsDeepOnly(cpsSt, e)
 }
 
 fn astSize(e: LowExpr) -> Int {
@@ -451,13 +463,13 @@ fn checkSelfTailOnly(
           recArgs.any(fn(a) => containsFnRef(calleeName, a)) {
             bad
           } else {
-            let mask = paramNames.mapIdx(fn(idx, pNm) => {
+            let invMask = paramNames.mapIdx(fn(idx, pNm) => {
                 match recArgs[idx] {
                   LVar(v, _) => v == pNm,
                   _ => false
                 }
             })
-            { ok: true, tailCount: 1, invMask: mask }
+            { ok: true, tailCount: 1, invMask: invMask }
           }
         },
         None => {
@@ -1198,8 +1210,8 @@ fn tryInlineHigherOrderCall(
                 let freshParamNames = pSetup.map(fn(ps) => ps.fresh)
 
                 if !containsFnRef(calleeName, calleeBody) {
-                  // Case A: Non-recursive thin higher-order wrapper (e.g. `Array.map`, `range`, `withBreak`, `Opt.map`)!
-                  if sz > 28 {
+                  // Case A: Non-recursive thin higher-order wrapper (e.g. `Array.map`, `range`, `withState`, `Opt.map`)!
+                  if sz > 36 {
                     None
                   } else {
                     let mut cbsOk = true
@@ -1386,6 +1398,677 @@ fn inlineExpr(
   }
 }
 
+// --- Lexical Tail-Resumptive Handler Specialization & Dead-Frame Elimination ---
+
+type EffFrameDelta = {
+  poppedOuter: Int,
+  pushedInner: Int
+}
+
+fn zeroFrameDelta() -> EffFrameDelta {
+  { poppedOuter: 0, pushedInner: 0 }
+}
+
+fn pushEffDelta(shifts: Map<String, EffFrameDelta>, effName: String) -> Map<String, EffFrameDelta> {
+  let cur = shifts.getOr(effName, zeroFrameDelta())
+  shifts.set(effName, { poppedOuter: cur.poppedOuter, pushedInner: cur.pushedInner + 1 })
+}
+
+fn maskEffDelta(shifts: Map<String, EffFrameDelta>, effName: String) -> Map<String, EffFrameDelta> {
+  let cur = shifts.getOr(effName, zeroFrameDelta())
+  if cur.pushedInner > 0 {
+    shifts.set(effName, { poppedOuter: cur.poppedOuter, pushedInner: cur.pushedInner - 1 })
+  } else {
+    shifts.set(effName, { poppedOuter: cur.poppedOuter + 1, pushedInner: 0 })
+  }
+}
+
+fn composeRootAndBodyDelta(kRoot: Int, bodyDelta: EffFrameDelta) -> EffFrameDelta {
+  if kRoot >= bodyDelta.poppedOuter {
+    {
+      poppedOuter: 0,
+      pushedInner: (kRoot - bodyDelta.poppedOuter) + bodyDelta.pushedInner
+    }
+  } else {
+    {
+      poppedOuter: bodyDelta.poppedOuter - kRoot,
+      pushedInner: bodyDelta.pushedInner
+    }
+  }
+}
+
+fn countStrOccurrences(target: String, xs: Array<String>) -> Int {
+  xs.fold(0, fn(n, x) => if x == target { n + 1 } else { n })
+}
+
+fn arrowEffNames(ty: Ty) -> Array<String> {
+  match ty {
+    TArrow(_, _, eff) => multisetEffNames(eff),
+    _ => []
+  }
+}
+
+fn calleeEffNames(fnMap: Map<String, CoreFnDecl>, fnExpr: LowExpr) -> Array<String> {
+  match fnExpr {
+    LTopFn(fnName, tyArgs, rowArgs, arrowTy) => {
+      match fnMap.get(fnName) {
+        Some(decl) => {
+          let closedTAs = tyArgs.map(closeTy)
+          let closedRAs = rowArgs.map(closeRow)
+          let tm = zipSubstTyMap(decl.tyVars, closedTAs)
+          let rm = zipSubstRowMap(decl.rowVars, closedRAs)
+          let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
+          multisetEffNames(effRow)
+        },
+        None => arrowEffNames(arrowTy)
+      }
+    },
+    _ => arrowEffNames(lowExprTy(fnExpr))
+  }
+}
+
+fn calleeEffOccurrences(fnMap: Map<String, CoreFnDecl>, target: String, fnExpr: LowExpr) -> Int {
+  countStrOccurrences(target, calleeEffNames(fnMap, fnExpr))
+}
+
+fn isStrictTailResumptiveBody(e: LowExpr) -> Bool {
+  match e {
+    LResume(arg, _) => !containsLowResume(arg),
+    LLet(_, v, _, b, _) | LLetMut(_, v, _, b, _) => {
+      !containsLowResume(v) && isStrictTailResumptiveBody(b)
+    },
+    LIf(c, tb, eb, _) => {
+      !containsLowResume(c) && isStrictTailResumptiveBody(tb) && isStrictTailResumptiveBody(eb)
+    },
+    LMatch(s, arms, _) => {
+      arms.len() > 0 && !containsLowResume(s) && arms.all(fn(a) => {
+          let gOk = match a.guard { Some(g) => !containsLowResume(g), None => true }
+          gOk && isStrictTailResumptiveBody(a.body)
+      })
+    },
+    _ => false
+  }
+}
+
+fn stripTailResumes(resTy: Ty, e: LowExpr) -> LowExpr {
+  match e {
+    LResume(arg, _) => arg,
+    LLet(x, v, vt, b, _) => LLet(x, v, vt, stripTailResumes(resTy, b), resTy),
+    LLetMut(x, v, vt, b, _) => LLetMut(x, v, vt, stripTailResumes(resTy, b), resTy),
+    LIf(c, tb, eb, _) => LIf(c, stripTailResumes(resTy, tb), stripTailResumes(resTy, eb), resTy),
+    LMatch(s, arms, _) => {
+      let arms1 = arms.map(fn(a) => { ...a, body: stripTailResumes(resTy, a.body) })
+      LMatch(s, arms1, resTy)
+    },
+    other => other
+  }
+}
+
+fn isSpecializableEffInHandle(
+  cpsSt: CpsState,
+  en: String,
+  handledEffs: Array<String>,
+  clauses: Array<LowClause>
+) -> Bool {
+  if cpsSt.deepEffs.contains(en) || countStrOccurrences(en, handledEffs) != 1 {
+    false
+  } else {
+    let enClauses = clauses.filter(fn(cl) => match cl { LClause(ce, _, _, _, _) => ce == en })
+    enClauses.len() > 0 && enClauses.all(fn(cl) => {
+        match cl {
+          LClause(_, _, ps, ort, cb) => {
+            !ps.any(fn(p) => tyContainsTVar(p.ty)) &&
+            !tyContainsTVar(ort) &&
+            isStrictTailResumptiveBody(cb)
+          }
+        }
+    })
+  }
+}
+
+fn collectClauseReferencedEffs(
+  fnMap: Map<String, CoreFnDecl>,
+  e: LowExpr,
+  acc: Array<String>
+) -> Array<String> {
+  match e {
+    LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) | LLam(_, _, _, _) => acc,
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) => {
+      collectClauseReferencedEffs(fnMap, x, acc)
+    },
+    LMask(me, x, _) => collectClauseReferencedEffs(fnMap, x, acc.pushUnique(me)),
+    LLet(_, v, _, b, _) | LLetMut(_, v, _, b, _) => {
+      collectClauseReferencedEffs(fnMap, b, collectClauseReferencedEffs(fnMap, v, acc))
+    },
+    LIf(c, tb, eb, _) => {
+      let a1 = collectClauseReferencedEffs(fnMap, c, acc)
+      let a2 = collectClauseReferencedEffs(fnMap, tb, a1)
+      collectClauseReferencedEffs(fnMap, eb, a2)
+    },
+    LPerform(pe, _, args, _) => {
+      args.fold(acc.pushUnique(pe), fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+    },
+    LApp(f, args, _, _) => {
+      let a0 = calleeEffNames(fnMap, f).fold(acc, fn(a, en) => a.pushUnique(en))
+      let a1 = collectClauseReferencedEffs(fnMap, f, a0)
+      args.fold(a1, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+    },
+    LOp(op, args, _) => {
+      match op {
+        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+          if args.len() == 1 {
+            match args[0] {
+              LLam(_, lamBody, _, _) => collectClauseReferencedEffs(fnMap, lamBody, acc),
+              thunk => {
+                let a0 = calleeEffNames(fnMap, thunk).fold(acc, fn(a, en) => a.pushUnique(en))
+                collectClauseReferencedEffs(fnMap, thunk, a0)
+              }
+            }
+          } else {
+            args.fold(acc, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+          }
+        },
+        LPrim(PAsyncSpawn) => {
+          if args.len() == 2 {
+            let a0 = calleeEffNames(fnMap, args[1]).fold(acc, fn(a, en) => a.pushUnique(en))
+            let a1 = collectClauseReferencedEffs(fnMap, args[0], a0)
+            collectClauseReferencedEffs(fnMap, args[1], a1)
+          } else {
+            args.fold(acc, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+          }
+        },
+        LPrim(PAsyncSpawnBg) => {
+          if args.len() == 1 {
+            let a0 = calleeEffNames(fnMap, args[0]).fold(acc, fn(a, en) => a.pushUnique(en))
+            collectClauseReferencedEffs(fnMap, args[0], a0)
+          } else {
+            args.fold(acc, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+          }
+        },
+        _ => args.fold(acc, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+      }
+    },
+    LEnum(_, _, args, _) | LJump(_, args, _) => {
+      args.fold(acc, fn(a, x) => collectClauseReferencedEffs(fnMap, x, a))
+    },
+    LRecLit(fs, _) => fs.fold(acc, fn(a, f) => collectClauseReferencedEffs(fnMap, f.expr, a)),
+    LRecUpdate(b, fs, _) => {
+      fs.fold(collectClauseReferencedEffs(fnMap, b, acc), fn(a, f) => collectClauseReferencedEffs(fnMap, f.expr, a))
+    },
+    LMatch(s, arms, _) => {
+      let a0 = collectClauseReferencedEffs(fnMap, s, acc)
+      arms.fold(a0, fn(a, arm) => {
+          let a1 = match arm.guard {
+            Some(g) => collectClauseReferencedEffs(fnMap, g, a),
+            None => a
+          }
+          collectClauseReferencedEffs(fnMap, arm.body, a1)
+      })
+    },
+    LHandle(_, b, cs, _, _) => {
+      let a0 = collectClauseReferencedEffs(fnMap, b, acc)
+      cs.fold(a0, fn(a, cl) => match cl { LClause(_, _, _, _, cb) => collectClauseReferencedEffs(fnMap, cb, a) })
+    },
+    LTailLoop(_, ps, b, _) => {
+      let a0 = ps.fold(acc, fn(a, p) => collectClauseReferencedEffs(fnMap, p.init, a))
+      collectClauseReferencedEffs(fnMap, b, a0)
+    }
+  }
+}
+
+fn wrapWithNMasks(effName: String, count: Int, expr: LowExpr, resTy: Ty) -> LowExpr {
+  loop({ i: 0, acc: expr }, fn(st) => {
+      if st.i >= count {
+        Done(st.acc)
+      } else {
+        Next({ i: st.i + 1, acc: LMask(effName, st.acc, resTy) })
+      }
+  })
+}
+
+fn rewriteHandleEff(
+  cpsSt: CpsState,
+  fnMap: Map<String, CoreFnDecl>,
+  en: String,
+  keptEffs: Array<String>,
+  enClauses: Array<LowClause>,
+  shifts: Map<String, EffFrameDelta>,
+  e: LowExpr
+) -> LowExpr {
+  match e {
+    LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) | LLam(_, _, _, _) => e,
+    LMutSet(x, rhs, t) => LMutSet(x, rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, rhs), t),
+    LField(x, l, t) => LField(rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, x), l, t),
+    LVariant(c, x, t) => LVariant(c, rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, x), t),
+    LResume(x, t) => LResume(rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, x), t),
+    LMask(me, sub, t) => {
+      let nextShifts = maskEffDelta(shifts, me)
+      let enDelta = nextShifts.getOr(en, zeroFrameDelta())
+      if enDelta.poppedOuter > 0 {
+        LMask(me, sub, t)
+      } else {
+        LMask(me, rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, nextShifts, sub), t)
+      }
+    },
+    LLet(x, v, vt, b, t) => {
+      LLet(
+        x,
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v),
+        vt,
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, b),
+        t
+      )
+    },
+    LLetMut(x, v, vt, b, t) => {
+      LLetMut(
+        x,
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v),
+        vt,
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, b),
+        t
+      )
+    },
+    LIf(c, tb, eb, t) => {
+      LIf(
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, c),
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, tb),
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, eb),
+        t
+      )
+    },
+    LApp(f, args, callEff, retTy) => {
+      LApp(
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, f),
+        args.map(fn(a) => rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, a)),
+        callEff,
+        retTy
+      )
+    },
+    LOp(op, args, t) => LOp(op, args.map(fn(a) => rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, a)), t),
+    LEnum(enNm, c, args, t) => {
+      LEnum(enNm, c, args.map(fn(a) => rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, a)), t)
+    },
+    LPerform(pe, opName, args, perfResTy) => {
+      let args1 = args.map(fn(a) => rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, a))
+      let enDelta = shifts.getOr(en, zeroFrameDelta())
+      if pe != en || enDelta.poppedOuter != 0 || enDelta.pushedInner != 0 {
+        LPerform(pe, opName, args1, perfResTy)
+      } else {
+        let hitOpt = enClauses.find(fn(cl) => match cl { LClause(ce, on, _, _, _) => ce == en && on == opName })
+        match hitOpt {
+          None => LPerform(pe, opName, args1, perfResTy),
+          Some(LClause(_, _, ps, ort, cb)) => {
+            if ps.len() != args1.len() || tyKey(closeTy(ort)) != tyKey(closeTy(perfResTy)) {
+              LPerform(pe, opName, args1, perfResTy)
+            } else {
+              let refEffs = collectClauseReferencedEffs(fnMap, cb, [])
+              let outerIntact = refEffs.all(fn(ue) => {
+                  let fullDelta = composeRootAndBodyDelta(countStrOccurrences(ue, keptEffs), shifts.getOr(ue, zeroFrameDelta()))
+                  fullDelta.poppedOuter == 0
+              })
+              if !outerIntact {
+                LPerform(pe, opName, args1, perfResTy)
+              } else {
+                let mut ren: Map<String, String> = Map.empty()
+                let freshPs = ps.map(fn(p) => {
+                    let fp = freshInlVar(cpsSt, p.name)
+                    ren = ren.set(p.name, fp)
+                    { name: fp, ty: p.ty }
+                })
+                let freshCb = alphaRenameExpr(cpsSt, ren, cb)
+                let stripped = stripTailResumes(perfResTy, freshCb)
+                let maskedBody = refEffs.fold(stripped, fn(acc, ue) => {
+                    let fullDelta = composeRootAndBodyDelta(countStrOccurrences(ue, keptEffs), shifts.getOr(ue, zeroFrameDelta()))
+                    if fullDelta.pushedInner > 0 { wrapWithNMasks(ue, fullDelta.pushedInner, acc, perfResTy) } else { acc }
+                })
+                let mut res = maskedBody
+                let n = freshPs.len()
+                range(0, n, fn(k) => {
+                    let idx = n - 1 - k
+                    let fp = freshPs[idx]
+                    let argE = args1[idx]
+                    if !containsLocalVar(fp.name, res) && isPureSimpleVal(argE) {
+                      ()
+                    } else {
+                      res = LLet(fp.name, argE, fp.ty, res, perfResTy)
+                    }
+                })
+                res
+              }
+            }
+          }
+        }
+      }
+    },
+    LRecLit(fs, t) => {
+      LRecLit(fs.map(fn(f) => { label: f.label, expr: rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, f.expr) }), t)
+    },
+    LRecUpdate(b, fs, t) => {
+      LRecUpdate(
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, b),
+        fs.map(fn(f) => { label: f.label, expr: rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, f.expr) }),
+        t
+      )
+    },
+    LMatch(scr, arms, t) => {
+      let scr1 = rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard {
+            Some(ge) => Some(rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, ge)),
+            None => None
+          }
+          { pat: arm.pat, guard: g1, body: rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, arm.body) }
+      })
+      simplifyMatch(cpsSt, scr1, arms1, t)
+    },
+    LHandle(innerEffs, innerBody, innerCs, outEff, t) => {
+      let bodyShifts = innerEffs.fold(shifts, fn(m, ie) => pushEffDelta(m, ie))
+      LHandle(
+        innerEffs,
+        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, bodyShifts, innerBody),
+        innerCs,
+        outEff,
+        t
+      )
+    },
+    LTailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, p.init) })
+      LTailLoop(lid, ps1, rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, body), t)
+    },
+    LJump(lid, args, t) => {
+      LJump(lid, args.map(fn(a) => rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, a)), t)
+    }
+  }
+}
+
+fn frameNeededAtDepth(
+  fnMap: Map<String, CoreFnDecl>,
+  en: String,
+  depth: Int,
+  e: LowExpr
+) -> Bool {
+  match e {
+    LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) | LLam(_, _, _, _) => false,
+    LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) => {
+      frameNeededAtDepth(fnMap, en, depth, x)
+    },
+    LMask(me, sub, _) => {
+      if me == en {
+        if depth == 0 { false } else { frameNeededAtDepth(fnMap, en, depth - 1, sub) }
+      } else {
+        frameNeededAtDepth(fnMap, en, depth, sub)
+      }
+    },
+    LLet(_, v, _, b, _) | LLetMut(_, v, _, b, _) => {
+      frameNeededAtDepth(fnMap, en, depth, v) || frameNeededAtDepth(fnMap, en, depth, b)
+    },
+    LIf(c, tb, eb, _) => {
+      frameNeededAtDepth(fnMap, en, depth, c) ||
+      frameNeededAtDepth(fnMap, en, depth, tb) ||
+      frameNeededAtDepth(fnMap, en, depth, eb)
+    },
+    LPerform(pe, _, args, _) => {
+      (pe == en && depth == 0) || args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+    },
+    LApp(f, args, _, _) => {
+      calleeEffOccurrences(fnMap, en, f) > depth ||
+      frameNeededAtDepth(fnMap, en, depth, f) ||
+      args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+    },
+    LOp(op, args, _) => {
+      match op {
+        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+          if args.len() == 1 {
+            match args[0] {
+              LLam(_, lamBody, _, _) => frameNeededAtDepth(fnMap, en, depth, lamBody),
+              thunk => calleeEffOccurrences(fnMap, en, thunk) > depth || frameNeededAtDepth(fnMap, en, depth, thunk)
+            }
+          } else {
+            args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+          }
+        },
+        LPrim(PAsyncSpawn) => {
+          if args.len() == 2 {
+            calleeEffOccurrences(fnMap, en, args[1]) > depth ||
+            frameNeededAtDepth(fnMap, en, depth, args[0]) ||
+            frameNeededAtDepth(fnMap, en, depth, args[1])
+          } else {
+            args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+          }
+        },
+        LPrim(PAsyncSpawnBg) => {
+          if args.len() == 1 {
+            calleeEffOccurrences(fnMap, en, args[0]) > depth ||
+            frameNeededAtDepth(fnMap, en, depth, args[0])
+          } else {
+            args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+          }
+        },
+        _ => args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+      }
+    },
+    LEnum(_, _, args, _) | LJump(_, args, _) => {
+      args.any(fn(a) => frameNeededAtDepth(fnMap, en, depth, a))
+    },
+    LRecLit(fs, _) => fs.any(fn(f) => frameNeededAtDepth(fnMap, en, depth, f.expr)),
+    LRecUpdate(b, fs, _) => {
+      frameNeededAtDepth(fnMap, en, depth, b) || fs.any(fn(f) => frameNeededAtDepth(fnMap, en, depth, f.expr))
+    },
+    LMatch(s, arms, _) => {
+      frameNeededAtDepth(fnMap, en, depth, s) || arms.any(fn(arm) => {
+          let gNeed = match arm.guard {
+            Some(g) => frameNeededAtDepth(fnMap, en, depth, g),
+            None => false
+          }
+          gNeed || frameNeededAtDepth(fnMap, en, depth, arm.body)
+      })
+    },
+    LHandle(innerEffs, innerBody, innerCs, _, _) => {
+      let bodyDepth = depth + countStrOccurrences(en, innerEffs)
+      frameNeededAtDepth(fnMap, en, bodyDepth, innerBody) ||
+      innerCs.any(fn(cl) => match cl { LClause(_, _, _, _, cb) => frameNeededAtDepth(fnMap, en, depth, cb) })
+    },
+    LTailLoop(_, ps, body, _) => {
+      ps.any(fn(p) => frameNeededAtDepth(fnMap, en, depth, p.init)) ||
+      frameNeededAtDepth(fnMap, en, depth, body)
+    }
+  }
+}
+
+fn stripFrameMasksAtDepth(en: String, depth: Int, e: LowExpr) -> LowExpr {
+  match e {
+    LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) | LLam(_, _, _, _) => e,
+    LMutSet(x, rhs, t) => LMutSet(x, stripFrameMasksAtDepth(en, depth, rhs), t),
+    LField(x, l, t) => LField(stripFrameMasksAtDepth(en, depth, x), l, t),
+    LVariant(c, x, t) => LVariant(c, stripFrameMasksAtDepth(en, depth, x), t),
+    LResume(x, t) => LResume(stripFrameMasksAtDepth(en, depth, x), t),
+    LMask(me, sub, t) => {
+      if me == en {
+        if depth == 0 {
+          sub
+        } else {
+          LMask(me, stripFrameMasksAtDepth(en, depth - 1, sub), t)
+        }
+      } else {
+        LMask(me, stripFrameMasksAtDepth(en, depth, sub), t)
+      }
+    },
+    LLet(x, v, vt, b, t) => {
+      LLet(x, stripFrameMasksAtDepth(en, depth, v), vt, stripFrameMasksAtDepth(en, depth, b), t)
+    },
+    LLetMut(x, v, vt, b, t) => {
+      LLetMut(x, stripFrameMasksAtDepth(en, depth, v), vt, stripFrameMasksAtDepth(en, depth, b), t)
+    },
+    LIf(c, tb, eb, t) => {
+      LIf(
+        stripFrameMasksAtDepth(en, depth, c),
+        stripFrameMasksAtDepth(en, depth, tb),
+        stripFrameMasksAtDepth(en, depth, eb),
+        t
+      )
+    },
+    LPerform(pe, op, args, t) => {
+      LPerform(pe, op, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t)
+    },
+    LApp(f, args, eff, t) => {
+      LApp(
+        stripFrameMasksAtDepth(en, depth, f),
+        args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)),
+        eff,
+        t
+      )
+    },
+    LOp(op, args, t) => {
+      match op {
+        LPrim(PRunSt) | LPrim(PAsyncScope) => {
+          if args.len() == 1 {
+            match args[0] {
+              LLam(ps, lamBody, lamEff, lamTy) => {
+                LOp(op, [LLam(ps, stripFrameMasksAtDepth(en, depth, lamBody), lamEff, lamTy)], t)
+              },
+              _ => LOp(op, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t)
+            }
+          } else {
+            LOp(op, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t)
+          }
+        },
+        _ => LOp(op, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t)
+      }
+    },
+    LEnum(enNm, c, args, t) => LEnum(enNm, c, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t),
+    LRecLit(fs, t) => LRecLit(fs.map(fn(f) => { label: f.label, expr: stripFrameMasksAtDepth(en, depth, f.expr) }), t),
+    LRecUpdate(b, fs, t) => {
+      LRecUpdate(
+        stripFrameMasksAtDepth(en, depth, b),
+        fs.map(fn(f) => { label: f.label, expr: stripFrameMasksAtDepth(en, depth, f.expr) }),
+        t
+      )
+    },
+    LMatch(scr, arms, t) => {
+      let scr1 = stripFrameMasksAtDepth(en, depth, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard {
+            Some(ge) => Some(stripFrameMasksAtDepth(en, depth, ge)),
+            None => None
+          }
+          { pat: arm.pat, guard: g1, body: stripFrameMasksAtDepth(en, depth, arm.body) }
+      })
+      LMatch(scr1, arms1, t)
+    },
+    LHandle(innerEffs, innerBody, innerCs, outEff, t) => {
+      let bodyDepth = depth + countStrOccurrences(en, innerEffs)
+      let cs1 = innerCs.map(fn(cl) => {
+          match cl {
+            LClause(ce, on, ps, ort, cb) => LClause(ce, on, ps, ort, stripFrameMasksAtDepth(en, depth, cb))
+          }
+      })
+      LHandle(innerEffs, stripFrameMasksAtDepth(en, bodyDepth, innerBody), cs1, outEff, t)
+    },
+    LTailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: stripFrameMasksAtDepth(en, depth, p.init) })
+      LTailLoop(lid, ps1, stripFrameMasksAtDepth(en, depth, body), t)
+    },
+    LJump(lid, args, t) => LJump(lid, args.map(fn(a) => stripFrameMasksAtDepth(en, depth, a)), t)
+  }
+}
+
+fn specializeLexicalHandlers(
+  cpsSt: CpsState,
+  fnMap: Map<String, CoreFnDecl>,
+  e: LowExpr
+) -> LowExpr {
+  match e {
+    LLit(_) | LVar(_, _) | LMutGet(_, _) | LTopFn(_, _, _, _) => e,
+    LMutSet(x, rhs, t) => LMutSet(x, specializeLexicalHandlers(cpsSt, fnMap, rhs), t),
+    LField(x, l, t) => LField(specializeLexicalHandlers(cpsSt, fnMap, x), l, t),
+    LVariant(c, x, t) => LVariant(c, specializeLexicalHandlers(cpsSt, fnMap, x), t),
+    LResume(x, t) => LResume(specializeLexicalHandlers(cpsSt, fnMap, x), t),
+    LMask(ef, x, t) => LMask(ef, specializeLexicalHandlers(cpsSt, fnMap, x), t),
+    LLet(x, v, vt, b, t) => {
+      LLet(x, specializeLexicalHandlers(cpsSt, fnMap, v), vt, specializeLexicalHandlers(cpsSt, fnMap, b), t)
+    },
+    LLetMut(x, v, vt, b, t) => {
+      LLetMut(x, specializeLexicalHandlers(cpsSt, fnMap, v), vt, specializeLexicalHandlers(cpsSt, fnMap, b), t)
+    },
+    LIf(c, tb, eb, t) => {
+      LIf(
+        specializeLexicalHandlers(cpsSt, fnMap, c),
+        specializeLexicalHandlers(cpsSt, fnMap, tb),
+        specializeLexicalHandlers(cpsSt, fnMap, eb),
+        t
+      )
+    },
+    LLam(ps, body, eff, t) => LLam(ps, specializeLexicalHandlers(cpsSt, fnMap, body), eff, t),
+    LApp(f, args, eff, t) => {
+      LApp(
+        specializeLexicalHandlers(cpsSt, fnMap, f),
+        args.map(fn(a) => specializeLexicalHandlers(cpsSt, fnMap, a)),
+        eff,
+        t
+      )
+    },
+    LOp(op, args, t) => LOp(op, args.map(fn(a) => specializeLexicalHandlers(cpsSt, fnMap, a)), t),
+    LEnum(en, c, args, t) => LEnum(en, c, args.map(fn(a) => specializeLexicalHandlers(cpsSt, fnMap, a)), t),
+    LPerform(ef, op, args, t) => LPerform(ef, op, args.map(fn(a) => specializeLexicalHandlers(cpsSt, fnMap, a)), t),
+    LRecLit(fs, t) => LRecLit(fs.map(fn(f) => { label: f.label, expr: specializeLexicalHandlers(cpsSt, fnMap, f.expr) }), t),
+    LRecUpdate(b, fs, t) => {
+      LRecUpdate(
+        specializeLexicalHandlers(cpsSt, fnMap, b),
+        fs.map(fn(f) => { label: f.label, expr: specializeLexicalHandlers(cpsSt, fnMap, f.expr) }),
+        t
+      )
+    },
+    LMatch(scr, arms, t) => {
+      let scr1 = specializeLexicalHandlers(cpsSt, fnMap, scr)
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard {
+            Some(ge) => Some(specializeLexicalHandlers(cpsSt, fnMap, ge)),
+            None => None
+          }
+          { pat: arm.pat, guard: g1, body: specializeLexicalHandlers(cpsSt, fnMap, arm.body) }
+      })
+      simplifyMatch(cpsSt, scr1, arms1, t)
+    },
+    LHandle(handledEffs, body0, clauses0, outEff, resTy) => {
+      let body1 = specializeLexicalHandlers(cpsSt, fnMap, body0)
+      let clauses1 = clauses0.map(fn(cl) => {
+          match cl {
+            LClause(ce, on, ps, ort, cb) => LClause(ce, on, ps, ort, specializeLexicalHandlers(cpsSt, fnMap, cb))
+          }
+      })
+      let mut curBody = body1
+      let mut keptEffs = handledEffs
+      let mut keptClauses = clauses1
+      let mut didAlpha = false
+      handledEffs.each(fn(en) => {
+          if isSpecializableEffInHandle(cpsSt, en, keptEffs, keptClauses) {
+            if !didAlpha {
+              curBody = alphaRenameExpr(cpsSt, Map.empty(), curBody)
+              didAlpha = true
+            } else { () }
+            let enClauses = keptClauses.filter(fn(cl) => match cl { LClause(ce, _, _, _, _) => ce == en })
+            curBody = rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, Map.empty(), curBody)
+            if !frameNeededAtDepth(fnMap, en, 0, curBody) {
+              curBody = stripFrameMasksAtDepth(en, 0, curBody)
+              keptEffs = keptEffs.filter(fn(x) => x != en)
+              keptClauses = keptClauses.filter(fn(cl) => match cl { LClause(ce, _, _, _, _) => ce != en })
+            } else { () }
+          } else { () }
+      })
+      if keptEffs.len() == 0 {
+        curBody
+      } else {
+        LHandle(keptEffs, curBody, keptClauses, outEff, resTy)
+      }
+    },
+    LTailLoop(lid, ps, body, t) => {
+      let ps1 = ps.map(fn(p) => { ...p, init: specializeLexicalHandlers(cpsSt, fnMap, p.init) })
+      LTailLoop(lid, ps1, specializeLexicalHandlers(cpsSt, fnMap, body), t)
+    },
+    LJump(lid, args, t) => LJump(lid, args.map(fn(a) => specializeLexicalHandlers(cpsSt, fnMap, a)), t)
+  }
+}
+
 // --- First-Order Modulo-Tail-Recursion Loopification (`fn f(p) { ... f(p') }` -> `LTailLoop`) ---
 
 fn countTailSelfCalls(
@@ -1539,14 +2222,15 @@ pub fn inlineAndLowerFnBody(
   body0: LowExpr
 ) -> LowExpr {
   let body1 = inlineExpr(cpsSt, fnMap, implMap, 0, body0)
-  if isDeepFn || containsResumeOrDeep(cpsSt, body1) {
-    body1
+  let body2 = specializeLexicalHandlers(cpsSt, fnMap, body1)
+  if isDeepFn || containsResumeOrDeep(cpsSt, body2) {
+    body2
   } else {
     let closedTAs = selfTyArgs.map(closeTy)
     let closedRAs = selfRowArgs.map(closeRow)
     let arity = selfParams.len()
-    if countTailSelfCalls(selfName, closedTAs, closedRAs, arity, body1) == 0 {
-      body1
+    if countTailSelfCalls(selfName, closedTAs, closedRAs, arity, body2) == 0 {
+      body2
     } else {
       let loopId = freshInlId(cpsSt)
       let mut ren: Map<String, String> = Map.empty()
@@ -1555,7 +2239,7 @@ pub fn inlineAndLowerFnBody(
           ren = ren.set(p.name, fp)
           { name: fp, ty: p.ty, init: LVar(p.name, p.ty) }
       })
-      let renamedBody = renameFreeLocalsOnly(ren, body1)
+      let renamedBody = renameFreeLocalsOnly(ren, body2)
       let loopedBody = rewriteTopTailSelfCalls(selfName, closedTAs, closedRAs, loopId, arity, retTy, renamedBody)
       LTailLoop(loopId, loopParams, loopedBody, retTy)
     }

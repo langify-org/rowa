@@ -1510,9 +1510,10 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           unifyTy(st, texprTy(tArg), rc.opRet)
           let _ = if ctx.frameId != rc.clauseFrame {
             let flatOuter = flattenRow(zonkRow(st, rc.outerEff))
-            let _ = flatOuter.items.fold((), fn(_, it) => {
+            let remEff = flatOuter.items.fold(ctx.currEff, fn(curRow, it) => {
                 let rest = freshRowVar(st)
-                unifyRow(st, "effect", ctx.currEff, RExtend(it.label, it.ty, rest))
+                unifyRow(st, "effect", curRow, RExtend(it.label, it.ty, rest))
+                rest
             })
             match flatOuter.tail {
               None => (),
@@ -1524,13 +1525,48 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                       refSet(rtRef, cur.push(rv))
                     } else { () }
                   },
-                  None => ()
+                  None => {
+                    if refGet(st.rigidRowVars).has(rv) && !occursRowInRow(rv, zonkRow(st, remEff)) {
+                      let rest = freshRowVar(st)
+                      unifyRow(st, "effect", remEff, rest)
+                    } else { () }
+                  }
                 }
               }
             }
           } else { () }
           TEResume(tArg, zonkTy(st, rc.handleRes))
         }
+      }
+    },
+
+    EMask(items, body) => {
+      if items.len() == 0 {
+        fail("mask expression must specify at least one effect")
+      } else {
+        let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
+        let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
+        let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
+        let maskSetup = items.fold({ curEff: ctx.currEff, canonEffs: [] }, fn(acc, item) => {
+            let effInfo = match ctx.effects.get(item.name) {
+              Some(info) => info,
+              None => fail("unknown effect '" ++ item.name ++ "' in mask")
+            }
+            let instTys = if item.args.len() == 0 {
+              effInfo.tyParams.map(fn(_) => freshTyVar(st))
+            } else if item.args.len() != effInfo.tyParams.len() {
+              fail(`effect '${effInfo.name}' expects ${effInfo.tyParams.len()} type argument(s), got ${item.args.len()}`)
+            } else {
+              item.args.map(fn(te) => elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te))
+            }
+            let payload = if instTys.len() == 0 { TUnit } else { TEnum("$args", instTys) }
+            let nextEff = freshRowVar(st)
+            unifyRow(st, "effect", acc.curEff, RExtend(effInfo.name, payload, nextEff))
+            { curEff: nextEff, canonEffs: acc.canonEffs.push(effInfo.name) }
+        })
+        let tBody = inferExpr(st, { ...ctx, currEff: maskSetup.curEff, frameId: freshId(st) }, body)
+        let resTy = zonkTy(st, texprTy(tBody))
+        maskSetup.canonEffs.reverse().fold(tBody, fn(sub, en) => TEMask(en, sub, resTy))
       }
     },
 

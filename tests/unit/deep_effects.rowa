@@ -422,3 +422,191 @@ pub fn testLexicalScopedMaskBool() -> Bool / {} {
   t2TopFrame == 9005 &&
   t3Multi == [101, 102, 201, 202]
 }
+
+effect MaskState<s> {
+  fn get() -> s
+  fn set(v: s) -> Unit
+}
+
+effect MaskLog {
+  fn record(entry: String) -> Unit
+  fn abortLog() -> String
+}
+
+fn withMaskState<s, a>(init: s, prog: () -> a / { MaskState<s> | e }) -> a / { e } {
+  let mut cur = init
+  handle {
+    prog()
+  } with {
+    MaskState.get() => resume(cur),
+    MaskState.set(next) => {
+      cur = next
+      resume(())
+    }
+  }
+}
+
+pub fn testSurfaceMaskSyntaxAndDualityBool() -> Bool / {} {
+  let twoLevel = handle {
+    handle {
+      MaskAsk.ask() + mask<MaskAsk> { MaskAsk.ask() }
+    } with {
+      MaskAsk.ask() => resume(1)
+    }
+  } with {
+    MaskAsk.ask() => resume(100)
+  }
+
+  let threeLevelMulti = handle {
+    handle {
+      handle {
+        MaskAsk.ask() + mask<MaskAsk> { MaskAsk.ask() } + mask<MaskAsk, MaskAsk> { MaskAsk.ask() }
+      } with {
+        MaskAsk.ask() => resume(1)
+      }
+    } with {
+      MaskAsk.ask() => resume(20)
+    }
+  } with {
+    MaskAsk.ask() => resume(300)
+  }
+
+  let paramAndUnit = withMaskState("outer", fn() => {
+      withMaskState(10, fn() => {
+          let u = mask<MaskState<Int>> {}
+          let _ = u
+          let tag: String = mask<MaskState<Int>> { MaskState.get() }
+          let n: Int = MaskState.get()
+          `${tag}:${n}`
+      })
+  })
+
+  let abortTunnel = handle {
+    handle {
+      mask<MaskBail> { MaskBail.bail(7) } + 500
+    } with {
+      MaskBail.bail(v) => v + 10
+    }
+  } with {
+    MaskBail.bail(v) => v + 900
+  }
+
+  let multiTunnel = handle {
+    handle {
+      let a = mask<MaskBranch> { MaskBranch.choose() }
+      let b = MaskBranch.choose()
+      [a + b]
+    } with {
+      MaskBranch.choose() => resume(1).concat(resume(2))
+    }
+  } with {
+    MaskBranch.choose() => resume(10).concat(resume(20))
+  }
+
+  twoLevel == 101 &&
+  threeLevelMulti == 321 &&
+  paramAndUnit == "outer:10" &&
+  abortTunnel == 907 &&
+  multiTunnel == [11, 12, 21, 22]
+}
+
+pub fn testTailResumptiveStateAndLayeredMaskBool() -> Bool / {} {
+  let loopSum = withMaskState(0, fn() => {
+      range(1, 21, fn(i) => {
+          MaskState.set(MaskState.get() + i)
+      })
+      MaskState.get()
+  })
+
+  let nestedStates = withMaskState(100, fn() => {
+      let innerFinal = withMaskState(1, fn() => {
+          MaskState.set(MaskState.get() + 4)
+          mask<MaskState> {
+            let prev: Int = MaskState.get()
+            MaskState.set(prev + 70)
+          }
+          let curInner: Int = MaskState.get()
+          curInner
+      })
+      let outerFinal: Int = MaskState.get()
+      innerFinal * 1000 + outerFinal
+  })
+
+  // Effect-frame hygiene 1 (`pushedInner > 0`): `MaskState.set` logs to `out1`, even when called inside inner `out2`.
+  let mut out1: Array<String> = []
+  let mut out2: Array<String> = []
+  let hygienePush = handle {
+    let mut cur = 0
+    handle {
+      let r = handle {
+        MaskLog.record("inner-direct")
+        MaskState.set(42)
+        "done"
+      } with {
+        MaskLog.record(e) => {
+          out2 = out2.push(e)
+          resume(())
+        },
+        MaskLog.abortLog() => "aborted2"
+      }
+      `${r}:${cur}`
+    } with {
+      MaskState.get() => resume(cur),
+      MaskState.set(v) => {
+        MaskLog.record(`set:${v}`)
+        cur = v
+        resume(())
+      }
+    }
+  } with {
+    MaskLog.record(e) => {
+      out1 = out1.push(e)
+      resume(())
+    },
+    MaskLog.abortLog() => "aborted1"
+  }
+
+  // Effect-frame hygiene 2 (`poppedOuter > 0`): `mask<MaskLog>` exposes `log0`, while `MaskState.set` still logs to `log1`.
+  let mut log0: Array<String> = []
+  let mut log1: Array<String> = []
+  let hygienePop = handle {
+    handle {
+      let mut s = 5
+      handle {
+        mask<MaskLog> {
+          MaskLog.record("to-0")
+          MaskState.set(99)
+        }
+        `${s}`
+      } with {
+        MaskState.get() => resume(s),
+        MaskState.set(v) => {
+          MaskLog.record(`to-1:${v}`)
+          s = v
+          resume(())
+        }
+      }
+    } with {
+      MaskLog.record(e) => {
+        log1 = log1.push(e)
+        resume(())
+      },
+      MaskLog.abortLog() => "a1"
+    }
+  } with {
+    MaskLog.record(e) => {
+      log0 = log0.push(e)
+      resume(())
+    },
+    MaskLog.abortLog() => "a0"
+  }
+
+  loopSum == 210 &&
+  nestedStates == 5170 &&
+  hygienePush == "done:42" &&
+  out1 == ["set:42"] &&
+  out2 == ["inner-direct"] &&
+  hygienePop == "99" &&
+  log0 == ["to-0"] &&
+  log1 == ["to-1:99"]
+}

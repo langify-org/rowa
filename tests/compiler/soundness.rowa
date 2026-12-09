@@ -439,15 +439,26 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     "effect BadRecOp { fn read(r: { x: Int | row }) -> Int }\npub fn main() -> Int { 0 }\n",
     ["cannot appear inside record or function type"])
 
+  // 4zo. Surface `mask<E>` unhandled leak, masked `resume` rejection, and fiber-crossing masked abort handler rejection
+  expectCheckErr(base, "4zo-1", "bad_mask_unhandled.rowa",
+    "effect Ghost { fn boo() -> Int }\npub fn bad() -> Int / {} {\n  mask<Ghost> { 1 }\n}\n",
+    ["Ghost"])
+  expectCheckErr(base, "4zo-2", "bad_mask_resume.rowa",
+    "effect Outer { fn ping() -> Int }\neffect Inner { fn step() -> Int }\npub fn bad() -> Int / { Outer } {\n  handle {\n    let _ = Inner.step()\n    Outer.ping()\n  } with {\n    Inner.step() => mask<Outer> { resume(1) }\n  }\n}\n",
+    ["unexpected effect 'Outer'"])
+  expectCheckErr(base, "4zo-3", "bad_mask_spawn_tunnel.rowa",
+    "effect Bail { fn bail() -> Int }\npub fn bad() -> Int {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => mask<Bail> { Bail.bail() })\n        t.await()\n      })\n    } with {\n      Bail.bail() => resume(1)\n    }\n  } with {\n    Bail.bail() => 0\n  }\n}\n",
+    ["non-tail-resumptive or multi-shot handler for 'Bail' cannot intercept operations across 'spawn' fiber boundary"])
+
   // Post-formatter full typecheck with `std`
-  let messy = "import {Eq,Opt} from \"std\"\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { if (n<0) { -1 } else { n + xs.len() } }\n"
+  let messy = "import {Eq,Opt} from \"std\"\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; n + xs.len() + m } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
   match checkVirtualFiles(base, [("messy_fmt.rowa", formatted)], "messy_fmt.rowa") {
     Ok(_) => (),
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 51 negative soundness, module encapsulation, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 54 negative soundness, module encapsulation, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {

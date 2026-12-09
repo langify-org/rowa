@@ -10,9 +10,9 @@ Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming lan
 
 Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
 
-- Introduces no single-purpose control keywords (dedicated loops, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring; iteration, early exit, error handling, dependency injection, and async suspension all reduce to direct-style functions and `handle ... with`.
+- Introduces no single-purpose control keywords (dedicated loops, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring; iteration, early exit, error handling, dependency injection, and async suspension all reduce to direct-style functions and the dual primitives `handle ... with` (effect-row introduction) and `mask<E>` (1-level effect-row restriction).
 - Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic sub-effecting, enforcing type and row variables in explicit signatures and operation-polymorphic handler clauses as rigid parametric contracts.
-- Keeps lexically scoped mutable state and scoped resource lifetimes statically sound across multi-shot handler resumptions and concurrent fiber boundaries.
+- Positions lexically scoped mutable state (`let mut`) type-theoretically as a private scoped-state instance of `handle` + `mask` — statically sound across multi-shot handler resumptions and concurrent fiber boundaries — while lowering uncaptured bindings directly to unboxed Wasm locals at runtime.
 
 ### WIT External Boundaries
 
@@ -42,4 +42,4 @@ Working hypotheses simplified or replaced whenever practice exposes friction, pr
 
 - **Surface syntax and module ergonomics**: `import` and visibility forms, operator and trait-derivation sugar, entrypoint and package layout conventions
 - **Standard library and WIT mapping**: Primitive, resource, and async channel representation details, `std/` layering, and method API ergonomics
-- **Intermediate representations and runtime strategy**: Compiler IR staging, CPS and exception lowering, WasmGC memory and channel layouts, and optimization passes
+- **Intermediate representations and runtime strategy**: Compiler IR staging, CPS and exception lowering, WasmGC memory and channel layouts, and non-normative backend optimization passes (such as higher-order beta-inlining and lexical tail-resumptive handler specialization)
