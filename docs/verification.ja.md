@@ -33,6 +33,7 @@ Scoped Row Polymorphism・深層ハンドラ・Rank-2 リージョン（`St<h>`,
 - `Boundary.tamper_forged_coercion_rejected` / `Boundary.tamper_forged_perform_rejected` / `Boundary.tamper_forged_recUpdate_rejected` / `Boundary.tamper_forged_traitCall_rejected` / `Boundary.tamper_negative_tvar_rejected`: 不正な型強制、`perform` の戻り値偽装、`recUpdate` の非更新フィールド型改ざん、`traitCall` の宣言不整合、および負の型変数（操作多相スコーレム `TVar(-1)`）をワイルドカードとして悪用する改ざん Core IR を検証器が確実に拒否することのカーネル計算証明
 
 ### 外部仮定と検証段階
+
 関数本体は `AnnotatedExpr` へ降下され、外部文脈 `Γ_ext` の下で `checkCalculusExpr` に受理される。得られる `HasType` は `Γ_ext` に相対的であり、`Γ_ext` に入る仮定は閉じた 9 コンストラクタの `VerifiedAssumption` に限られる。`Boundary.TrustClass` と `Boundary.classifyAssumption` がこれを次の 3 類に網羅分類する。
 
 - **宣言インターフェース**（`declaredInterface`: `topFnRef`, `nominalIntro`, `nominalElim`, `traitMethod`）: `CoreProgram` の `fns`・`enums`・`traits` 宣言表に対して型引数・行引数・トレイト制約を照合した参照。名目 `enum` は構築子 `nominalIntro` と、宣言表のみから型が決まる 1 段展開 `nominalElim`（`Enum<args> -> [C1(..) | ... | Cn(..)]`）を備えた抽象データ型として扱う。関数単位の検査において本質的に残る前提であり、参照先関数の本体も同一パスで検査される。
