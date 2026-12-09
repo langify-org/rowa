@@ -1,6 +1,6 @@
-# Language Philosophy
+# Language Model
 
-> 日本語: [`language.ja.md`](./language.ja.md) | Root Philosophy: [`../PHILOSOPHY.md`](../PHILOSOPHY.md)
+> 日本語: [`model.ja.md`](./model.ja.md) | Root Philosophy: [`../../PHILOSOPHY.md`](../../PHILOSOPHY.md) | Data & Nominalization: [`data.md`](./data.md) | Typing & Semantics: [`typing.md`](./typing.md)
 
 Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming language and the surface areas open to refinement.
 
@@ -10,8 +10,8 @@ Defines the invariants specific to the Rowa (**Row** + **Wa**sm) programming lan
 
 Unifies product types (records, tuples), sum types (open variants), and computational effects under a single primitive: **Scoped Row Polymorphism** (`Row`).
 
-- Introduces no single-purpose control keywords (dedicated loops, `async`/`await`, `try`/`catch`, `yield`, `?`) and zero function coloring; iteration, early exit, error handling, dependency injection, and async suspension all reduce to direct-style functions and the dual primitives `handle ... with` (effect-row introduction) and `mask<E>` (1-level effect-row restriction).
-- Combines polymorphic effect inference with explicit contracts (`/ {}`, `/ { E }`, `/ { E | r }`) and automatic sub-effecting, enforcing type and row variables in explicit signatures and operation-polymorphic handler clauses as rigid parametric contracts.
+- Introduces no single-purpose control keywords (dedicated loops, `async`/`await`, `try`/`catch`, `yield`, `?`); iteration, early exit, error handling, dependency injection, and async suspension all reduce to direct-style functions and the dual primitives `handle ... with` (effect-row introduction) and `mask<E>` (1-level effect-row restriction).
+- Pairs anonymous open `Row` types orthogonally with single-keyword nominal `type` declarations (and transparent `type alias` bindings) across bracket shapes `()` / `{}` / `[]`, gaining recursion, encapsulation, and fixed layouts without expanding the core calculus ([`data.md`](./data.md)).
 - Positions lexically scoped mutable state (`let mut`) type-theoretically as a private scoped-state instance of `handle` + `mask` — statically sound across multi-shot handler resumptions and concurrent fiber boundaries — while lowering uncaptured bindings directly to unboxed Wasm locals at runtime.
 
 ### WIT External Boundaries

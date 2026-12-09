@@ -13,6 +13,24 @@ pub fn rangeMapLocal(n: Int) -> Array<String> {
   out
 }
 
+fn elaborateLocalTyExpr(st: InferSt, ctx: InferCtx, te: TyExpr) -> Ty {
+  let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
+  let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
+  let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
+  elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+}
+
+fn elaborateLocalParamTy(st: InferSt, ctx: InferCtx, tyOpt: Opt<TyExpr>, baseTy: Ty) -> Ty {
+  match tyOpt {
+    None => baseTy,
+    Some(te) => {
+      let annTy = elaborateLocalTyExpr(st, ctx, te)
+      unifyTy(st, baseTy, annTy)
+      zonkTy(st, annTy)
+    }
+  }
+}
+
 fn inferRunStThunk(st: InferSt, ctx: InferCtx, innerEff: Row, resTy: Ty, thunkExpr: Expr) -> TExpr {
   match thunkExpr {
     ESpan(sp, inner) => {
@@ -197,7 +215,8 @@ fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, res
     },
     ELam(params, body) => {
       if params.len() == 1 {
-        let pName = params[0]
+        let pName = params[0].name
+        let _ = elaborateLocalParamTy(st, ctx, params[0].ty, scopeTy)
         let innerCtx = {
           ...ctx,
           env: ctx.env.set(pName, EnvLocal(scopeTy)),
@@ -225,7 +244,7 @@ fn inferAsyncScopeFn(st: InferSt, ctx: InferCtx, scopeTy: Ty, innerEff: Row, res
   }
 }
 
-pub type MonoIntrinsicSpec = {
+pub type alias MonoIntrinsicSpec = {
   name: String,
   params: Array<Ty>,
   ret: Ty
@@ -547,7 +566,9 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
       match zonkTy(st, expTy) {
         TArrow(expPs, _, _) => {
           if params.len() == expPs.len() {
-            let indexed = params.mapIdx(fn(i, p) => { name: p, ty: zonkTy(st, expPs[i]) })
+            let indexed = params.mapIdx(fn(i, p) => {
+                { name: p.name, ty: elaborateLocalParamTy(st, ctx, p.ty, zonkTy(st, expPs[i])) }
+            })
             let env1 = indexed.fold(ctx.env, fn(e, it) => e.set(it.name, EnvLocal(it.ty)))
             let lamEff = freshRowVar(st)
             let reqTails = refNew([])
@@ -806,7 +827,7 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           unifyTy(st, texprTy(tr), numTarget)
           TEBinOp(op, tl, tr, numTarget)
         },
-        OpMod | OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShrU => {
+        OpMod | OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShrS | OpShrU => {
           let intTarget = match numTarget {
             TInt64 => TInt64,
             TFloat => fail("type error: integer/bitwise operator is not supported on Float"),
@@ -886,15 +907,23 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tVal = match tyOpt {
         None => inferExpr(st, ctx, val),
         Some(te) => {
-          let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
-          let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
-          let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
-          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+          let annTy = elaborateLocalTyExpr(st, ctx, te)
           let tv = inferOneArgWithHint(st, ctx, val, annTy)
           unifyTy(st, texprTy(tv), annTy)
           tv
         }
       }
+      if name == "_seq" {
+        let zSeqTy = zonkTy(st, texprTy(tVal))
+        let isNonUnit = match zSeqTy {
+          TUnit | TVar(_) => false,
+          _ => true
+        }
+        if isNonUnit {
+          fail("type error: unused value of type '" ++ ppTy(zSeqTy) ++ "' in block; bind with 'let _ = ...' to discard")
+        } else { () }
+        unifyTy(st, texprTy(tVal), TUnit)
+      } else { () }
       let valTy = zonkTy(st, texprTy(tVal))
       let ctxBody = { ...ctx, env: ctx.env.set(name, EnvLocal(valTy)) }
       let tBody = inferExpr(st, ctxBody, body)
@@ -905,10 +934,7 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       let tVal = match tyOpt {
         None => inferExpr(st, ctx, val),
         Some(te) => {
-          let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
-          let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
-          let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
-          let annTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+          let annTy = elaborateLocalTyExpr(st, ctx, te)
           let tv = inferOneArgWithHint(st, ctx, val, annTy)
           unifyTy(st, texprTy(tv), annTy)
           tv
@@ -962,8 +988,8 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
 
     ELam(params, body) => {
       let built = params.fold({ pairs: [], env: ctx.env }, fn(acc, p) => {
-          let pt = freshTyVar(st)
-          { pairs: acc.pairs.push({ name: p, ty: pt }), env: acc.env.set(p, EnvLocal(pt)) }
+          let pt = elaborateLocalParamTy(st, ctx, p.ty, freshTyVar(st))
+          { pairs: acc.pairs.push({ name: p.name, ty: pt }), env: acc.env.set(p.name, EnvLocal(pt)) }
       })
       let lamEff = freshRowVar(st)
       let reqTails = refNew([])
@@ -1043,27 +1069,80 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       TERecLit(tFields, TRecord(row))
     },
 
+    ENominalRec(baseOpt, rawTypeName, fields) => {
+      let resolvedName = match ctx.enums.get(rawTypeName) {
+        Some(_) => rawTypeName,
+        None => {
+          match ctx.typeAliases.get(rawTypeName) {
+            Some(ta) => {
+              match ta.body {
+                TyCon(cn) => cn,
+                TyApp(cn, _) => cn,
+                _ => rawTypeName
+              }
+            },
+            None => rawTypeName
+          }
+        }
+      }
+      match ctx.enums.get(resolvedName) {
+        None => fail("unknown nominal record type '" ++ rawTypeName ++ "'"),
+        Some(eInfo) => {
+          let tBaseOpt = match baseOpt {
+            Some(bExpr) => Some(inferExpr(st, ctx, bExpr)),
+            None => None
+          }
+          inferNominalRecordBuild(st, ctx, tBaseOpt, eInfo, fields)
+        }
+      }
+    },
+
     ERecUpdate(base, fields) => {
       let tBase = inferExpr(st, ctx, base)
-      let tFields = fields.map(fn(f) => { label: f.label, expr: inferExpr(st, ctx, f.expr) })
-      let restRow = freshRowVar(st)
-      let rows = tFields.reverse().fold({ expBase: restRow, resRow: restRow }, fn(acc, f) => {
-          let oldFt = freshTyVar(st)
-          {
-            expBase: RExtend(f.label, oldFt, acc.expBase),
-            resRow: RExtend(f.label, zonkTy(st, texprTy(f.expr)), acc.resRow)
+      let nominalHitOpt = match zonkTy(st, texprTy(tBase)) {
+        TEnum(enName, _) => {
+          match ctx.enums.get(enName) {
+            Some(ei) => if ei.shape == "record" { Some(ei) } else { None },
+            None => None
           }
-      })
-      unifyTy(st, texprTy(tBase), TRecord(rows.expBase))
-      TERecUpdate(tBase, tFields, TRecord(zonkRow(st, rows.resRow)))
+        },
+        _ => None
+      }
+      match nominalHitOpt {
+        Some(eInfo) => inferNominalRecordBuild(st, ctx, Some(tBase), eInfo, fields),
+        None => {
+          let tFields = fields.map(fn(f) => { label: f.label, expr: inferExpr(st, ctx, f.expr) })
+          let restRow = freshRowVar(st)
+          let rows = tFields.reverse().fold({ expBase: restRow, resRow: restRow }, fn(acc, f) => {
+              let oldFt = freshTyVar(st)
+              {
+                expBase: RExtend(f.label, oldFt, acc.expBase),
+                resRow: RExtend(f.label, zonkTy(st, texprTy(f.expr)), acc.resRow)
+              }
+          })
+          unifyTy(st, texprTy(tBase), TRecord(rows.expBase))
+          TERecUpdate(tBase, tFields, TRecord(zonkRow(st, rows.resRow)))
+        }
+      }
     },
 
     EField(target, label) => {
       let tTgt = inferExpr(st, ctx, target)
-      let fieldTy = freshTyVar(st)
-      let restRow = freshRowVar(st)
-      unifyTy(st, texprTy(tTgt), TRecord(RExtend(label, fieldTy, restRow)))
-      TEField(tTgt, label, zonkTy(st, fieldTy))
+      let zTgt = zonkTy(st, texprTy(tTgt))
+      match zTgt {
+        TEnum(enName, tyArgs) => {
+          match ctx.enums.get(enName) {
+            Some(eInfo) => inferNominalFieldAccess(st, ctx, tTgt, zTgt, eInfo, tyArgs, label),
+            None => fail("unknown type '" ++ enName ++ "'")
+          }
+        },
+        _ => {
+          let fieldTy = freshTyVar(st)
+          let restRow = freshRowVar(st)
+          unifyTy(st, zTgt, TRecord(RExtend(label, fieldTy, restRow)))
+          TEField(tTgt, label, zonkTy(st, fieldTy))
+        }
+      }
     },
 
     EMethodCall(recvExpr, mName, args) => {
@@ -1130,7 +1209,42 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                   } else if hits.len() > 1 {
                     fail("ambiguous trait method '" ++ mName ++ "' (qualify as 'Trait." ++ mName ++ "(...)')")
                   } else {
-                    fail("type error: type '" ++ ppTy(zRecv) ++ "' has no method '" ++ mName ++ "'")
+                    let nomFieldOpt = match zRecv {
+                      TEnum(enName, tyArgs) => {
+                        match ctx.enums.get(enName) {
+                          Some(ei) => {
+                            if ei.shape == "record" && ei.recordFields.contains(mName) {
+                              Some(inferNominalFieldAccess(st, ctx, tRecv, zRecv, ei, tyArgs, mName))
+                            } else {
+                              None
+                            }
+                          },
+                          None => None
+                        }
+                      },
+                      _ => None
+                    }
+                    match nomFieldOpt {
+                      Some(tField) => {
+                        let fTy = zonkTy(st, texprTy(tField))
+                        let tArgs = match fTy {
+                          TArrow(expPs, _, _) => {
+                            if expPs.len() == args.len() {
+                              inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
+                            } else {
+                              args.map(fn(a) => inferExpr(st, ctx, a))
+                            }
+                          },
+                          _ => args.map(fn(a) => inferExpr(st, ctx, a))
+                        }
+                        let retTy = freshTyVar(st)
+                        let callEff = freshRowVar(st)
+                        unifyTy(st, fTy, TArrow(tArgs.map(texprTy), retTy, callEff))
+                        dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
+                        TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+                      },
+                      None => fail("type error: type '" ++ ppTy(zRecv) ++ "' has no method '" ++ mName ++ "'")
+                    }
                   }
                 }
               }
@@ -1279,39 +1393,47 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
+    ETag(tagName, payOpt) => {
+      match payOpt {
+        None => {
+          let restRow = freshRowVar(st)
+          TETag(tagName, TELitUnit, TVariant(RExtend(tagName, TUnit, restRow)))
+        },
+        Some(payExpr) => {
+          let tPay = inferExpr(st, ctx, payExpr)
+          let restRow = freshRowVar(st)
+          TETag(tagName, tPay, TVariant(RExtend(tagName, zonkTy(st, texprTy(tPay)), restRow)))
+        }
+      }
+    },
+
     ECtor(enumOpt, ctorName, args) => {
       match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, enumOpt, ctorName) {
         Some(eInfo) => {
-          let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
-            Some(c) => c,
-            None => fail("unknown constructor '" ++ ctorName ++ "'")
-          }
-          if args.len() != ctorEntry.fields.len() {
-            fail(`constructor '${eInfo.name}.${ctorName}' expects ${ctorEntry.fields.len()} argument(s), got ${args.len()}`)
+          if eInfo.shape == "record" {
+            fail(`nominal record '${eInfo.name}' must be constructed with '${eInfo.name} { ... }'`)
+          } else if eInfo.shape == "tuple" && (eInfo.ctors.len() != 1 || ctx.unqualCtors.get(eInfo.ctors[0].name) != Some(eInfo.name)) {
+            fail(`constructor of '${eInfo.name}' is private (import with '${eInfo.name}(..)' if exported)`)
           } else {
-            let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
-                let ft = freshTyVar(st)
-                { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
-            })
-            let expFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
-            let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
-            unifyTyListLoop(st, tArgs.map(texprTy), expFields, 0)
-            let resTy = zonkTy(st, TEnum(eInfo.name, inst.instArgs))
-            TEEnumCtor(eInfo.name, ctorName, tArgs, resTy)
+            let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
+              Some(c) => c,
+              None => fail("unknown constructor '" ++ ctorName ++ "'")
+            }
+            if args.len() != ctorEntry.fields.len() {
+              fail(`constructor '${eInfo.name}.${ctorName}' expects ${ctorEntry.fields.len()} argument(s), got ${args.len()}`)
+            } else {
+              let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
+                  let ft = freshTyVar(st)
+                  { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
+              })
+              let expFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+              let tArgs = inferArgsWithHintsLoop(st, ctx, args, expFields, 0, [])
+              let resTy = zonkTy(st, TEnum(eInfo.name, inst.instArgs))
+              TEEnumCtor(eInfo.name, ctorName, tArgs, resTy)
+            }
           }
         },
-        None => {
-          if args.len() == 0 {
-            let restRow = freshRowVar(st)
-            TETag(ctorName, TELitUnit, TVariant(RExtend(ctorName, TUnit, restRow)))
-          } else if args.len() == 1 {
-            let tPay = inferExpr(st, ctx, args[0])
-            let restRow = freshRowVar(st)
-            TETag(ctorName, tPay, TVariant(RExtend(ctorName, zonkTy(st, texprTy(tPay)), restRow)))
-          } else {
-            fail("unknown multi-argument constructor '" ++ ctorName ++ "' (declare an 'enum' or pass a record)")
-          }
-        }
+        None => fail("unknown constructor '" ++ ctorName ++ "'")
       }
     },
 
@@ -1645,6 +1767,151 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       refSet(st.currSpan, prev)
       res
     }
+  }
+}
+
+fn parseTupleFieldIdxOpt(label: String, arity: Int) -> Opt<Int> / {} {
+  if !label.startsWith("_") || label.len() <= 1 {
+    None
+  } else {
+    let digits = label.slice(1, label.len())
+    match Int.tryParse(digits) {
+      Some(idx) => if idx >= 0 && idx < arity { Some(idx) } else { None },
+      None => None
+    }
+  }
+}
+
+fn inferNominalFieldAccess(
+  st: InferSt,
+  ctx: InferCtx,
+  tTgt: TExpr,
+  zTgt: Ty,
+  eInfo: TEnumInfo,
+  tyArgs: Array<Ty>,
+  label: String
+) -> TExpr {
+  if eInfo.ctors.len() != 1 || (eInfo.shape != "record" && eInfo.shape != "tuple") {
+    fail("type error: type '" ++ ppTy(zTgt) ++ "' has no field '" ++ label ++ "'")
+  } else if ctx.unqualCtors.get(eInfo.ctors[0].name) != Some(eInfo.name) {
+    fail("fields of '" ++ eInfo.name ++ "' are private (import with '" ++ eInfo.name ++ "(..)' if exported)")
+  } else {
+    let ctor = eInfo.ctors[0]
+    let idxOpt = if eInfo.shape == "record" {
+      let ix = eInfo.recordFields.findIdx(fn(l) => l == label)
+      if ix >= 0 { Some(ix) } else { None }
+    } else {
+      parseTupleFieldIdxOpt(label, ctor.fields.len())
+    }
+    match idxOpt {
+      None => fail("type error: type '" ++ ppTy(zTgt) ++ "' has no field '" ++ label ++ "'"),
+      Some(fieldIdx) => {
+        let tm = eInfo.tyVars.fold({ m: Map.empty(), i: 0 }, fn(acc, tv) => {
+            let argTy = if acc.i < tyArgs.len() { tyArgs[acc.i] } else { TUnit }
+            { m: acc.m.set(tv, argTy), i: acc.i + 1 }
+        }).m
+        let instFields = ctor.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, Map.empty(), ft)))
+        let targetTy = instFields[fieldIdx]
+        let bindVar = `__nf$${freshId(st)}`
+        let subPats = instFields.mapIdx(fn(i, ft) => {
+            if i == fieldIdx {
+              { pat: TPVar(bindVar, ft), fieldTy: ft }
+            } else {
+              { pat: TPWild(ft), fieldTy: ft }
+            }
+        })
+        let pat = TPEnumCtor(zTgt, eInfo.name, ctor.name, subPats)
+        TEMatch(tTgt, [{ pat: pat, guard: None, body: TELocalVar(bindVar, targetTy) }], targetTy)
+      }
+    }
+  }
+}
+
+fn inferNominalRecordBuild(
+  st: InferSt,
+  ctx: InferCtx,
+  tBaseOpt: Opt<TExpr>,
+  eInfo: TEnumInfo,
+  fields: Array<{ label: String, expr: Expr }>
+) -> TExpr {
+  if eInfo.shape != "record" || eInfo.ctors.len() != 1 {
+    fail("type '" ++ eInfo.name ++ "' is not a nominal record type")
+  } else if ctx.unqualCtors.get(eInfo.ctors[0].name) != Some(eInfo.name) {
+    fail("fields of '" ++ eInfo.name ++ "' are private (import with '" ++ eInfo.name ++ "(..)' if exported)")
+  } else {
+    let _ = fields.fold([], fn(seen, f) => {
+        if seen.contains(f.label) {
+          fail("duplicate field '" ++ f.label ++ "' in '" ++ eInfo.name ++ "'")
+        } else if !eInfo.recordFields.contains(f.label) {
+          fail("nominal record '" ++ eInfo.name ++ "' has no field '" ++ f.label ++ "'")
+        } else {
+          seen.push(f.label)
+        }
+    })
+    match tBaseOpt {
+      None => {
+        eInfo.recordFields.each(fn(declLbl) => {
+            if !fields.any(fn(f) => f.label == declLbl) {
+              fail("missing field '" ++ declLbl ++ "' in '" ++ eInfo.name ++ "' literal")
+            } else { () }
+        })
+      },
+      Some(_) => ()
+    }
+    let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
+        let ft = freshTyVar(st)
+        { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
+    })
+    let enumTy = TEnum(eInfo.name, inst.instArgs)
+    match tBaseOpt {
+      Some(tBase) => unifyTy(st, texprTy(tBase), enumTy),
+      None => ()
+    }
+    let ctor = eInfo.ctors[0]
+    let expFieldTys = ctor.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+    let evaled = fields.map(fn(f) => {
+        let declIdx = eInfo.recordFields.findIdx(fn(l) => l == f.label)
+        let expTy = expFieldTys[declIdx]
+        let te = inferOneArgWithHint(st, ctx, f.expr, expTy)
+        unifyTy(st, expTy, texprTy(te))
+        let tmpName = `__nr$${freshId(st)}`
+        { label: f.label, tmpName: tmpName, texpr: te, ty: zonkTy(st, expTy) }
+    })
+    let zEnumTy = zonkTy(st, enumTy)
+    let zFieldTys = expFieldTys.map(fn(ft) => zonkTy(st, ft))
+    let coreExpr = match tBaseOpt {
+      None => {
+        let orderedArgs = eInfo.recordFields.mapIdx(fn(i, declLbl) => {
+            match evaled.find(fn(ev) => ev.label == declLbl) {
+              Some(ev) => TELocalVar(ev.tmpName, zFieldTys[i]),
+              None => fail("internal error: missing nominal record field")
+            }
+        })
+        TEEnumCtor(eInfo.name, ctor.name, orderedArgs, zEnumTy)
+      },
+      Some(tBase) => {
+        let baseTmp = `__nrb$${freshId(st)}`
+        let oldNames = eInfo.recordFields.map(fn(_) => `__nro$${freshId(st)}`)
+        let subPats = zFieldTys.mapIdx(fn(i, ft) => {
+            { pat: TPVar(oldNames[i], ft), fieldTy: ft }
+        })
+        let orderedArgs = eInfo.recordFields.mapIdx(fn(i, declLbl) => {
+            match evaled.find(fn(ev) => ev.label == declLbl) {
+              Some(ev) => TELocalVar(ev.tmpName, zFieldTys[i]),
+              None => TELocalVar(oldNames[i], zFieldTys[i])
+            }
+        })
+        let matchExpr = TEMatch(
+          TELocalVar(baseTmp, zEnumTy),
+          [{ pat: TPEnumCtor(zEnumTy, eInfo.name, ctor.name, subPats), guard: None, body: TEEnumCtor(eInfo.name, ctor.name, orderedArgs, zEnumTy) }],
+          zEnumTy
+        )
+        TELetIn(baseTmp, tBase, zEnumTy, matchExpr, zEnumTy)
+      }
+    }
+    evaled.reverse().fold(coreExpr, fn(bodyAcc, ev) => {
+        TELetIn(ev.tmpName, ev.texpr, zonkTy(st, ev.ty), bodyAcc, zEnumTy)
+    })
   }
 }
 

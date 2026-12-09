@@ -9,7 +9,7 @@ effect PolyChoose {
 }
 
 effect OpenVarPipe {
-  fn stepTag(v: [TagA(Int) | r]) -> [TagA(Int) | r]
+  fn stepTag(v: [#tag_a(Int) | r]) -> [#tag_a(Int) | r]
 }
 
 pub fn testInt64OpsAndTraits() -> String / {} {
@@ -51,7 +51,7 @@ pub fn testFloatOpsAndTraits() -> String / {} {
     PolyPipe.bounce(v) => resume(v)
   }
 
-  let sorted = [3.5, -1.25, 0.0, 2.5e-3, 42.0].sort()
+  let sorted = [3.5, -1.25, 0.0, 2.5e-3, 42.0].sortBy(fn(a, b) => a.totalCmp(b) < 0)
   let nanChk = `${(0.0 / 0.0).isNaN()},${1.0 / 0.0}`
 
   `${hypot}|${area}|${sci}|${rounded}|${pipedF}|${sorted.debug()}|${nanChk}`
@@ -95,15 +95,15 @@ pub fn testLosslessInt32AndOpPolyBool() -> Bool / {} {
 
   // 3. Open structural variant row-polymorphic effect operation across distinct row tails
   let openVarOk = handle {
-    let v1: [TagA(Int) | ExtraStr(String)] = OpenVarPipe.stepTag(TagA(41))
-    let v2: [TagA(Int) | ExtraBool(Bool)] = OpenVarPipe.stepTag(ExtraBool(true))
-    let n1 = match v1 { TagA(n) => n, ExtraStr(_) => 0 }
-    let b2 = match v2 { TagA(_) => false, ExtraBool(b) => b }
+    let v1: [#tag_a(Int) | #extra_str(String)] = OpenVarPipe.stepTag(#tag_a(41))
+    let v2: [#tag_a(Int) | #extra_bool(Bool)] = OpenVarPipe.stepTag(#extra_bool(true))
+    let n1 = match v1 { #tag_a(n) => n, #extra_str(_) => 0 }
+    let b2 = match v2 { #tag_a(_) => false, #extra_bool(b) => b }
     n1 == 42 && b2
   } with {
     OpenVarPipe.stepTag(v) => {
       match v {
-        TagA(n) => resume(TagA(n + 1)),
+        #tag_a(n) => resume(#tag_a(n + 1)),
         _ => resume(v)
       }
     }
@@ -175,6 +175,50 @@ pub fn testFloatBitsAndArrayFusionBool() -> Bool / {} {
   bitsOk && grownOk && persistOk && bytesOk && refMethOk
 }
 
+pub fn testSignedUnsignedShiftsAndFloatTotalCmpBool() -> Bool / {} {
+  let i32ShiftOk =
+  ((-4) >> 1) == -2 &&
+  ((-1) >> 17) == -1 &&
+  ((-2147483648) >> 31) == -1 &&
+  ((-4) >>> 1) == 2147483646 &&
+  ((-2147483648) >>> 31) == 1
+
+  let i64ShiftOk =
+  ((-8L) >> 2L) == -2L &&
+  ((-1L) >> 45L) == -1L &&
+  ((-9223372036854775808L) >> 63L) == -1L &&
+  ((-1L) >>> 60L) == 15L &&
+  ((-9223372036854775808L) >>> 63L) == 1L
+
+  let negNan = Float.fromBits(-1L)
+  let negInf = -1.0 / 0.0
+  let negVal = -1.5
+  let negZero = -0.0
+  let posZero = 0.0
+  let posVal = 1.5
+  let posInf = 1.0 / 0.0
+  let posNan = Float.fromBits(9221120237041090560L)
+  let shuffled = [posNan, posVal, negZero, negInf, posZero, negNan, posInf, negVal]
+  let sorted = shuffled.sortBy(fn(a, b) => a.totalCmp(b) < 0)
+  let mut monoOk = true
+  range(0, sorted.len(), fn(i) => {
+      if sorted[i].totalCmp(sorted[i]) != 0 {
+        monoOk = false
+      } else { () }
+      if i + 1 < sorted.len() && !(sorted[i].totalCmp(sorted[i + 1]) < 0) {
+        monoOk = false
+      } else { () }
+  })
+  let totalOrderOk =
+  monoOk &&
+  negZero.totalCmp(posZero) < 0 &&
+  posZero.totalCmp(negZero) > 0 &&
+  posNan.totalCmp(posInf) > 0 &&
+  negNan.totalCmp(negInf) < 0
+
+  i32ShiftOk && i64ShiftOk && totalOrderOk
+}
+
 pub fn testMinIntFormattingBool() -> Bool / {} {
   `${-2147483648}` == "-2147483648" &&
   (-2147483648).display() == "-2147483648" &&
@@ -184,5 +228,6 @@ pub fn testMinIntFormattingBool() -> Bool / {} {
   testDirectInt64() == 7000000000042L &&
   testDirectFloat() == 6.25 &&
   testLosslessInt32AndOpPolyBool() &&
-  testFloatBitsAndArrayFusionBool()
+  testFloatBitsAndArrayFusionBool() &&
+  testSignedUnsignedShiftsAndFloatTotalCmpBool()
 }

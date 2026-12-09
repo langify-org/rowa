@@ -356,6 +356,15 @@ private def evalBinOpPrim (op : String) (v₁ v₂ : Val) : Except String Val :=
           let sh := b.toBitVec.toNat % 64
           .ok (.int64 (Int64.ofBitVec (a.toBitVec <<< sh)))
       | _, _ => .error "shl: unsupported operands"
+  | "shrS" =>
+      match v₁, v₂ with
+      | .int a, .int b =>
+          let sh := b.toBitVec.toNat % 32
+          .ok (.int (Int32.ofBitVec (BitVec.sshiftRight a.toBitVec sh)))
+      | .int64 a, .int64 b =>
+          let sh := b.toBitVec.toNat % 64
+          .ok (.int64 (Int64.ofBitVec (BitVec.sshiftRight a.toBitVec sh)))
+      | _, _ => .error "shrS: unsupported operands"
   | "shrU" =>
       match v₁, v₂ with
       | .int a, .int b =>

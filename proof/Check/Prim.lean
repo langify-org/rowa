@@ -379,7 +379,7 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
           if isNumericDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel a t then .ok a
           else .error s!"[{ctx.fnName}] {op} numeric operand mismatch"
       | _ => .error s!"[{ctx.fnName}] {op} expects 2 numeric arguments"
-  | "mod" | "bitAnd" | "bitOr" | "bitXor" | "shl" | "shrU" =>
+  | "mod" | "bitAnd" | "bitOr" | "bitXor" | "shl" | "shrS" | "shrU" =>
       match argTys with
       | [a, b] =>
           if isIntegralDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel a t then .ok a

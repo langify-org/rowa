@@ -33,12 +33,25 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     ELetIn(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     ELetMut(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     EIf(c, tb, eb) => collectCallsExpr(bound, eb, collectCallsExpr(bound, tb, collectCallsExpr(bound, c, acc))),
-    ELam(ps, b) => collectCallsExpr(ps.concat(bound), b, acc),
+    ELam(ps, b) => collectCallsExpr(ps.map(fn(p) => p.name).concat(bound), b, acc),
     EApp(f, as) => as.fold(collectCallsExpr(bound, f, acc), fn(a, x) => collectCallsExpr(bound, x, a)),
     EArrLit(es) => es.fold(acc, fn(a, x) => collectCallsExpr(bound, x, a)),
+    ETag(_, payOpt) => {
+      match payOpt {
+        Some(pe) => collectCallsExpr(bound, pe, acc),
+        None => acc
+      }
+    },
     ECtor(_, _, es) => es.fold(acc, fn(a, x) => collectCallsExpr(bound, x, a)),
     EPerform(_, m, es) => es.fold(acc.pushUnique("__dot$" ++ m), fn(a, x) => collectCallsExpr(bound, x, a)),
     ERecLit(fs) => fs.fold(acc, fn(a, f) => collectCallsExpr(bound, f.expr, a)),
+    ENominalRec(baseOpt, _, fs) => {
+      let acc1 = match baseOpt {
+        Some(be) => collectCallsExpr(bound, be, acc),
+        None => acc
+      }
+      fs.fold(acc1, fn(a, f) => collectCallsExpr(bound, f.expr, a))
+    },
     ERecUpdate(b, fs) => fs.fold(collectCallsExpr(bound, b, acc), fn(a, f) => collectCallsExpr(bound, f.expr, a)),
     EMatch(s, arms) => {
       let acc1 = collectCallsExpr(bound, s, acc)
@@ -61,7 +74,7 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
   }
 }
 
-type TarjanSt = {
+type alias TarjanSt = {
   index: Ref<Int>,
   indices: Ref<Array<Int>>,
   lowlink: Ref<Array<Int>>,
@@ -354,7 +367,7 @@ pub fn inferModule(
   { tprog: r.tprog, iface: r.iface, nextId: r.nextId }
 }
 
-type ImplMethodSpec = {
+type alias ImplMethodSpec = {
   isPubImpl: Bool,
   traitName: String,
   methodName: String,
@@ -365,7 +378,7 @@ type ImplMethodSpec = {
   traitMethod: TTraitMethodInfo
 }
 
-type InherentMethodSpec = {
+type alias InherentMethodSpec = {
   isPub: Bool,
   hasSelf: Bool,
   headKey: String,
@@ -422,13 +435,7 @@ fn solveTraitConstraint(
         if sccTvs.contains(v) {
           pushUniqueConstraint(acc, { traitName: traitName, tyVar: v })
         } else {
-          // Unconstrained ambiguous local type variable: try defaulting to Unit if Unit implements the trait
-          if implMap.has(traitName ++ "$Unit") {
-            bindTyVar(st, v, TUnit)
-            acc
-          } else {
-            fail("type error: ambiguous type variable requires '" ++ traitName ++ "' annotation")
-          }
+          fail("type error: ambiguous type variable requires '" ++ traitName ++ "' annotation")
         }
       },
       _ => {
@@ -568,6 +575,8 @@ fn inferModuleBody(
       isPub: false,
       name: "Stream",
       tyVars: [sTv],
+      shape: "variant",
+      recordFields: [],
       ctors: [
         { name: "__StreamHandle", fields: [TInt, TRef(TUnit, TInt)] },
         { name: "__StreamLocal", fields: [TEnum("__StreamQueue", [])] }
@@ -577,6 +586,8 @@ fn inferModuleBody(
       isPub: false,
       name: "StreamWriter",
       tyVars: [freshId(st)],
+      shape: "variant",
+      recordFields: [],
       ctors: [
         { name: "__StreamWriterHandle", fields: [TInt] },
         { name: "__StreamWriterLocal", fields: [TEnum("__StreamQueue", [])] }
@@ -586,6 +597,8 @@ fn inferModuleBody(
       isPub: false,
       name: "Future",
       tyVars: [fTv],
+      shape: "variant",
+      recordFields: [],
       ctors: [
         { name: "__FutureHandle", fields: [TInt] },
         { name: "__FutureLocal", fields: [TEnum("Task", [TUnit, TUnit])] }
@@ -595,19 +608,21 @@ fn inferModuleBody(
       isPub: false,
       name: "FutureWriter",
       tyVars: [freshId(st)],
+      shape: "variant",
+      recordFields: [],
       ctors: [
         { name: "__FutureWriterHandle", fields: [TInt] },
         { name: "__FutureWriterLocal", fields: [TEnum("Task", [TUnit, TUnit])] }
       ]
     },
-    { isPub: false, name: "__StreamQueue", tyVars: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
-    { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], ctors: [{ name: "__AsyncScope", fields: [] }] },
-    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__TaskHandle", fields: [] }] }
+    { isPub: false, name: "__StreamQueue", tyVars: [], shape: "variant", recordFields: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
+    { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__AsyncScope", fields: [] }] },
+    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__TaskHandle", fields: [] }] }
   ]
   let stdRawArrEnums = if allowStdIntrinsics {
     [
-      { isPub: false, name: "WasmI8Array", tyVars: [freshId(st)], ctors: [{ name: "__WasmI8Array", fields: [] }] },
-      { isPub: false, name: "WasmArray", tyVars: [freshId(st), freshId(st)], ctors: [{ name: "__WasmArray", fields: [] }] }
+      { isPub: false, name: "WasmI8Array", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__WasmI8Array", fields: [] }] },
+      { isPub: false, name: "WasmArray", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__WasmArray", fields: [] }] }
     ]
   } else {
     []
@@ -619,6 +634,7 @@ fn inferModuleBody(
   })
   let builtinAsyncEff = { isPub: false, name: "Async", localName: "Async", tyParams: [], ops: [] }
   effMap = effMap.set("Async", builtinAsyncEff)
+  refSet(st.effArities, Map.empty().set("Async", 0).set("St", 1).set("AsyncScope", 1))
 
   let canonSchemeRef: Ref<Map<String, Scheme>> = refNew(Map.empty())
 
@@ -637,6 +653,7 @@ fn inferModuleBody(
       iface.pubEffects.each(fn(ef) => {
           effMap = effMap.set(ef.localName, ef)
           refSet(st.effAliases, refGet(st.effAliases).set(ef.localName, ef.name))
+          refSet(st.effArities, refGet(st.effArities).set(ef.localName, ef.tyParams.len()).set(ef.name, ef.tyParams.len()))
       })
       iface.pubTraits.each(fn(tr) => {
           traitMap = traitMap.set(tr.name, tr)
@@ -677,7 +694,7 @@ fn inferModuleBody(
       })
   })
 
-  // 2. Register local type aliases & pre-register local `enum` arities
+  // 2. Register local type aliases, nominal type arities, & local effect arities upfront
   prog.typeAliases.each(fn(a) => {
       refSet(st.currSpan, a.span)
       if aliasMap.has(a.name) || enumArityMap.has(a.name) {
@@ -689,14 +706,37 @@ fn inferModuleBody(
   prog.enums.each(fn(ed) => {
       refSet(st.currSpan, ed.span)
       if enumArityMap.has(ed.name) || aliasMap.has(ed.name) {
-        fail("duplicate enum/type '" ++ ed.name ++ "'")
+        fail("duplicate type '" ++ ed.name ++ "'")
       }
       enumArityMap = enumArityMap.set(ed.name, ed.params.len())
   })
 
-  // 3. Elaborate local `enum` constructors
+  prog.effects.each(fn(effDecl) => {
+      refSet(st.effArities, refGet(st.effArities).set(effDecl.name, effDecl.params.len()))
+  })
+
+  // Validate all local `type alias` definitions eagerly (catches unused cyclic aliases or unknown effects)
+  prog.typeAliases.each(fn(a) => {
+      refSet(st.currSpan, a.span)
+      let pNames = a.params.fold(Map.empty(), fn(acc, p) => acc.set(p, freshTyVar(st)))
+      let aEnv = mkTyNameEnv(pNames)
+      refSet(st.visitingAliases, [a.name])
+      let _ = elaborateTyExpr(st, aliasMap, enumArityMap, aEnv, a.body)
+      refSet(st.visitingAliases, [])
+  })
+
+  // 3. Elaborate local nominal `type` declarations
   let localEnumInfos = prog.enums.map(fn(ed) => {
       refSet(st.currSpan, ed.span)
+      if ed.shape == "record" {
+        let _ = ed.recordFields.fold([], fn(seen, lbl) => {
+            if seen.contains(lbl) {
+              fail("duplicate field '" ++ lbl ++ "' in type '" ++ ed.name ++ "'")
+            } else {
+              seen.push(lbl)
+            }
+        })
+      } else { () }
       let pInit = ed.params.fold({ vars: [], names: Map.empty() }, fn(acc, p) => {
           let vid = freshId(st)
           { vars: acc.vars.push(vid), names: acc.names.set(p, TVar(vid)) }
@@ -704,13 +744,13 @@ fn inferModuleBody(
       let nameEnv = mkTyNameEnv(pInit.names)
       let elabCtors = ed.ctors.fold([], fn(cs, c) => {
           if cs.any(fn(existing) => existing.name == c.name) {
-            fail("duplicate constructor '" ++ c.name ++ "' in enum '" ++ ed.name ++ "'")
+            fail("duplicate constructor '" ++ c.name ++ "' in type '" ++ ed.name ++ "'")
           } else {
             let fTys = c.fields.map(fn(fe) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, fe))
             cs.push({ name: c.name, fields: fTys })
           }
       })
-      let info = { isPub: ed.isPub, name: ed.name, tyVars: pInit.vars, ctors: elabCtors }
+      let info = { isPub: ed.isPub, name: ed.name, tyVars: pInit.vars, shape: ed.shape, recordFields: ed.recordFields, ctors: elabCtors }
       enumMap = enumMap.set(ed.name, info)
       elabCtors.each(fn(c) => {
           unqualCtors = addUnqualCtor(unqualCtors, c.name, ed.name)

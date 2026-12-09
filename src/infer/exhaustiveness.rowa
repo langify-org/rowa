@@ -88,7 +88,7 @@ pub fn inferPat(
       unifyTy(st, expectedTy, TUnit)
       { tpat: TPLitUnit, binds: [] }
     },
-    PatRecord(fields) => {
+    PatRecord(fields, isOpen) => {
       let _ = fields.fold([], fn(seen, f) => {
           if seen.contains(f.label) {
             fail(`duplicate field '${f.label}' in record pattern`)
@@ -97,7 +97,7 @@ pub fn inferPat(
           }
       })
       let fSpecs = fields.map(fn(f) => { label: f.label, pat: f.pat, ft: freshTyVar(st) })
-      let restRow = freshRowVar(st)
+      let restRow = if isOpen { freshRowVar(st) } else { REmpty }
       let expRow = fSpecs.reverse().fold(restRow, fn(acc, fs) => RExtend(fs.label, fs.ft, acc))
       unifyTy(st, expectedTy, TRecord(expRow))
       let built = fSpecs.fold({ tfs: [], binds: [] }, fn(acc, fs) => {
@@ -108,6 +108,103 @@ pub fn inferPat(
           }
       })
       { tpat: TPRecord(zonkTy(st, expectedTy), built.tfs), binds: built.binds }
+    },
+    PatNominalRec(enumOpt, typeName, fields, isOpen) => {
+      let zExp = zonkTy(st, expectedTy)
+      let effectiveEnumOpt = match enumOpt {
+        Some(qn) => Some(qn),
+        None => {
+          match zExp {
+            TEnum(knownEn, _) => Some(knownEn),
+            _ => None
+          }
+        }
+      }
+      let resolvedTypeName = match ctx.enums.get(typeName) {
+        Some(_) => typeName,
+        None => {
+          match ctx.typeAliases.get(typeName) {
+            Some(ta) => {
+              match ta.body {
+                TyCon(cn) => cn,
+                TyApp(cn, _) => cn,
+                _ => typeName
+              }
+            },
+            None => typeName
+          }
+        }
+      }
+      let eInfoOpt = match ctx.enums.get(resolvedTypeName) {
+        Some(ei) => Some(ei),
+        None => findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, effectiveEnumOpt, typeName)
+      }
+      match eInfoOpt {
+        None => fail(`unknown nominal record type '${typeName}' in pattern`),
+        Some(eInfo) => {
+          if eInfo.shape != "record" || eInfo.ctors.len() != 1 {
+            fail(`type '${eInfo.name}' is not a nominal record type`)
+          } else if ctx.unqualCtors.get(eInfo.ctors[0].name) != Some(eInfo.name) {
+            fail(`cannot destructure private fields of '${eInfo.name}' (import with '${eInfo.name}(..)' if exported)`)
+          } else {
+            let _ = fields.fold([], fn(seen, f) => {
+                if seen.contains(f.label) {
+                  fail(`duplicate field '${f.label}' in '${eInfo.name}' pattern`)
+                } else if !eInfo.recordFields.contains(f.label) {
+                  fail(`nominal record '${eInfo.name}' has no field '${f.label}'`)
+                } else {
+                  seen.push(f.label)
+                }
+            })
+            if !isOpen {
+              eInfo.recordFields.each(fn(declLbl) => {
+                  if !fields.any(fn(f) => f.label == declLbl) {
+                    fail(`missing field '${declLbl}' in pattern for '${eInfo.name}' (add ', ..' to ignore remaining fields)`)
+                  } else { () }
+              })
+            } else { () }
+            let orderedPats = eInfo.recordFields.map(fn(declLbl) => {
+                match fields.find(fn(f) => f.label == declLbl) {
+                  Some(f) => f.pat,
+                  None => PatWild
+                }
+            })
+            let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
+                let ft = freshTyVar(st)
+                { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
+            })
+            let enumTy = TEnum(eInfo.name, inst.instArgs)
+            unifyTy(st, expectedTy, enumTy)
+            let ctorEntry = eInfo.ctors[0]
+            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+            let subRes = inferSubPatsLoop(st, ctx, orderedPats, instFields, 0, [], [])
+            { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorEntry.name, subRes.pats), binds: subRes.binds }
+          }
+        }
+      }
+    },
+    PatTag(tagName, subOpt) => {
+      match subOpt {
+        None => {
+          let restRow = freshRowVar(st)
+          unifyTy(st, expectedTy, TVariant(RExtend(tagName, TUnit, restRow)))
+          {
+            tpat: TPVariantTag(zonkTy(st, expectedTy), tagName, TPWild(TUnit), TUnit),
+            binds: []
+          }
+        },
+        Some(subPat) => {
+          let pTy = freshTyVar(st)
+          let restRow = freshRowVar(st)
+          unifyTy(st, expectedTy, TVariant(RExtend(tagName, pTy, restRow)))
+          let sub = inferPat(st, ctx, pTy, subPat)
+          let zpTy = zonkTy(st, pTy)
+          {
+            tpat: TPVariantTag(zonkTy(st, expectedTy), tagName, sub.tpat, zpTy),
+            binds: sub.binds
+          }
+        }
+      }
     },
     PatCtor(enumOpt, ctorName, subPats) => {
       let zExp = zonkTy(st, expectedTy)
@@ -122,46 +219,31 @@ pub fn inferPat(
       }
       match findEnumByCtor(ctx.enums, ctx.typeAliases, ctx.unqualCtors, effectiveEnumOpt, ctorName) {
         Some(eInfo) => {
-          let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
-            Some(c) => c,
-            None => fail(`enum '${eInfo.name}' has no constructor '${ctorName}'`)
-          }
-          if subPats.len() != ctorEntry.fields.len() {
-            fail(`pattern '${ctorName}' expects ${ctorEntry.fields.len()} binding(s), got ${subPats.len()}`)
+          if eInfo.shape == "record" {
+            fail(`nominal record '${eInfo.name}' must be matched with '${eInfo.name} { ... }'`)
+          } else if eInfo.shape == "tuple" && (eInfo.ctors.len() != 1 || ctx.unqualCtors.get(eInfo.ctors[0].name) != Some(eInfo.name)) {
+            fail(`cannot destructure private fields of '${eInfo.name}' (import with '${eInfo.name}(..)' if exported)`)
           } else {
-            let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
-                let ft = freshTyVar(st)
-                { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
-            })
-            let enumTy = TEnum(eInfo.name, inst.instArgs)
-            unifyTy(st, expectedTy, enumTy)
-            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
-            let subRes = inferSubPatsLoop(st, ctx, subPats, instFields, 0, [], [])
-            { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
+            let ctorEntry = match eInfo.ctors.find(fn(c) => c.name == ctorName) {
+              Some(c) => c,
+              None => fail(`type '${eInfo.name}' has no constructor '${ctorName}'`)
+            }
+            if subPats.len() != ctorEntry.fields.len() {
+              fail(`pattern '${ctorName}' expects ${ctorEntry.fields.len()} binding(s), got ${subPats.len()}`)
+            } else {
+              let inst = eInfo.tyVars.fold({ tm: Map.empty(), instArgs: [] }, fn(acc, tv) => {
+                  let ft = freshTyVar(st)
+                  { tm: acc.tm.set(tv, ft), instArgs: acc.instArgs.push(ft) }
+              })
+              let enumTy = TEnum(eInfo.name, inst.instArgs)
+              unifyTy(st, expectedTy, enumTy)
+              let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+              let subRes = inferSubPatsLoop(st, ctx, subPats, instFields, 0, [], [])
+              { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
+            }
           }
         },
-        None => {
-          if subPats.len() > 1 {
-            fail(`structural variant pattern '${ctorName}' takes at most 1 payload pattern, got ${subPats.len()}`)
-          } else if subPats.len() == 0 {
-            let restRow = freshRowVar(st)
-            unifyTy(st, expectedTy, TVariant(RExtend(ctorName, TUnit, restRow)))
-            {
-              tpat: TPVariantTag(zonkTy(st, expectedTy), ctorName, TPWild(TUnit), TUnit),
-              binds: []
-            }
-          } else {
-            let pTy = freshTyVar(st)
-            let restRow = freshRowVar(st)
-            unifyTy(st, expectedTy, TVariant(RExtend(ctorName, pTy, restRow)))
-            let sub = inferPat(st, ctx, pTy, subPats[0])
-            let zpTy = zonkTy(st, pTy)
-            {
-              tpat: TPVariantTag(zonkTy(st, expectedTy), ctorName, sub.tpat, zpTy),
-              binds: sub.binds
-            }
-          }
-        }
+        None => fail(`unknown constructor '${ctorName}'`)
       }
     },
     PatOr(p1, p2) => {

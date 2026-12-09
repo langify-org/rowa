@@ -4,7 +4,7 @@ import { Opt(..), Step(..), loop, repeat, range, ByteSeq(..) } from "std"
 
 fn ulebLoop(cur: Int, acc: ByteSeq) -> ByteSeq {
   let b = cur & 127
-  let q = cur >> 7
+  let q = cur >>> 7
   if q == 0 {
     acc.concat(ByteSeq.one(b))
   } else {
@@ -45,16 +45,16 @@ pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
 
 // --- WasmGC Value, Storage & Composite Types ---
 
-pub enum ValType {
-  VTI32,
-  VTI64,
-  VTF32,
-  VTF64,
-  VTAnyRef,
-  VTI31Ref,
-  VTRefNull(Int),
+pub type ValType [
+  VTI32 |
+  VTI64 |
+  VTF32 |
+  VTF64 |
+  VTAnyRef |
+  VTI31Ref |
+  VTRefNull(Int) |
   VTRefNonNull(Int)
-}
+]
 
 pub fn encodeValType(vt: ValType) -> ByteSeq {
   match vt {
@@ -69,10 +69,10 @@ pub fn encodeValType(vt: ValType) -> ByteSeq {
   }
 }
 
-pub enum StorageType {
-  STVal(ValType),
+pub type StorageType [
+  STVal(ValType) |
   STPackedI8
-}
+]
 
 pub fn encodeStorageType(st: StorageType) -> ByteSeq {
   match st {
@@ -81,10 +81,10 @@ pub fn encodeStorageType(st: StorageType) -> ByteSeq {
   }
 }
 
-pub enum BlockType {
-  BTEmpty,
+pub type BlockType [
+  BTEmpty |
   BTVal(ValType)
-}
+]
 
 pub fn encodeBlockType(bt: BlockType) -> ByteSeq {
   match bt {
@@ -93,7 +93,7 @@ pub fn encodeBlockType(bt: BlockType) -> ByteSeq {
   }
 }
 
-pub type FieldType = { vt: ValType, isMut: Bool }
+pub type alias FieldType = { vt: ValType, isMut: Bool }
 
 pub fn encodeStorageField(st: StorageType, isMut: Bool) -> ByteSeq {
   encodeStorageType(st).concat(ByteSeq.one(if isMut { 1 } else { 0 }))
@@ -103,13 +103,13 @@ pub fn encodeFieldType(f: FieldType) -> ByteSeq {
   encodeValType(f.vt).concat(ByteSeq.one(if f.isMut { 1 } else { 0 }))
 }
 
-pub enum SubTypeDef {
-  STFunc(Array<ValType>, Array<ValType>),
-  STArrayStorage(StorageType, Bool),
-  STStructFinal(Array<FieldType>),
-  STStructOpen(Array<Int>, Array<FieldType>),
+pub type SubTypeDef [
+  STFunc(Array<ValType>, Array<ValType>) |
+  STArrayStorage(StorageType, Bool) |
+  STStructFinal(Array<FieldType>) |
+  STStructOpen(Array<Int>, Array<FieldType>) |
   STStructSubFinal(Array<Int>, Array<FieldType>)
-}
+]
 
 pub fn encodeSubTypeDef(sd: SubTypeDef) -> ByteSeq {
   match sd {
@@ -131,10 +131,10 @@ pub fn encodeSubTypeDef(sd: SubTypeDef) -> ByteSeq {
   }
 }
 
-pub enum TypeGroup {
-  TGSingle(SubTypeDef),
+pub type TypeGroup [
+  TGSingle(SubTypeDef) |
   TGRecGroup(Array<SubTypeDef>)
-}
+]
 
 pub fn encodeTypeGroup(tg: TypeGroup) -> ByteSeq {
   match tg {
@@ -145,7 +145,7 @@ pub fn encodeTypeGroup(tg: TypeGroup) -> ByteSeq {
 
 // --- Module Entries ---
 
-pub type ImportEntry = {
+pub type alias ImportEntry = {
   modName: String,
   itemName: String,
   funcTypeIdx: Int
@@ -155,7 +155,7 @@ pub fn encodeImport(imp: ImportEntry) -> ByteSeq {
   ByteSeq.concatAll([encodeName(imp.modName), encodeName(imp.itemName), ByteSeq.one(0), uleb128(imp.funcTypeIdx)])
 }
 
-pub type ExportEntry = {
+pub type alias ExportEntry = {
   name: String,
   funcIdx: Int
 }
@@ -164,7 +164,7 @@ pub fn encodeExport(ex: ExportEntry) -> ByteSeq {
   ByteSeq.concatAll([encodeName(ex.name), ByteSeq.one(0), uleb128(ex.funcIdx)])
 }
 
-pub type FuncBody = {
+pub type alias FuncBody = {
   typeIdx: Int,
   locals: Array<ValType>,
   code: ByteSeq
@@ -180,7 +180,7 @@ pub fn encodePassiveData(seg: String) -> ByteSeq {
   ByteSeq.concatAll([ByteSeq.one(1), uleb128(seg.len()), ByteSeq.fromStr(seg)])
 }
 
-pub type GlobalEntry = {
+pub type alias GlobalEntry = {
   vt: ValType,
   isMut: Bool,
   initCode: ByteSeq
@@ -195,7 +195,7 @@ pub fn encodeGlobal(g: GlobalEntry) -> ByteSeq {
   ])
 }
 
-pub type WasmModule = {
+pub type alias WasmModule = {
   typeGroups: Array<TypeGroup>,
   imports: Array<ImportEntry>,
   tags: Array<Int>,
@@ -269,6 +269,7 @@ pub fn insI32And() -> ByteSeq { ByteSeq.one(113) }
 pub fn insI32Or() -> ByteSeq { ByteSeq.one(114) }
 pub fn insI32Xor() -> ByteSeq { ByteSeq.one(115) }
 pub fn insI32Shl() -> ByteSeq { ByteSeq.one(116) }
+pub fn insI32ShrS() -> ByteSeq { ByteSeq.one(117) }
 pub fn insI32ShrU() -> ByteSeq { ByteSeq.one(118) }
 
 // --- 64-bit `i64` & IEEE-754 `f64` Constant Encoders and Instructions ---
@@ -282,10 +283,10 @@ pub fn sleb128Limbs64(w0Init: Int, w1Init: Int, w2Init: Int, w3Init: Int) -> Byt
   repeat(fn() => {
       let b = w0 & 127
       let signFill = if (w3 & 32768) != 0 { 65024 } else { 0 }
-      let nw0 = (w0 >> 7) | ((w1 & 127) << 9)
-      let nw1 = (w1 >> 7) | ((w2 & 127) << 9)
-      let nw2 = (w2 >> 7) | ((w3 & 127) << 9)
-      let nw3 = (w3 >> 7) | signFill
+      let nw0 = (w0 >>> 7) | ((w1 & 127) << 9)
+      let nw1 = (w1 >>> 7) | ((w2 & 127) << 9)
+      let nw2 = (w2 >>> 7) | ((w3 & 127) << 9)
+      let nw3 = (w3 >>> 7) | signFill
       let signBit = (b & 64) != 0
       if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
       (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
@@ -314,13 +315,13 @@ pub fn insI64ConstDec(decStr: String) -> ByteSeq {
       let d = decStr.byteAt(i) - 48
       let t0 = w0 * 10 + d
       w0 = t0 & 65535
-      let c0 = t0 >> 16
+      let c0 = t0 >>> 16
       let t1 = w1 * 10 + c0
       w1 = t1 & 65535
-      let c1 = t1 >> 16
+      let c1 = t1 >>> 16
       let t2 = w2 * 10 + c1
       w2 = t2 & 65535
-      let c2 = t2 >> 16
+      let c2 = t2 >>> 16
       let t3 = w3 * 10 + c2
       w3 = t3 & 65535
   })
@@ -367,13 +368,13 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           } else if sigDigits < 19 {
             let t0 = w0 * 10 + d
             w0 = t0 & 65535
-            let c0 = t0 >> 16
+            let c0 = t0 >>> 16
             let t1 = w1 * 10 + c0
             w1 = t1 & 65535
-            let c1 = t1 >> 16
+            let c1 = t1 >>> 16
             let t2 = w2 * 10 + c1
             w2 = t2 & 65535
-            let c2 = t2 >> 16
+            let c2 = t2 >>> 16
             let t3 = w3 * 10 + c2
             w3 = t3 & 65535
             sigDigits = sigDigits + 1
@@ -398,14 +399,14 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
     let mut e2 = -64
 
     repeat(fn() => {
-        if ((u[7] >> 15) & 1) != 0 {
+        if ((u[7] >>> 15) & 1) != 0 {
           Done(())
         } else {
           let mut c = 0
           range(0, 8, fn(k) => {
               let nxt = (u[k] << 1) | c
               u = u.set(k, nxt & 65535)
-              c = (nxt >> 16) & 1
+              c = (nxt >>> 16) & 1
           })
           e2 = e2 - 1
           Next(())
@@ -417,7 +418,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           Done(())
         } else {
           repeat(fn() => {
-              if (u[7] >> 13) == 0 {
+              if (u[7] >>> 13) == 0 {
                 Done(())
               } else {
                 let sticky = u[0] & 1
@@ -427,7 +428,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                       Done(())
                     } else {
                       let cur = u[k]
-                      u = u.set(k, ((cur >> 1) | (c << 15)) & 65535)
+                      u = u.set(k, ((cur >>> 1) | (c << 15)) & 65535)
                       c = cur & 1
                       Next(k - 1)
                     }
@@ -441,18 +442,18 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           range(0, 8, fn(k) => {
               let prod = u[k] * 5 + c
               u = u.set(k, prod & 65535)
-              c = prod >> 16
+              c = prod >>> 16
           })
           e2 = e2 + 1
           repeat(fn() => {
-              if ((u[7] >> 15) & 1) != 0 {
+              if ((u[7] >>> 15) & 1) != 0 {
                 Done(())
               } else {
                 let mut c2 = 0
                 range(0, 8, fn(k2) => {
                     let nxt = (u[k2] << 1) | c2
                     u = u.set(k2, nxt & 65535)
-                    c2 = (nxt >> 16) & 1
+                    c2 = (nxt >>> 16) & 1
                 })
                 e2 = e2 - 1
                 Next(())
@@ -468,14 +469,14 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           Done(())
         } else {
           repeat(fn() => {
-              if ((u[7] >> 15) & 1) != 0 {
+              if ((u[7] >>> 15) & 1) != 0 {
                 Done(())
               } else {
                 let mut c = 0
                 range(0, 8, fn(k) => {
                     let nxt = (u[k] << 1) | c
                     u = u.set(k, nxt & 65535)
-                    c = (nxt >> 16) & 1
+                    c = (nxt >>> 16) & 1
                 })
                 e2 = e2 - 1
                 Next(())
@@ -497,14 +498,14 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           }
           e2 = e2 - 1
           repeat(fn() => {
-              if ((u[7] >> 15) & 1) != 0 {
+              if ((u[7] >>> 15) & 1) != 0 {
                 Done(())
               } else {
                 let mut c2 = 0
                 range(0, 8, fn(k2) => {
                     let nxt = (u[k2] << 1) | c2
                     u = u.set(k2, nxt & 65535)
-                    c2 = (nxt >> 16) & 1
+                    c2 = (nxt >>> 16) & 1
                 })
                 e2 = e2 - 1
                 Next(())
@@ -539,7 +540,7 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
                   Done(())
                 } else {
                   let cur = u[k]
-                  u = u.set(k, ((cur >> 1) | (c << 15)) & 65535)
+                  u = u.set(k, ((cur >>> 1) | (c << 15)) & 65535)
                   c = cur & 1
                   Next(k - 1)
                 }
@@ -550,22 +551,22 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           range(0, 4, fn(k) => {
               let s2 = u[k] + c
               u = u.set(k, s2 & 65535)
-              c = s2 >> 16
+              c = s2 >>> 16
           })
-          if (u[3] >> 5) != 0 {
+          if (u[3] >>> 5) != 0 {
             let mut cc = 0
             loop(3, fn(k2) => {
                 if k2 < 0 {
                   Done(())
                 } else {
                   let cur = u[k2]
-                  u = u.set(k2, ((cur >> 1) | (cc << 15)) & 65535)
+                  u = u.set(k2, ((cur >>> 1) | (cc << 15)) & 65535)
                   cc = cur & 1
                   Next(k2 - 1)
                 }
             })
             biasedExp = biasedExp + 1
-          } else if biasedExp == 0 && (u[3] >> 4) != 0 {
+          } else if biasedExp == 0 && (u[3] >>> 4) != 0 {
             biasedExp = 1
           }
         }
@@ -575,10 +576,10 @@ fn encodeF64BytesDec(s: String) -> Array<Int> {
           let fracHi = u[3] & 15
           let w3Final = fracHi | (biasedExp << 4)
           [
-            u[0] & 255, (u[0] >> 8) & 255,
-            u[1] & 255, (u[1] >> 8) & 255,
-            u[2] & 255, (u[2] >> 8) & 255,
-            w3Final & 255, (w3Final >> 8) & 255
+            u[0] & 255, (u[0] >>> 8) & 255,
+            u[1] & 255, (u[1] >>> 8) & 255,
+            u[2] & 255, (u[2] >>> 8) & 255,
+            w3Final & 255, (w3Final >>> 8) & 255
           ]
         }
       }
@@ -608,6 +609,7 @@ pub fn insI64And() -> ByteSeq { ByteSeq.one(131) }
 pub fn insI64Or() -> ByteSeq { ByteSeq.one(132) }
 pub fn insI64Xor() -> ByteSeq { ByteSeq.one(133) }
 pub fn insI64Shl() -> ByteSeq { ByteSeq.one(134) }
+pub fn insI64ShrS() -> ByteSeq { ByteSeq.one(135) }
 pub fn insI64ShrU() -> ByteSeq { ByteSeq.one(136) }
 
 pub fn insF64Eq() -> ByteSeq { ByteSeq.one(97) }

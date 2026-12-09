@@ -8,7 +8,7 @@ import { ctEq } from "./subtle.rowa"
 // - Poly1305 uses 5 x 26-bit Donna limbs in signed 64-bit `Int64` (products <= 55 bits, branchless mod 2^130 - 5).
 // - `Open` always verifies the 16-byte authentication tag via `ctEq` before decrypting ciphertext.
 
-type PolyKey = {
+type alias PolyKey = {
   r0: Int64,
   r1: Int64,
   r2: Int64,
@@ -24,7 +24,7 @@ type PolyKey = {
   p3: Int64
 }
 
-type PolyAcc = {
+type alias PolyAcc = {
   h0: Int64,
   h1: Int64,
   h2: Int64,
@@ -33,7 +33,7 @@ type PolyAcc = {
 }
 
 fn rotl32(x: Int, n: Int) -> Int / {} {
-  (x << n) | (x >> (32 - n))
+  (x << n) | (x >>> (32 - n))
 }
 
 fn readLe32(b: Bytes, off: Int) -> Int / {} {
@@ -152,9 +152,9 @@ fn chacha20BlockWords(key32: Bytes, counter: Int, nonce12: Bytes) -> Array<Int> 
 
 fn wordsToLeBytes(words: Array<Int>, byteCount: Int) -> Bytes / {} {
   Bytes.tabulate(byteCount, fn(j) => {
-      let w = words[j >> 2]
+      let w = words[j >>> 2]
       let shift = (j & 3) << 3
-      (w >> shift) & 255
+      (w >>> shift) & 255
   })
 }
 
@@ -162,7 +162,7 @@ fn chacha20XorAt1(key32: Bytes, nonce12: Bytes, src: Bytes, srcLen: Int) -> Byte
   if srcLen == 0 {
     Bytes.empty()
   } else {
-    let numBlocks = (srcLen + 63) >> 6
+    let numBlocks = (srcLen + 63) >>> 6
     let ksBlocks = loop({ bIdx: 0, acc: [] }, fn(st) => {
         if st.bIdx >= numBlocks {
           Done(st.acc)
@@ -172,10 +172,10 @@ fn chacha20XorAt1(key32: Bytes, nonce12: Bytes, src: Bytes, srcLen: Int) -> Byte
         }
     })
     Bytes.tabulate(srcLen, fn(idx) => {
-        let blkWords = ksBlocks[idx >> 6]
+        let blkWords = ksBlocks[idx >>> 6]
         let inBlk = idx & 63
-        let w = blkWords[inBlk >> 2]
-        let ksByte = (w >> ((inBlk & 3) << 3)) & 255
+        let w = blkWords[inBlk >>> 2]
+        let ksByte = (w >>> ((inBlk & 3) << 3)) & 255
         src.at(idx) ^ ksByte
     })
   }
@@ -188,10 +188,10 @@ fn initPolyKey(otk32: Bytes) -> PolyKey / {} {
   let t3 = readLe32U64(otk32, 12)
 
   let r0 = t0 & 67108863L
-  let r1 = ((t0 >> 26L) | (t1 << 6L)) & 67108611L
-  let r2 = ((t1 >> 20L) | (t2 << 12L)) & 67092735L
-  let r3 = ((t2 >> 14L) | (t3 << 18L)) & 66076671L
-  let r4 = (t3 >> 8L) & 1048575L
+  let r1 = ((t0 >>> 26L) | (t1 << 6L)) & 67108611L
+  let r2 = ((t1 >>> 20L) | (t2 << 12L)) & 67092735L
+  let r3 = ((t2 >>> 14L) | (t3 << 18L)) & 66076671L
+  let r4 = (t3 >>> 8L) & 1048575L
 
   {
     r0: r0,
@@ -213,10 +213,10 @@ fn initPolyKey(otk32: Bytes) -> PolyKey / {} {
 fn polyStepWords(pk: PolyKey, acc: PolyAcc, m0: Int64, m1: Int64, m2: Int64, m3: Int64, hibit: Int64) -> PolyAcc / {} {
   let mask26 = 67108863L
   let h0 = acc.h0 + (m0 & mask26)
-  let h1 = acc.h1 + (((m0 >> 26L) | (m1 << 6L)) & mask26)
-  let h2 = acc.h2 + (((m1 >> 20L) | (m2 << 12L)) & mask26)
-  let h3 = acc.h3 + (((m2 >> 14L) | (m3 << 18L)) & mask26)
-  let h4 = acc.h4 + ((m3 >> 8L) | hibit)
+  let h1 = acc.h1 + (((m0 >>> 26L) | (m1 << 6L)) & mask26)
+  let h2 = acc.h2 + (((m1 >>> 20L) | (m2 << 12L)) & mask26)
+  let h3 = acc.h3 + (((m2 >>> 14L) | (m3 << 18L)) & mask26)
+  let h4 = acc.h4 + ((m3 >>> 8L) | hibit)
 
   let d0 = h0 * pk.r0 + h1 * pk.s4 + h2 * pk.s3 + h3 * pk.s2 + h4 * pk.s1
   let d1 = h0 * pk.r1 + h1 * pk.r0 + h2 * pk.s4 + h3 * pk.s3 + h4 * pk.s2
@@ -224,23 +224,23 @@ fn polyStepWords(pk: PolyKey, acc: PolyAcc, m0: Int64, m1: Int64, m2: Int64, m3:
   let d3 = h0 * pk.r3 + h1 * pk.r2 + h2 * pk.r1 + h3 * pk.r0 + h4 * pk.s4
   let d4 = h0 * pk.r4 + h1 * pk.r3 + h2 * pk.r2 + h3 * pk.r1 + h4 * pk.r0
 
-  let c0 = d0 >> 26L
+  let c0 = d0 >>> 26L
   let r0a = d0 & mask26
   let t1 = d1 + c0
-  let c1 = t1 >> 26L
+  let c1 = t1 >>> 26L
   let r1a = t1 & mask26
   let t2 = d2 + c1
-  let c2 = t2 >> 26L
+  let c2 = t2 >>> 26L
   let r2 = t2 & mask26
   let t3 = d3 + c2
-  let c3 = t3 >> 26L
+  let c3 = t3 >>> 26L
   let r3 = t3 & mask26
   let t4 = d4 + c3
-  let c4 = t4 >> 26L
+  let c4 = t4 >>> 26L
   let r4 = t4 & mask26
 
   let r0b = r0a + c4 * 5L
-  let c5 = r0b >> 26L
+  let c5 = r0b >>> 26L
   {
     h0: r0b & mask26,
     h1: r1a + c5,
@@ -294,37 +294,37 @@ fn polyFinalize(pk: PolyKey, acc: PolyAcc) -> Bytes / {} {
   let mask26 = 67108863L
   let mask32 = 4294967295L
 
-  let c1 = acc.h1 >> 26L
+  let c1 = acc.h1 >>> 26L
   let h1a = acc.h1 & mask26
   let t2 = acc.h2 + c1
-  let c2 = t2 >> 26L
+  let c2 = t2 >>> 26L
   let h2 = t2 & mask26
   let t3 = acc.h3 + c2
-  let c3 = t3 >> 26L
+  let c3 = t3 >>> 26L
   let h3 = t3 & mask26
   let t4 = acc.h4 + c3
-  let c4 = t4 >> 26L
+  let c4 = t4 >>> 26L
   let h4 = t4 & mask26
   let t0 = acc.h0 + c4 * 5L
-  let c0 = t0 >> 26L
+  let c0 = t0 >>> 26L
   let h0 = t0 & mask26
   let h1 = h1a + c0
 
   let g0t = h0 + 5L
-  let gc0 = g0t >> 26L
+  let gc0 = g0t >>> 26L
   let g0 = g0t & mask26
   let g1t = h1 + gc0
-  let gc1 = g1t >> 26L
+  let gc1 = g1t >>> 26L
   let g1 = g1t & mask26
   let g2t = h2 + gc1
-  let gc2 = g2t >> 26L
+  let gc2 = g2t >>> 26L
   let g2 = g2t & mask26
   let g3t = h3 + gc2
-  let gc3 = g3t >> 26L
+  let gc3 = g3t >>> 26L
   let g3 = g3t & mask26
   let rawG4 = h4 + gc3 - 67108864L
 
-  let sel = ((rawG4 >> 63L) - 1L) & mask26
+  let sel = ((rawG4 >>> 63L) - 1L) & mask26
   let inv = sel ^ mask26
   let g4 = rawG4 & mask26
 
@@ -335,17 +335,17 @@ fn polyFinalize(pk: PolyKey, acc: PolyAcc) -> Bytes / {} {
   let fH4 = (h4 & inv) | (g4 & sel)
 
   let w0 = (fH0 | (fH1 << 26L)) & mask32
-  let w1 = ((fH1 >> 6L) | (fH2 << 20L)) & mask32
-  let w2 = ((fH2 >> 12L) | (fH3 << 14L)) & mask32
-  let w3 = ((fH3 >> 18L) | (fH4 << 8L)) & mask32
+  let w1 = ((fH1 >>> 6L) | (fH2 << 20L)) & mask32
+  let w2 = ((fH2 >>> 12L) | (fH3 << 14L)) & mask32
+  let w3 = ((fH3 >>> 18L) | (fH4 << 8L)) & mask32
 
   let s0 = w0 + pk.p0
   let out0 = (s0 & mask32).toInt()
-  let s1 = w1 + pk.p1 + (s0 >> 32L)
+  let s1 = w1 + pk.p1 + (s0 >>> 32L)
   let out1 = (s1 & mask32).toInt()
-  let s2 = w2 + pk.p2 + (s1 >> 32L)
+  let s2 = w2 + pk.p2 + (s1 >>> 32L)
   let out2 = (s2 & mask32).toInt()
-  let s3 = w3 + pk.p3 + (s2 >> 32L)
+  let s3 = w3 + pk.p3 + (s2 >>> 32L)
   let out3 = (s3 & mask32).toInt()
 
   wordsToLeBytes([out0, out1, out2, out3], 16)
@@ -364,9 +364,9 @@ fn computeAeadTag(otk32: Bytes, aad: Bytes, ctLen: Int, ctSrc: Bytes) -> Bytes /
     pk,
     acc2,
     aadLen64 & mask32,
-    (aadLen64 >> 32L) & mask32,
+    (aadLen64 >>> 32L) & mask32,
     ctLen64 & mask32,
-    (ctLen64 >> 32L) & mask32,
+    (ctLen64 >>> 32L) & mask32,
     16777216L
   )
   polyFinalize(pk, acc3)

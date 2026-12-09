@@ -37,7 +37,7 @@
 
 ## 領域別の思想
 
-- [`docs/language.ja.md`](./docs/language.ja.md): プログラミング言語およびコンパイラの設計思想
+- [`docs/language/`](./docs/language/model.ja.md): プログラミング言語およびコンパイラの設計思想（[`model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)）
 - [`docs/stdlib.ja.md`](./docs/stdlib.ja.md): 標準ライブラリ（厳格ミニマル原則・`Ord` 一本化・WIT 境界）の設計思想
 - [`docs/verification.ja.md`](./docs/verification.ja.md): 機械証明される定理・ゼロトラスト翻訳検証・信頼境界（TCB）
 - [`docs/documentation.ja.md`](./docs/documentation.ja.md): ディレクトリおよび Markdown 文書の設計思想

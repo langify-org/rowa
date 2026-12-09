@@ -1,6 +1,6 @@
 # rowa
 
-> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language.md`](./docs/language.md) | Stdlib: [`docs/stdlib.md`](./docs/stdlib.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Agents: [`AGENTS.md`](./AGENTS.md)
+> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language/model.md`](./docs/language/model.md) | Stdlib: [`docs/stdlib.md`](./docs/stdlib.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Agents: [`AGENTS.md`](./AGENTS.md)
 
 Self-hosted language unifying data structures and direct-style algebraic effects under Scoped Row Polymorphism, compiling directly to Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) and WebAssembly Component Model / WASI 0.3 (`@0.3.0`) components.
 
@@ -8,8 +8,8 @@ Self-hosted language unifying data structures and direct-style algebraic effects
 
 | Axis | Construct | Row / WIT Form | Wasm 3.0 / Component Form |
 |---|---|---|---|
-| **Product (`AND`)** | Records `{ a, b }`, tuples `(a, b)`, WIT `record` / `flags` | `{ a: Int, b: String \| r }` | Canonical WasmGC `struct` + Canonical ABI |
-| **Sum (`OR`)** | Open variants `Ok(x)`, nominal `enum`, WIT `variant` / `enum` / `result` | `[ Err(String) \| Ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
+| **Product (`AND`)** | Records `{ a, b }`, tuples `(a, b)`, nominal `type {...}` / `type (...)`, WIT `record` / `flags` | `{ a: Int, b: String \| r }` | Canonical WasmGC `struct` + Canonical ABI |
+| **Sum (`OR`)** | Open variants `#ok(x)`, nominal `type [...]`, WIT `variant` / `enum` / `result` | `[ #err(String) \| #ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
 | **Computation (`DO`)** | Algebraic effects, WIT `interface` / `resource` / `async func` / `stream` / `future` | `/ { Fail<String>, Async \| e }` | Tier 1 evidence structs / Tier 2 `try_table` / Tier 3 selective CPS + `waitable-set` |
 
 ## Usage
@@ -45,7 +45,7 @@ nix flake check
 .
 ├── flake.nix                     # Entrypoint for `lib` (Nix build system), `packages` (`rowac`), `apps` (`promote`, `sync-wit`), parallel `checks.*`, and `devShells`
 ├── nix/                          # Declarative build system and verification DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `stages.nix`, `checks.nix`)
-├── docs/                         # Domain philosophies and trust boundary (language, stdlib, verification, documentation)
+├── docs/                         # Domain philosophies and trust boundary (language/{model,data,typing}, stdlib, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
 ├── src/                          # Self-hosted compiler, linker, and tooling (27 modules, Layer 0 -> Layer 7 unidirectional DAG)

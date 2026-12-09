@@ -189,8 +189,22 @@ fn renamePattern(
     PatLitBool(b) => PatLitBool(b),
     PatLitStr(s) => PatLitStr(s),
     PatLitUnit => PatLitUnit,
-    PatRecord(fs) => {
-      PatRecord(fs.map(fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }))
+    PatRecord(fs, isOpen) => {
+      PatRecord(fs.map(fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }), isOpen)
+    },
+    PatNominalRec(enumOpt, tName, fs, isOpen) => {
+      let eo1 = match enumOpt {
+        Some(en) => Some(tyRen.getOr(en, en)),
+        None => None
+      }
+      PatNominalRec(eo1, tyRen.getOr(tName, ctorRen.getOr(tName, tName)), fs.map(fn(f) => { label: f.label, pat: renamePattern(tyRen, ctorRen, f.pat) }), isOpen)
+    },
+    PatTag(tagNm, subOpt) => {
+      let sub1 = match subOpt {
+        Some(p) => Some(renamePattern(tyRen, ctorRen, p)),
+        None => None
+      }
+      PatTag(tagNm, sub1)
     },
     PatCtor(enumOpt, cName, ps) => {
       let eo1 = match enumOpt {
@@ -252,7 +266,16 @@ fn renameExpr(
         renameExpr(fnRen, tyRen, ctorRen, effRen, bound, eb)
       )
     },
-    ELam(ps, b) => ELam(ps, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.concat(bound), b)),
+    ELam(ps, b) => {
+      let ps1 = ps.map(fn(p) => {
+          let ty1 = match p.ty {
+            Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
+            None => None
+          }
+          { name: p.name, ty: ty1 }
+      })
+      ELam(ps1, renameExpr(fnRen, tyRen, ctorRen, effRen, ps.map(fn(p) => p.name).concat(bound), b))
+    },
     EApp(f, args) => {
       EApp(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f), args.map(fn(a) => renameExpr(fnRen, tyRen, ctorRen, effRen, bound, a)))
     },
@@ -262,6 +285,14 @@ fn renameExpr(
     },
     ERecLit(fs) => {
       ERecLit(fs.map(fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) }))
+    },
+    ENominalRec(baseOpt, tName, fs) => {
+      let base1 = match baseOpt {
+        Some(be) => Some(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, be)),
+        None => None
+      }
+      let tName1 = tyRen.getOr(tName, ctorRen.getOr(tName, tName))
+      ENominalRec(base1, tName1, fs.map(fn(f) => { label: f.label, expr: renameExpr(fnRen, tyRen, ctorRen, effRen, bound, f.expr) }))
     },
     ERecUpdate(base, fs) => {
       ERecUpdate(
@@ -280,6 +311,13 @@ fn renameExpr(
     EQualVar(u, l) => {
       let u1 = effRen.getOr(u, tyRen.getOr(u, ctorRen.getOr(u, u)))
       EQualVar(u1, l)
+    },
+    ETag(tagNm, payOpt) => {
+      let pay1 = match payOpt {
+        Some(pe) => Some(renameExpr(fnRen, tyRen, ctorRen, effRen, bound, pe)),
+        None => None
+      }
+      ETag(tagNm, pay1)
     },
     ECtor(enumOpt, cName, args) => {
       let eo1 = match enumOpt {
@@ -475,7 +513,7 @@ fn mangleModuleSymbols(
 
 // --- WIT & Explicit Import Elaboration + DAG Module Loader ---
 
-pub type LoadedModule = {
+pub type alias LoadedModule = {
   canonPath: String,
   displayPath: String,
   src: String,
@@ -755,7 +793,7 @@ fn projectExplicitRowaImport(
           }
 
           let ctorHits = depIface.unqualCtors.filter(fn(uc) => uc.ctor == item.remote)
-          if ctorHits.len() > 0 {
+          if !matched && ctorHits.len() > 0 {
             if item.local != item.remote {
               fail(formatDiagnostic(modDisplay, modSrc, item.span, "enum constructor '" ++ item.remote ++ "' cannot be renamed with 'as'; import and rename its enum type instead"))
             }
@@ -839,7 +877,7 @@ pub fn ensureWitFileInRegistry(reg: WitRegistry, witFilePath: String) -> { reg: 
   }
 }
 
-type ElaboratedWitIface = {
+type alias ElaboratedWitIface = {
   witIface: WitInterface,
   tprog: TProgram,
   modIface: ModuleInterface
@@ -902,6 +940,8 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
               isPub: true,
               name: canonTyNm,
               params: [],
+              shape: "variant",
+              recordFields: [],
               ctors: ectors,
               span: td.span
           })
@@ -918,6 +958,8 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
               isPub: true,
               name: canonTyNm,
               params: [],
+              shape: "variant",
+              recordFields: [],
               ctors: vctors,
               span: td.span
           })
@@ -928,6 +970,8 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
               isPub: true,
               name: canonTyNm,
               params: [],
+              shape: "variant",
+              recordFields: [],
               ctors: [{ name: "Mock" ++ res.rowaName, fields: [TyCon("Int")] }],
               span: td.span
           })
@@ -1481,7 +1525,7 @@ pub fn loadModuleDAG(entryPath: String) -> Array<LoadedModule> {
   loadModuleDAGWithStd("std", entryPath)
 }
 
-pub type FullLoadResult = {
+pub type alias FullLoadResult = {
   mods: Array<LoadedModule>,
   linked: TProgram,
   root: TProgram,
@@ -1725,7 +1769,7 @@ pub fn loadAndInferEntryWithStd(stdRoot: String, entryPath: String) -> { linked:
   { linked: r.linked, root: r.root, worldOpt: r.worldOpt, witReg: r.witReg }
 }
 
-pub type LspAnalysis = {
+pub type alias LspAnalysis = {
   mods: Array<LoadedModule>,
   root: TProgram,
   rootIface: ModuleInterface,

@@ -1,6 +1,6 @@
 # rowa
 
-> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language.ja.md`](./docs/language.ja.md) | 標準ライブラリ思想: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発案内: [`AGENTS.md`](./AGENTS.md)
+> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language/model.ja.md`](./docs/language/model.ja.md) | 標準ライブラリ思想: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発案内: [`AGENTS.md`](./AGENTS.md)
 
 Scoped Row Polymorphism によってデータ構造と代数的エフェクトを統一し、Pure Core WebAssembly 3.0（`WasmGC` + `Exception Handling` + `Tail Calls`）および WebAssembly Component Model / WASI 0.3（`@0.3.0`）へ直接コンパイルするセルフホスト言語。
 
@@ -8,8 +8,8 @@ Scoped Row Polymorphism によってデータ構造と代数的エフェクト�
 
 | 軸 | 構文 | Row / WIT 表現 | Wasm 3.0 / Component 表現 |
 |---|---|---|---|
-| **直積（`AND`）** | レコード `{ a, b }`、タプル `(a, b)`、WIT `record` / `flags` | `{ a: Int, b: String \| r }` | 正規化 WasmGC `struct` + Canonical ABI |
-| **直和（`OR`）** | 開放バリアント `Ok(x)`、名目 `enum`、WIT `variant` / `enum` / `result` | `[ Err(String) \| Ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
+| **直積（`AND`）** | レコード `{ a, b }`、タプル `(a, b)`、名目 `type {...}` / `type (...)`、WIT `record` / `flags` | `{ a: Int, b: String \| r }` | 正規化 WasmGC `struct` + Canonical ABI |
+| **直和（`OR`）** | 開放バリアント `#ok(x)`、名目 `type [...]`、WIT `variant` / `enum` / `result` | `[ #err(String) \| #ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
 | **計算（`DO`）** | 代数的エフェクト、WIT `interface` / `resource` / `async func` / `stream` / `future` | `/ { Fail<String>, Async \| e }` | Tier 1 証拠構造体 / Tier 2 `try_table` / Tier 3 選択的 CPS + `waitable-set` |
 
 ## 使い方
@@ -45,7 +45,7 @@ nix flake check
 .
 ├── flake.nix                     # `lib` (Nix ビルド系), `packages` (`rowac`), `apps` (`promote`, `sync-wit`), 並列 `checks.*`, `devShells` の入口
 ├── nix/                          # 宣言的ビルド系と検証 DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `stages.nix`, `checks.nix`)
-├── docs/                         # 領域別の設計思想と信頼境界 (language, stdlib, verification, documentation)
+├── docs/                         # 領域別の設計思想と信頼境界 (language/{model,data,typing}, stdlib, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
 ├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (27 モジュール, Layer 0 -> Layer 7 単方向 DAG)

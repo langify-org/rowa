@@ -20,6 +20,7 @@ Unifies value comparison, formatting traits, and associative collections under a
 
 - Restricts core traits to `Eq`, `Ord`, `Display`, and `Debug`, omitting a `Hash` trait and hash-table containers from `std/`.
 - Standardizes maps and sets (`Map`, `Set`) on persistent balanced trees keyed by `Ord` (composable with automatic structural `Ord` derivation), guaranteeing purity (`/ {}`), insertion-order-independent determinism, and worst-case `O(log N)` complexity (structural HashDoS immunity).
+- Omits `Ord` for `Float` (whose IEEE 754 `NaN` violates transitivity and would corrupt balanced-tree invariants), providing explicit bit-level total ordering via `Float.totalCmp` instead.
 
 ### Frozen Standards and 1:1 WIT Boundaries
 

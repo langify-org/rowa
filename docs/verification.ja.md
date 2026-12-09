@@ -66,7 +66,7 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 - **単相エフェクトと `mask`**: 操作単位ラベル `E<args>::op` の `perform` と入れ子 `handle`（カリー化継続 `resume`）へ降下する。多重集合エフェクト行における明示 `mask<E>` と開放行呼び出しの暗黙マスクはいずれもカーネルの `mask` へ降下する（`Boundary.tamper_resume_wrong_type_rejected`）。
 - **操作多相ハンドラ**: Core IR の節が明示する負の剛体変数（`tyVars` / `rowVars`）のスコープと非シャドウイングを検査したうえで、`tyLam` / `rowLam` と局所 CPS へ降下してスコーレム漏洩を防ぐ（`Boundary.tamper_op_poly_skolem_escape_rejected` / `Boundary.tamper_clause_skolem_shadow_rejected`）。
 - **可変束縛（`let mut`）**: セル専用ラベル `Local(x)$id` の状態渡し `handle`（`get` / `set`）と、セル非捕捉呼び出しを包む `mask` へ降下する（`Boundary.tamper_let_mut_wrong_write_rejected`）。
-- **パターン分岐（`match`）**: 名目 `enum` の 1 段展開 `nominalElim` と `matchVar` / `absurdVar` / `ifElse` の決定木へ降下し、網羅されない分岐にはカーネル項が存在しない構成とする（`Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`）。
+- **パターン分岐（`match`）**: 名目 `type` の 1 段展開 `nominalElim` と `matchVar` / `absurdVar` / `ifElse` の決定木へ降下し、網羅されない分岐にはカーネル項が存在しない構成とする（`Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`）。
 - **Rank-2 リージョンと `spawn` ファイバ線形性**: `__rt_run_st*` と `__rt_async_scope`（`std` の `runSt`・`asyncScope`）はリージョン `h` を量化する System F の `tyLam` と能力ラベル `Region(St)$r<h>` / `Region(AsyncScope)$r<h>` のスコープ付き `handle` へ降下し、`Ref<h, T>`・`Task<h, T>`・`WasmArray<h, T>` や `{ St<h> }` クロージャの脱出を遮断する（`Boundary.tamper_runSt_region_escape_rejected` / `Boundary.tamper_asyncScope_region_escape_rejected`）。さらに `proof/Check/Spawn.lean` が関数間不動点と `mask` 深さ付きフレームスタックを独立に再検査し、非末尾再開・multi-shot ハンドラおよび `mask` 経由の非携帯ハンドラ捕捉が `__rt_task_spawn` / `__rt_fiber_spawn_bg` を跨ぐことを拒否する（`Boundary.tamper_spawn_control_escape_rejected` / `Boundary.tamper_spawn_masked_escape_rejected`）。
 
 ## 信頼境界と未証明の範囲
