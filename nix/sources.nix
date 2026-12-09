@@ -51,7 +51,6 @@ in
 
   unitSrc = sourceOf [
     ../std
-    ../bootstrap/sha256.rowa
     ../examples
     ../tests/unit
   ];

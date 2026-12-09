@@ -1822,3 +1822,45 @@ pub fn parseProgramAt(filePath: String, src: String) -> Program {
 pub fn parseProgram(src: String) -> Program {
   parseProgramAt("", src)
 }
+
+pub fn parseModuleHeaderQuiet(src: String) -> { ok: Bool, worldOpt: Opt<WorldDecl>, importDecls: Array<ImportDecl> } / {} {
+  handle {
+    let mut curToks = tokenize(src)
+    let mut pos = 0
+    handle {
+      let worldOpt = parseOptWorldHeader()
+      let importDecls = parseImportsLoop([])
+      { ok: true, worldOpt: worldOpt, importDecls: importDecls }
+    } with {
+      Parse.peek(off) => {
+        let idx = pos + off
+        let n = curToks.len()
+        resume(if idx < n { curToks[idx] } else { curToks[n - 1] })
+      },
+      Parse.prevLine() => {
+        resume(if pos > 0 { curToks[pos - 1].line } else { 0 })
+      },
+      Parse.prevTok() => {
+        resume(if pos > 0 { curToks[pos - 1] } else { curToks[0] })
+      },
+      Parse.bump() => {
+        let n = curToks.len()
+        let tok = if pos < n { curToks[pos] } else { curToks[n - 1] }
+        pos = pos + 1
+        resume(tok)
+      },
+      Parse.splitShr() => {
+        let tok = curToks[pos]
+        curToks = curToks.set(pos, mkTok(">", ">", 0, tok.line, tok.col + 1))
+        resume(())
+      },
+      Parse.failAtTok(_, _) => {
+        { ok: false, worldOpt: None, importDecls: [] }
+      }
+    }
+  } with {
+    Diag.raise(_) => {
+      { ok: false, worldOpt: None, importDecls: [] }
+    }
+  }
+}

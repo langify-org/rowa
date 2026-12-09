@@ -1,7 +1,7 @@
 world "wasi:cli/command@0.3.0"
 
 import { Opt(..), Result(..), Fail, Map, isDigit, range, tryResult } from "std"
-import { println, eprintln, readFile } from "std/wasi"
+import { println, eprintln, readFile, collectFilesWithExt } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import { Diag } from "../../src/diag.rowa"
 import { collectPatBoundVars, Program, Expr(..), HandlerClause(..) } from "../../src/frontend/syntax.rowa"
@@ -9,7 +9,6 @@ import { parseProgramAt } from "../../src/frontend/parser.rowa"
 import { allStdIntrinsicNames } from "../../src/infer/engine.rowa"
 import {
   normalizePath,
-  resolveImportPathWithStd,
   witDepsDirForStd,
   loadAndInferEntryWithStd,
   Fs
@@ -25,24 +24,14 @@ import { formatRowaSource } from "../../src/tools/fmt.rowa"
 // checks, multi-file `pub import` re-export checks, and post-formatter typechecking purely in memory (`/ {}`)
 // by handling `Fs.tryReadFile` and `Diag.raise` directly — zero temp files and zero subprocess spawns.
 
-fn allStdModSpecs() -> Array<String> / {} {
-  [
-    "mod",
-    "trait/cmp", "trait/hash", "trait/fmt",
-    "prim/unit", "prim/bool", "prim/bytes", "prim/string", "prim/int", "prim/float", "prim/char",
-    "control/fail", "control/option", "control/result", "control/loop", "control/st", "control/state", "control/reader",
-    "collections/array", "collections/bytes", "collections/string", "collections/map", "collections/set",
-    "encoding/json",
-    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/http", "wasi/random",
-    "wasi/sockets", "wasi/mock", "wasi/mock_sockets"
-  ]
-}
-
-fn loadBaseCache(stdRoot: String) -> Map<String, Result<String, String>> {
+fn loadBaseCache(stdRoot: String) -> { stdFiles: Array<String>, cache: Map<String, Result<String, String>> } {
+  let rawStdFiles = match collectFilesWithExt([stdRoot], ".rowa") {
+    Ok(fs) => fs,
+    Err(e) => Fail.fail(`failed to enumerate '${stdRoot}' .rowa files: ${e}`)
+  }
+  let stdFiles = rawStdFiles.map(normalizePath).sort()
   let mut cache: Map<String, Result<String, String>> = Map.empty()
-  let stdMods = allStdModSpecs()
-  stdMods.each(fn(m) => {
-      let p = normalizePath(resolveImportPathWithStd(stdRoot, "virtual.rowa", `std/${m}`))
+  stdFiles.each(fn(p) => {
       cache = cache.set(p, readFile(p))
   })
   let depsDir = witDepsDirForStd(stdRoot)
@@ -56,7 +45,7 @@ fn loadBaseCache(stdRoot: String) -> Map<String, Result<String, String>> {
       let ep = normalizePath(ef)
       cache = cache.set(ep, readFile(ep))
   })
-  cache
+  { stdFiles: stdFiles, cache: cache }
 }
 
 fn withOverlay(
@@ -241,12 +230,11 @@ fn countIntrinsicUsesExpr(
   }
 }
 
-fn verifyStdIntrinsicSingleUse(stdRoot: String, base: Map<String, Result<String, String>>) -> Unit {
+fn verifyStdIntrinsicSingleUse(stdFiles: Array<String>, base: Map<String, Result<String, String>>) -> Unit {
   let declared = allStdIntrinsicNames()
   let intrSet = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, true))
   let mut counts: Map<String, Int> = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, 0))
-  allStdModSpecs().each(fn(m) => {
-      let p = normalizePath(resolveImportPathWithStd(stdRoot, "virtual.rowa", `std/${m}`))
+  stdFiles.each(fn(p) => {
       let src = match lookupVirtual(base, p) {
         Ok(s) => s,
         Err(e) => Fail.fail(`std single-use check failed to read '${p}': ${e}`)
@@ -290,8 +278,9 @@ fn hasMangledModuleIdent(s: String) -> Bool / {} {
 }
 
 fn runAllCompilerSoundnessChecks() -> Unit {
-  let base = loadBaseCache("std")
-  verifyStdIntrinsicSingleUse("std", base)
+  let loaded = loadBaseCache("std")
+  let base = loaded.cache
+  verifyStdIntrinsicSingleUse(loaded.stdFiles, base)
 
   // 4a. Missing record field + span caret
   expectCheckErr(base, "4a", "bad_rec.rowa",

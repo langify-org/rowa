@@ -185,6 +185,11 @@ let
     src = sources.wasiSrc;
     entry = "tests/unit/wasi_clocks_random.rowa";
   };
+  wtCryptoWasm = stage2Tc.build {
+    name = "wt-crypto";
+    src = sources.wasiSrc;
+    entry = "tests/unit/crypto_encoding.rowa";
+  };
   wtWasiMockFullWasm = stage2Tc.build {
     name = "wt-wasi-mock-full";
     src = sources.unitSrc;
@@ -231,6 +236,11 @@ let
     name = "wasi-mock-pure";
     src = sources.wasiSrc;
     entry = "tests/unit/wasi_clocks_random.rowa";
+  };
+  cryptoCoreJson = stage2Tc.dumpCore {
+    name = "crypto-encoding";
+    src = sources.wasiSrc;
+    entry = "tests/unit/crypto_encoding.rowa";
   };
   mockFullCoreJson = stage2Tc.dumpCore {
     name = "wasi-mock-full";
@@ -402,6 +412,13 @@ let
       isBool = true;
       expected = "true";
     }
+    {
+      coreJson = cryptoCoreJson;
+      wasm = wtCryptoWasm;
+      export = "testCryptoConformanceSmokeBool";
+      isBool = true;
+      expected = "true";
+    }
   ];
   wasiCliWasm = stage2Tc.build {
     name = "wasi-p3-cli";
@@ -524,6 +541,7 @@ in
       ${mutCoreJson} \
       ${patsCoreJson} \
       ${mockPureCoreJson} \
+      ${cryptoCoreJson} \
       ${mockFullCoreJson}
     touch "$out"
   '';

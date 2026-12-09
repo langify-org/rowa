@@ -15,7 +15,7 @@ import {
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
   WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause
 } from "./frontend/syntax.rowa"
-import { parseProgramAt } from "./frontend/parser.rowa"
+import { parseModuleHeaderQuiet } from "./frontend/parser.rowa"
 import {
   occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature,
   ppEffRow, ppTy, collectVarsTy, substVarsRow,
@@ -26,7 +26,7 @@ import {
 import { WitResolvedWorld, WitRegistry } from "./wit/idl.rowa"
 import { composeComponentBytes } from "./codegen/compose.rowa"
 import {
-  normalizePath, resolveImportPathWithStd, resolveImportCandidatesWithStd, isWitSpec, resolveWitFilePath, witDepsDirForStd,
+  normalizePath, resolveImportCandidatesWithStd, implicitSpecsForModule, isWitSpec, resolveWitFilePath, witDepsDirForStd,
   loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
   LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./wit/loader.rowa"
@@ -45,15 +45,7 @@ fn stripWitFragment(spec: String) -> String {
   if h >= 0 { spec.slice(0, h) } else { spec }
 }
 
-fn parseRowaAstQuiet(filePath: String, src: String) -> Opt<Program> / {} {
-  handle {
-    Some(parseProgramAt(filePath, src))
-  } with {
-    Diag.raise(_) => None
-  }
-}
-
-// Phase A: Async WASI 0.3 DAG file preloader (keeps `Diag` & `Fs` 100% pure in-memory in Phase B!)
+// Phase A: On-demand WASI 0.3 import-DAG file preloader (keeps `Diag` & `Fs` 100% pure in-memory in Phase B!)
 fn preloadFilesForEntry(
   stdRoot: String,
   entryPath: String,
@@ -63,23 +55,6 @@ fn preloadFilesForEntry(
   let mut cache = initCache
   let mut queue: Array<String> = []
   let mut queued: Map<String, Bool> = Map.empty()
-
-  // Seed 6-layer prelude `std/*` & vendored `std/wasi/wit/*.wit`
-  let stdMods = [
-    "mod",
-    "trait/cmp", "trait/hash", "trait/fmt",
-    "prim/unit", "prim/bool", "prim/bytes", "prim/string", "prim/int", "prim/float", "prim/char",
-    "control/fail", "control/option", "control/result", "control/loop", "control/st", "control/state", "control/reader",
-    "collections/array", "collections/bytes", "collections/string", "collections/map", "collections/set",
-    "wasi/mod", "wasi/async", "wasi/cli", "wasi/clocks", "wasi/fs", "wasi/random", "wasi/http", "wasi/mock"
-  ]
-  stdMods.each(fn(m) => {
-      let p = resolveImportPathWithStd(stdRoot, entryPath, `std/${m}`)
-      if !queued.has(p) {
-        queued = queued.set(p, true)
-        queue = queue.push(p)
-      } else { () }
-  })
 
   let depsDir = witDepsDirForStd(stdRoot)
   let witFiles = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
@@ -91,10 +66,8 @@ fn preloadFilesForEntry(
   })
 
   let entryCanon = normalizePath(entryPath)
-  if !queued.has(entryCanon) {
-    queued = queued.set(entryCanon, true)
-    queue = queue.push(entryCanon)
-  } else { () }
+  queued = queued.set(entryCanon, true)
+  queue = queue.push(entryCanon)
 
   let mut qHead = 0
   repeat(fn() => {
@@ -126,43 +99,44 @@ fn preloadFilesForEntry(
           None => (),
           Some(src) => {
             if curPath.endsWith(".rowa") {
-              match parseRowaAstQuiet(curPath, src) {
-                None => (),
-                Some(ast) => {
-                  ast.imports.each(fn(imp) => {
-                      let cands = resolveImportCandidatesWithStd(stdRoot, curPath, imp)
-                      cands.each(fn(dep) => {
-                          if !queued.has(dep) {
-                            queued = queued.set(dep, true)
-                            queue = queue.push(dep)
-                          } else { () }
-                      })
-                  })
-                  ast.importDecls.each(fn(id) => {
-                      let spec = id.fromSpec
-                      if isWitSpec(spec) {
-                        let base = stripWitFragment(spec)
-                        if base.endsWith(".wit") {
-                          let wp = resolveWitFilePath(curPath, base)
-                          if !cache.has(wp) {
-                            cache = cache.set(wp, readFile(wp))
-                          } else { () }
-                        } else { () }
+              let hdr = parseModuleHeaderQuiet(src)
+              let usesWit = !hdr.ok || hdr.worldOpt.isSome() || hdr.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
+              let implicitSpecs = implicitSpecsForModule(stdRoot, curPath, usesWit)
+              let explicitSpecs = hdr.importDecls.fold([], fn(acc, id) => {
+                  if isWitSpec(id.fromSpec) { acc } else { acc.push(id.fromSpec) }
+              })
+              implicitSpecs.concat(explicitSpecs).each(fn(imp) => {
+                  let cands = resolveImportCandidatesWithStd(stdRoot, curPath, imp)
+                  cands.each(fn(dep) => {
+                      if !queued.has(dep) {
+                        queued = queued.set(dep, true)
+                        queue = queue.push(dep)
                       } else { () }
                   })
-                  match ast.worldOpt {
-                    Some(wd) => {
-                      let base = stripWitFragment(wd.spec)
-                      if base.endsWith(".wit") {
-                        let wp = resolveWitFilePath(curPath, base)
-                        if !cache.has(wp) {
-                          cache = cache.set(wp, readFile(wp))
-                        } else { () }
+              })
+              hdr.importDecls.each(fn(id) => {
+                  let spec = id.fromSpec
+                  if isWitSpec(spec) {
+                    let base = stripWitFragment(spec)
+                    if base.endsWith(".wit") {
+                      let wp = resolveWitFilePath(curPath, base)
+                      if !cache.has(wp) {
+                        cache = cache.set(wp, readFile(wp))
                       } else { () }
-                    },
-                    None => ()
-                  }
-                }
+                    } else { () }
+                  } else { () }
+              })
+              match hdr.worldOpt {
+                Some(wd) => {
+                  let base = stripWitFragment(wd.spec)
+                  if base.endsWith(".wit") {
+                    let wp = resolveWitFilePath(curPath, base)
+                    if !cache.has(wp) {
+                      cache = cache.set(wp, readFile(wp))
+                    } else { () }
+                  } else { () }
+                },
+                None => ()
               }
             } else { () }
           }
@@ -171,6 +145,15 @@ fn preloadFilesForEntry(
       }
   })
   cache
+}
+
+fn preloadVirtualHarnessDeps(
+  stdRoot: String,
+  initCache: Map<String, Result<String, String>>
+) -> Map<String, Result<String, String>> {
+  let vPath = "__rowa_harness_deps__.rowa"
+  let vSrc = "world \"wasi:cli/command@0.3.0\"\nimport { Result(..), Display } from \"std\"\nimport { println, eprintln, monoNowNs } from \"std/wasi\"\n"
+  preloadFilesForEntry(stdRoot, vPath, [{ path: vPath, uri: "", src: vSrc }], initCache)
 }
 
 fn cacheLookupRead(cache: Map<String, Result<String, String>>, rawPath: String) -> Result<String, String> / {} {
@@ -1064,7 +1047,8 @@ pub impl Run {
                 Next(())
               }
           })
-          let cache = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
+          let cache0 = preloadFilesForEntry(stdRoot, inPath, [], Map.empty())
+          let cache = preloadVirtualHarnessDeps(stdRoot, cache0)
           match pureCompileRunWithCache(stdRoot, inPath, targetFn, cache) {
             Err(err) => {
               eprintln(`✗ ${err}`)
@@ -1123,7 +1107,8 @@ pub impl Run {
                 eprintln("✗ No .rowa test files found")
                 Err(())
               } else {
-                let cache = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
+                let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
+                let cache = preloadVirtualHarnessDeps(stdRoot, cache0)
                 match pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache) {
                   Err(err) => {
                     eprintln(`✗ ${err}`)

@@ -1,0 +1,26 @@
+import { ctEq } from "./subtle.rowa"
+import { sha256, sha256Chunks } from "./sha256.rowa"
+
+// std/crypto/hmac.rowa — Pure Rowa RFC 2104 HMAC-SHA256 & Constant-Time MAC Verification
+
+fn normalizeHmacKeyBlock(key: Bytes) -> Bytes / {} {
+  let normalized = if key.len() > 64 { sha256(key) } else { key }
+  let kn = normalized.len()
+  Bytes.tabulate(64, fn(i) => if i < kn { normalized.at(i) } else { 0 })
+}
+
+pub fn hmacSha256Chunks(key: Bytes, chunks: Array<Bytes>) -> Bytes / {} {
+  let keyBlock = normalizeHmacKeyBlock(key)
+  let ipad = Bytes.tabulate(64, fn(i) => keyBlock.at(i) ^ 54)
+  let opad = Bytes.tabulate(64, fn(i) => keyBlock.at(i) ^ 92)
+  let innerDigest = sha256Chunks([ipad].concat(chunks))
+  sha256Chunks([opad, innerDigest])
+}
+
+pub fn hmacSha256(key: Bytes, msg: Bytes) -> Bytes / {} {
+  hmacSha256Chunks(key, [msg])
+}
+
+pub fn hmacSha256Verify(key: Bytes, msg: Bytes, expectedTag: Bytes) -> Bool / {} {
+  ctEq(hmacSha256(key, msg), expectedTag)
+}

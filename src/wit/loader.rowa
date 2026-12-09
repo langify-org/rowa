@@ -569,7 +569,7 @@ fn stdLayerImplicitSpecs(rel: String, usesWit: Bool) -> Array<String> {
       "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
       "std/prim/int", "std/prim/float", "std/collections/array"
     ]
-  } else if rel.startsWith("encoding/") || rel == "wasi/async.rowa" {
+  } else if rel.startsWith("encoding/") || rel.startsWith("crypto/") || rel == "wasi/async.rowa" {
     [
       "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
       "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
@@ -589,6 +589,26 @@ fn stdLayerImplicitSpecs(rel: String, usesWit: Bool) -> Array<String> {
       base.concat(["std/control/option", "std/control/result"])
     } else {
       base
+    }
+  }
+}
+
+pub fn implicitSpecsForModule(stdRoot: String, canonPath: String, usesWit: Bool) -> Array<String> {
+  if isStdModulePath(stdRoot, canonPath) {
+    stdLayerImplicitSpecs(stdRelModulePath(stdRoot, canonPath), usesWit)
+  } else {
+    let baseSpecs = [
+      "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
+      "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
+      "std/prim/int", "std/prim/float",
+      "std/control/st",
+      "std/collections/array", "std/collections/bytes", "std/collections/string",
+      "std/wasi/async"
+    ]
+    if usesWit {
+      baseSpecs.concat(["std/control/option", "std/control/result"])
+    } else {
+      baseSpecs
     }
   }
 }
@@ -1438,24 +1458,7 @@ fn visitModule(
     let src = fsReadOrFail(canon)
     let ast = parseProgramAt(reqPath, src)
     let usesWit = ast.worldOpt.isSome() || ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
-    let inStd = isStdModulePath(stdRoot, canon)
-    let implicitSpecs = if inStd {
-      stdLayerImplicitSpecs(stdRelModulePath(stdRoot, canon), usesWit)
-    } else {
-      let baseSpecs = [
-        "std/trait/cmp", "std/trait/hash", "std/trait/fmt",
-        "std/prim/unit", "std/prim/bool", "std/prim/bytes", "std/prim/string",
-        "std/prim/int", "std/prim/float",
-        "std/control/st",
-        "std/collections/array", "std/collections/bytes", "std/collections/string",
-        "std/wasi/async"
-      ]
-      if usesWit {
-        baseSpecs.concat(["std/control/option", "std/control/result"])
-      } else {
-        baseSpecs
-      }
-    }
+    let implicitSpecs = implicitSpecsForModule(stdRoot, canon, usesWit)
     let preSub = visitDepsLoop(stdRoot, canon, implicitSpecs, 0, visiting, loaded, [])
     let sub = visitDepsLoop(stdRoot, canon, ast.imports, 0, visiting, preSub.loaded, [])
     let entry = {

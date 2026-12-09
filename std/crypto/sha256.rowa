@@ -1,0 +1,244 @@
+import { Step(..), loop } from "../control/loop.rowa"
+import { hexEncode } from "../encoding/hex.rowa"
+
+// std/crypto/sha256.rowa — Pure Rowa FIPS 180-4 SHA-256 Hash Function (Zero-Copy Full Blocks + Multi-Chunk)
+
+type ShaState = {
+  h0: Int,
+  h1: Int,
+  h2: Int,
+  h3: Int,
+  h4: Int,
+  h5: Int,
+  h6: Int,
+  h7: Int
+}
+
+fn sha256RoundConstants() -> Array<Int> / {} {
+  [
+    1116352408, 1899447441, -1245643825, -373957723,
+    961987163, 1508970993, -1841331548, -1424204075,
+    -670586216, 310598401, 607225278, 1426881987,
+    1925078388, -2132889090, -1680079193, -1046744716,
+    -459576895, -272742522, 264347078, 604807628,
+    770255983, 1249150122, 1555081692, 1996064986,
+    -1740746414, -1473132947, -1341970488, -1084653625,
+    -958395405, -710438585, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291,
+    1695183700, 1986661051, -2117940946, -1838011259,
+    -1564481375, -1474664885, -1035236496, -949202525,
+    -778901479, -694614492, -200395387, 275423344,
+    430227734, 506948616, 659060556, 883997877,
+    958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, -2067236844, -1933114872,
+    -1866530822, -1538233109, -1090935817, -965641998
+  ]
+}
+
+fn initShaState() -> ShaState / {} {
+  {
+    h0: 1779033703,
+    h1: -1150833019,
+    h2: 1013904242,
+    h3: -1521486534,
+    h4: 1359893119,
+    h5: -1694144372,
+    h6: 528734635,
+    h7: 1541459225
+  }
+}
+
+fn rotr32(x: Int, n: Int) -> Int / {} {
+  (x >> n) | (x << (32 - n))
+}
+
+fn bigSigma0(x: Int) -> Int / {} {
+  rotr32(x, 2) ^ rotr32(x, 13) ^ rotr32(x, 22)
+}
+
+fn bigSigma1(x: Int) -> Int / {} {
+  rotr32(x, 6) ^ rotr32(x, 11) ^ rotr32(x, 25)
+}
+
+fn smallSigma0(x: Int) -> Int / {} {
+  rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3)
+}
+
+fn smallSigma1(x: Int) -> Int / {} {
+  rotr32(x, 17) ^ rotr32(x, 19) ^ (x >> 10)
+}
+
+fn readBe32(b: Bytes, off: Int) -> Int / {} {
+  (b.at(off) << 24) | (b.at(off + 1) << 16) | (b.at(off + 2) << 8) | b.at(off + 3)
+}
+
+fn compressBlockAt(kTbl: Array<Int>, st: ShaState, block: Bytes, off: Int) -> ShaState / {} {
+  let w0 = [
+    readBe32(block, off),
+    readBe32(block, off + 4),
+    readBe32(block, off + 8),
+    readBe32(block, off + 12),
+    readBe32(block, off + 16),
+    readBe32(block, off + 20),
+    readBe32(block, off + 24),
+    readBe32(block, off + 28),
+    readBe32(block, off + 32),
+    readBe32(block, off + 36),
+    readBe32(block, off + 40),
+    readBe32(block, off + 44),
+    readBe32(block, off + 48),
+    readBe32(block, off + 52),
+    readBe32(block, off + 56),
+    readBe32(block, off + 60)
+  ]
+  let w = loop({ i: 16, acc: w0 }, fn(s) => {
+      if s.i >= 64 {
+        Done(s.acc)
+      } else {
+        let wt = smallSigma1(s.acc[s.i - 2]) + s.acc[s.i - 7] + smallSigma0(s.acc[s.i - 15]) + s.acc[s.i - 16]
+        Next({ i: s.i + 1, acc: s.acc.push(wt) })
+      }
+  })
+
+  let mut a = st.h0
+  let mut b = st.h1
+  let mut c = st.h2
+  let mut d = st.h3
+  let mut e = st.h4
+  let mut f = st.h5
+  let mut g = st.h6
+  let mut h = st.h7
+  let mut i = 0
+  loop((), fn(_) => {
+      if i >= 64 {
+        Done(())
+      } else {
+        let ch = (e & f) ^ ((e ^ -1) & g)
+        let t1 = h + bigSigma1(e) + ch + kTbl[i] + w[i]
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = bigSigma0(a) + maj
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i = i + 1
+        Next(())
+      }
+  })
+
+  {
+    h0: st.h0 + a,
+    h1: st.h1 + b,
+    h2: st.h2 + c,
+    h3: st.h3 + d,
+    h4: st.h4 + e,
+    h5: st.h5 + f,
+    h6: st.h6 + g,
+    h7: st.h7 + h
+  }
+}
+
+fn compressFullBlocks(kTbl: Array<Int>, st0: ShaState, chunk: Bytes, startOff: Int) -> { st: ShaState, nextOff: Int } / {} {
+  let n = chunk.len()
+  loop({ st: st0, off: startOff }, fn(cur) => {
+      if cur.off + 64 > n {
+        Done({ st: cur.st, nextOff: cur.off })
+      } else {
+        Next({ st: compressBlockAt(kTbl, cur.st, chunk, cur.off), off: cur.off + 64 })
+      }
+  })
+}
+
+fn stateWordAt(st: ShaState, wordIdx: Int) -> Int / {} {
+  if wordIdx == 0 {
+    st.h0
+  } else if wordIdx == 1 {
+    st.h1
+  } else if wordIdx == 2 {
+    st.h2
+  } else if wordIdx == 3 {
+    st.h3
+  } else if wordIdx == 4 {
+    st.h4
+  } else if wordIdx == 5 {
+    st.h5
+  } else if wordIdx == 6 {
+    st.h6
+  } else {
+    st.h7
+  }
+}
+
+pub fn sha256Chunks(chunks: Array<Bytes>) -> Bytes / {} {
+  let kTbl = sha256RoundConstants()
+  let numChunks = chunks.len()
+  let fed = loop({ idx: 0, st: initShaState(), tail: Bytes.empty(), totalBytes: 0L }, fn(cur) => {
+      if cur.idx >= numChunks {
+        Done(cur)
+      } else {
+        let c = chunks[cur.idx]
+        let cn = c.len()
+        if cn == 0 {
+          Next({ ...cur, idx: cur.idx + 1 })
+        } else {
+          let nextTotal = cur.totalBytes + cn.toInt64()
+          let tn = cur.tail.len()
+          if tn == 0 {
+            let full = compressFullBlocks(kTbl, cur.st, c, 0)
+            let remTail = c.slice(full.nextOff, cn)
+            Next({ idx: cur.idx + 1, st: full.st, tail: remTail, totalBytes: nextTotal })
+          } else if tn + cn < 64 {
+            Next({ idx: cur.idx + 1, st: cur.st, tail: cur.tail.concat(c), totalBytes: nextTotal })
+          } else {
+            let need = 64 - tn
+            let stitched = cur.tail.concat(c.slice(0, need))
+            let st1 = compressBlockAt(kTbl, cur.st, stitched, 0)
+            let full = compressFullBlocks(kTbl, st1, c, need)
+            let remTail = c.slice(full.nextOff, cn)
+            Next({ idx: cur.idx + 1, st: full.st, tail: remTail, totalBytes: nextTotal })
+          }
+        }
+      }
+  })
+
+  let rem = fed.tail.len()
+  let bitLen = fed.totalBytes << 3L
+  let padTotal = if rem < 56 { 64 } else { 128 }
+  let padBlocks = Bytes.tabulate(padTotal, fn(j) => {
+      if j < rem {
+        fed.tail.at(j)
+      } else if j == rem {
+        128
+      } else if j >= padTotal - 8 {
+        let shiftBits = ((padTotal - 1 - j) << 3).toInt64()
+        ((bitLen >> shiftBits) & 255L).toInt()
+      } else {
+        0
+      }
+  })
+
+  let stAfterFirst = compressBlockAt(kTbl, fed.st, padBlocks, 0)
+  let finalSt = if padTotal == 128 {
+    compressBlockAt(kTbl, stAfterFirst, padBlocks, 64)
+  } else {
+    stAfterFirst
+  }
+
+  Bytes.tabulate(32, fn(j) => {
+      let w = stateWordAt(finalSt, j >> 2)
+      let shift = (3 - (j & 3)) << 3
+      (w >> shift) & 255
+  })
+}
+
+pub fn sha256(data: Bytes) -> Bytes / {} {
+  sha256Chunks([data])
+}
+
+pub fn sha256Hex(data: Bytes) -> String / {} {
+  hexEncode(sha256(data))
+}
