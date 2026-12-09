@@ -256,6 +256,9 @@ theorem checkTyEquiv_sound : ∀ {t₁ t₂ : CoreTy}, checkTyEquiv t₁ t₂ = 
       simp only [checkTyEquiv] at h
       exact .forallRow (checkTyEquiv_sound h)
 
+/-- The last alternative keeps `l` in `r₂` (`RowSub.drop_dup`). It can succeed where the deleting
+    alternative fails only if `l` occurs again in `tl`, so it is tried only then: trying both
+    unconditionally makes a failing check exponential in the number of labels. -/
 def checkRowSub : Row CoreTy → Row CoreTy → Bool
   | .empty, _ => true
   | .var rv, r₂ => rowCoreTyEq (.var rv) r₂
@@ -264,9 +267,10 @@ def checkRowSub : Row CoreTy → Row CoreTy → Bool
       (match deleteFirst l r₂ with
        | some (v₂, r₂') => coreTyEq v v₂ && checkRowSub tl r₂'
        | none => false) ||
-      (match lookupRowDec l r₂ with
-       | some v₂ => coreTyEq v v₂ && checkRowSub tl r₂
-       | none => false)
+      ((lookupRowDec l tl).isSome &&
+       (match lookupRowDec l r₂ with
+        | some v₂ => coreTyEq v v₂ && checkRowSub tl r₂
+        | none => false))
 
 theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = true) : RowSub r₁ r₂ := by
   induction r₁ generalizing r₂ with
@@ -290,7 +294,9 @@ theorem checkRowSub_sound {r₁ r₂ : Row CoreTy} (h : checkRowSub r₁ r₂ = 
             have hRem : RemoveRow l r₂ v r₂' := RemoveRow.iff_deleteFirst.mpr hd
             have hEquiv : RowEquiv (.extend l v r₂') r₂ := .symm (RowEquiv.from_remove hRem)
             exact .trans (.lift (ih hDel.2)) (.equiv hEquiv)
-      · cases hlk : lookupRowDec l r₂ with
+      · rw [Bool.and_eq_true] at hDup
+        replace hDup := hDup.2
+        cases hlk : lookupRowDec l r₂ with
         | none => simp [hlk] at hDup
         | some v₂ =>
             simp only [hlk, Bool.and_eq_true] at hDup
@@ -2057,6 +2063,9 @@ structure LowerConfig where
   rowVars : List Int
   /-- Operation names of every declared effect, in declaration order. -/
   effOps  : List (String × List String) := []
+  /-- Lexical `let mut` capture labels (`Local(x)$id`) discharged by an enclosing kernel `handle`.
+      Only these are kept in lowered effect rows; every other phantom label is erased. -/
+  keepLocals : List String := []
 
 /-- Kernel effect label of one effect instance `E<args>` that declares no operation. -/
 def effInstLabel (eff : String) (argKeys : List String) : String :=
@@ -2137,7 +2146,9 @@ mutual
               | some idx => .var idx
               | none => .empty
         let labels := items.flatMap (fun (n, pay) =>
-          if isPhantomEffName n || !IsUserEff n then []
+          if n.startsWith "Local(" then
+            if cfg.keepLocals.contains n then [n] else []
+          else if isPhantomEffName n || !IsUserEff n then []
           else
             let argKeys := match pay with
               | .enumTy "$args" as => as.map (fun a => encodeCoreTyKey 32 (lowerDumpTyFull fuel' cfg a))
@@ -2413,6 +2424,9 @@ structure MutCellCap where
   dumpTy : DumpTy
   getIdx : Nat
   setIdx : Nat
+  /-- When set, the cell is the state of a kernel `handle` for this effect label and is read and
+      written with kernel `perform`; `getIdx` / `setIdx` are then unused. -/
+  effLabel : Option String := none
 
 structure LowerEnv where
   fnName        : String
@@ -2426,6 +2440,11 @@ structure LowerEnv where
   /-- When set, `resume` is the named local continuation bound by a kernel `handle` clause
       instead of a `resumeCont` assumption slot. -/
   resumeLocal   : Option String := none
+  /-- When `true`, `let mut` and `handle` are lowered to kernel `handle`. When `false` they are
+      lowered through the `lexicalMutCap` / `handleElim` / `resumeCont` gap assumptions.
+      `certifyDumpFn` lowers a function in kernel mode first and re-lowers it in gap mode only
+      if the kernel checker rejects the kernel-mode term. -/
+  kernelScopes  : Bool := true
 
 def LowerEnv.toValidatorCtx (env : LowerEnv) : ValidatorCtx :=
   {
@@ -2913,6 +2932,98 @@ def bindArmJoins :
       let b ← bindArmJoins rest ((jn, jTy, .unit) :: locs) k
       return .letIn lam b
 
+/-! ### Lowering of `let mut` into a kernel state handler
+
+The compiler records every closure capture of a `let mut x` as the phantom effect label
+`Local(x)$id` in the closure's effect row. The lowering keeps that label and discharges it with a
+kernel `handle` in state-passing style, so a mutable cell needs no assumption:
+
+- the label's signature is `[get(Unit) | set(T)] -> T`;
+- the handler's answer type is `T -> τ / ε`: the return clause is `λr. λs. r`, the operation
+  clause is `λreq. λk. λs. match req { get(_) => k s s, set(v) => k v v }`, and the handled body
+  is applied to the initial value;
+- a read is `perform (get ())` and a write is `perform (set v)`.
+
+The calculus has no effect weakening for rows with a variable tail, so a scope that calls an
+open-row function under the cell's label is not kernel-typable. `certifyDumpFn` therefore lowers
+a function in kernel mode first and, only if the kernel checker rejects that term, re-lowers it
+in gap mode, where the cell is the `lexicalMutCap` assumption and its label is erased. -/
+
+def mutCellParamTy (cellTy : CoreTy) : CoreTy :=
+  .variant (.extend "get" .unit (.extend "set" cellTy .empty))
+
+/-- State-passing operation clause `λreq. λk. λs. match req { get(_) => k s s, set(v) => k v v }`. -/
+def mutCellOpClause (cellTy resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :=
+  let answerTy := CoreTy.arrow cellTy resTy ε
+  .lam (mutCellParamTy cellTy) ε
+    (.lam (.arrow cellTy answerTy ε) ε
+      (.lam cellTy ε
+        (.matchVar (.var 2) "get"
+          (.app (.app (.var 2) (.var 1)) (.var 1))
+          (.matchVar (.var 0) "set"
+            (.app (.app (.var 3) (.var 0)) (.var 0))
+            (.absurdVar resTy (.var 0))))))
+
+/-- State-passing return clause `λr. λs. r`. -/
+def mutCellRetClause (cellTy resTy : CoreTy) (ε : Row CoreTy) : AnnotatedExpr :=
+  .lam resTy ε (.lam cellTy ε (.var 1))
+
+/-- `let mut` labels of an effect row. A `handle` is not a closure boundary, so its body and
+    clauses may read and write the enclosing mutable cells directly: these labels of the ambient
+    row are carried into the handler's outer row. -/
+def ambientLocalLabels : Row CoreTy → List String
+  | .extend l _ tl => if l.startsWith "Local(" then l :: ambientLocalLabels tl else ambientLocalLabels tl
+  | _ => []
+
+def withAmbientLocals (ambient base : Row CoreTy) : Row CoreTy :=
+  (ambientLocalLabels ambient).foldr (fun l acc =>
+    if (lookupRowDec l acc).isSome then acc else .extend l .unit acc) base
+
+/-- Adds the capture ids `id` of the labels `pre ++ id` at the top level of an effect row. -/
+def rowLocalIds (pre : String) : DumpRow DumpTy → List String → List String
+  | .extend l _ tl, acc =>
+      let acc' :=
+        if l.startsWith pre then
+          let id := (l.drop pre.length).toString
+          if acc.contains id then acc else acc ++ [id]
+        else acc
+      rowLocalIds pre tl acc'
+  | _, acc => acc
+
+/-- Capture ids of the labels `pre ++ id` named by the effect annotations (`lam`, `app`,
+    `traitCall`, `handle`) of a dumped scope. Labels that occur only inside a type are not
+    collected; the kernel check then rejects the scope and the function is certified in gap mode. -/
+def exprLocalIds (pre : String) : Nat → DumpExpr → List String → List String
+  | 0, _, acc => acc
+  | fuel + 1, e, acc =>
+      let go := exprLocalIds pre fuel
+      let goL (es : List DumpExpr) (a : List String) := es.foldl (fun a e => go e a) a
+      match e with
+      | .lit _ | .var _ _ | .topFn _ _ _ _ | .mutGet _ _ => acc
+      | .prim _ _ args _ => goL args acc
+      | .letIn _ v _ b _ | .letMut _ v _ b _ => go b (go v acc)
+      | .mutSet _ v _ => go v acc
+      | .ifElse c tb eb _ => go eb (go tb (go c acc))
+      | .lam _ b eff _ => go b (rowLocalIds pre eff acc)
+      | .app f args eff _ => goL args (go f (rowLocalIds pre eff acc))
+      | .recLit fs _ => fs.foldl (fun a (_, e) => go e a) acc
+      | .recUpdate base us _ => us.foldl (fun a (_, e) => go e a) (go base acc)
+      | .field t _ _ => go t acc
+      | .variant _ p _ => go p acc
+      | .enumCtor _ _ args _ => goL args acc
+      | .matchExpr scr arms _ =>
+          arms.foldl (fun a (_, gOpt, body) =>
+            go body (match gOpt with | some gd => go gd a | none => a)) (go scr acc)
+      | .traitCall _ _ _ _ _ args eff _ => goL args (rowLocalIds pre eff acc)
+      | .perform _ _ args _ => goL args acc
+      | .handle _ body clauses outEff _ =>
+          clauses.foldl (fun a (_, _, _, _, cb) => go cb a) (go body (rowLocalIds pre outEff acc))
+      | .resume arg _ => go arg acc
+
+/-- Distinct capture ids `id` of the labels `Local(x)$id` that occur in the dumped scope `body`. -/
+def localMutLabelIds (x : String) (body : DumpExpr) : List String :=
+  exprLocalIds s!"Local({x})$" 4096 body []
+
 /-! ### Lowering of `handle` into nested kernel `handle`
 
 The kernel `handle` discharges one effect label, and each operation of each handled effect
@@ -2969,7 +3080,10 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               if !dumpTyEq 128 m.dumpTy t then
                 throw s!"[{env.fnName}] mutGet '{x}' annotation mismatch"
               let ct := lTy t
-              let raw := AnnotatedExpr.app (.var (dLen + m.getIdx)) .unit
+              let raw := match m.effLabel with
+                | some label =>
+                    AnnotatedExpr.perform label (.inj (.extend "set" m.cellTy .empty) "get" .unit)
+                | none => AnnotatedExpr.app (.var (dLen + m.getIdx)) .unit
               let c ← liftPure (coerceAnn 16 m.cellTy ct raw)
               return (c, ct, m.dumpTy)
           | none =>
@@ -2980,7 +3094,13 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               if !dumpTyEq 128 m.dumpTy vt then
                 throw s!"[{env.fnName}] mutSet '{x}' type mismatch"
               let lv ← chk env v m.cellTy m.dumpTy
-              return (.app (.var (dLen + m.setIdx)) lv, .unit, .unit)
+              match m.effLabel with
+              | some label =>
+                  let req := AnnotatedExpr.conv (mutCellParamTy m.cellTy)
+                    (.inj (.extend "get" .unit .empty) "set" lv)
+                  return (.letIn (.perform label req) .unit, .unit, .unit)
+              | none =>
+                  return (.app (.var (dLen + m.setIdx)) lv, .unit, .unit)
           | none =>
               throw s!"[{env.fnName}] unbound mutable variable '{x}' in mutSet"
       | .letIn x v vt b t =>
@@ -2993,16 +3113,49 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let cvt := lTy vt
           let ct := lTy t
           let lv ← chk env v cvt vt
-          let getK ← allocVerifiedSlot (.lexicalMutCap x false (.arrow .unit cvt .empty))
-          let setK ← allocVerifiedSlot (.lexicalMutCap x true (.arrow cvt .unit .empty))
-          let setInit := AnnotatedExpr.app (.var (dLen + setK)) lv
-          let env' := {
-            env with
-            locals := ("_mutInit", .unit, .unit) :: env.locals
-            muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := getK, setIdx := setK } :: env.muts
-          }
-          let lb ← chk env' b ct t
-          return (.letIn setInit lb, ct, t)
+          let saved ← get
+          let kernelCell : LowerM (AnnotatedExpr × CoreTy × DumpTy) := do
+            if !env.kernelScopes then
+              throw s!"[{env.fnName}] kernel state handler disabled in gap mode"
+            let label ← match localMutLabelIds x b with
+              | [] => pure s!"Local({x})$direct"
+              | [id] => pure s!"Local({x})${id}"
+              | _ => throw s!"[{env.fnName}] 'let mut {x}' scope names several capture labels"
+            let ε := env.activeEff
+            registerEffSig label { paramTy := mutCellParamTy cvt, retTy := cvt, mode := .control }
+            let initName := s!"$mutInit{dLen}"
+            let env' := {
+              env with
+              locals := (initName, cvt, vt) :: env.locals
+              muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := 0, setIdx := 0, effLabel := some label } :: env.muts
+              activeEff := .extend label .unit ε
+              cfg := { env.cfg with keepLocals := label :: env.cfg.keepLocals }
+            }
+            let lb ← chk env' b (lowerDumpTyFull 64 env'.cfg t) t
+            let answerTy := CoreTy.arrow cvt ct ε
+            let handled := AnnotatedExpr.handle label answerTy (.conv ct lb)
+              (mutCellRetClause cvt ct ε) (mutCellOpClause cvt ct ε)
+            return (.letIn lv (.app handled (.var 0)), ct, t)
+          let loweredOpt ← tryCatch (kernelCell.map some) (fun err => do
+            -- In kernel mode a failure aborts the whole pass (`certifyDumpFn` then reruns the
+            -- function in gap mode); falling back locally would re-lower nested scopes
+            -- exponentially often.
+            if env.kernelScopes then throw err
+            set saved
+            return none)
+          match loweredOpt with
+          | some res => return res
+          | none =>
+              let getK ← allocVerifiedSlot (.lexicalMutCap x false (.arrow .unit cvt .empty))
+              let setK ← allocVerifiedSlot (.lexicalMutCap x true (.arrow cvt .unit .empty))
+              let setInit := AnnotatedExpr.app (.var (dLen + setK)) lv
+              let env' := {
+                env with
+                locals := ("_mutInit", .unit, .unit) :: env.locals
+                muts := { name := x, cellTy := cvt, dumpTy := vt, getIdx := getK, setIdx := setK } :: env.muts
+              }
+              let lb ← chk env' b ct t
+              return (.letIn setInit lb, ct, t)
       | .ifElse c tb eb t =>
           let ct := lTy t
           let lc ← chk env c .bool .bool
@@ -3297,6 +3450,9 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
           let cOut := lEff outEff
           let saved ← get
           let kernelHandle : LowerM (AnnotatedExpr × CoreTy × DumpTy) := do
+            if !env.kernelScopes then
+              throw s!"[{env.fnName}] kernel handle disabled in gap mode"
+            let cOutK := withAmbientLocals env.activeEff cOut
             let (outItems, _) := flattenDumpRow outEff
             let specLists ← effPayloads.mapM (fun (en, pay) => do
               let eInfo ← match g.effects.find? (fun ei => ei.name == en) with
@@ -3354,18 +3510,13 @@ def lowerExprInfer : Nat → ValidatorGlobal → LowerEnv → DumpExpr → Lower
               throw s!"[{env.fnName}] multi-operation handler whose outer row names a handled effect is not lowered"
             let tree ← lowerHandleNest ct (fun ε => do
               let b ← chk { env with activeEff := ε, activeDumpEff := innerDump } body ct t
-              return .conv ct b) specs cOut
-            let lowered := AnnotatedExpr.subEff cOut tree
-            -- The clause of an inner label is typed under the outer labels of the same handler, and
-            -- the calculus has no effect weakening for rows with a variable tail. Whether the nest
-            -- is kernel-typable is therefore decided by the kernel checker itself, here, so that an
-            -- untypable nest falls back to the `handleElim` gap instead of failing certification.
-            let st ← get
-            let ctxNow : Ctx := env.locals.map (fun (_, c, _) => c) ++ st.assumptions.map VerifiedAssumption.ty
-            match checkCalculusExpr (effSigOfEntries st.sigEntries) ctxNow env.activeEff lowered with
-            | .ok _ => return (lowered, ct, t)
-            | .error msg => throw s!"[{env.fnName}] nested kernel handle is not typable: {msg}"
-          let lowered ← tryCatch (kernelHandle.map some) (fun _ => do
+              return .conv ct b) specs cOutK
+            return (.subEff cOutK tree, ct, t)
+          let lowered ← tryCatch (kernelHandle.map some) (fun err => do
+            -- In kernel mode a failure aborts the whole pass (`certifyDumpFn` then reruns the
+            -- function in gap mode); falling back locally would re-lower nested scopes
+            -- exponentially often.
+            if env.kernelScopes then throw err
             set saved
             return none)
           match lowered with
@@ -3463,17 +3614,25 @@ def certifyDumpFn (g : ValidatorGlobal) (decl : DumpFnDecl) :
     activeDumpEff := decl.eff
     resumeOpt := none
   }
-  let (resExcept, st) := (lowerExprChecked 2048 g initEnv decl.body cRet decl.ret).run {}
-  let ann ← resExcept
-  let assumptions := st.assumptions
-  let fullCtx : Ctx := (cParams.reverse.map (fun (_, c, _) => c)) ++ (assumptions.map VerifiedAssumption.ty)
-  match checkCalculusExpr (effSigOfEntries st.sigEntries) fullCtx cEff ann with
-  | .ok checkedTy =>
-      if !checkTyEquiv checkedTy cRet then
-        throw s!"[{decl.name}] kernel calculus return type mismatch after lowering"
-      return assumptions
-  | .error msg =>
-      throw s!"[{decl.name}] kernel calculus checker rejected lowered body: {msg}"
+  let runPass : Bool → Except String (List VerifiedAssumption) := fun kernelScopes => do
+    let env : LowerEnv := { initEnv with kernelScopes := kernelScopes }
+    let (resExcept, st) := (lowerExprChecked 2048 g env decl.body cRet decl.ret).run {}
+    let ann ← resExcept
+    let assumptions := st.assumptions
+    let fullCtx : Ctx := (cParams.reverse.map (fun (_, c, _) => c)) ++ (assumptions.map VerifiedAssumption.ty)
+    match checkCalculusExpr (effSigOfEntries st.sigEntries) fullCtx cEff ann with
+    | .ok checkedTy =>
+        if !checkTyEquiv checkedTy cRet then
+          throw s!"[{decl.name}] kernel calculus return type mismatch after lowering"
+        return assumptions
+    | .error msg =>
+        throw s!"[{decl.name}] kernel calculus checker rejected lowered body: {msg}"
+  -- Kernel mode first: `let mut` and `handle` as kernel `handle`. A nest or state scope that the
+  -- calculus cannot type (no weakening for rows with a variable tail) makes the kernel checker
+  -- reject the term; the function is then re-lowered in gap mode and reported as tier C.
+  match runPass true with
+  | .ok assumptions => return assumptions
+  | .error _ => runPass false
 
 def certifyDumpProgram (prog : DumpProgram) : Except String CertReport := do
   let g : ValidatorGlobal := {

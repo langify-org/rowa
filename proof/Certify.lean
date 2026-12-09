@@ -10,6 +10,9 @@ Subcommands:
   Parses `rowac dump-core` JSON outputs and certifies every `CoreFnDecl` via `Rowa.Check.certifyDumpProgram`,
   requiring 100% of functions to pass both `checkDumpExpr` and the kernel-proved `checkCalculusExpr`
   (`checkCalculusExpr_sound` -> `HasType`).
+- `rowa-certify profile <core.json> [<fnName> ...]`:
+  Certifies each function (or only the named ones) separately and prints the ones that are slow
+  (>= 200ms), tier C, or rejected.
 - `rowa-certify eval <core.json> <fnName>`:
   Evaluates `<fnName>` in Lean 4's independent delimited-continuation Core IR reference evaluator
   (`Rowa.Eval.evalDumpProgram`) and prints its canonical output for differential testing against Wasmtime.
@@ -64,6 +67,25 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"--max-gap expects a natural number, got '{n}'"
           return 1
   | "check" :: files => checkFiles none files
+  | "profile" :: path :: only =>
+      let raw ← IO.FS.readFile path
+      match parseDumpProgram raw with
+      | .error err =>
+          IO.eprintln s!"JSON parse error: {err}"
+          return 1
+      | .ok prog =>
+          let g : ValidatorGlobal := {
+            enums := prog.enums, effects := prog.effects, traits := prog.traits,
+            impls := prog.impls, fns := prog.fns }
+          for decl in prog.fns.filter (fun d => only.isEmpty || only.contains d.name) do
+            let t0 ← IO.monoMsNow
+            let tier ← match certifyDumpFn g decl with
+              | .ok assumptions => pure (if assumptions.any (·.isGap) then "C" else "ok")
+              | .error err => pure s!"ERR {err.take 80}"
+            let t1 ← IO.monoMsNow
+            if t1 - t0 ≥ 200 || tier != "ok" then
+              IO.println s!"{t1 - t0}ms {tier} {decl.name}"
+          return 0
   | ["eval", path, fnName] =>
       let raw ← IO.FS.readFile path
       match parseDumpProgram raw with
@@ -79,5 +101,5 @@ def main (args : List String) : IO UInt32 := do
               IO.println outStr
               return 0
   | _ =>
-      IO.eprintln "Usage:\n  rowa-certify check [--max-gap <n>] <core1.json> [...]\n  rowa-certify eval <core.json> <fnName>"
+      IO.eprintln "Usage:\n  rowa-certify check [--max-gap <n>] <core1.json> [...]\n  rowa-certify profile <core.json> [<fnName> ...]\n  rowa-certify eval <core.json> <fnName>"
       return 1

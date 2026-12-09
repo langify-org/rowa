@@ -53,9 +53,19 @@ The core calculus gives one effect label exactly one `(paramTy, retTy)` pair, so
 
 - `perform` is lowered to the kernel construct `perform`. An operation of the form `op<a>(..) -> a` is treated as returning the empty variant, and its perform site is wrapped in `absurdVar`.
 - `handle` is lowered to nested kernel `handle` constructs, one per operation. The operation clause is the curried lambda `paramTy -> (retTy -> τ / ε) -> τ / ε` required by the kernel rule, and `resume` is the lambda-bound continuation.
-- The clause of an inner operation is typed under a row containing the outer labels, and the core calculus has no weakening rule for rows with a variable tail. Whether a nest is kernel-typable is decided at lowering time by `checkCalculusExpr` itself; only an untypable nest falls back to `handleElim` / `resumeCont`.
+- The clause of an inner operation is typed under a row containing the outer labels, and the core calculus has no weakening rule for rows with a variable tail. A function is first lowered entirely into kernel constructs and passed to `checkCalculusExpr`; only if that is rejected is the whole function re-lowered using `handleElim` / `resumeCont` / `lexicalMutCap`. Tiers are per function, so the latter is always tier C.
 - Operations that are themselves type- or row-polymorphic (other than the empty-variant form above), and multi-label handlers whose outer row names a handled effect, are not lowered and remain undischarged gaps.
 - `Boundary.tamper_resume_wrong_type_rejected`: Kernel-computed proof that a `resume` with a value of a type other than the declared one is rejected
+
+### Lowering of `let mut`
+
+`let mut x = v; body` is lowered to a state-passing handler for a label `Local(x)$id` dedicated to the mutable cell.
+
+- The scope is wrapped in the kernel construct `handle` with answer type `cellTy -> τ / ε` and operation parameter type `[get(()) | set(cellTy)]`. The whole handler is applied to the initial value.
+- A read is `perform (get ())` and a write is `perform (set v)`; no assumption about the mutable cell is introduced.
+- A cell captured by a closure appears as a label in that closure's effect row. The kernel checker rejects a call from a context whose row lacks the label.
+- A function containing a scope the core calculus cannot type, such as a call to a function with a variable-tailed row inside the cell's scope, falls back to the lowering that uses `lexicalMutCap` and is tier C.
+- `Boundary.tamper_let_mut_wrong_write_rejected`: Kernel-computed proof that writing a value of a type other than the cell's type is rejected
 
 ### Decision-Tree Lowering of `match`
 

@@ -376,6 +376,30 @@ private def fixtureHandledAsk : DumpProgram := mkAskHandlerProg (.lit (.int 1))
 
 private def fixtureResumeWrongType : DumpProgram := mkAskHandlerProg (.lit (.str "one"))
 
+private def mkCounterProg (written : DumpExpr) (writtenTy : DumpTy) : DumpProgram :=
+  {
+    enums := []
+    effects := []
+    traits := []
+    impls := []
+    fns := [{
+      isPub := true
+      name := "counter"
+      tyVars := []
+      rowVars := []
+      constraints := []
+      params := []
+      ret := .int
+      eff := .empty
+      body := .letMut "n" (.lit (.int 0)) .int
+        (.letIn "_" (.mutSet "n" written writtenTy) .unit (.mutGet "n" .int) .int) .int
+    }]
+  }
+
+private def fixtureLetMutCounter : DumpProgram := mkCounterProg (.lit (.int 5)) .int
+
+private def fixtureLetMutWrongWrite : DumpProgram := mkCounterProg (.lit (.str "five")) .str
+
 /-- Forging a mismatched type annotation (`Int` disguised as `String`) is rejected. -/
 theorem tamper_forged_coercion_rejected :
     (certifyDumpProgram fixtureForgedCoercion).isOk = false :=
@@ -424,5 +448,19 @@ theorem tamper_guard_only_match_rejected :
 theorem tamper_resume_wrong_type_rejected :
     (certifyDumpProgram fixtureResumeWrongType).isOk = false :=
   rfl
+
+/- Build-time evaluated positive control: a `let mut` cell that is written and read is lowered to
+   a kernel state handler (`handle` with state-passing clauses) with no assumption (tier A). -/
+#guard (certifyDumpProgram fixtureLetMutCounter).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (1, 0, 0)
+
+/-- Writing a `String` into a `let mut` cell of type `Int` is rejected. -/
+theorem tamper_let_mut_wrong_write_rejected :
+    (certifyDumpProgram fixtureLetMutWrongWrite).isOk = false :=
+  rfl
+
+/- Build-time evaluated controls for `checkRowSub`: a duplicated label is still absorbed
+   (`RowSub.drop_dup`), and a label missing on the right is refused. -/
+#guard checkRowSub (.extend "a" .unit (.extend "a" .unit .empty)) (.extend "a" .unit .empty)
+#guard !checkRowSub (.extend "a" .unit (.extend "b" .unit .empty)) (.extend "a" .unit .empty)
 
 end Rowa.Boundary
