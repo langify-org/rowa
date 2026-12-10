@@ -325,6 +325,17 @@ pub fn ppTy(t: Ty) -> String {
       let dispName = demangleIdent(name)
       if name == "$args" {
         `<${String.join(args.map(ppTy), ", ")}>`
+      } else if name == "__Own" {
+        "Own"
+      } else if name == "__AnyMode" {
+        "Borrow"
+      } else if name == "__Borrow" && args.len() == 1 {
+        `Borrow<${ppTy(args[0])}>`
+      } else if name.contains("#") && args.len() == 1 {
+        match args[0] {
+          TEnum(mn, _) => if mn == "__Own" { dispName } else { `Borrow<${dispName}>` },
+          _ => `Borrow<${dispName}>`
+        }
       } else if args.len() == 0 {
         dispName
       } else {
@@ -1407,7 +1418,9 @@ pub fn elaborateTyExpr(
       } else {
         match enumArityMap.get(name) {
           Some(arity) => {
-            if arity != 0 {
+            if arity == 1 && name.contains("#") {
+              TEnum(name, [TEnum("__Own", [])])
+            } else if arity != 0 {
               fail("enum '" ++ name ++ "' expects " ++ `${arity}` ++ " type argument(s)")
             } else {
               TEnum(name, [])
@@ -1454,6 +1467,57 @@ pub fn elaborateTyExpr(
           TRef(hTy, valTy)
         } else {
           fail("'Ref<h, T>' (or 'Ref<T>') expects 1 or 2 type arguments, got " ++ `${args.len()}`)
+        }
+      } else if name == "Borrow" {
+        if args.len() == 1 {
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              let isOwnRes = resNm.contains("#") && rArgs.len() == 1 && (match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+              if isOwnRes {
+                let bid = freshId(st)
+                let bVar = TVar(bid)
+                let curNames = refGet(nameEnv.tyNames)
+                refSet(nameEnv.tyNames, curNames.set(`Borrow#${bid}`, bVar))
+                TEnum(resNm, [bVar])
+              } else {
+                fail("'Borrow<R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+              }
+            },
+            _ => fail("'Borrow<R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+          }
+        } else if args.len() == 2 {
+          let hTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[1])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              let isOwnRes = resNm.contains("#") && rArgs.len() == 1 && (match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+              if isOwnRes {
+                TEnum(resNm, [TEnum("__Borrow", [hTy])])
+              } else {
+                fail("'Borrow<h, R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+              }
+            },
+            _ => fail("'Borrow<h, R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+          }
+        } else {
+          fail("'Borrow<R>' (or 'Borrow<h, R>') expects 1 or 2 type arguments, got " ++ `${args.len()}`)
+        }
+      } else if name == "__AnyBorrow" {
+        if args.len() != 1 {
+          fail("'__AnyBorrow<R>' expects 1 type argument")
+        } else {
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              if rArgs.len() == 1 {
+                TEnum(resNm, [TEnum("__AnyMode", [])])
+              } else {
+                fail("'__AnyBorrow<R>' expects a WIT resource type")
+              }
+            },
+            _ => fail("'__AnyBorrow<R>' expects a WIT resource type")
+          }
         }
       } else if name == "Extern" {
         fail("'Extern<Tag>' has been abolished (Law 2 of PHILOSOPHY.md); declare WIT 'resource' types in '.wit' files instead")

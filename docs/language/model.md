@@ -20,6 +20,7 @@ Declares every boundary with the host, OS, or sibling components in standard **`
 
 - Provides no ad-hoc FFI (`extern fn`, `extern effect`) and no ambient host authority.
 - Compiles pure modules directly to freestanding Pure Core WebAssembly 3.0 and `world` roots to standards-compliant WebAssembly Components.
+- Enforces strict linear ownership on WIT `resource` handles (`R` vs `Borrow<R>` and Rank-2 scoped `res.use(fn(r) => ...)`), statically rejecting forgotten drops, Use-After-Drop, Double-Drop, and holding owned handles across multi-shot effect resumptions without lifetime annotations.
 
 ### Pure Effect Virtualization
 

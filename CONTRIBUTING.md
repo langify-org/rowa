@@ -14,7 +14,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── docs/                         # Domain designs and trust boundary (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
-├── src/                          # Self-hosted compiler, linker, and tooling (28 modules, Layer 0 -> Layer 7 unidirectional DAG)
+├── src/                          # Self-hosted compiler, linker, and tooling (29 modules, Layer 0 -> Layer 7 unidirectional DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag effect, demangler
 │   ├── frontend/                 # Layer 1: Surface AST, shared lexer primitives, parser
 │   │   ├── syntax.rowa
@@ -23,6 +23,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 │   │   ├── types.rowa            #   Type/row AST, O(1) Union-Find unifier, generic AST functors
 │   │   ├── exhaustiveness.rowa   #   Pattern inference, Maranget exhaustiveness
 │   │   ├── spawn_check.rowa      #   Two-layer effect flow, static 1-shot `spawn` fiber linearity
+│   │   ├── resource_check.rowa   #   Strict linear WIT `resource` ownership & multi-shot boundary checker
 │   │   ├── expr.rowa             #   Expression, call, Rank-2 region, and handler inference
 │   │   └── engine.rowa           #   Trait solver, rigidity checks, and module SCC inference engine
 │   ├── wit/                      # Layer 3: WIT frontend and module DAG loader

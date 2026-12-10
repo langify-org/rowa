@@ -25,8 +25,7 @@ import { Handler } from "wasi:http/handler@0.3.0"
 
 pub impl Handler {
   fn handle_(req: Request) -> Result<Response, ErrorCode> {
-    let path = requestPathWithQuery(req)
-    req.drop()
+    let path = req.use(requestPathWithQuery)
     let spec = match tryResult(fn() => route({ path: path })) {
       Ok(body) => specText(200, body),
       Err(#forbidden) => specText(403, "forbidden"),

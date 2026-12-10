@@ -4,7 +4,7 @@ import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl,
 import { parseProgramAt } from "../frontend/parser.rowa"
 import { flattenRow, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row(..) } from "../infer/types.rowa"
 import { inferModuleWithSpans, inferModuleBestEffortSpans, inferModule } from "../infer/engine.rowa"
-import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./idl.rowa"
+import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, witTyToRowaEffectOpTyExpr, WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./idl.rowa"
 
 // src/wit/loader.rowa — Pure Path Normalization, Private Symbol Hygiene & DAG Module Loader!
 
@@ -1013,35 +1013,39 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
           enums = enums.push({
               isPub: true,
               name: canonTyNm,
-              params: [],
+              params: ["__m"],
               shape: "variant",
               recordFields: [],
               ctors: [{ name: "Mock" ++ res.rowaName, fields: [TyCon("Int")] }],
               span: td.span
           })
           let mut ops: Array<EffectOpDecl> = []
-          let mut dotMethods: Array<FnDecl> = []
+          let mut borrowDotMethods: Array<FnDecl> = []
           res.methods.each(fn(m) => {
-              let mParams = m.params.map(fn(p) => {
-                  { name: p.rowaName, ty: Some(witTyToRowaTyExpr(ifc.canonId, localTypeNames, p.ty)) }
+              let opParams0 = m.params.map(fn(p) => {
+                  { name: p.rowaName, ty: Some(witTyToRowaEffectOpTyExpr(ifc.canonId, localTypeNames, p.ty)) }
               })
-              let fullParams = match m.kind {
-                WFMethod(_) => [{ name: "self", ty: Some(TyCon(canonTyNm)) }].concat(mParams),
-                _ => mParams
+              let fullOpParams = match m.kind {
+                WFMethod(_) => [{ name: "self", ty: Some(TyApp("__AnyBorrow", [TyCon(canonTyNm)])) }].concat(opParams0),
+                _ => opParams0
               }
               let rTe = match m.retTy {
                 Some(rt) => witTyToRowaTyExpr(ifc.canonId, localTypeNames, rt),
                 None => TyCon("Unit")
               }
-              ops = ops.push({ name: m.rowaName, params: fullParams, retTy: Some(rTe) })
+              ops = ops.push({ name: m.rowaName, params: fullOpParams, retTy: Some(rTe) })
               match m.kind {
                 WFMethod(_) => {
-                  let callArgs = fullParams.map(fn(fp) => EVar(fp.name))
-                  dotMethods = dotMethods.push({
+                  let dotParams0 = m.params.map(fn(p) => {
+                      { name: p.rowaName, ty: Some(witTyToRowaTyExpr(ifc.canonId, localTypeNames, p.ty)) }
+                  })
+                  let fullDotParams = [{ name: "self", ty: Some(TyApp(canonTyNm, [TyVar("__m")])) }].concat(dotParams0)
+                  let callArgs = fullDotParams.map(fn(fp) => EVar(fp.name))
+                  borrowDotMethods = borrowDotMethods.push({
                       isPub: true,
                       name: m.rowaName,
                       tyParams: [],
-                      params: fullParams,
+                      params: fullDotParams,
                       retTy: Some(rTe),
                       effRow: None,
                       body: EPerform(canonResEff, m.rowaName, callArgs),
@@ -1051,19 +1055,19 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
                 _ => ()
               }
           })
-          // Every WIT resource also supports `.drop()` / `Resource.drop(r)`
+          // Every WIT resource supports `.drop()` strictly on owned handles (`R<__Own>`).
           let dropParam = { name: "self", ty: Some(TyCon(canonTyNm)) }
           ops = ops.push({ name: "drop", params: [dropParam], retTy: Some(TyCon("Unit")) })
-          dotMethods = dotMethods.push({
-              isPub: true,
-              name: "drop",
-              tyParams: [],
-              params: [dropParam],
-              retTy: Some(TyCon("Unit")),
-              effRow: None,
-              body: EPerform(canonResEff, "drop", [EVar("self")]),
-              span: res.span
-          })
+          let dropMethod = {
+            isPub: true,
+            name: "drop",
+            tyParams: [],
+            params: [dropParam],
+            retTy: Some(TyCon("Unit")),
+            effRow: None,
+            body: EPerform(canonResEff, "drop", [EVar("self")]),
+            span: res.span
+          }
           effects = effects.push({
               isPub: true,
               name: canonResEff,
@@ -1071,12 +1075,22 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
               ops: ops,
               span: res.span
           })
+          if borrowDotMethods.len() > 0 {
+            impls = impls.push({
+                isPub: true,
+                tyParams: [{ name: "__m", bounds: [] }],
+                traitOpt: None,
+                targetTy: TyApp(canonTyNm, [TyVar("__m")]),
+                methods: borrowDotMethods,
+                span: res.span
+            })
+          } else { () }
           impls = impls.push({
               isPub: true,
               tyParams: [],
               traitOpt: None,
               targetTy: TyCon(canonTyNm),
-              methods: dotMethods,
+              methods: [dropMethod],
               span: res.span
           })
         }
@@ -1086,7 +1100,7 @@ fn witInterfaceToSynthProgram(ifc: WitInterface) -> Program {
   if ifc.funcs.len() > 0 {
     let fOps = ifc.funcs.map(fn(f) => {
         let ps = f.params.map(fn(p) => {
-            { name: p.rowaName, ty: Some(witTyToRowaTyExpr(ifc.canonId, localTypeNames, p.ty)) }
+            { name: p.rowaName, ty: Some(witTyToRowaEffectOpTyExpr(ifc.canonId, localTypeNames, p.ty)) }
         })
         let rTe = match f.retTy {
           Some(rt) => witTyToRowaTyExpr(ifc.canonId, localTypeNames, rt),

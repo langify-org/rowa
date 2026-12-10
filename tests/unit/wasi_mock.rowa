@@ -452,7 +452,12 @@ pub fn testVirtualSocketsTcpUdpDnsAndChaos() -> Bool {
         Ok((listener, acceptRx)) => {
           let dupBlocked = match tcpListen(listenAddr) {
             Err(SockError.AddressInUse) => true,
-            _ => false
+            Err(_) => false,
+            Ok((dupSock, dupRx)) => {
+              dupRx.drop()
+              dupSock.drop()
+              false
+            }
           }
           let badHopRejected = match listener.setHopLimit(0) {
             Err(SockError.InvalidArgument) => true,
@@ -543,7 +548,11 @@ pub fn testVirtualSocketsTcpUdpDnsAndChaos() -> Bool {
 
       let refusedOk = match tcpConnect(ipv4SocketAddr(127, 0, 0, 1, 9999)) {
         Err(SockError.ConnectionRefused) => true,
-        _ => false
+        Err(_) => false,
+        Ok(s) => {
+          s.drop()
+          false
+        }
       }
 
       let brokenSendOk = match tcpConnect(ipv4SocketAddr(10, 10, 0, 66, 9000)) {
@@ -561,37 +570,44 @@ pub fn testVirtualSocketsTcpUdpDnsAndChaos() -> Bool {
       // 4. Virtual UDP loopback, ephemeral ports, connected peer filtering & virtual UDP peer
       let addrA = ipv4SocketAddr(127, 0, 0, 1, 9201)
       let addrB = ipv4SocketAddr(127, 0, 0, 1, 9202)
-      let udpOk = match (udpBind(addrA), udpBind(addrB), udpBind(ipv4SocketAddr(127, 0, 0, 1, 0))) {
-        (Ok(sockA), Ok(sockB), Ok(sockC)) => {
-          let ephemPortOk = match sockC.getLocalAddress() {
-            Ok(la) => socketAddrPort(la) >= 49152,
-            Err(_) => false
-          }
-          let _ = sockB.connect(addrA)
-          let _ = udpSendTo(sockC, Bytes.fromStr("spoofed-from-c"), addrB)
-          let _ = udpSendTo(sockA, Bytes.fromStr("authentic-from-a"), addrB)
-          let filteredOk = match udpRecvFrom(sockB) {
-            Ok((bs, sender)) => bs.toStr() == "authentic-from-a" && formatSocketAddress(sender) == "127.0.0.1:9201",
-            Err(_) => false
-          }
-          let replyToAOk = udpSendConnected(sockB, Bytes.fromStr("pong-to-a")).isOk() &&
-          (match udpRecvFrom(sockA) {
-              Ok((bs, _)) => bs.toStr() == "pong-to-a",
-              Err(_) => false
-          })
-          let discOk = sockB.disconnect().isOk()
-          let peerUdpAddr = ipv4SocketAddr(10, 10, 0, 53, 5353)
-          let udpPeerOk = udpSendTo(sockB, Bytes.fromStr("rowa.lang"), peerUdpAddr).isOk() &&
-          (match udpRecvFrom(sockB) {
-              Ok((bs, src)) => bs.toStr() == "DNS-UDP:rowa.lang" && formatSocketAddress(src) == "10.10.0.53:5353",
-              Err(_) => false
-          })
-          sockA.drop()
-          sockB.drop()
-          sockC.drop()
-          ephemPortOk && filteredOk && replyToAOk && discOk && udpPeerOk
-        },
-        _ => false
+      let udpOk = match udpBind(addrA) {
+        Err(_) => false,
+        Ok(sA) => sA.use(fn(sockA) => {
+            match udpBind(addrB) {
+              Err(_) => false,
+              Ok(sB) => sB.use(fn(sockB) => {
+                  match udpBind(ipv4SocketAddr(127, 0, 0, 1, 0)) {
+                    Err(_) => false,
+                    Ok(sC) => sC.use(fn(sockC) => {
+                        let ephemPortOk = match sockC.getLocalAddress() {
+                          Ok(la) => socketAddrPort(la) >= 49152,
+                          Err(_) => false
+                        }
+                        let _ = sockB.connect(addrA)
+                        let _ = udpSendTo(sockC, Bytes.fromStr("spoofed-from-c"), addrB)
+                        let _ = udpSendTo(sockA, Bytes.fromStr("authentic-from-a"), addrB)
+                        let filteredOk = match udpRecvFrom(sockB) {
+                          Ok((bs, sender)) => bs.toStr() == "authentic-from-a" && formatSocketAddress(sender) == "127.0.0.1:9201",
+                          Err(_) => false
+                        }
+                        let replyToAOk = udpSendConnected(sockB, Bytes.fromStr("pong-to-a")).isOk() &&
+                        (match udpRecvFrom(sockA) {
+                            Ok((bs, _)) => bs.toStr() == "pong-to-a",
+                            Err(_) => false
+                        })
+                        let discOk = sockB.disconnect().isOk()
+                        let peerUdpAddr = ipv4SocketAddr(10, 10, 0, 53, 5353)
+                        let udpPeerOk = udpSendTo(sockB, Bytes.fromStr("rowa.lang"), peerUdpAddr).isOk() &&
+                        (match udpRecvFrom(sockB) {
+                            Ok((bs, src)) => bs.toStr() == "DNS-UDP:rowa.lang" && formatSocketAddress(src) == "10.10.0.53:5353",
+                            Err(_) => false
+                        })
+                        ephemPortOk && filteredOk && replyToAOk && discOk && udpPeerOk
+                    })
+                  }
+              })
+            }
+        })
       }
 
       localhostOk &&

@@ -3,6 +3,7 @@ import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, texprTy, flattenRow, ppTy, tyHeadKeyOpt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr, finalizeSccRefs, bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr } from "./types.rowa"
 import { CallableSummary, SpawnSoundnessRes, spawnSchemeMetaEq, analyzeSpawnSoundnessExpr } from "./spawn_check.rowa"
+import { checkFnResourceLinearity } from "./resource_check.rowa"
 import { MonoIntrinsicSpec, monoIntrinsicSpecs, finalizeLamRowTails, inferExpr } from "./expr.rowa"
 
 // src/infer/engine.rowa — Tarjan SCCs, Trait Solver, Rigid Contract Validation & Module Inferencer
@@ -617,7 +618,10 @@ fn inferModuleBody(
     },
     { isPub: false, name: "__StreamQueue", tyVars: [], shape: "variant", recordFields: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
     { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__AsyncScope", fields: [] }] },
-    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__TaskHandle", fields: [] }] }
+    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__TaskHandle", fields: [] }] },
+    { isPub: false, name: "__Own", tyVars: [], shape: "variant", recordFields: [], ctors: [] },
+    { isPub: false, name: "__AnyMode", tyVars: [], shape: "variant", recordFields: [], ctors: [] },
+    { isPub: false, name: "__Borrow", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [] }
   ]
   let stdRawArrEnums = if allowStdIntrinsics {
     [
@@ -1596,6 +1600,41 @@ fn inferModuleBody(
   let allKnownTraits = traitMap.values()
   let allKnownImpls = implMap.values()
   let allKnownInherents = inhMap.values()
+
+  // Enforce strict linear WIT resource consumption, Use-After-Drop freedom, and multi-shot boundary safety!
+  let extractArrowParams = fn(t: Ty) => match t { TArrow(ps, _, _) => ps, _ => [] }
+  let extractArrowEffs = fn(t: Ty) => {
+    match t {
+      TArrow(_, _, er) => flattenRow(er).items.fold([], fn(acc, it) => acc.pushUnique(it.label)),
+      _ => []
+    }
+  }
+  let fnTables0 = env.fold({ pTys: Map.empty(), eNms: Map.empty() }, fn(acc, _, ent) => {
+      match ent {
+        EnvPoly(canonNm, sch) => {
+          let efs = sch.spawnEffs.fold(extractArrowEffs(sch.ty), fn(a, e) => a.pushUnique(e))
+          { pTys: acc.pTys.set(canonNm, extractArrowParams(sch.ty)), eNms: acc.eNms.set(canonNm, efs) }
+        },
+        _ => acc
+      }
+  })
+  let fnTables1 = allKnownInherents.fold(fnTables0, fn(acc, inh) => {
+      let efs = inh.scheme.spawnEffs.fold(extractArrowEffs(inh.scheme.ty), fn(a, e) => a.pushUnique(e))
+      { pTys: acc.pTys.set(inh.implFnName, extractArrowParams(inh.scheme.ty)), eNms: acc.eNms.set(inh.implFnName, efs) }
+  })
+  let fnTables = zonedFns.fold(fnTables1, fn(acc, zf) => {
+      let rowEffs = flattenRow(zf.effRow).items.fold([], fn(a, it) => a.pushUnique(it.label))
+      let schEffs = match finalCanonSchemes.get(zf.name) {
+        Some(sch) => sch.spawnEffs.fold(rowEffs, fn(a, e) => a.pushUnique(e)),
+        None => rowEffs
+      }
+      { pTys: acc.pTys.set(zf.name, zf.params.map(fn(p) => p.ty)), eNms: acc.eNms.set(zf.name, schEffs) }
+  })
+  zonedFns.each(fn(zf) => {
+      refSet(st.currSpan, zf.span)
+      checkFnResourceLinearity(fnTables.pTys, fnTables.eNms, allKnownEffects, zf.params, zf.retTy, zf.body)
+  })
+
   let iface = {
     modPath: modPath,
     pubAliases: allKnownAliases.filter(fn(a) => a.isPub),

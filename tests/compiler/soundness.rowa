@@ -395,6 +395,80 @@ fn verifyHostExecCapabilityPlanner(base: Map<String, Result<String, String>>) ->
   } else { () }
 }
 
+fn verifyLinearWitResourceSafety(base: Map<String, Result<String, String>>) -> Unit {
+  let pfx = "import { Opt(..), Result(..), runSt, refNew, refSet } from \"std\"\nimport { Store } from \"tests/unit/wit_demo.wit\"\nimport { Bucket } from \"tests/unit/wit_demo.wit#store\"\n"
+
+  // 4zs-1. Forgotten `.drop()` (unconsumed resource leak)
+  expectCheckErr(base, "4zs-1", "bad_res_leak.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  let _ = b.getItem(\"k\")\n  0\n}\n",
+    ["linear WIT resource 'b' is not consumed"])
+
+  // 4zs-2. Double `.drop()`
+  expectCheckErr(base, "4zs-2", "bad_res_double_drop.rowa",
+    pfx ++ "pub fn bad() -> Unit {\n  let b = Bucket.create(\"a\")\n  b.drop()\n  b.drop()\n}\n",
+    ["cannot use WIT resource 'b' after it has been consumed"])
+
+  // 4zs-3. Use-After-Drop (borrow after `.drop()`)
+  expectCheckErr(base, "4zs-3", "bad_res_use_after_drop.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  b.drop()\n  let _ = b.getItem(\"k\")\n  0\n}\n",
+    ["cannot use WIT resource 'b' after it has been consumed"])
+
+  // 4zs-4. Consumed on only one `if` branch
+  expectCheckErr(base, "4zs-4", "bad_res_branch_mismatch.rowa",
+    pfx ++ "pub fn bad(c: Bool) -> Unit {\n  let b = Bucket.create(\"a\")\n  if c { b.drop() } else { () }\n}\n",
+    ["linear WIT resource 'b' is consumed in one branch of 'if' but not all branches"])
+
+  // 4zs-5a. Dropping a `Borrow<Bucket>` parameter
+  expectCheckErr(base, "4zs-5a", "bad_borrow_drop_param.rowa",
+    pfx ++ "pub fn bad(b: Borrow<Bucket>) -> Unit { b.drop() }\n",
+    ["cannot unify rigid type variable 'Borrow"])
+
+  // 4zs-5b. Dropping a Rank-2 `.use(...)` borrow
+  expectCheckErr(base, "4zs-5b", "bad_use_inner_drop.rowa",
+    pfx ++ "pub fn bad() -> Unit {\n  Bucket.create(\"a\").use(fn(r) => r.drop())\n}\n",
+    ["cannot unify Borrow"])
+
+  // 4zs-6a. Returning a Rank-2 `.use(...)` borrow out of scope
+  expectCheckErr(base, "4zs-6a", "bad_use_return_escape.rowa",
+    pfx ++ "pub fn bad() {\n  Bucket.create(\"a\").use(fn(r) => r)\n}\n",
+    ["borrowed WIT resource cannot escape '.use' scope"])
+
+  // 4zs-6b. Stashing a Rank-2 `.use(...)` borrow into an outer `Ref`
+  expectCheckErr(base, "4zs-6b", "bad_use_ref_escape.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  runSt(fn() => {\n    let slot = refNew(None)\n    Bucket.create(\"a\").use(fn(r) => refSet(slot, Some(r)))\n    0\n  })\n}\n",
+    ["borrowed WIT resource cannot escape '.use' scope"])
+
+  // 4zs-7. Accessing outer owned resource inside `.use(...)` after move
+  expectCheckErr(base, "4zs-7", "bad_use_outer_touch.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  b.use(fn(_) => { let _ = b.getItem(\"k\"); 0 })\n}\n",
+    ["cannot use WIT resource 'b' after it has been consumed"])
+
+  // 4zs-8a. Silent discard via `let _ = ...`
+  expectCheckErr(base, "4zs-8a", "bad_res_let_discard.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  let _ = Bucket.create(\"a\")\n  0\n}\n",
+    ["cannot discard value of type"])
+
+  // 4zs-8b. Silent discard of `Result<Bucket, String>` via `_` pattern
+  expectCheckErr(base, "4zs-8b", "bad_res_pat_discard.rowa",
+    pfx ++ "pub fn bad() -> Int {\n  let r: Result<Bucket, String> = Ok(Bucket.create(\"a\"))\n  match r { _ => 0 }\n}\n",
+    ["cannot discard owned WIT resource"])
+
+  // 4zs-9. Storing owned WIT resource in `let mut`
+  expectCheckErr(base, "4zs-9", "bad_res_let_mut.rowa",
+    pfx ++ "pub fn bad() -> Unit {\n  let mut b = Bucket.create(\"a\")\n  b.drop()\n}\n",
+    ["cannot be stored in a 'let mut' variable"])
+
+  // 4zs-10. Holding an unconsumed owned WIT resource across a multi-shot handler
+  expectCheckErr(base, "4zs-10", "bad_res_multishot.rowa",
+    pfx ++ "effect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    let b = Bucket.create(\"a\")\n    let x = if Amb.flip() { 1 } else { 2 }\n    b.drop()\n    [x]\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+    ["owned WIT resource 'b' cannot be held alive across multi-shot effect"])
+
+  // 4zs-11. Consuming an outer owned WIT resource inside a closure
+  expectCheckErr(base, "4zs-11", "bad_res_closure_drop.rowa",
+    pfx ++ "pub fn bad() -> Unit {\n  let b = Bucket.create(\"a\")\n  [1, 2].each(fn(_) => b.drop())\n}\n",
+    ["cannot consume outer WIT resource 'b' inside a closure"])
+}
+
 fn runAllCompilerSoundnessChecks() -> Unit {
   let loaded = loadBaseCache("std")
   let base = loaded.cache
@@ -808,6 +882,9 @@ fn runAllCompilerSoundnessChecks() -> Unit {
   // 4zr. `HostExec` algebraic effect & unhandled-WIT-import least-privilege Wasmtime capability planner
   verifyHostExecCapabilityPlanner(base)
 
+  // 4zs. Strict linear WIT `resource` ownership, `Borrow<R>`, Rank-2 `.use(...)`, and multi-shot isolation
+  verifyLinearWitResourceSafety(base)
+
   // Post-formatter full typecheck with `std`
   let messy = "import {Eq,Opt} from \"std\"\ntype alias Pair = { x: Int, y: Int }\ntype Tag [ A | B(Int) ]\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { let {x,..}={x:n>>>1,y:2}; let _ = #ok(Tag.A); if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; x + xs.len() + m } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
@@ -816,7 +893,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 84 negative soundness, module encapsulation, ROWA_PATH, HostExec capability, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 98 negative soundness, linear WIT resource, module encapsulation, ROWA_PATH, HostExec capability, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {

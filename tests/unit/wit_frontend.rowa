@@ -32,16 +32,16 @@ fn runBucketWorkflow(k: String) -> Result<Int, String> {
   tryResult(fn() => {
       let args = Environment.getArguments()
       let names = Store.listBuckets()
-      let b = Bucket.create(names[0])
-      let existing = b.getItem(k)
-      let baseScore = match existing {
-        Some(it) => it.score,
-        None => 0
-      }
-      let updated: Item = { key: k, type_: args[0], score: baseScore + 15 }
-      b.putItem(updated).orFail()
-      b.drop()
-      updated.score
+      Bucket.create(names[0]).use(fn(b) => {
+          let existing = b.getItem(k)
+          let baseScore = match existing {
+            Some(it) => it.score,
+            None => 0
+          }
+          let updated: Item = { key: k, type_: args[0], score: baseScore + 15 }
+          b.putItem(updated).orFail()
+          updated.score
+      })
   })
 }
 
@@ -81,7 +81,7 @@ pub fn testWitHttpAndClocksMock() -> String / {} {
     mutateDirectory: false
   }
   let _ = (pf, of, df)
-  let _ = fn(d: Descriptor) => d.stat()
+  let _ = fn(d: Borrow<Descriptor>) => d.stat()
   `${tag}:${elapsed}`
 }
 
@@ -117,8 +117,38 @@ pub fn testWitResourceAndAsyncMock() -> String / {} {
   `${log}|${res.debug()}`
 }
 
+pub fn testWitResourceUseAbortCleanupBool() -> Bool / {} {
+  let mut log = ""
+  let res = handle {
+    handle {
+      runBucketWorkflow("quota-hit")
+    } with {
+      Environment.getArguments() => resume(["rowac-p3"]),
+      Environment.getEnvironment() => resume([]),
+      Environment.getInitialCwd() => resume(Some("/work"))
+    }
+  } with {
+    Store.listBuckets() => resume(["main-bucket"]),
+    Bucket.create(pfx) => {
+      log = log ++ "create(" ++ pfx ++ ");"
+      resume(MockBucket(2))
+    },
+    Bucket.getItem(_, _) => resume(None),
+    Bucket.putItem(_, _) => {
+      log = log ++ "put-err;"
+      resume(Err("quota-exceeded"))
+    },
+    Bucket.drop(_) => {
+      log = log ++ "drop"
+      resume(())
+    }
+  }
+  log == "create(main-bucket);put-err;drop" && res == Err("quota-exceeded")
+}
+
 pub fn testWitFrontendBool() -> Bool / {} {
   testWitDisjointErrorEnums() == "fs:no-entry|cli:io,fs:io|cli:pipe" &&
   testWitHttpAndClocksMock() == "https-post:57" &&
-  testWitResourceAndAsyncMock() == "create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|Ok(42)"
+  testWitResourceAndAsyncMock() == "create(main-bucket);get(alpha);put(alpha:rowac-p3=42);drop|Ok(42)" &&
+  testWitResourceUseAbortCleanupBool()
 }

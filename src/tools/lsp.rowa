@@ -1040,12 +1040,27 @@ fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
                     },
                     _ => ()
                   }
+                  let witResOwnOpt = match hit.ty {
+                    TEnum(rNm, rArgs) => {
+                      if rNm.contains("#") && rArgs.len() == 1 {
+                        Some(match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+                      } else {
+                        None
+                      }
+                    },
+                    _ => None
+                  }
+                  if witResOwnOpt == Some(true) {
+                    let resDisp = ppTy(hit.ty)
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, "use", 2, `((Borrow<${resDisp}>) -> a) -> a`)
+                  } else { () }
                   match tyHeadKeyOpt(hit.ty) {
                     None => (),
                     Some(hk) => {
                       let allInhs = collectAllInherents(analysis)
                       allInhs.each(fn(inh) => {
-                          if inh.headKey == hk && inh.hasSelf {
+                          let hideDropOnBorrow = witResOwnOpt == Some(false) && inh.methodName == "drop"
+                          if inh.headKey == hk && inh.hasSelf && !hideDropOnBorrow {
                             stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, inh.methodName, 2, formatDotMethodDetail(inh.scheme.ty))
                           } else { () }
                       })

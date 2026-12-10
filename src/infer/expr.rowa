@@ -727,6 +727,26 @@ fn inferTraitMethodCall(
   }
 }
 
+fn relaxWitAnyModeParam(st: InferSt, t: Ty) -> Ty {
+  match t {
+    TArray(el) => TArray(relaxWitAnyModeParam(st, el)),
+    TRecord(r) => {
+      let flat = flattenRow(r)
+      let tail0 = match flat.tail { Some(rv) => RVar(rv), None => REmpty }
+      TRecord(flat.items.reverse().fold(tail0, fn(acc, it) => RExtend(it.label, relaxWitAnyModeParam(st, it.ty), acc)))
+    },
+    TEnum(nm, ts) => {
+      let isAnyBorrow = nm.contains("#") && ts.len() == 1 && (match ts[0] { TEnum(mn, _) => mn == "__AnyMode", _ => false })
+      if isAnyBorrow {
+        TEnum(nm, [freshTyVar(st)])
+      } else {
+        TEnum(nm, ts.map(fn(x) => relaxWitAnyModeParam(st, x)))
+      }
+    },
+    _ => t
+  }
+}
+
 pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
   match expr {
     ELitInt(n) => TELitInt(n),
@@ -1148,167 +1168,214 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
     EMethodCall(recvExpr, mName, args) => {
       let tRecv = inferExpr(st, ctx, recvExpr)
       let zRecv = zonkTy(st, texprTy(tRecv))
-      match tyHeadKeyOpt(zRecv) {
-        Some(headKey) => {
-          let sccFnName = "__inh$" ++ headKey ++ "$" ++ mName
-          match ctx.env.get(sccFnName) {
-            Some(EnvScc(monoTy)) => {
-              if ctx.staticInhFns.contains(sccFnName) {
-                fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
-              } else { () }
-              let tFn = TESccFnRef(sccFnName, zonkTy(st, monoTy))
-              match zonkTy(st, monoTy) {
-                TArrow(expPs, _, _) => {
-                  if expPs.len() != 1 + args.len() {
-                    fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
-                  } else {
-                    unifyTy(st, zRecv, expPs[0])
-                    let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
-                    let retTy = freshTyVar(st)
-                    let callEff = freshRowVar(st)
-                    unifyTy(st, monoTy, TArrow([zRecv].concat(tArgs.map(texprTy)), retTy, callEff))
-                    dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
-                    TEApp(tFn, [tRecv].concat(tArgs), zonkRow(st, callEff), zonkTy(st, retTy))
-                  }
-                },
-                _ => fail("internal error: non-arrow inherent SCC method")
-              }
-            },
-            _ => {
-              match ctx.inherents.get(headKey ++ "$" ++ mName) {
-                Some(inh) => {
-                  if !inh.hasSelf {
-                    fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
-                  } else { () }
-                  let inst = instantiateScheme(st, inh.scheme)
-                  match zonkTy(st, inst.ty) {
-                    TArrow(expPs, expRet, expEff) => {
-                      if expPs.len() != 1 + args.len() {
-                        fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
-                      } else {
-                        unifyTy(st, zRecv, expPs[0])
-                        let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
-                        dischargeLocalEffs(st, ctx, ctx.currEff, expEff)
-                        let zFnTy = zonkTy(st, inst.ty)
-                        let tFn = TETopFnRef(
-                          inh.implFnName,
-                          inst.tyArgs.map(fn(t) => zonkTy(st, t)),
-                          inst.rowArgs.map(fn(r) => zonkRow(st, r)),
-                          zFnTy
-                        )
-                        TEApp(tFn, [tRecv].concat(tArgs), zonkRow(st, expEff), zonkTy(st, expRet))
-                      }
-                    },
-                    _ => fail("internal error: non-arrow inherent scheme")
-                  }
-                },
-                None => {
-                  let hits = findTraitsWithMethod(ctx.traits, mName)
-                  if hits.len() == 1 {
-                    inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
-                  } else if hits.len() > 1 {
-                    fail("ambiguous trait method '" ++ mName ++ "' (qualify as 'Trait." ++ mName ++ "(...)')")
-                  } else {
-                    let nomFieldOpt = match zRecv {
-                      TEnum(enName, tyArgs) => {
-                        match ctx.enums.get(enName) {
-                          Some(ei) => {
-                            if ei.shape == "record" && ei.recordFields.contains(mName) {
-                              Some(inferNominalFieldAccess(st, ctx, tRecv, zRecv, ei, tyArgs, mName))
-                            } else {
-                              None
-                            }
-                          },
-                          None => None
-                        }
-                      },
-                      _ => None
-                    }
-                    match nomFieldOpt {
-                      Some(tField) => {
-                        let fTy = zonkTy(st, texprTy(tField))
-                        let tArgs = match fTy {
-                          TArrow(expPs, _, _) => {
-                            if expPs.len() == args.len() {
-                              inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
-                            } else {
-                              args.map(fn(a) => inferExpr(st, ctx, a))
-                            }
-                          },
-                          _ => args.map(fn(a) => inferExpr(st, ctx, a))
-                        }
-                        let retTy = freshTyVar(st)
-                        let callEff = freshRowVar(st)
-                        unifyTy(st, fTy, TArrow(tArgs.map(texprTy), retTy, callEff))
-                        dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
-                        TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
-                      },
-                      None => fail("type error: type '" ++ ppTy(zRecv) ++ "' has no method '" ++ mName ++ "'")
-                    }
-                  }
-                }
+      let witResUseOpt = if mName == "use" {
+        match zRecv {
+          TEnum(resNm, rArgs) => if resNm.contains("#") && rArgs.len() == 1 { Some((resNm, rArgs[0])) } else { None },
+          _ => None
+        }
+      } else {
+        None
+      }
+      match witResUseOpt {
+        Some((resNm, modeTy)) => {
+          if args.len() != 1 {
+            fail(`method 'use' on WIT resource '${ppTy(zRecv)}' expects 1 callback argument, got ${args.len()}`)
+          } else {
+            let zMode = zonkTy(st, modeTy)
+            let isRigidBorrow = match zMode {
+              TVar(vid) => refGet(st.rigidTyVars).has(vid),
+              TEnum(mn, _) => mn != "__Own",
+              _ => true
+            }
+            if isRigidBorrow {
+              fail("cannot call '.use(...)' on borrowed WIT resource '" ++ ppTy(zRecv) ++ "'")
+            } else {
+              unifyTy(st, zMode, TEnum("__Own", []))
+              let hashIdx = resNm.indexOf("#")
+              let canonResEff = resNm.slice(0, hashIdx) ++ "$" ++ resNm.slice(hashIdx + 1, resNm.len())
+              let regId = freshId(st)
+              let regTy = TRegion(regId)
+              let borrowTy = TEnum(resNm, [TEnum("__Borrow", [regTy])])
+              let outerEff = ctx.currEff
+              dischargeLocalEffs(st, ctx, outerEff, RExtend(canonResEff, TUnit, REmpty))
+              let resTy = freshTyVar(st)
+              let tFn = inferAsyncScopeFn(st, ctx, borrowTy, outerEff, resTy, args[0])
+              let zRes = zonkTy(st, resTy)
+              let zOuter = zonkRow(st, outerEff)
+              let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || regionInEnvEntry(st, regId, ent))
+              let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || regionInEffectInfo(st, regId, ei))
+              if regionInTy(regId, zRes) || regionInRow(regId, zOuter) || envEscapes || effEscapes {
+                fail("type error: borrowed WIT resource cannot escape '.use' scope")
+              } else {
+                TEBuiltin("__wit_res_use$" ++ canonResEff, [zonkTExpr(st, tRecv), zonkTExpr(st, tFn)], zRes)
               }
             }
           }
         },
         None => {
-          let isUnknownVar = match zRecv { TVar(_) => true, _ => false }
-          let hits = if isUnknownVar { findTraitsWithMethod(ctx.traits, mName) } else { [] }
-          let structuralTraitHit = match zRecv {
-            TRecord(row) => {
-              let flat = flattenRow(row)
-              if flat.tail.isNone() && !flat.items.any(fn(it) => it.label == mName) {
-                let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
-                    h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Debug"
-                })
-                if autoHits.len() == 1 { Some(autoHits[0]) } else { None }
-              } else {
-                None
-              }
-            },
-            TVariant(row) => {
-              let flat = flattenRow(row)
-              let canClose = match flat.tail {
-                None => true,
-                Some(rv) => !refGet(st.rigidRowVars).has(rv)
-              }
-              if canClose {
-                let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
-                    h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Debug"
-                })
-                if autoHits.len() == 1 {
-                  match flat.tail {
-                    Some(rv) => bindRowVar(st, rv, REmpty),
-                    None => ()
+          match tyHeadKeyOpt(zRecv) {
+            Some(headKey) => {
+              let sccFnName = "__inh$" ++ headKey ++ "$" ++ mName
+              match ctx.env.get(sccFnName) {
+                Some(EnvScc(monoTy)) => {
+                  if ctx.staticInhFns.contains(sccFnName) {
+                    fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
+                  } else { () }
+                  let tFn = TESccFnRef(sccFnName, zonkTy(st, monoTy))
+                  match zonkTy(st, monoTy) {
+                    TArrow(expPs, _, _) => {
+                      if expPs.len() != 1 + args.len() {
+                        fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
+                      } else {
+                        unifyTy(st, zRecv, expPs[0])
+                        let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
+                        let retTy = freshTyVar(st)
+                        let callEff = freshRowVar(st)
+                        unifyTy(st, monoTy, TArrow([zRecv].concat(tArgs.map(texprTy)), retTy, callEff))
+                        dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
+                        TEApp(tFn, [tRecv].concat(tArgs), zonkRow(st, callEff), zonkTy(st, retTy))
+                      }
+                    },
+                    _ => fail("internal error: non-arrow inherent SCC method")
                   }
-                  Some(autoHits[0])
-                } else {
-                  None
+                },
+                _ => {
+                  match ctx.inherents.get(headKey ++ "$" ++ mName) {
+                    Some(inh) => {
+                      if !inh.hasSelf {
+                        fail("associated function '" ++ headKey ++ "." ++ mName ++ "' does not take 'self'; call it as '" ++ headKey ++ "." ++ mName ++ "(...)'")
+                      } else { () }
+                      let inst = instantiateScheme(st, inh.scheme)
+                      match zonkTy(st, inst.ty) {
+                        TArrow(expPs, expRet, expEff) => {
+                          if expPs.len() != 1 + args.len() {
+                            fail(`method '${headKey}.${mName}' expects ${expPs.len() - 1} argument(s), got ${args.len()}`)
+                          } else {
+                            unifyTy(st, zRecv, expPs[0])
+                            let tArgs = inferArgsWithHintsLoop(st, ctx, args, expPs.drop(1), 0, [])
+                            dischargeLocalEffs(st, ctx, ctx.currEff, expEff)
+                            let zFnTy = zonkTy(st, inst.ty)
+                            let tFn = TETopFnRef(
+                              inh.implFnName,
+                              inst.tyArgs.map(fn(t) => zonkTy(st, t)),
+                              inst.rowArgs.map(fn(r) => zonkRow(st, r)),
+                              zFnTy
+                            )
+                            TEApp(tFn, [tRecv].concat(tArgs), zonkRow(st, expEff), zonkTy(st, expRet))
+                          }
+                        },
+                        _ => fail("internal error: non-arrow inherent scheme")
+                      }
+                    },
+                    None => {
+                      let hits = findTraitsWithMethod(ctx.traits, mName)
+                      if hits.len() == 1 {
+                        inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
+                      } else if hits.len() > 1 {
+                        fail("ambiguous trait method '" ++ mName ++ "' (qualify as 'Trait." ++ mName ++ "(...)')")
+                      } else {
+                        let nomFieldOpt = match zRecv {
+                          TEnum(enName, tyArgs) => {
+                            match ctx.enums.get(enName) {
+                              Some(ei) => {
+                                if ei.shape == "record" && ei.recordFields.contains(mName) {
+                                  Some(inferNominalFieldAccess(st, ctx, tRecv, zRecv, ei, tyArgs, mName))
+                                } else {
+                                  None
+                                }
+                              },
+                              None => None
+                            }
+                          },
+                          _ => None
+                        }
+                        match nomFieldOpt {
+                          Some(tField) => {
+                            let fTy = zonkTy(st, texprTy(tField))
+                            let tArgs = match fTy {
+                              TArrow(expPs, _, _) => {
+                                if expPs.len() == args.len() {
+                                  inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
+                                } else {
+                                  args.map(fn(a) => inferExpr(st, ctx, a))
+                                }
+                              },
+                              _ => args.map(fn(a) => inferExpr(st, ctx, a))
+                            }
+                            let retTy = freshTyVar(st)
+                            let callEff = freshRowVar(st)
+                            unifyTy(st, fTy, TArrow(tArgs.map(texprTy), retTy, callEff))
+                            dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
+                            TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+                          },
+                          None => fail("type error: type '" ++ ppTy(zRecv) ++ "' has no method '" ++ mName ++ "'")
+                        }
+                      }
+                    }
+                  }
                 }
-              } else {
-                None
               }
             },
-            _ => None
-          }
-          if isUnknownVar && hits.len() == 1 {
-            inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
-          } else if isUnknownVar && hits.len() > 1 {
-            fail("ambiguous trait method '" ++ mName ++ "' on type variable; qualify as 'Trait." ++ mName ++ "(...)'")
-          } else {
-            match structuralTraitHit {
-              Some(sh) => inferTraitMethodCall(st, ctx, sh.tr, sh.m, Some(tRecv), args),
-              None => {
-                let fieldTy = freshTyVar(st)
-                let restRow = freshRowVar(st)
-                unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
-                let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
-                let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
-                let retTy = freshTyVar(st)
-                let callEff = freshRowVar(st)
-                unifyTy(st, zonkTy(st, fieldTy), TArrow(tArgs.map(texprTy), retTy, callEff))
-                dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
-                TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+            None => {
+              let isUnknownVar = match zRecv { TVar(_) => true, _ => false }
+              let hits = if isUnknownVar { findTraitsWithMethod(ctx.traits, mName) } else { [] }
+              let structuralTraitHit = match zRecv {
+                TRecord(row) => {
+                  let flat = flattenRow(row)
+                  if flat.tail.isNone() && !flat.items.any(fn(it) => it.label == mName) {
+                    let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
+                        h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Debug"
+                    })
+                    if autoHits.len() == 1 { Some(autoHits[0]) } else { None }
+                  } else {
+                    None
+                  }
+                },
+                TVariant(row) => {
+                  let flat = flattenRow(row)
+                  let canClose = match flat.tail {
+                    None => true,
+                    Some(rv) => !refGet(st.rigidRowVars).has(rv)
+                  }
+                  if canClose {
+                    let autoHits = findTraitsWithMethod(ctx.traits, mName).filter(fn(h) => {
+                        h.tr.name == "Eq" || h.tr.name == "Ord" || h.tr.name == "Debug"
+                    })
+                    if autoHits.len() == 1 {
+                      match flat.tail {
+                        Some(rv) => bindRowVar(st, rv, REmpty),
+                        None => ()
+                      }
+                      Some(autoHits[0])
+                    } else {
+                      None
+                    }
+                  } else {
+                    None
+                  }
+                },
+                _ => None
+              }
+              if isUnknownVar && hits.len() == 1 {
+                inferTraitMethodCall(st, ctx, hits[0].tr, hits[0].m, Some(tRecv), args)
+              } else if isUnknownVar && hits.len() > 1 {
+                fail("ambiguous trait method '" ++ mName ++ "' on type variable; qualify as 'Trait." ++ mName ++ "(...)'")
+              } else {
+                match structuralTraitHit {
+                  Some(sh) => inferTraitMethodCall(st, ctx, sh.tr, sh.m, Some(tRecv), args),
+                  None => {
+                    let fieldTy = freshTyVar(st)
+                    let restRow = freshRowVar(st)
+                    unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
+                    let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
+                    let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
+                    let retTy = freshTyVar(st)
+                    let callEff = freshRowVar(st)
+                    unifyTy(st, zonkTy(st, fieldTy), TArrow(tArgs.map(texprTy), retTy, callEff))
+                    dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
+                    TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
+                  }
+                }
               }
             }
           }
@@ -1428,7 +1495,11 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
               })
               let expFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
               let tArgs = inferArgsWithHintsLoop(st, ctx, args, expFields, 0, [])
-              let resTy = zonkTy(st, TEnum(eInfo.name, inst.instArgs))
+              let resTy = if eInfo.name.contains("#") && eInfo.tyVars.len() == 1 {
+                TEnum(eInfo.name, [TEnum("__Own", [])])
+              } else {
+                zonkTy(st, TEnum(eInfo.name, inst.instArgs))
+              }
               TEEnumCtor(eInfo.name, ctorName, tArgs, resTy)
             }
           }
@@ -1492,7 +1563,7 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             })
             let tm = opInfo.tyVars.fold(effInst.tm, fn(m, tv) => m.set(tv, freshTyVar(st)))
             let rm = opInfo.rowVars.fold(Map.empty(), fn(m, rv) => m.set(rv, freshRowVar(st)))
-            let instParams = opInfo.paramTys.map(fn(pt) => substVarsTy(tm, rm, pt))
+            let instParams = opInfo.paramTys.map(fn(pt) => relaxWitAnyModeParam(st, substVarsTy(tm, rm, pt)))
             let instRet = substVarsTy(tm, rm, opInfo.retTy)
             let tArgs = inferArgsWithHintsLoop(st, ctx, args, instParams, 0, [])
             let restEff = freshRowVar(st)

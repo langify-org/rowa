@@ -1187,7 +1187,12 @@ pub fn canonWitResEffectName(ifaceCanonId: String, rowaResName: String) -> Strin
   ifaceCanonId ++ "$" ++ rowaResName
 }
 
-pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, wt: WitTy) -> TyExpr {
+pub fn witTyToRowaTyExprWithBorrowMode(
+  ifaceCanonId: String,
+  localKnownTypes: Array<String>,
+  forEffectOp: Bool,
+  wt: WitTy
+) -> TyExpr {
   match wt {
     WTBool => TyCon("Bool"),
     WTU8 | WTS8 | WTU16 | WTS16 | WTU32 | WTS32 | WTChar => TyCon("Int"),
@@ -1197,46 +1202,58 @@ pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, w
     WTList(inner) => {
       match inner {
         WTU8 => TyCon("Bytes"),
-        _ => TyApp("Array", [witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, inner)])
+        _ => TyApp("Array", [witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, inner)])
       }
     },
-    WTOption(inner) => TyApp("Opt", [witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, inner)]),
+    WTOption(inner) => TyApp("Opt", [witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, inner)]),
     WTResult(okOpt, errOpt) => {
       let okTe = match okOpt {
-        Some(t) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, t),
+        Some(t) => witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, t),
         None => TyCon("Unit")
       }
       let errTe = match errOpt {
-        Some(e) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, e),
+        Some(e) => witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, e),
         None => TyCon("Unit")
       }
       TyApp("Result", [okTe, errTe])
     },
     WTTuple(elems) => {
       let fs = elems.mapIdx(fn(idx, el) => {
-          { label: `_${idx}`, ty: witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, el) }
+          { label: `_${idx}`, ty: witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, el) }
       })
       TyRecord(fs, None)
     },
     WTFuture(innerOpt) => {
       let t = match innerOpt {
-        Some(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
+        Some(x) => witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, x),
         None => TyCon("Unit")
       }
       TyApp("Future", [t])
     },
     WTStream(innerOpt) => {
       let t = match innerOpt {
-        Some(x) => witTyToRowaTyExpr(ifaceCanonId, localKnownTypes, x),
+        Some(x) => witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, forEffectOp, x),
         None => TyCon("Unit")
       }
       TyApp("Stream", [t])
     },
-    WTOwn(rNm) | WTBorrow(rNm) => {
+    WTOwn(rNm) => {
       if localKnownTypes.contains(rNm) {
         TyCon(canonWitTypeName(ifaceCanonId, rNm))
       } else {
         TyCon(rNm)
+      }
+    },
+    WTBorrow(rNm) => {
+      let baseCon = if localKnownTypes.contains(rNm) {
+        TyCon(canonWitTypeName(ifaceCanonId, rNm))
+      } else {
+        TyCon(rNm)
+      }
+      if forEffectOp {
+        TyApp("__AnyBorrow", [baseCon])
+      } else {
+        TyApp("Borrow", [baseCon])
       }
     },
     WTNamed(nm) => {
@@ -1249,4 +1266,12 @@ pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, w
       }
     }
   }
+}
+
+pub fn witTyToRowaTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, wt: WitTy) -> TyExpr {
+  witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, false, wt)
+}
+
+pub fn witTyToRowaEffectOpTyExpr(ifaceCanonId: String, localKnownTypes: Array<String>, wt: WitTy) -> TyExpr {
+  witTyToRowaTyExprWithBorrowMode(ifaceCanonId, localKnownTypes, true, wt)
 }

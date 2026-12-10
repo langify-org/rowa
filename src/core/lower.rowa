@@ -388,6 +388,93 @@ fn lowerTPat(pat: TPat) -> CorePat {
   }
 }
 
+fn findFailInRow(r: Row) -> Opt<{ effName: String, errTy: Ty }> / {} {
+  let flat = flattenRow(r)
+  match flat.items.find(fn(it) => it.label == "Fail" || it.label.endsWith("$Fail")) {
+    None => None,
+    Some(hit) => {
+      let errTy = match hit.ty {
+        TEnum(an, aArgs) => if an == "$args" && aArgs.len() == 1 { aArgs[0] } else { hit.ty },
+        other => other
+      }
+      Some({ effName: hit.label, errTy: errTy })
+    }
+  }
+}
+
+fn lowerWitResUse(canonResEff: String, cRecv: CoreExpr, cFn: CoreExpr, resTy: Ty) -> CoreExpr / { State<Int> } {
+  let recvTy = coreExprTy(cRecv)
+  let fnEff = match coreExprTy(cFn) {
+    TArrow(_, _, ef) => ef,
+    _ => REmpty
+  }
+  let resVar = freshCoreVar("__use_res")
+  let callExpr = CApp(cFn, [CVar(resVar, recvTy)], fnEff, resTy)
+  let dropExpr = CPerform(canonResEff, "drop", [CVar(resVar, recvTy)], TUnit)
+  match findFailInRow(fnEff) {
+    None => {
+      let valVar = freshCoreVar("__use_val")
+      let dropVar = freshCoreVar("__use_drop")
+      CLet(
+        resVar,
+        cRecv,
+        recvTy,
+        CLet(
+          valVar,
+          callExpr,
+          resTy,
+          CLet(dropVar, dropExpr, TUnit, CVar(valVar, resTy), resTy),
+          resTy
+        ),
+        resTy
+      )
+    },
+    Some(fl) => {
+      let outVarTy = TVariant(RExtend("ok", resTy, RExtend("err", fl.errTy, REmpty)))
+      let outVar = freshCoreVar("__use_out")
+      let errParam = freshCoreVar("__use_err")
+      let okPatVar = freshCoreVar("__use_ok")
+      let errPatVar = freshCoreVar("__use_fe")
+      let d1 = freshCoreVar("__use_d1")
+      let d2 = freshCoreVar("__use_d2")
+      let handled = CHandle(
+        [fl.effName],
+        CVariant("ok", callExpr, outVarTy),
+        [
+          CClause(
+            fl.effName,
+            "fail",
+            [],
+            [],
+            [{ name: errParam, ty: fl.errTy }],
+            outVarTy,
+            CVariant("err", CVar(errParam, fl.errTy), outVarTy)
+          )
+        ],
+        fnEff,
+        outVarTy
+      )
+      let dispatch = CMatch(
+        CVar(outVar, outVarTy),
+        [
+          {
+            pat: CPVariant(outVarTy, "ok", CPVar(okPatVar, resTy), resTy),
+            guard: None,
+            body: CLet(d1, dropExpr, TUnit, CVar(okPatVar, resTy), resTy)
+          },
+          {
+            pat: CPVariant(outVarTy, "err", CPVar(errPatVar, fl.errTy), fl.errTy),
+            guard: None,
+            body: CLet(d2, dropExpr, TUnit, CPerform(fl.effName, "fail", [CVar(errPatVar, fl.errTy)], resTy), resTy)
+          }
+        ],
+        resTy
+      )
+      CLet(resVar, cRecv, recvTy, CLet(outVar, handled, outVarTy, dispatch, resTy), resTy)
+    }
+  }
+}
+
 fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
   match expr {
     TELitInt(n) => CLit(CLInt(n)),
@@ -399,7 +486,14 @@ fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
     TELocalVar(x, t) => CVar(x, t),
     TESccFnRef(name, _) => fail(`core elaboration internal error: unfinalized sccFnRef '${name}'`),
     TETopFnRef(f, ts, rs, t) => CTopFn(f, ts, rs, t),
-    TEBuiltin(bName, args, t) => CPrim(primOpFromBuiltinName(bName), args.map(lowerTExpr), t),
+    TEBuiltin(bName, args, t) => {
+      if bName.startsWith("__wit_res_use$") && args.len() == 2 {
+        let canonResEff = bName.slice(14, bName.len())
+        lowerWitResUse(canonResEff, lowerTExpr(args[0]), lowerTExpr(args[1]), t)
+      } else {
+        CPrim(primOpFromBuiltinName(bName), args.map(lowerTExpr), t)
+      }
+    },
     TEUnaryNeg(x) => CPrim(PNeg, [lowerTExpr(x)], texprTy(x)),
     TEUnaryNot(x) => CPrim(PNot, [lowerTExpr(x)], TBool),
     TEBinOp(op, l, r, t) => CPrim(PBin(op), [lowerTExpr(l), lowerTExpr(r)], t),
@@ -726,6 +820,188 @@ pub fn insertScopedMasksCore(cprog: CoreProgram) -> CoreProgram {
   })
 }
 
+fn eraseWitResRow(r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(v) => RVar(v),
+    RExtend(lbl, ty, tl) => RExtend(lbl, eraseWitResTy(ty), eraseWitResRow(tl))
+  }
+}
+
+fn eraseWitResTy(t: Ty) -> Ty / {} {
+  match t {
+    TArray(el) => TArray(eraseWitResTy(el)),
+    TRef(h, inner) => TRef(eraseWitResTy(h), eraseWitResTy(inner)),
+    TEnum(nm, args) => {
+      if nm == "__Own" || nm == "__AnyMode" || nm == "__Borrow" {
+        TUnit
+      } else if nm.contains("#") && args.len() == 1 {
+        TEnum(nm, [])
+      } else {
+        TEnum(nm, args.map(eraseWitResTy))
+      }
+    },
+    TArrow(ps, ret, eff) => TArrow(ps.map(eraseWitResTy), eraseWitResTy(ret), eraseWitResRow(eff)),
+    TRecord(r) => TRecord(eraseWitResRow(r)),
+    TVariant(r) => TVariant(eraseWitResRow(r)),
+    other => other
+  }
+}
+
+fn collectCoreExprTyVars(e: CoreExpr, acc0: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } / {} {
+  match e {
+    CLit(_) => acc0,
+    CVar(_, t) | CMutGet(_, t) => collectVarsTy(t, acc0),
+    CTopFn(_, ts, rs, t) => {
+      let a1 = ts.fold(collectVarsTy(t, acc0), fn(a, x) => collectVarsTy(x, a))
+      rs.fold(a1, fn(a, r) => collectVarsTy(TRecord(r), a))
+    },
+    CPrim(_, args, t) | CEnum(_, _, args, t) | CPerform(_, _, args, t) => {
+      args.fold(collectVarsTy(t, acc0), fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CLet(_, l, vt, r, t) | CLetMut(_, l, vt, r, t) => {
+      collectCoreExprTyVars(r, collectCoreExprTyVars(l, collectVarsTy(vt, collectVarsTy(t, acc0))))
+    },
+    CMutSet(_, x, t) | CField(x, _, t) | CVariant(_, x, t) | CResume(x, t) | CMask(_, x, t) => {
+      collectCoreExprTyVars(x, collectVarsTy(t, acc0))
+    },
+    CIf(c, tb, eb, t) => {
+      collectCoreExprTyVars(eb, collectCoreExprTyVars(tb, collectCoreExprTyVars(c, collectVarsTy(t, acc0))))
+    },
+    CLam(ps, b, eff, t) => {
+      let a1 = ps.fold(collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)), fn(a, p) => collectVarsTy(p.ty, a))
+      collectCoreExprTyVars(b, a1)
+    },
+    CApp(f, args, eff, t) => {
+      let a1 = collectCoreExprTyVars(f, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)))
+      args.fold(a1, fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CRecLit(fs, t) => fs.fold(collectVarsTy(t, acc0), fn(a, f) => collectCoreExprTyVars(f.expr, a)),
+    CRecUpdate(b, fs, t) => {
+      fs.fold(collectCoreExprTyVars(b, collectVarsTy(t, acc0)), fn(a, f) => collectCoreExprTyVars(f.expr, a))
+    },
+    CMatch(s, arms, t) => {
+      arms.fold(collectCoreExprTyVars(s, collectVarsTy(t, acc0)), fn(a, arm) => {
+          let a1 = match arm.guard { Some(g) => collectCoreExprTyVars(g, a), None => a }
+          collectCoreExprTyVars(arm.body, a1)
+      })
+    },
+    CTraitCall(_, _, stTy, exTys, rArgs, args, eff, t) => {
+      let a1 = exTys.fold(collectVarsTy(stTy, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0))), fn(a, x) => collectVarsTy(x, a))
+      let a2 = rArgs.fold(a1, fn(a, r) => collectVarsTy(TRecord(r), a))
+      args.fold(a2, fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CHandle(_, b, cs, eff, t) => {
+      let a1 = collectCoreExprTyVars(b, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)))
+      cs.fold(a1, fn(a, cl) => {
+          match cl {
+            CClause(_, _, _, _, ps, ort, cb) => {
+              let a2 = ps.fold(collectVarsTy(ort, a), fn(acc, p) => collectVarsTy(p.ty, acc))
+              collectCoreExprTyVars(cb, a2)
+            }
+          }
+      })
+    }
+  }
+}
+
+fn mapEraseWitResCoreExpr(keepMasks: Map<String, Array<Bool>>, expr: CoreExpr) -> CoreExpr / {} {
+  match expr {
+    CTopFn(f, ts, rs, t) => {
+      let ts1 = ts.map(eraseWitResTy)
+      let rs1 = rs.map(eraseWitResRow)
+      let keptTs = match keepMasks.get(f) {
+        Some(km) => {
+          if km.len() == ts1.len() {
+            let mut out: Array<Ty> = []
+            ts1.eachIdx(fn(i, x) => if km[i] { out = out.push(x) } else { () })
+            out
+          } else {
+            ts1
+          }
+        },
+        None => ts1
+      }
+      CTopFn(f, keptTs, rs1, eraseWitResTy(t))
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(x) => mapEraseWitResCoreExpr(keepMasks, x),
+        fn(p) => mapTypesCorePat(eraseWitResTy, p),
+        eraseWitResTy,
+        eraseWitResRow,
+        other
+      )
+    }
+  }
+}
+
+fn eraseWitResModesCore(cprog: CoreProgram) -> CoreProgram / {} {
+  let enums1 = cprog.enums.fold([], fn(acc, en) => {
+      if en.name == "__Own" || en.name == "__AnyMode" || en.name == "__Borrow" {
+        acc
+      } else if en.name.contains("#") && en.tyVars.len() == 1 {
+        acc.push({
+            ...en,
+            tyVars: [],
+            ctors: en.ctors.map(fn(c) => { ...c, fields: c.fields.map(eraseWitResTy) })
+        })
+      } else {
+        acc.push({
+            ...en,
+            ctors: en.ctors.map(fn(c) => { ...c, fields: c.fields.map(eraseWitResTy) })
+        })
+      }
+  })
+  let effs1 = cprog.effects.map(fn(ei) => {
+      {
+        ...ei,
+        ops: ei.ops.map(fn(op) => {
+            { ...op, paramTys: op.paramTys.map(eraseWitResTy), retTy: eraseWitResTy(op.retTy) }
+        })
+      }
+  })
+  let impls1 = cprog.impls.map(fn(imp) => { ...imp, targetTy: eraseWitResTy(imp.targetTy) })
+
+  // Pass 1: erase types across all function headers and bodies, then compute phantom `tyVars` masks
+  let preErasedFns = cprog.fns.map(fn(f) => {
+      {
+        ...f,
+        params: f.params.map(fn(p) => { name: p.name, ty: eraseWitResTy(p.ty) }),
+        retTy: eraseWitResTy(f.retTy),
+        effRow: eraseWitResRow(f.effRow),
+        body: mapEraseWitResCoreExpr(Map.empty(), f.body)
+      }
+  })
+  let keepMasks = preErasedFns.fold(Map.empty(), fn(m, f) => {
+      let keepAll = f.name.startsWith("__impl$")
+      let used0 = collectVarsTy(TArrow(f.params.map(fn(p) => p.ty), f.retTy, f.effRow), { tvs: [], rvs: [] })
+      let used1 = f.constraints.fold(used0, fn(a, c) => { tvs: a.tvs.pushUnique(c.tyVar), rvs: a.rvs })
+      let used = collectCoreExprTyVars(f.body, used1)
+      let km = f.tyVars.map(fn(tv) => keepAll || used.tvs.contains(tv))
+      m.set(f.name, km)
+  })
+  let fns1 = preErasedFns.map(fn(f) => {
+      let km = keepMasks.getOr(f.name, f.tyVars.map(fn(_) => true))
+      let mut keptTvs: Array<Int> = []
+      f.tyVars.eachIdx(fn(i, tv) => if km[i] { keptTvs = keptTvs.push(tv) } else { () })
+      let keptCs = f.constraints.filter(fn(c) => keptTvs.contains(c.tyVar))
+      {
+        ...f,
+        tyVars: keptTvs,
+        constraints: keptCs,
+        body: mapEraseWitResCoreExpr(keepMasks, f.body)
+      }
+  })
+  {
+    ...cprog,
+    enums: enums1,
+    effects: effs1,
+    impls: impls1,
+    fns: fns1
+  }
+}
+
 pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
   let implMap = tprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
   let rawCore = withReader(ElabEnv(implMap), fn() => {
@@ -755,7 +1031,7 @@ pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
           }
       })
   })
-  insertScopedMasksCore(stripSlackRowVarsCore(rawCore))
+  insertScopedMasksCore(stripSlackRowVarsCore(eraseWitResModesCore(rawCore)))
 }
 
 // --- Deterministic Core IR JSON Serializer (`rowac dump-core` -> Lean 4 Certifier & Evaluator) ---

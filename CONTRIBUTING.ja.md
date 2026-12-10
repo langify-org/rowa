@@ -14,7 +14,7 @@
 ├── docs/                         # 領域別の設計と信頼境界 (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
-├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (28 モジュール, Layer 0 -> Layer 7 単方向 DAG)
+├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (29 モジュール, Layer 0 -> Layer 7 単方向 DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag エフェクト, デマングラ
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
 │   │   ├── syntax.rowa
@@ -23,6 +23,7 @@
 │   │   ├── types.rowa            #   型・行表現, O(1) Union-Find 単一化, 汎用 AST 写像
 │   │   ├── exhaustiveness.rowa   #   パターン推論, Maranget 網羅性検査
 │   │   ├── spawn_check.rowa      #   2 層エフェクトフロー解析, 1-shot `spawn` 線形性検査
+│   │   ├── resource_check.rowa   #   厳格線形 WIT `resource` 所有権・multi-shot 境界検査
 │   │   ├── expr.rowa             #   式・呼び出し・Rank-2 リージョン・ハンドラ推論
 │   │   └── engine.rowa           #   トレイト制約解決・剛直性検査・モジュール SCC 推論エンジン
 │   ├── wit/                      # Layer 3: WIT フロントエンドとモジュール DAG ローダ

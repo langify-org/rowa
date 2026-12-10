@@ -20,6 +20,7 @@
 
 - 独自 FFI（`extern fn`、`extern effect`）および暗黙のホスト権限を持たない。
 - `world` を持たないモジュールは Pure Core WebAssembly 3.0 へ、`world` を持つルートは標準 WebAssembly Component へ直接コンパイルする。
+- WIT `resource` ハンドルの所有（`R`）と借用（`Borrow<R>` および Rank-2 スコープ `res.use(fn(r) => ...)`）に厳格な線形消費規則を課し、ライフタイム記法なしで `drop` 忘れ・Use-After-Drop・二重 `drop`・multi-shot 再開を跨ぐ保持をコンパイル時に遮断する。
 
 ### エフェクトによる純粋仮想化
 
