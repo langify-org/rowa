@@ -31,6 +31,7 @@ inductive DumpTy where
   | ref     (region inner : DumpTy)
   | enumTy  (name : String) (args : List DumpTy)
   | arrow   (params : List DumpTy) (ret : DumpTy) (eff : DumpRow DumpTy)
+  | forallTy (tyVars : List Int) (params : List DumpTy) (ret : DumpTy) (eff : DumpRow DumpTy)
   | record  (row : DumpRow DumpTy)
   | variant (row : DumpRow DumpTy)
   deriving Repr, Inhabited
@@ -90,6 +91,8 @@ inductive DumpExpr where
               (outerEff : DumpRow DumpTy) (ty : DumpTy)
   | resume    (arg : DumpExpr) (ty : DumpTy)
   | mask      (eff : String) (body : DumpExpr) (ty : DumpTy)
+  | tyLam     (tyVars : List Int) (body : DumpExpr) (ty : DumpTy)
+  | tyApp     (expr : DumpExpr) (tyArgs : List DumpTy) (ty : DumpTy)
   deriving Repr, Inhabited
 
 abbrev DumpClause := DumpClauseOf DumpExpr
@@ -242,6 +245,12 @@ mutual
             let ret ← parseTy fuel' (← jField j "ret")
             let eff ← parseRow fuel' (← jField j "eff")
             return .arrow ps ret eff
+        | "forall" =>
+            let qs ← mapMList Json.getInt? (← jArr j "tyVars")
+            let ps ← mapMList (parseTy fuel') (← jArr j "params")
+            let ret ← parseTy fuel' (← jField j "ret")
+            let eff ← parseRow fuel' (← jField j "eff")
+            return .forallTy qs ps ret eff
         | "record" => return .record (← parseRow fuel' (← jField j "row"))
         | "variant" => return .variant (← parseRow fuel' (← jField j "row"))
         | other => .error s!"unknown type tag '{other}'"
@@ -449,6 +458,16 @@ def parseExpr (fuel : Nat) (j : Json) : Except String DumpExpr :=
           let body ← parseExpr fuel' (← jField j "body")
           let t ← parseTy fuel' (← jField j "ty")
           return .mask ef body t
+      | "ty_lam" =>
+          let qs ← mapMList Json.getInt? (← jArr j "tyVars")
+          let body ← parseExpr fuel' (← jField j "body")
+          let t ← parseTy fuel' (← jField j "ty")
+          return .tyLam qs body t
+      | "ty_app" =>
+          let poly ← parseExpr fuel' (← jField j "expr")
+          let ts ← mapMList (parseTy fuel') (← jArr j "tyArgs")
+          let t ← parseTy fuel' (← jField j "ty")
+          return .tyApp poly ts t
       | other => .error s!"unknown expr tag '{other}'"
 
 def parseDumpProgram (rawJson : String) : Except String DumpProgram := do

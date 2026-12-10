@@ -36,7 +36,7 @@ fn collectMaskedEffsExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
     CMask(en, x, _) => collectMaskedEffsExpr(x, acc.pushUnique(en)),
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => {
       collectMaskedEffsExpr(x, acc)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -82,7 +82,7 @@ fn coreClauseCanAbort(e: CoreExpr) -> Bool {
 fn collectDeepSeedExpr(maskedEffs: Array<String>, e: CoreExpr, acc: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => {
       collectDeepSeedExpr(maskedEffs, x, acc)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -149,7 +149,7 @@ fn thunkArgHasOpenClosureCall(arg: CoreExpr) -> Bool {
 fn exprHasOpenClosureCall(e: CoreExpr) -> Bool {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) => false,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CMask(_, x, _) => exprHasOpenClosureCall(x),
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CMask(_, x, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => exprHasOpenClosureCall(x),
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => exprHasOpenClosureCall(l) || exprHasOpenClosureCall(r),
     CIf(c, tb, eb, _) => exprHasOpenClosureCall(c) || exprHasOpenClosureCall(tb) || exprHasOpenClosureCall(eb),
     CApp(f, args, callEff, _) => {
@@ -214,7 +214,7 @@ fn handleNeedsDeepPromotion(deep: Array<String>, body: CoreExpr, cs: Array<CoreC
 fn expandDeepHandlesExpr(e: CoreExpr, deep: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => deep,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => {
       expandDeepHandlesExpr(x, deep)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -332,7 +332,7 @@ fn isAtMostOneShotLinearClause(e: CoreExpr) -> Bool {
 fn collectMultiShotSeedExpr(e: CoreExpr, acc: Array<String>) -> Array<String> {
   match e {
     CLit(_) | CVar(_, _) | CMutGet(_, _) | CTopFn(_, _, _, _) => acc,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => {
       collectMultiShotSeedExpr(x, acc)
     },
     CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
@@ -462,7 +462,7 @@ pub fn cpsTyByEffs(deepEffs: Array<String>, t: Ty) -> Ty {
       TEnum(n, as) => TEnum(n, as.map(fn(a) => cpsTyByEffs(deepEffs, a))),
       TRecord(r) => TRecord(cpsRowByEffs(deepEffs, r)),
       TVariant(r) => TVariant(cpsRowByEffs(deepEffs, r)),
-      TArrow(ps, ret, eff) => {
+      TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => {
         if ps.len() > 0 && isKClosureTy(ps[ps.len() - 1]) {
           t
         } else {

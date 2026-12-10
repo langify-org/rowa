@@ -15,7 +15,7 @@ import {
 import {
   PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..),
   CoreFnDecl, CoreProgram,
-  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr,
+  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr, substVarsCoreExpr,
   closeTy, closeRow, canonRowFields, isPhantomLocalEff, zipSubstTyMap, zipSubstRowMap
 } from "./ir.rowa"
 
@@ -559,7 +559,9 @@ fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
       CHandle(efs, lowerTExpr(body), cs1, outEff, t)
     },
     TEResume(arg, t) => CResume(lowerTExpr(arg), t),
-    TEMask(ef, body, t) => CMask(ef, lowerTExpr(body), t)
+    TEMask(ef, body, t) => CMask(ef, lowerTExpr(body), t),
+    TETyLam(qs, body, t) => CTyLam(qs, lowerTExpr(body), t),
+    TETyApp(poly, ts, t) => CTyApp(lowerTExpr(poly), ts, t)
   }
 }
 
@@ -737,7 +739,8 @@ fn computeOpenCallMasks(activeEff: Row, calleeEff: Row) -> Array<String> {
 
 fn isTrivialMaskOperand(e: CoreExpr) -> Bool {
   match e {
-    CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) => true,
+    CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) | CTyLam(_, _, _) => true,
+    CTyApp(inner, _, _) => isTrivialMaskOperand(inner),
     _ => false
   }
 }
@@ -870,6 +873,9 @@ fn eraseWitResTy(t: Ty) -> Ty / {} {
       }
     },
     TArrow(ps, ret, eff) => TArrow(ps.map(eraseWitResTy), eraseWitResTy(ret), eraseWitResRow(eff)),
+    TForall(qs, ps, ret, eff) => {
+      TForall(qs, ps.map(eraseWitResTy), eraseWitResTy(ret), eraseWitResRow(eff))
+    },
     TRecord(r) => TRecord(eraseWitResRow(r)),
     TVariant(r) => TVariant(eraseWitResRow(r)),
     other => other
@@ -892,6 +898,16 @@ fn collectCoreExprTyVars(e: CoreExpr, acc0: { tvs: Array<Int>, rvs: Array<Int> }
     },
     CMutSet(_, x, t) | CField(x, _, t) | CVariant(_, x, t) | CResume(x, t) | CMask(_, x, t) => {
       collectCoreExprTyVars(x, collectVarsTy(t, acc0))
+    },
+    CTyLam(qs, b, t) => {
+      let sub = collectCoreExprTyVars(b, collectVarsTy(t, { tvs: [], rvs: [] }))
+      let tvs1 = sub.tvs.fold(acc0.tvs, fn(ts, v) => if qs.contains(v) { ts } else { ts.pushUnique(v) })
+      let rvs1 = sub.rvs.fold(acc0.rvs, fn(rs, rv) => rs.pushUnique(rv))
+      { tvs: tvs1, rvs: rvs1 }
+    },
+    CTyApp(x, ts, t) => {
+      let a1 = ts.fold(collectVarsTy(t, acc0), fn(a, ty) => collectVarsTy(ty, a))
+      collectCoreExprTyVars(x, a1)
     },
     CIf(c, tb, eb, t) => {
       collectCoreExprTyVars(eb, collectCoreExprTyVars(tb, collectCoreExprTyVars(c, collectVarsTy(t, acc0))))
@@ -964,6 +980,60 @@ fn mapEraseWitResCoreExpr(keepMasks: Map<String, Array<Bool>>, expr: CoreExpr) -
   }
 }
 
+fn closeUnboundBodyRow(boundTvs: Array<Int>, r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(id) => RVar(id),
+    RExtend(l, t, tl) => RExtend(l, closeUnboundBodyTy(boundTvs, t), closeUnboundBodyRow(boundTvs, tl))
+  }
+}
+
+fn closeUnboundBodyTy(boundTvs: Array<Int>, t: Ty) -> Ty / {} {
+  match t {
+    TVar(id) => if id < 0 || boundTvs.contains(id) { TVar(id) } else { TUnit },
+    TArray(el) => TArray(closeUnboundBodyTy(boundTvs, el)),
+    TRef(h, inn) => TRef(closeUnboundBodyTy(boundTvs, h), closeUnboundBodyTy(boundTvs, inn)),
+    TEnum(nm, args) => TEnum(nm, args.map(fn(a) => closeUnboundBodyTy(boundTvs, a))),
+    TArrow(ps, ret, eff) => {
+      TArrow(
+        ps.map(fn(p) => closeUnboundBodyTy(boundTvs, p)),
+        closeUnboundBodyTy(boundTvs, ret),
+        closeUnboundBodyRow(boundTvs, eff)
+      )
+    },
+    TForall(qs, ps, ret, eff) => {
+      let inner = qs.fold(boundTvs, fn(acc, q) => acc.pushUnique(q))
+      TForall(
+        qs,
+        ps.map(fn(p) => closeUnboundBodyTy(inner, p)),
+        closeUnboundBodyTy(inner, ret),
+        closeUnboundBodyRow(inner, eff)
+      )
+    },
+    TRecord(r) => TRecord(closeUnboundBodyRow(boundTvs, r)),
+    TVariant(r) => TVariant(closeUnboundBodyRow(boundTvs, r)),
+    other => other
+  }
+}
+
+fn closeUnboundBodyVarsExpr(boundTvs: Array<Int>, expr: CoreExpr) -> CoreExpr / {} {
+  match expr {
+    CTyLam(qs, b, t) => {
+      let inner = qs.fold(boundTvs, fn(acc, q) => acc.pushUnique(q))
+      CTyLam(qs, closeUnboundBodyVarsExpr(inner, b), closeUnboundBodyTy(boundTvs, t))
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(x) => closeUnboundBodyVarsExpr(boundTvs, x),
+        fn(p) => mapTypesCorePat(fn(t) => closeUnboundBodyTy(boundTvs, t), p),
+        fn(t) => closeUnboundBodyTy(boundTvs, t),
+        fn(r) => closeUnboundBodyRow(boundTvs, r),
+        other
+      )
+    }
+  }
+}
+
 fn eraseWitResModesCore(cprog: CoreProgram) -> CoreProgram / {} {
   let enums1 = cprog.enums.fold([], fn(acc, en) => {
       if en.name == "__Own" || en.name == "__AnyMode" || en.name == "__Borrow" {
@@ -1018,7 +1088,10 @@ fn eraseWitResModesCore(cprog: CoreProgram) -> CoreProgram / {} {
         ...f,
         tyVars: keptTvs,
         constraints: keptCs,
-        body: mapEraseWitResCoreExpr(keepMasks, f.body)
+        params: f.params.map(fn(p) => { name: p.name, ty: closeUnboundBodyTy(keptTvs, p.ty) }),
+        retTy: closeUnboundBodyTy(keptTvs, f.retTy),
+        effRow: closeUnboundBodyRow(keptTvs, f.effRow),
+        body: closeUnboundBodyVarsExpr(keptTvs, mapEraseWitResCoreExpr(keepMasks, f.body))
       }
   })
   {
@@ -1138,6 +1211,12 @@ fn tyToJsonSeq(t: Ty) -> ByteSeq / {} {
     TEnum(nm, args) => jb("{\"tag\":\"enum\",\"name\":") ++ jStrSeq(nm) ++ jb(",\"args\":") ++ jArrSeq(args, tyToJsonSeq) ++ jb("}"),
     TArrow(ps, ret, eff) => {
       jb("{\"tag\":\"arrow\",\"params\":") ++ jArrSeq(ps, tyToJsonSeq) ++
+      jb(",\"ret\":") ++ tyToJsonSeq(ret) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(eff) ++ jb("}")
+    },
+    TForall(qs, ps, ret, eff) => {
+      jb("{\"tag\":\"forall\",\"tyVars\":") ++ jIntArrSeq(qs) ++
+      jb(",\"params\":") ++ jArrSeq(ps, tyToJsonSeq) ++
       jb(",\"ret\":") ++ tyToJsonSeq(ret) ++
       jb(",\"eff\":") ++ rowToJsonSeq(eff) ++ jb("}")
     },
@@ -1344,6 +1423,16 @@ fn exprToJsonSeq(e: CoreExpr) -> ByteSeq / {} {
       jb("{\"tag\":\"mask\",\"eff\":") ++ jStrSeq(ef) ++
       jb(",\"body\":") ++ exprToJsonSeq(body) ++
       jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CTyLam(qs, body, t) => {
+      jb("{\"tag\":\"ty_lam\",\"tyVars\":") ++ jIntArrSeq(qs) ++
+      jb(",\"body\":") ++ exprToJsonSeq(body) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CTyApp(poly, ts, t) => {
+      jb("{\"tag\":\"ty_app\",\"expr\":") ++ exprToJsonSeq(poly) ++
+      jb(",\"tyArgs\":") ++ jArrSeq(ts, tyToJsonSeq) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
     }
   }
 }
@@ -1407,4 +1496,94 @@ pub fn coreProgramToJsonStr(cprog: CoreProgram) -> String / {} {
     jb(",\"impls\":") ++ implsSeq ++
     jb(",\"fns\":") ++ fnsSeq ++ jb("}")
   ).toStr()
+}
+
+fn eraseRank2CodegenRow(r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(id) => RVar(id),
+    RExtend(l, t, tl) => RExtend(l, eraseRank2CodegenTy(t), eraseRank2CodegenRow(tl))
+  }
+}
+
+fn eraseRank2CodegenTy(t: Ty) -> Ty / {} {
+  match t {
+    TArray(el) => TArray(eraseRank2CodegenTy(el)),
+    TRef(h, inn) => TRef(eraseRank2CodegenTy(h), eraseRank2CodegenTy(inn)),
+    TEnum(nm, args) => TEnum(nm, args.map(eraseRank2CodegenTy)),
+    TArrow(ps, ret, eff) => TArrow(ps.map(eraseRank2CodegenTy), eraseRank2CodegenTy(ret), eraseRank2CodegenRow(eff)),
+    TForall(qs, ps, ret, eff) => {
+      let tm = qs.fold(Map.empty(), fn(m, qv) => m.set(qv, TUnit))
+      TArrow(
+        ps.map(fn(p) => eraseRank2CodegenTy(substVarsTy(tm, Map.empty(), p))),
+        eraseRank2CodegenTy(substVarsTy(tm, Map.empty(), ret)),
+        eraseRank2CodegenRow(substVarsRow(tm, Map.empty(), eff))
+      )
+    },
+    TRecord(r) => TRecord(eraseRank2CodegenRow(r)),
+    TVariant(r) => TVariant(eraseRank2CodegenRow(r)),
+    other => other
+  }
+}
+
+fn eraseRank2CodegenExpr(expr: CoreExpr) -> CoreExpr / {} {
+  match expr {
+    CTyLam(qs, b, _) => {
+      let tm = qs.fold(Map.empty(), fn(m, qv) => m.set(qv, TUnit))
+      eraseRank2CodegenExpr(substVarsCoreExpr(tm, Map.empty(), b))
+    },
+    CTyApp(poly, _, _) => eraseRank2CodegenExpr(poly),
+    other => {
+      mapChildrenCoreExpr(
+        eraseRank2CodegenExpr,
+        fn(p) => mapTypesCorePat(eraseRank2CodegenTy, p),
+        eraseRank2CodegenTy,
+        eraseRank2CodegenRow,
+        other
+      )
+    }
+  }
+}
+
+pub fn eraseRank2ForCodegen(cprog: CoreProgram) -> CoreProgram / {} {
+  {
+    ...cprog,
+    enums: cprog.enums.map(fn(en) => {
+        {
+          ...en,
+          ctors: en.ctors.map(fn(c) => { ...c, fields: c.fields.map(eraseRank2CodegenTy) })
+        }
+    }),
+    effects: cprog.effects.map(fn(ef) => {
+        {
+          ...ef,
+          ops: ef.ops.map(fn(op) => {
+              { ...op, paramTys: op.paramTys.map(eraseRank2CodegenTy), retTy: eraseRank2CodegenTy(op.retTy) }
+          })
+        }
+    }),
+    traits: cprog.traits.map(fn(tr) => {
+        {
+          ...tr,
+          methods: tr.methods.map(fn(m) => {
+              {
+                ...m,
+                paramTys: m.paramTys.map(eraseRank2CodegenTy),
+                retTy: eraseRank2CodegenTy(m.retTy),
+                effRow: eraseRank2CodegenRow(m.effRow)
+              }
+          })
+        }
+    }),
+    impls: cprog.impls.map(fn(imp) => { ...imp, targetTy: eraseRank2CodegenTy(imp.targetTy) }),
+    fns: cprog.fns.map(fn(f) => {
+        {
+          ...f,
+          params: f.params.map(fn(p) => { name: p.name, ty: eraseRank2CodegenTy(p.ty) }),
+          retTy: eraseRank2CodegenTy(f.retTy),
+          effRow: eraseRank2CodegenRow(f.effRow),
+          body: eraseRank2CodegenExpr(f.body)
+        }
+    })
+  }
 }

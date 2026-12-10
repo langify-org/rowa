@@ -303,6 +303,7 @@ effect Parse {
   fn prevLine() -> Int
   fn prevTok() -> Token
   fn bump() -> Token
+  fn splitShl() -> Unit
   fn splitShr() -> Unit
   fn failAtTok(tok: Token, msg: String) -> Unit
 }
@@ -402,6 +403,19 @@ fn isTypeCloserTag(tag: String) -> Bool / {} {
   tag == ">" || tag == ">>" || tag == ">>>"
 }
 
+fn eatTypeLt() -> Bool {
+  let tag = Parse.peek(0).tag
+  if tag == "<" {
+    let _ = Parse.bump()
+    true
+  } else if tag == "<<" {
+    Parse.splitShl()
+    true
+  } else {
+    false
+  }
+}
+
 fn expectTypeGt() -> Unit {
   let tok = Parse.peek(0)
   if tok.tag == ">" {
@@ -429,7 +443,7 @@ fn parseTyExpr() -> TyExpr {
 
 fn parseOneEffItem() -> EffItemExpr {
   let eName = expectUpper("effect name")
-  let args = if eat("<") {
+  let args = if eatTypeLt() {
     let as = parseTyArgsRest([parseTyExpr()])
     expectTypeGt()
     as
@@ -525,7 +539,7 @@ fn parseTyAtom() -> TyExpr {
   let tok = Parse.peek(0)
   if tok.tag == "upper" {
     let _ = Parse.bump()
-    if eat("<") {
+    if eatTypeLt() {
       let args = parseTyArgsRest([parseTyExpr()])
       expectTypeGt()
       TyApp(tok.text, args)
@@ -602,6 +616,33 @@ fn parseTyAtom() -> TyExpr {
       let _ = expect("]", "']'")
       TyVariant(res.cases, res.rest)
     }
+  } else if eatTypeLt() {
+    let h0 = expectLower("Rank-2 type parameter name")
+    let hParams = loop([h0], fn(acc) => {
+        if eat(",") {
+          Next(acc.push(expectLower("Rank-2 type parameter name")))
+        } else {
+          Done(acc)
+        }
+    })
+    expectTypeGt()
+    let _ = expect("(", "'(' after '<...>' in Rank-2 function type")
+    let ps = if eat(")") {
+      []
+    } else {
+      let p0 = parseTyExpr()
+      let rest = if eat(",") {
+        if Parse.peek(0).tag == ")" { [p0] } else { parseTyArgsRest([p0, parseTyExpr()]) }
+      } else {
+        [p0]
+      }
+      let _ = expect(")", "')'")
+      rest
+    }
+    let _ = expect("->", "'->' in Rank-2 function type")
+    let ret = parseTyExpr()
+    let eff = parseOptEffRow()
+    TyForall(hParams, ps, ret, eff)
   } else {
     failAt(tok, "expected type expression")
   }
@@ -2082,6 +2123,11 @@ pub fn parseProgramAt(filePath: String, src: String) -> Program {
       pos = pos + 1
       resume(tok)
     },
+    Parse.splitShl() => {
+      let tok = curToks[pos]
+      curToks = curToks.set(pos, mkTok("<", "<", 0, tok.line, tok.col + 1))
+      resume(())
+    },
     Parse.splitShr() => {
       let tok = curToks[pos]
       let rem = if tok.tag == ">>>" { ">>" } else { ">" }
@@ -2123,6 +2169,11 @@ pub fn parseModuleHeaderQuiet(src: String) -> { ok: Bool, worldOpt: Opt<WorldDec
         let tok = if pos < n { curToks[pos] } else { curToks[n - 1] }
         pos = pos + 1
         resume(tok)
+      },
+      Parse.splitShl() => {
+        let tok = curToks[pos]
+        curToks = curToks.set(pos, mkTok("<", "<", 0, tok.line, tok.col + 1))
+        resume(())
       },
       Parse.splitShr() => {
         let tok = curToks[pos]

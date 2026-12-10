@@ -881,4 +881,191 @@ theorem tamper_spawn_masked_escape_rejected :
     (certifyDumpProgram fixtureSpawnMaskedEscape).isOk = false :=
   rfl
 
+/-! ### Controls for First-Class Phantom Rank-2 `forallTy`, `tyLam`, and `tyApp` -/
+
+private def rank2TxEnum : DumpEnumInfo :=
+  { name := "Tx", tyVars := [1], ctors := [{ name := "MkTx", fields := [.int] }] }
+
+private def rank2SqlEff : DumpEffectInfo :=
+  {
+    name := "SqlTx"
+    tyParams := [1]
+    ops := [{ name := "exec", tyVars := [], rowVars := [], params := [.int], ret := .int }]
+  }
+
+private def mkRank2TxForallTy (skId : Int) (resTy : DumpTy) : DumpTy :=
+  let hTy : DumpTy := .var skId
+  let txTy : DumpTy := .enumTy "Tx" [hTy]
+  let eff : DumpRow DumpTy := .extend "SqlTx" (.enumTy "$args" [hTy]) .empty
+  .forallTy [skId] [txTy] resTy eff
+
+private def rank2WithTxFn : DumpFnDecl :=
+  let aTy : DumpTy := .var 2
+  let cbForall : DumpTy := mkRank2TxForallTy (-101) aTy
+  let txUnit : DumpTy := .enumTy "Tx" [.unit]
+  let sqlUnitEff : DumpRow DumpTy := .extend "SqlTx" (.enumTy "$args" [.unit]) .empty
+  let instArrow : DumpTy := .arrow [txUnit] aTy sqlUnitEff
+  {
+    isPub := true
+    name := "withTx"
+    tyVars := [2]
+    rowVars := []
+    constraints := []
+    params := [("f", cbForall)]
+    ret := aTy
+    eff := .empty
+    body := .handle ["SqlTx"]
+      (.app (.tyApp (.var "f" cbForall) [.unit] instArrow)
+        [.enumCtor "Tx" "MkTx" [.lit (.int 1)] txUnit] sqlUnitEff aTy)
+      [{ eff := "SqlTx", op := "exec", tyVars := [], rowVars := [],
+         params := [("q", .int)], ret := .int,
+         body := .resume (.var "q" .int) aTy }]
+      .empty aTy
+  }
+
+private def fixtureRank2TxOk : DumpProgram :=
+  let sk : Int := -102
+  let txSk : DumpTy := .enumTy "Tx" [.var sk]
+  let sqlSkEff : DumpRow DumpTy := .extend "SqlTx" (.enumTy "$args" [.var sk]) .empty
+  let cbForallInt : DumpTy := mkRank2TxForallTy sk .int
+  let withTxArrow : DumpTy := .arrow [mkRank2TxForallTy (-101) .int] .int .empty
+  {
+    enums := [rank2TxEnum]
+    effects := [rank2SqlEff]
+    traits := []
+    impls := []
+    fns := [
+      rank2WithTxFn,
+      {
+        isPub := true
+        name := "runRank2TxOk"
+        tyVars := []
+        rowVars := []
+        constraints := []
+        params := []
+        ret := .int
+        eff := .empty
+        body := .app (.topFn "withTx" [.int] [] withTxArrow)
+          [.tyLam [sk]
+            (.lam [("tx", txSk)]
+              (.perform "SqlTx" "exec" [.lit (.int 42)] .int)
+              sqlSkEff (.arrow [txSk] .int sqlSkEff))
+            cbForallInt]
+          .empty .int
+      }
+    ]
+  }
+
+/-- Forged Rank-2 callback attempting to return the scoped `Tx<h>` handle directly (`fn(tx) => tx`). -/
+private def fixtureRank2HandleEscape : DumpProgram :=
+  let sk : Int := -102
+  let txSk : DumpTy := .enumTy "Tx" [.var sk]
+  let sqlSkEff : DumpRow DumpTy := .extend "SqlTx" (.enumTy "$args" [.var sk]) .empty
+  let cbForallLeak : DumpTy := mkRank2TxForallTy sk txSk
+  let withTxArrow : DumpTy := .arrow [mkRank2TxForallTy (-101) txSk] txSk .empty
+  {
+    enums := [rank2TxEnum]
+    effects := [rank2SqlEff]
+    traits := []
+    impls := []
+    fns := [
+      rank2WithTxFn,
+      {
+        isPub := true
+        name := "badRank2HandleEscape"
+        tyVars := []
+        rowVars := []
+        constraints := []
+        params := []
+        ret := .enumTy "Tx" [.unit]
+        eff := .empty
+        body := .letIn "_"
+          (.app (.topFn "withTx" [txSk] [] withTxArrow)
+            [.tyLam [sk]
+              (.lam [("tx", txSk)] (.var "tx" txSk) sqlSkEff (.arrow [txSk] txSk sqlSkEff))
+              cbForallLeak]
+            .empty txSk)
+          txSk
+          (.enumCtor "Tx" "MkTx" [.lit (.int 0)] (.enumTy "Tx" [.unit]))
+          (.enumTy "Tx" [.unit])
+      }
+    ]
+  }
+
+/-- Forged Rank-2 callback returning no `Tx<h>` value, but leaking a thunk `() -> Int / { SqlTx<h> }`
+    whose effect row still carries the scoped capability `h`. -/
+private def fixtureRank2EffectThunkEscape : DumpProgram :=
+  let sk : Int := -102
+  let txSk : DumpTy := .enumTy "Tx" [.var sk]
+  let sqlSkEff : DumpRow DumpTy := .extend "SqlTx" (.enumTy "$args" [.var sk]) .empty
+  let leakedThunkTy : DumpTy := .arrow [] .int sqlSkEff
+  let cbForallLeak : DumpTy := mkRank2TxForallTy sk leakedThunkTy
+  let withTxArrow : DumpTy := .arrow [mkRank2TxForallTy (-101) leakedThunkTy] leakedThunkTy .empty
+  {
+    enums := [rank2TxEnum]
+    effects := [rank2SqlEff]
+    traits := []
+    impls := []
+    fns := [
+      rank2WithTxFn,
+      {
+        isPub := true
+        name := "badRank2EffectThunkEscape"
+        tyVars := []
+        rowVars := []
+        constraints := []
+        params := []
+        ret := .int
+        eff := .empty
+        body := .letIn "_"
+          (.app (.topFn "withTx" [leakedThunkTy] [] withTxArrow)
+            [.tyLam [sk]
+              (.lam [("tx", txSk)]
+                (.lam [] (.perform "SqlTx" "exec" [.lit (.int 7)] .int) sqlSkEff leakedThunkTy)
+                sqlSkEff (.arrow [txSk] leakedThunkTy sqlSkEff))
+              cbForallLeak]
+            .empty leakedThunkTy)
+          leakedThunkTy
+          (.lit (.int 0))
+          .int
+      }
+    ]
+  }
+
+/-- Forged non-phantom Rank-2 parameter `f: <t>(t) -> t` attempting to quantify over a runtime
+    value-carrying type variable. -/
+private def fixtureRank2NonPhantomBad : DumpProgram :=
+  let polyIdTy : DumpTy := .forallTy [-101] [.var (-101)] (.var (-101)) .empty
+  let instIntId : DumpTy := .arrow [.int] .int .empty
+  mkSingleFnProg {
+    isPub := true
+    name := "badRank2NonPhantom"
+    tyVars := []
+    rowVars := []
+    constraints := []
+    params := [("f", polyIdTy)]
+    ret := .int
+    eff := .empty
+    body := .app (.tyApp (.var "f" polyIdTy) [.int] instIntId) [.lit (.int 42)] .empty .int
+  }
+
+/- Positive control: `withTx` uses only `nominalIntro "Tx.MkTx"` and `runRank2TxOk` uses only
+   `topFnRef "withTx"` (both tier B, zero gap). -/
+#guard (certifyDumpProgram fixtureRank2TxOk).toOption.map (fun r => (r.tierA, r.tierB, r.tierC)) == some (0, 2, 0)
+
+/-- Leaking a scoped Rank-2 handle `Tx<h>` out of its callback scope is rejected. -/
+theorem tamper_rank2_handle_escape_rejected :
+    (certifyDumpProgram fixtureRank2HandleEscape).isOk = false :=
+  rfl
+
+/-- Leaking an effect-only Rank-2 thunk `() -> Int / { SqlTx<h> }` out of its callback scope is rejected. -/
+theorem tamper_rank2_effect_thunk_escape_rejected :
+    (certifyDumpProgram fixtureRank2EffectThunkEscape).isOk = false :=
+  rfl
+
+/-- Non-phantom Rank-2 quantification over a value-carrying type (`<t>(t) -> t`) is rejected. -/
+theorem tamper_rank2_non_phantom_rejected :
+    (certifyDumpProgram fixtureRank2NonPhantomBad).isOk = false :=
+  rfl
+
 end Rowa.Boundary

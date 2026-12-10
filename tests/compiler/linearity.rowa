@@ -1,5 +1,7 @@
+import { Result(..), Fail } from "std"
 import {
   runWithStdCache,
+  buildVirtualFiles,
   expectCheckErr,
   expectBuildErr
 } from "./harness.rowa"
@@ -101,5 +103,93 @@ pub fn testLinearWitResourceLifecycleSafety() -> String {
       expectCheckErr(base, "res-consumed-in-closure", "bad_res_closure_drop.rowa",
         pfx ++ "pub fn bad() -> Unit {\n  let b = Bucket.create(\"a\")\n  [1, 2].each(fn(_) => b.drop())\n}\n",
         ["cannot consume outer WIT resource 'b' inside a closure"])
+  })
+}
+
+pub fn testFirstClassPhantomRank2Safety() -> String {
+  runWithStdCache(fn(base) => {
+      expectCheckErr(base, "rank2-value-pos", "bad_rank2_value_pos.rowa",
+        "pub fn badId(f: <t>(t) -> t) -> Int { f(42) }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-local-let-value-pos", "bad_rank2_local_let.rowa",
+        "pub fn badLocal() -> Int {\n  let f: <t>(t) -> t = fn(x) => x\n  f(42)\n}\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-alias-value-pos", "bad_rank2_alias.rowa",
+        "type alias PolyId = <t>(t) -> t\npub fn ok() -> Int { 0 }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-type-field-value-pos", "bad_rank2_field.rowa",
+        "type BadBox { f: <t>(t) -> t }\npub fn ok() -> Int { 0 }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-boxed-payload", "bad_rank2_boxed_payload.rowa",
+        "type Payload<t>(t)\npub fn badBox(f: <t>(Payload<t>) -> Int) -> Int { 0 }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-eff-payload", "bad_rank2_eff_payload.rowa",
+        "effect Leak<h> { fn get() -> h }\npub fn badEff(f: <h>() -> Int / { Leak<h> }) -> Int { 0 }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "rank2-dup-param", "bad_rank2_dup_param.rowa",
+        "type Cap<h> { id: Int }\npub fn badDup(f: <h, h>(Cap<h>) -> Int) -> Int { 0 }\n",
+        ["duplicate Rank-2 type parameter 'h'"])
+      expectCheckErr(base, "map-build-return-escape", "bad_map_build_return_escape.rowa",
+        "import { Map } from \"std\"\npub fn bad() -> Int {\n  let _ = Map.build(fn(b) => b)\n  0\n}\n",
+        ["type error"])
+      expectCheckErr(base, "map-build-ref-escape", "bad_map_build_ref_escape.rowa",
+        "import { Opt(..), runSt, refNew, refSet, Map } from \"std\"\npub fn bad() -> Int {\n  runSt(fn() => {\n    let slot = refNew(None)\n    let _ = Map.build(fn(b) => { refSet(slot, Some(b)) })\n    0\n  })\n}\n",
+        ["cannot escape"])
+      expectCheckErr(base, "map-build-cross-region-smuggle", "bad_map_build_cross_region_smuggle.rowa",
+        "import { Map } from \"std\"\npub fn bad() -> Int {\n  let _ = Map.build(fn(b1) => {\n    let _ = Map.build(fn(b2) => {\n      b1.set(\"smuggled\", b2)\n    })\n  })\n  0\n}\n",
+        ["cannot escape"])
+      expectCheckErr(base, "user-tx-handle-escape", "bad_user_tx_handle_escape.rowa",
+        "type Tx<h> { id: Int }\nfn withTx<a>(f: <h>(Tx<h>) -> a / { e }) -> a / { e } { f(Tx { id: 1 }) }\npub fn bad() -> Int {\n  let _ = withTx(fn(tx) => tx)\n  0\n}\n",
+        ["cannot escape"])
+      expectCheckErr(base, "user-tx-closure-escape", "bad_user_tx_closure_escape.rowa",
+        "type Tx<h> { id: Int }\nfn readTx<h>(tx: Tx<h>) -> Int { tx.id }\nfn withTx<a>(f: <h>(Tx<h>) -> a / { e }) -> a / { e } { f(Tx { id: 1 }) }\npub fn bad() -> Int {\n  let leaked = withTx(fn(tx) => fn() => tx)\n  let _ = leaked\n  0\n}\n",
+        ["cannot escape"])
+      expectCheckErr(base, "user-tx-mask-tunnel-escape", "bad_user_tx_mask_tunnel_escape.rowa",
+        "effect SqlTx<h> { fn exec(s: String) -> Int }\ntype Conn<h> { id: Int }\nfn runQuery<h>(c: Conn<h>, s: String) -> Int / { SqlTx<h> | e } { let _ = c; SqlTx.exec(s) }\nfn withSqlTx<a>(f: <h>(Conn<h>) -> a / { SqlTx<h> | e }) -> a / { e } {\n  handle { f(Conn { id: 1 }) } with { SqlTx.exec(_) => resume(0) }\n}\npub fn bad() -> Int {\n  withSqlTx(fn(c) => {\n    mask<SqlTx> { runQuery(c, \"escape\") }\n  })\n}\n",
+        ["cannot escape"])
+      expectCheckErr(base, "user-tx-unmasked-cross-tx", "bad_user_tx_unmasked_cross_tx.rowa",
+        "effect SqlTx<h> { fn exec(s: String) -> Int }\ntype Conn<h> { id: Int }\nfn runQuery<h>(c: Conn<h>, s: String) -> Int / { SqlTx<h> | e } { let _ = c; SqlTx.exec(s) }\nfn withSqlTx<a>(f: <h>(Conn<h>) -> a / { SqlTx<h> | e }) -> a / { e } {\n  handle { f(Conn { id: 1 }) } with { SqlTx.exec(_) => resume(0) }\n}\npub fn bad() -> Int {\n  withSqlTx(fn(c1) => {\n    withSqlTx(fn(c2) => {\n      let _ = runQuery(c2, \"ok\")\n      runQuery(c1, \"wrong-tx\")\n    })\n  })\n}\n",
+        ["distinct state regions"])
+      expectCheckErr(base, "rank2-stream-payload", "bad_rank2_stream_payload.rowa",
+        "pub fn badStream(f: <t>(Stream<t>) -> Int) -> Int { 0 }\n",
+        ["Rank-2 type parameter", "phantom/region-only"])
+      expectCheckErr(base, "set-build-escape", "bad_set_build_escape.rowa",
+        "import { Set } from \"std\"\npub fn bad() -> Int {\n  let _ = Set.build(fn(b) => b)\n  0\n}\n",
+        ["type error"])
+
+      let opaqueTxFiles = [
+        ("db_pkg.rowa", String.join([
+              "type PrivInner<h> { tag: String }",
+              "pub type DbTx<h>(PrivInner<h>)",
+              "pub type UnrelatedItem(Int)",
+              "pub impl UnrelatedItem { pub fn clash(self) -> Int { self.0 } }",
+              "pub effect DbQuery<h> { fn exec(sql: String) -> Int }",
+              "pub type alias DbTxFn<a> = <h>(DbTx<h>) -> a / { DbQuery<h> | e }",
+              "pub impl<h> DbTx<h> {",
+              "  pub fn run(self, sql: String) -> Int / { DbQuery<h> | e } {",
+              "    DbQuery.exec(`${self.0.tag}:${sql}`)",
+              "  }",
+              "}",
+              "pub fn withDbTx<a>(tag: String, f: DbTxFn<a>) -> a / { e } {",
+              "  handle { f(DbTx(PrivInner { tag: tag })) } with { DbQuery.exec(s) => resume(s.len()) }",
+              "}"
+            ], "\n")),
+        ("other_pkg.rowa", String.join([
+              "pub type UnrelatedItem(String)",
+              "pub impl UnrelatedItem { pub fn clash(self) -> Int { self.0.len() } }",
+              "pub fn otherHelper() -> Int { 5 }"
+            ], "\n")),
+        ("db_app.rowa", String.join([
+              "import { withDbTx } from \"./db_pkg.rowa\"",
+              "import { otherHelper } from \"./other_pkg.rowa\"",
+              "pub fn runApp() -> Int / {} {",
+              "  withDbTx(\"pg\", fn(tx) => tx.run(\"SELECT 1\")) + otherHelper()",
+              "}"
+            ], "\n"))
+      ]
+      match buildVirtualFiles(base, opaqueTxFiles, "db_app.rowa") {
+        Ok(bs) => if bs.len() == 0 { Fail.fail("opaque-rank2: empty wasm emitted for db_app.rowa") } else { () },
+        Err(e) => Fail.fail(`opaque-rank2: expected cross-module opaque Rank-2 build to succeed, got:\n${e}`)
+      }
   })
 }

@@ -72,9 +72,60 @@ def lowerLamIn (rec : LowerRec) (env : LowerEnv) (ps : List (String × DumpTy)) 
     rec.check { env with locals := locs', activeEff := cEff, activeDumpEff := eff, nestLabels := [] } b cCod)
   return ⟨lamAnn, .arrow (tupleCoreTy (params.map (·.core))) cCod cEff⟩
 
+def lowerOneRank2Binder (env : LowerEnv) (qv : Int) (k : LowerEnv → LowerM Lowered) : LowerM Lowered := do
+  let shiftT (τ : CoreTy) : CoreTy := renameTy (· + 1) id τ
+  let shiftR (r : Row CoreTy) : Row CoreTy := renameRow (· + 1) id r
+  let innerCfg : LowerConfig := {
+    env.cfg with
+    tyBinders     := (.tyVar qv) :: env.cfg.tyBinders
+    rank2Vars     := qv :: env.cfg.rank2Vars
+    regQuantStack := true :: env.cfg.regQuantStack
+  }
+  let shiftedLocs := env.locals.map (fun b => { b with core := shiftT b.core })
+  let shiftedMuts := env.muts.map (fun m => { m with cellTy := shiftT m.cellTy })
+  let stBefore ← get
+  let aLen0 := stBefore.assumptions.length
+  set { stBefore with sigEntries := stBefore.sigEntries.map (shiftSigEntry 1 0) }
+  let innerEnv : LowerEnv := {
+    env with
+    cfg       := innerCfg
+    locals    := shiftedLocs
+    muts      := shiftedMuts
+    activeEff := shiftR env.activeEff
+  }
+  let sub ← k innerEnv
+  let stAfter ← get
+  let wrappedNewAs := (stAfter.assumptions.drop aLen0).map (fun a => a.mapTy CoreTy.forallTy)
+  let unshiftedSigs ← liftPure (stAfter.sigEntries.mapM (unshiftSigEntry 1 0))
+  set {
+    stAfter with
+    assumptions := stAfter.assumptions.take aLen0 ++ wrappedNewAs
+    sigEntries  := unshiftedSigs
+  }
+  return ⟨.tyLam sub.ann, .forallTy sub.ty⟩
+
+def lowerRank2Binders (env : LowerEnv) : List Int → (LowerEnv → LowerM Lowered) → LowerM Lowered
+  | [], k => k env
+  | qv :: qvs, k => lowerOneRank2Binder env qv (fun env1 => lowerRank2Binders env1 qvs k)
+
 def lowerLam (rec : LowerRec) (env : LowerEnv) (ps : List (String × DumpTy)) (b : DumpExpr)
     (eff : DumpRow DumpTy) (t : DumpTy) : LowerM Lowered := do
   (← lowerLamIn rec env ps b eff (env.lowerEff eff)).coerceTo env t
+
+def lowerTyLam (rec : LowerRec) (env : LowerEnv) (qVars : List Int) (body : DumpExpr) (t : DumpTy) :
+    LowerM Lowered := do
+  let built ← lowerRank2Binders env qVars (fun innerEnv => rec.infer innerEnv body)
+  built.coerceTo env t
+
+def lowerTyApp (rec : LowerRec) (env : LowerEnv) (poly : DumpExpr) (tyArgs : List DumpTy) (t : DumpTy) :
+    LowerM Lowered := do
+  let lPoly ← rec.infer env poly
+  let cArgs := tyArgs.map env.lowerTy
+  let appliedAnn := cArgs.foldl (fun acc τ => .tyApp τ acc) lPoly.ann
+  let appliedCore := cArgs.foldl (fun acc τ =>
+      match acc with | .forallTy b => substTy0 τ b | other => other
+    ) lPoly.ty
+  (⟨appliedAnn, appliedCore⟩ : Lowered).coerceTo env t
 
 def lowerApp (rec : LowerRec) (env : LowerEnv) (f : DumpExpr) (args : List DumpExpr) (t : DumpTy) :
     LowerM Lowered := do
@@ -495,5 +546,7 @@ def lowerExpr : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM Low
       | .handle handled body clauses outEff t => lowerHandle rec' g env handled body clauses outEff t
       | .resume arg t => lowerResume rec' env arg t
       | .mask ef body t => lowerMask rec' env ef body t
+      | .tyLam qs body t => lowerTyLam rec' env qs body t
+      | .tyApp poly ts t => lowerTyApp rec' env poly ts t
 
 end Rowa.Check

@@ -103,6 +103,8 @@ structure LowerConfig where
   keepStRegions    : List Int := []
   /-- Enclosing `asyncScope` region ids whose capability labels `Region(AsyncScope)$r<h>` are in scope. -/
   keepScopeRegions : List Int := []
+  /-- Rank-2 phantom/region binders introduced by `<h>(...) -> ...` arrow types. -/
+  rank2Vars        : List Int := []
   /-- Innermost-first stack of enclosing `tyLam` scopes (`true` for a `runSt` / `asyncScope`
       region quantifier, `false` for an operation-polymorphic handler clause quantifier). -/
   regQuantStack    : List Bool := []
@@ -136,7 +138,9 @@ mutual
         | .var id =>
             match findBinderIdx cfg.tyBinders (.tyVar id) with
             | some idx => .tvar idx
-            | none => if id < 0 then .nominal s!"?w{id}" else .nominal s!"?u{id}"
+            | none =>
+                if cfg.rank2Vars.contains id then .unit
+                else if id < 0 then .nominal s!"?w{id}" else .nominal s!"?u{id}"
         | .region h =>
             match findBinderIdx cfg.tyBinders (.region h) with
             | some idx => .tvar idx
@@ -158,6 +162,17 @@ mutual
               (tupleCoreTy (ps.map (lowerDumpTyFull fuel' cfg)))
               (lowerDumpTyFull fuel' cfg ret)
               (lowerEffRowFull fuel' cfg eff)
+        | .forallTy qVars ps ret eff =>
+            let cfgInner : LowerConfig := {
+              cfg with
+              tyBinders := qVars.reverse.map TyBinder.tyVar ++ cfg.tyBinders
+              rank2Vars := qVars ++ cfg.rank2Vars
+            }
+            let arrowCore := CoreTy.arrow
+              (tupleCoreTy (ps.map (lowerDumpTyFull fuel' cfgInner)))
+              (lowerDumpTyFull fuel' cfgInner ret)
+              (lowerEffRowFull fuel' cfgInner eff)
+            qVars.foldr (fun _ acc => .forallTy acc) arrowCore
         | .record row => .record (lowerDataRowFull fuel' cfg row)
         | .variant row => .variant (lowerDataRowFull fuel' cfg row)
 
@@ -192,9 +207,13 @@ mutual
           if hasLocalPrefix n then
             if cfg.keepLocals.contains n then [n] else []
           else if n == "St" then
-            [stRegionLabel cfg.keepStRegions pay]
+            match pay with
+            | .var qv => if cfg.rank2Vars.contains qv then [] else [stRegionLabel cfg.keepStRegions pay]
+            | _ => [stRegionLabel cfg.keepStRegions pay]
           else if n == "AsyncScope" then
-            [scopeRegionLabel cfg.keepScopeRegions pay]
+            match pay with
+            | .var qv => if cfg.rank2Vars.contains qv then [] else [scopeRegionLabel cfg.keepScopeRegions pay]
+            | _ => [scopeRegionLabel cfg.keepScopeRegions pay]
           else if isPhantomEffName n || !IsUserEff n then []
           else
             let argKeys := match pay with
@@ -272,6 +291,15 @@ def collectExprVars (fuel : Nat) (e : DumpExpr) (tvs rvs : List Int) : List Int 
           let p1 := ps.foldl (fun p (_, pt) => addTy pt p) (tvs, rvs)
           let p2 := addRow eff p1
           addTy t (collectExprVars fuel' b p2.1 p2.2)
+      | .tyLam qs b t =>
+          let sub := addTy t (collectExprVars fuel' b [] [])
+          let tvs' := sub.1.foldl (fun a v => if qs.contains v || a.contains v then a else a ++ [v]) tvs
+          let rvs' := sub.2.foldl (fun a rv => if a.contains rv then a else a ++ [rv]) rvs
+          (tvs', rvs')
+      | .tyApp x ts t =>
+          let p1 := collectExprVars fuel' x tvs rvs
+          let p2 := ts.foldl (fun p ty => addTy ty p) p1
+          addTy t p2
       | .app f args eff t =>
           let p1 := collectExprVars fuel' f tvs rvs
           let p2 := args.foldl (fun p x => collectExprVars fuel' x p.1 p.2) p1

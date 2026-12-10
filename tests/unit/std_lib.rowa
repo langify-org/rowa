@@ -1,4 +1,8 @@
-import { Opt(..), Result(..), Fail, tryResult, bracket, ensuring, ByteSeq, Deque, Map, Set } from "std"
+import { Opt(..), Result(..), Fail, tryResult, bracket, ensuring, range, ByteSeq, Deque, Map, Set } from "std"
+
+effect BranchChoice {
+  fn choose() -> Bool
+}
 
 // tests/unit/std_lib.rowa — E2E verification of official `std/` modules & O(log N) AVL Map/Set!
 
@@ -263,4 +267,129 @@ pub fn testDequeArraySetAndBracketBool() -> Bool / {} {
   log == ["acq1", "use:h1", "rel:h1", "acq2", "use:h2", "ensure:h2", "rel:h2"]
 
   dequeOk && arrOk && setOk && bracketOk
+}
+
+pub fn testTransientMapAndSetBuildMultiShotBool() -> Bool / {} {
+  // Stress AVL LL/LR/RR/RL rotations & 2-child deletions inside `Map.build`
+  let built = Map.build(fn(b) => {
+      let emptyAtStart = b.isEmpty() && b.size() == 0
+      let _ = if !emptyAtStart { b.set(-999, -1) } else { () }
+      // Ascending, descending, and interleaved keys trigger all 4 AVL rotations in-place
+      range(0, 40, fn(i) => {
+          b.set(i * 2, i)
+      })
+      range(0, 40, fn(j) => {
+          let k = 79 - j * 2
+          b.set(k, k * 10)
+      })
+      // Overwrite + single-pass update
+      range(0, 80, fn(k) => {
+          b.update(k, 0, fn(_) => k + 100)
+      })
+      // Delete every 3rd key (including internal 2-child nodes)
+      range(0, 80, fn(k) => {
+          if k % 3 == 0 {
+            b.remove(k)
+          } else { () }
+      })
+  })
+
+  let mut expectedKeys: Array<Int> = []
+  let mut allMatch = true
+  range(0, 80, fn(k) => {
+      if k % 3 == 0 {
+        if built.has(k) { allMatch = false } else { () }
+      } else {
+        expectedKeys = expectedKeys.push(k)
+        if built.get(k) != Some(k + 100) { allMatch = false } else { () }
+      }
+  })
+
+  // Multi-shot continuation safety: frozen `Map` returned by the first resumption
+  // cannot be mutated or corrupted when the second resumption mutates `MapBuilder`!
+  let snapshots: Array<Map<String, Int>> = handle {
+    let m = Map.build(fn(b) => {
+        b.set("base", 1)
+        if BranchChoice.choose() {
+          b.set("mode", 10)
+          b.set("only_first", 77)
+        } else {
+          b.set("mode", 20)
+          b.remove("only_first")
+        }
+    })
+    [m]
+  } with {
+    BranchChoice.choose() => {
+      let first = resume(true)
+      let second = resume(false)
+      first.concat(second)
+    }
+  }
+
+  let multiShotFrozenOk =
+  snapshots.len() == 2 &&
+  snapshots[0].get("mode") == Some(10) &&
+  snapshots[0].get("only_first") == Some(77) &&
+  snapshots[0].get("base") == Some(1) &&
+  snapshots[1].get("mode") == Some(20) &&
+  snapshots[1].get("only_first") == None &&
+  snapshots[1].get("base") == Some(1)
+
+  let sBuilt = Set.build(fn(sb) => {
+      let wasEmpty = sb.isEmpty() && sb.size() == 0
+      let _ = if wasEmpty { sb.add("wasm") } else { () }
+      sb.add("rowa")
+      sb.add("gc")
+      sb.add("wasm")
+      sb.remove("gc")
+  })
+  let sEdited = sBuilt.edit(fn(sb) => {
+      if sb.has("rowa") { sb.add("wit") } else { () }
+  })
+
+  // Copy-on-Write `edit` over a persistent `Map`: sparse edits + rotations + multi-shot replay
+  let noopEdit = built.edit(fn(_) => ())
+  let cowSnapshots: Array<Map<Int, Int>> = handle {
+    let m1 = built.edit(fn(b) => {
+        let had1 = b.has(1) && b.getOr(1, -1) == 101
+        let _ = if had1 { b.update(1, 0, fn(v) => v + 1000) } else { () }
+        b.remove(2)
+        if BranchChoice.choose() {
+          range(200, 212, fn(x) => b.set(x, x * 2))
+        } else {
+          range(200, 212, fn(x) => b.remove(x))
+          b.set(999, 777)
+        }
+    })
+    [m1]
+  } with {
+    BranchChoice.choose() => {
+      let a = resume(true)
+      let b = resume(false)
+      a.concat(b)
+    }
+  }
+  let cowOk =
+  noopEdit == built &&
+  built.get(1) == Some(101) &&
+  built.get(2) == Some(102) &&
+  cowSnapshots.len() == 2 &&
+  cowSnapshots[0].get(1) == Some(1101) &&
+  cowSnapshots[0].get(2) == None &&
+  cowSnapshots[0].get(205) == Some(410) &&
+  cowSnapshots[0].get(999) == None &&
+  cowSnapshots[1].get(1) == Some(1101) &&
+  cowSnapshots[1].get(2) == None &&
+  cowSnapshots[1].get(205) == None &&
+  cowSnapshots[1].get(999) == Some(777) &&
+  cowSnapshots[1].get(79) == Some(179)
+
+  allMatch &&
+  built.size() == expectedKeys.len() &&
+  built.keys() == expectedKeys &&
+  sBuilt.toArray() == ["rowa", "wasm"] &&
+  sEdited.toArray() == ["rowa", "wasm", "wit"] &&
+  multiShotFrozenOk &&
+  cowOk
 }

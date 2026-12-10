@@ -1,7 +1,7 @@
 import { Opt(..), Step(..), loop, range, refNew, refGet, refSet, Map } from "std"
 import { fail, Span, Diag } from "../diag.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
-import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, findEnumByCtor } from "./types.rowa"
+import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, mapTypesTPat, mapChildrenTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, collectVarsRow, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, validatePhantomRank2InTy, findEnumByCtor } from "./types.rowa"
 import { inferPat, checkExhaustiveMatrix } from "./exhaustiveness.rowa"
 import { CallableSummary, SpawnSoundnessRes } from "./spawn_check.rowa"
 
@@ -17,7 +17,9 @@ fn elaborateLocalTyExpr(st: InferSt, ctx: InferCtx, te: TyExpr) -> Ty {
   let initTys = refGet(st.rigidTyVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, TVar(id)))
   let initRows = refGet(st.rigidRowVars).fold(Map.empty(), fn(acc, id, nm) => acc.set(nm, RVar(id)))
   let localEnv = { tyNames: refNew(initTys), rowNames: refNew(initRows) }
-  elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+  let res = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+  validatePhantomRank2InTy(ctx.enums, ctx.effects, res)
+  res
 }
 
 fn elaborateLocalParamTy(st: InferSt, ctx: InferCtx, tyOpt: Opt<TyExpr>, baseTy: Ty) -> Ty {
@@ -601,7 +603,430 @@ fn stripExprSpan(e: Expr) -> Expr {
   }
 }
 
-fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> TExpr {
+fn replaceRank2SkolemsRow(regToVar: Map<Int, Ty>, r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(id) => RVar(id),
+    RExtend(l, t, tl) => RExtend(l, replaceRank2SkolemsTy(regToVar, t), replaceRank2SkolemsRow(regToVar, tl))
+  }
+}
+
+fn replaceRank2SkolemsTy(regToVar: Map<Int, Ty>, t: Ty) -> Ty / {} {
+  match t {
+    TRegion(rid) => regToVar.getOr(rid, TRegion(rid)),
+    TEnum(nm, args) => TEnum(nm, args.map(fn(a) => replaceRank2SkolemsTy(regToVar, a))),
+    TArray(el) => TArray(replaceRank2SkolemsTy(regToVar, el)),
+    TRef(h, inn) => TRef(replaceRank2SkolemsTy(regToVar, h), replaceRank2SkolemsTy(regToVar, inn)),
+    TArrow(ps, ret, eff) => {
+      TArrow(
+        ps.map(fn(p) => replaceRank2SkolemsTy(regToVar, p)),
+        replaceRank2SkolemsTy(regToVar, ret),
+        replaceRank2SkolemsRow(regToVar, eff)
+      )
+    },
+    TForall(qs, ps, ret, eff) => {
+      TForall(
+        qs,
+        ps.map(fn(p) => replaceRank2SkolemsTy(regToVar, p)),
+        replaceRank2SkolemsTy(regToVar, ret),
+        replaceRank2SkolemsRow(regToVar, eff)
+      )
+    },
+    TRecord(r) => TRecord(replaceRank2SkolemsRow(regToVar, r)),
+    TVariant(r) => TVariant(replaceRank2SkolemsRow(regToVar, r)),
+    other => other
+  }
+}
+
+fn replaceRank2SkolemsTExpr(regToVar: Map<Int, Ty>, expr: TExpr) -> TExpr / {} {
+  mapChildrenTExpr(
+    fn(x) => replaceRank2SkolemsTExpr(regToVar, x),
+    fn(p) => mapTypesTPat(fn(t) => replaceRank2SkolemsTy(regToVar, t), p),
+    fn(t) => replaceRank2SkolemsTy(regToVar, t),
+    fn(r) => replaceRank2SkolemsRow(regToVar, r),
+    expr
+  )
+}
+
+fn instantiateForallExpr(st: InferSt, te: TExpr) -> TExpr {
+  let zt = zonkTy(st, texprTy(te))
+  match zt {
+    TForall(qVars, qPs, qRet, qEff) => {
+      let inst = qVars.fold({ tm: Map.empty(), args: [] }, fn(acc, qv) => {
+          let ft = freshTyVar(st)
+          { tm: acc.tm.set(qv, ft), args: acc.args.push(ft) }
+      })
+      let instArrowTy = TArrow(
+        qPs.map(fn(p) => substVarsTy(inst.tm, Map.empty(), p)),
+        substVarsTy(inst.tm, Map.empty(), qRet),
+        substVarsRow(inst.tm, Map.empty(), qEff)
+      )
+      TETyApp(te, inst.args, instArrowTy)
+    },
+    _ => te
+  }
+}
+
+fn exactTyListEq(xs: Array<Ty>, ys: Array<Ty>) -> Bool / {} {
+  let n = xs.len()
+  if n != ys.len() {
+    false
+  } else {
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(true)
+        } else if !exactTyEq(xs[i], ys[i]) {
+          Done(false)
+        } else {
+          Next(i + 1)
+        }
+    })
+  }
+}
+
+fn exactRowMultisetEq(r1: Row, r2: Row) -> Bool / {} {
+  let f1 = flattenRow(r1)
+  let f2 = flattenRow(r2)
+  if f1.tail != f2.tail || f1.items.len() != f2.items.len() {
+    false
+  } else {
+    let n = f1.items.len()
+    loop({ i: 0, rem: f2.items }, fn(s) => {
+        if s.i >= n {
+          Done(true)
+        } else {
+          let it1 = f1.items[s.i]
+          let hitIdx = s.rem.findIdx(fn(it2) => it1.label == it2.label && exactTyEq(it1.ty, it2.ty))
+          if hitIdx < 0 {
+            Done(false)
+          } else {
+            let nextRem = s.rem.slice(0, hitIdx).concat(s.rem.slice(hitIdx + 1, s.rem.len()))
+            Next({ i: s.i + 1, rem: nextRem })
+          }
+        }
+    })
+  }
+}
+
+fn exactTyEq(t1: Ty, t2: Ty) -> Bool / {} {
+  match (t1, t2) {
+    (TInt, TInt) | (TInt64, TInt64) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => true,
+    (TRegion(a), TRegion(b)) => a == b,
+    (TVar(a), TVar(b)) => a == b,
+    (TArray(a), TArray(b)) => exactTyEq(a, b),
+    (TRef(h1, i1), TRef(h2, i2)) => exactTyEq(h1, h2) && exactTyEq(i1, i2),
+    (TEnum(n1, as1), TEnum(n2, as2)) => n1 == n2 && exactTyListEq(as1, as2),
+    (TArrow(ps1, r1, ef1), TArrow(ps2, r2, ef2)) => {
+      exactTyListEq(ps1, ps2) && exactTyEq(r1, r2) && exactRowMultisetEq(ef1, ef2)
+    },
+    (TForall(q1, ps1, r1, ef1), TForall(q2, ps2, r2, ef2)) => {
+      exactAlphaRank2Eq(TForall(q1, ps1, r1, ef1), q2, ps2, r2, ef2)
+    },
+    (TRecord(r1), TRecord(r2)) | (TVariant(r1), TVariant(r2)) => exactRowMultisetEq(r1, r2),
+    _ => false
+  }
+}
+
+fn exactAlphaRank2Eq(actual: Ty, targetQs: Array<Int>, targetPs: Array<Ty>, targetRet: Ty, targetEff: Row) -> Bool / {} {
+  match actual {
+    TForall(fQs, fPs, fRet, fEff) => {
+      if fQs.len() != targetQs.len() || fPs.len() != targetPs.len() {
+        false
+      } else {
+        let alpha = fQs.mapIdx(fn(i, q) => (q, TVar(targetQs[i]))).fold(Map.empty(), fn(m, kv) => m.set(kv.0, kv.1))
+        exactTyListEq(fPs.map(fn(p) => substVarsTy(alpha, Map.empty(), p)), targetPs) &&
+        exactTyEq(substVarsTy(alpha, Map.empty(), fRet), targetRet) &&
+        exactRowMultisetEq(substVarsRow(alpha, Map.empty(), fEff), targetEff)
+      }
+    },
+    _ => false
+  }
+}
+
+fn inferRank2ForallArg(
+  st: InferSt,
+  ctx: InferCtx,
+  argExpr: Expr,
+  qVars: Array<Int>,
+  qPs: Array<Ty>,
+  qRet: Ty,
+  qEff: Row
+) -> TExpr {
+  match argExpr {
+    ESpan(sp, inner) => {
+      let prev = refGet(st.currSpan)
+      refSet(st.currSpan, sp)
+      let res = inferRank2ForallArg(st, ctx, inner, qVars, qPs, qRet, qEff)
+      let _ = if st.recordSpans && sp.line > 0 {
+        refSet(st.spanTypes, refGet(st.spanTypes).push({ span: sp, ty: texprTy(res) }))
+      } else { () }
+      refSet(st.currSpan, prev)
+      res
+    },
+    _ => {
+      let skSetup = qVars.fold({ tm: Map.empty(), regIds: [] }, fn(acc, qv) => {
+          let regId = freshId(st)
+          { tm: acc.tm.set(qv, TRegion(regId)), regIds: acc.regIds.push(regId) }
+      })
+      let instPs = qPs.map(fn(p) => zonkTy(st, substVarsTy(skSetup.tm, Map.empty(), p)))
+      let instRet = substVarsTy(skSetup.tm, Map.empty(), qRet)
+      let instEff = substVarsRow(skSetup.tm, Map.empty(), qEff)
+      let freeQEffRvs = collectVarsRow(zonkRow(st, qEff), { tvs: [], rvs: [] }).rvs
+      let outerEff = ctx.currEff
+
+      let (tBuilt, directForallOpt) = match argExpr {
+        ELam(params, body) => {
+          if params.len() != instPs.len() {
+            fail(`Rank-2 callback expects ${instPs.len()} argument(s), got ${params.len()}`)
+          } else {
+            let indexed = params.mapIdx(fn(k, p) => {
+                { name: p.name, ty: elaborateLocalParamTy(st, ctx, p.ty, instPs[k]) }
+            })
+            let env1 = indexed.fold(ctx.env, fn(e, it) => e.set(it.name, EnvLocal(it.ty)))
+            let reqTails = refNew([])
+            let tBody = inferExpr(
+              st,
+              {
+                ...ctx,
+                env: env1,
+                currEff: instEff,
+                activeLocals: [],
+                frameId: freshId(st),
+                lamRowTails: Some(reqTails)
+              },
+              body
+            )
+            finalizeLamRowTails(st, instEff, refGet(reqTails))
+            unifyTy(st, instRet, texprTy(tBody))
+            let paramPairs = indexed.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+            let zInstEff = zonkRow(st, instEff)
+            let zInstRet = zonkTy(st, instRet)
+            (TELam(paramPairs, zonkTExpr(st, tBody), zInstEff, TArrow(paramPairs.map(fn(p) => p.ty), zInstRet, zInstEff)), None)
+          }
+        },
+        _ => {
+          let tFn0 = inferExpr(st, ctx, argExpr)
+          let hadForall = match zonkTy(st, texprTy(tFn0)) {
+            TForall(_, _, _, _) => true,
+            _ => false
+          }
+          let tFn = instantiateForallExpr(st, tFn0)
+          let fnEff = freshRowVar(st)
+          unifyTy(st, TArrow(instPs, instRet, fnEff), texprTy(tFn))
+          propagateSubRow(st, ctx.activeLocals, instEff, fnEff)
+          let paramPairs = instPs.mapIdx(fn(k, pt) => { name: `__rk${k}`, ty: zonkTy(st, pt) })
+          let argRefs = paramPairs.map(fn(p) => TELocalVar(p.name, p.ty))
+          let zInstEff = zonkRow(st, instEff)
+          let zInstRet = zonkTy(st, instRet)
+          let etaLam = TELam(paramPairs, TEApp(zonkTExpr(st, tFn), argRefs, zInstEff, zInstRet), zInstEff, TArrow(paramPairs.map(fn(p) => p.ty), zInstRet, zInstEff))
+          (etaLam, if hadForall { Some(tFn0) } else { None })
+        }
+      }
+
+      let zRet = zonkTy(st, instRet)
+      let zOuterEff = zonkRow(st, outerEff)
+      skSetup.regIds.each(fn(regId) => {
+          let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || regionInEnvEntry(st, regId, ent))
+          let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || regionInEffectInfo(st, regId, ei))
+          let rowTailEscapes = freeQEffRvs.any(fn(rv) => regionInRow(regId, zonkRow(st, RVar(rv))))
+          if regionInTy(regId, zRet) || regionInRow(regId, zOuterEff) || rowTailEscapes || envEscapes || effEscapes {
+            fail("type error: scoped Rank-2 capability or handle cannot escape its callback scope")
+          } else { () }
+      })
+      let freshQVars = skSetup.regIds.map(fn(_) => opSkolemId(freshId(st)))
+      let regToVar = skSetup.regIds.mapIdx(fn(i, rid) => (rid, TVar(freshQVars[i]))).fold(Map.empty(), fn(m, kv) => m.set(kv.0, kv.1))
+      let tClosed = replaceRank2SkolemsTExpr(regToVar, tBuilt)
+      match tClosed {
+        TELam(ps1, b1, eff1, _) => {
+          let ret1 = replaceRank2SkolemsTy(regToVar, zRet)
+          let pTys1 = ps1.map(fn(p) => p.ty)
+          match directForallOpt {
+            Some(origPoly) => {
+              let zOrig = zonkTExpr(st, origPoly)
+              if exactAlphaRank2Eq(texprTy(zOrig), freshQVars, pTys1, ret1, eff1) {
+                zOrig
+              } else {
+                let innerLam = TELam(ps1, b1, eff1, TArrow(pTys1, ret1, eff1))
+                TETyLam(freshQVars, innerLam, TForall(freshQVars, pTys1, ret1, eff1))
+              }
+            },
+            None => {
+              let innerLam = TELam(ps1, b1, eff1, TArrow(pTys1, ret1, eff1))
+              TETyLam(freshQVars, innerLam, TForall(freshQVars, pTys1, ret1, eff1))
+            }
+          }
+        },
+        other => other
+      }
+    }
+  }
+}
+
+fn inferLetInWithTailHint(st: InferSt, ctx: InferCtx, expr: Expr, expTyOpt: Opt<Ty>) -> TExpr {
+  let prevSpan0 = refGet(st.currSpan)
+  let unrolled = loop({ cur: expr, curCtx: ctx, frames: [] }, fn(s) => {
+      let peeled = loop({ node: s.cur, spans: [] }, fn(spSt) => {
+          match spSt.node {
+            ESpan(sp, inner) => Next({ node: inner, spans: spSt.spans.push(sp) }),
+            _ => Done(spSt)
+          }
+      })
+      match peeled.node {
+        ELetIn(name, tyOpt, val, body) => {
+          if peeled.spans.len() > 0 {
+            refSet(st.currSpan, peeled.spans[peeled.spans.len() - 1])
+          } else { () }
+          let tVal = match tyOpt {
+            None => inferExpr(st, s.curCtx, val),
+            Some(te) => {
+              let annTy = elaborateLocalTyExpr(st, s.curCtx, te)
+              let tv = inferOneArgWithHint(st, s.curCtx, val, annTy)
+              unifyTy(st, texprTy(tv), annTy)
+              tv
+            }
+          }
+          if name == "_seq" {
+            let zSeqTy = zonkTy(st, texprTy(tVal))
+            let isNonUnit = match zSeqTy {
+              TUnit | TVar(_) => false,
+              _ => true
+            }
+            if isNonUnit {
+              fail("type error: unused value of type '" ++ ppTy(zSeqTy) ++ "' in block; bind with 'let _ = ...' to discard")
+            } else { () }
+            unifyTy(st, texprTy(tVal), TUnit)
+          } else { () }
+          let valTy = zonkTy(st, texprTy(tVal))
+          let nextCtx = { ...s.curCtx, env: s.curCtx.env.set(name, EnvLocal(valTy)) }
+          Next({
+              cur: body,
+              curCtx: nextCtx,
+              frames: s.frames.push({ spans: peeled.spans, name: name, tVal: tVal, valTy: valTy })
+          })
+        },
+        _ => Done({ tail: s.cur, curCtx: s.curCtx, frames: s.frames })
+      }
+  })
+  refSet(st.currSpan, prevSpan0)
+  let tTail = match expTyOpt {
+    Some(expTy) => {
+      let tt = inferOneArgWithHint(st, unrolled.curCtx, unrolled.tail, expTy)
+      unifyTy(st, texprTy(tt), expTy)
+      tt
+    },
+    None => inferExpr(st, unrolled.curCtx, unrolled.tail)
+  }
+  let zTailTy = zonkTy(st, texprTy(tTail))
+  unrolled.frames.reverse().fold(tTail, fn(acc, fr) => {
+      if st.recordSpans {
+        fr.spans.reverse().each(fn(sp) => {
+            if sp.line > 0 {
+              refSet(st.spanTypes, refGet(st.spanTypes).push({ span: sp, ty: fr.valTy }))
+            } else { () }
+        })
+      } else { () }
+      TELetIn(fr.name, fr.tVal, fr.valTy, acc, zTailTy)
+  })
+}
+
+fn inferLetMutWithTailHint(
+  st: InferSt,
+  ctx: InferCtx,
+  name: String,
+  tyOpt: Opt<TyExpr>,
+  val: Expr,
+  body: Expr,
+  expTyOpt: Opt<Ty>
+) -> TExpr {
+  let tVal = match tyOpt {
+    None => inferExpr(st, ctx, val),
+    Some(te) => {
+      let annTy = elaborateLocalTyExpr(st, ctx, te)
+      let tv = inferOneArgWithHint(st, ctx, val, annTy)
+      unifyTy(st, texprTy(tv), annTy)
+      tv
+    }
+  }
+  let varTy = zonkTy(st, texprTy(tVal))
+  let regionId = freshId(st)
+  let effLbl = `Local(${name})\$${regionId}`
+  let outerEff = ctx.currEff
+  let ctxBody = {
+    ...ctx,
+    env: ctx.env.set(name, EnvMutLocal(varTy, effLbl, ctx.frameId)),
+    activeLocals: ctx.activeLocals.push(effLbl)
+  }
+  let tBody = match expTyOpt {
+    Some(expTy) => {
+      let tb = inferOneArgWithHint(st, ctxBody, body, expTy)
+      unifyTy(st, texprTy(tb), expTy)
+      tb
+    },
+    None => inferExpr(st, ctxBody, body)
+  }
+  let resTy = zonkTy(st, texprTy(tBody))
+  let zOuterEff = zonkRow(st, outerEff)
+  let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || rowLblInEnvEntry(st, effLbl, ent))
+  let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || rowLblInEffectInfo(st, effLbl, ei))
+  if rowLblInTy(effLbl, resTy) || rowLblInRow(effLbl, zOuterEff) || envEscapes || effEscapes {
+    fail("type error: local mutable variable '" ++ name ++ "' cannot escape its lexical scope")
+  } else {
+    TELetMut(name, tVal, zonkTy(st, varTy), tBody, resTy)
+  }
+}
+
+fn inferMatchWithHint(
+  st: InferSt,
+  ctx: InferCtx,
+  scrutinee: Expr,
+  arms: Array<{ pat: Pattern, guard: Opt<Expr>, body: Expr }>,
+  expTyOpt: Opt<Ty>
+) -> TExpr {
+  if arms.len() == 0 {
+    fail("match expression must have at least one arm")
+  } else {
+    let tScr = inferExpr(st, ctx, scrutinee)
+    let scrTy = texprTy(tScr)
+    let resTy = match expTyOpt {
+      Some(et) => et,
+      None => freshTyVar(st)
+    }
+    let tArms = arms.map(fn(arm) => {
+        let pRes = inferPat(st, ctx, scrTy, arm.pat)
+        let armEnv = pRes.binds.fold(ctx.env, fn(e, b) => e.set(b.name, EnvLocal(zonkTy(st, b.ty))))
+        let armCtx = { ...ctx, env: armEnv }
+        let tGuard = match arm.guard {
+          Some(ge) => {
+            let tg = inferExpr(st, armCtx, ge)
+            unifyTy(st, texprTy(tg), TBool)
+            Some(tg)
+          },
+          None => None
+        }
+        let tBody = match expTyOpt {
+          Some(_) => inferOneArgWithHint(st, armCtx, arm.body, zonkTy(st, resTy)),
+          None => inferExpr(st, armCtx, arm.body)
+        }
+        unifyTy(st, texprTy(tBody), resTy)
+        { pat: zonkTPat(st, pRes.tpat), guard: tGuard, body: tBody }
+    })
+    // Guarded arms may evaluate to false at runtime, so exhaustiveness must hold over unguarded arms alone
+    let unguardedArms = tArms.filter(fn(ta) => ta.guard.isNone())
+    let patMatrix = unguardedArms.map(fn(ta) => [zonkTPat(st, ta.pat)])
+    match checkExhaustiveMatrix(st, ctx.enums, patMatrix, [zonkTy(st, scrTy)]) {
+      Some(errMsg) => fail("type error: " ++ errMsg),
+      None => ()
+    }
+    let zScr = zonkTExpr(st, tScr)
+    let zArms = tArms.map(fn(ta) => {
+        let zg = match ta.guard { Some(ge) => Some(zonkTExpr(st, ge)), None => None }
+        { pat: zonkTPat(st, ta.pat), guard: zg, body: zonkTExpr(st, ta.body) }
+    })
+    TEMatch(zScr, zArms, zonkTy(st, resTy))
+  }
+}
+
+pub fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> TExpr {
   match argExpr {
     ESpan(sp, inner) => {
       let prev = refGet(st.currSpan)
@@ -613,31 +1038,92 @@ fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty) -> 
       refSet(st.currSpan, prev)
       res
     },
-    ELam(params, body) => {
+    ELetIn(_, _, _, _) => inferLetInWithTailHint(st, ctx, argExpr, Some(expTy)),
+    ELetMut(name, tyOpt, val, body) => inferLetMutWithTailHint(st, ctx, name, tyOpt, val, body, Some(expTy)),
+    EIf(cond, thenBr, elseBr) => {
+      let tCond = inferOneArgWithHint(st, ctx, cond, TBool)
+      unifyTy(st, texprTy(tCond), TBool)
+      let tThen = inferOneArgWithHint(st, ctx, thenBr, expTy)
+      unifyTy(st, texprTy(tThen), expTy)
+      let zExp = zonkTy(st, expTy)
+      let tElse = inferOneArgWithHint(st, ctx, elseBr, zExp)
+      unifyTy(st, texprTy(tThen), texprTy(tElse))
+      TEIf(tCond, tThen, tElse, zonkTy(st, texprTy(tThen)))
+    },
+    EMatch(scrutinee, arms) => inferMatchWithHint(st, ctx, scrutinee, arms, Some(expTy)),
+    EArrLit(elems) => {
       match zonkTy(st, expTy) {
-        TArrow(expPs, _, _) => {
-          if params.len() == expPs.len() {
-            let indexed = params.mapIdx(fn(i, p) => {
-                { name: p.name, ty: elaborateLocalParamTy(st, ctx, p.ty, zonkTy(st, expPs[i])) }
-            })
-            let env1 = indexed.fold(ctx.env, fn(e, it) => e.set(it.name, EnvLocal(it.ty)))
-            let lamEff = freshRowVar(st)
-            let reqTails = refNew([])
-            let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: Some(reqTails) }, body)
-            finalizeLamRowTails(st, lamEff, refGet(reqTails))
-            let retTy = zonkTy(st, texprTy(tBody))
-            let effRow = zonkRow(st, lamEff)
-            let paramPairs = indexed.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-            let fnTy = TArrow(paramPairs.map(fn(p) => p.ty), retTy, effRow)
-            TELam(paramPairs, tBody, effRow, fnTy)
-          } else {
-            inferExpr(st, ctx, argExpr)
-          }
+        TArray(expElem) => {
+          let tElems = elems.map(fn(e) => {
+              let zElem = zonkTy(st, expElem)
+              let te = inferOneArgWithHint(st, ctx, e, zElem)
+              unifyTy(st, texprTy(te), expElem)
+              te
+          })
+          let finalElem = zonkTy(st, expElem)
+          TEArrLit(tElems, finalElem, TArray(finalElem))
         },
         _ => inferExpr(st, ctx, argExpr)
       }
     },
-    _ => inferExpr(st, ctx, argExpr)
+    ERecLit(fields) => {
+      match zonkTy(st, expTy) {
+        TRecord(expRow) => {
+          let _ = fields.fold([], fn(seen, f) => {
+              if seen.contains(f.label) {
+                fail("duplicate field '" ++ f.label ++ "' in record literal")
+              } else {
+                seen.push(f.label)
+              }
+          })
+          let expItems = flattenRow(expRow).items
+          let tFields = fields.map(fn(f) => {
+              let te = match expItems.find(fn(it) => it.label == f.label) {
+                Some(it) => {
+                  let tv = inferOneArgWithHint(st, ctx, f.expr, zonkTy(st, it.ty))
+                  unifyTy(st, texprTy(tv), it.ty)
+                  tv
+                },
+                None => inferExpr(st, ctx, f.expr)
+              }
+              { label: f.label, expr: te }
+          })
+          let row = tFields.reverse().fold(REmpty, fn(acc, f) => RExtend(f.label, zonkTy(st, texprTy(f.expr)), acc))
+          TERecLit(tFields, TRecord(row))
+        },
+        _ => inferExpr(st, ctx, argExpr)
+      }
+    },
+    _ => {
+      match zonkTy(st, expTy) {
+        TForall(qVars, qPs, qRet, qEff) => inferRank2ForallArg(st, ctx, argExpr, qVars, qPs, qRet, qEff),
+        TArrow(expPs, _, _) => {
+          match argExpr {
+            ELam(params, body) => {
+              if params.len() == expPs.len() {
+                let indexed = params.mapIdx(fn(i, p) => {
+                    { name: p.name, ty: elaborateLocalParamTy(st, ctx, p.ty, zonkTy(st, expPs[i])) }
+                })
+                let env1 = indexed.fold(ctx.env, fn(e, it) => e.set(it.name, EnvLocal(it.ty)))
+                let lamEff = freshRowVar(st)
+                let reqTails = refNew([])
+                let tBody = inferExpr(st, { ...ctx, env: env1, currEff: lamEff, activeLocals: [], frameId: freshId(st), lamRowTails: Some(reqTails) }, body)
+                finalizeLamRowTails(st, lamEff, refGet(reqTails))
+                let retTy = zonkTy(st, texprTy(tBody))
+                let effRow = zonkRow(st, lamEff)
+                let paramPairs = indexed.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+                let fnTy = TArrow(paramPairs.map(fn(p) => p.ty), retTy, effRow)
+                TELam(paramPairs, tBody, effRow, fnTy)
+              } else {
+                inferExpr(st, ctx, argExpr)
+              }
+            },
+            _ => inferExpr(st, ctx, argExpr)
+          }
+        },
+        _ => inferExpr(st, ctx, argExpr)
+      }
+    }
   }
 }
 
@@ -1132,101 +1618,14 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
-    ELetIn(_, _, _, _) => {
-      let prevSpan0 = refGet(st.currSpan)
-      let unrolled = loop({ cur: expr, curCtx: ctx, frames: [] }, fn(s) => {
-          let peeled = loop({ node: s.cur, spans: [] }, fn(spSt) => {
-              match spSt.node {
-                ESpan(sp, inner) => Next({ node: inner, spans: spSt.spans.push(sp) }),
-                _ => Done(spSt)
-              }
-          })
-          match peeled.node {
-            ELetIn(name, tyOpt, val, body) => {
-              if peeled.spans.len() > 0 {
-                refSet(st.currSpan, peeled.spans[peeled.spans.len() - 1])
-              } else { () }
-              let tVal = match tyOpt {
-                None => inferExpr(st, s.curCtx, val),
-                Some(te) => {
-                  let annTy = elaborateLocalTyExpr(st, s.curCtx, te)
-                  let tv = inferOneArgWithHint(st, s.curCtx, val, annTy)
-                  unifyTy(st, texprTy(tv), annTy)
-                  tv
-                }
-              }
-              if name == "_seq" {
-                let zSeqTy = zonkTy(st, texprTy(tVal))
-                let isNonUnit = match zSeqTy {
-                  TUnit | TVar(_) => false,
-                  _ => true
-                }
-                if isNonUnit {
-                  fail("type error: unused value of type '" ++ ppTy(zSeqTy) ++ "' in block; bind with 'let _ = ...' to discard")
-                } else { () }
-                unifyTy(st, texprTy(tVal), TUnit)
-              } else { () }
-              let valTy = zonkTy(st, texprTy(tVal))
-              let nextCtx = { ...s.curCtx, env: s.curCtx.env.set(name, EnvLocal(valTy)) }
-              Next({
-                  cur: body,
-                  curCtx: nextCtx,
-                  frames: s.frames.push({ spans: peeled.spans, name: name, tVal: tVal, valTy: valTy })
-              })
-            },
-            _ => Done({ tail: s.cur, curCtx: s.curCtx, frames: s.frames })
-          }
-      })
-      refSet(st.currSpan, prevSpan0)
-      let tTail = inferExpr(st, unrolled.curCtx, unrolled.tail)
-      let zTailTy = zonkTy(st, texprTy(tTail))
-      unrolled.frames.reverse().fold(tTail, fn(acc, fr) => {
-          if st.recordSpans {
-            fr.spans.reverse().each(fn(sp) => {
-                if sp.line > 0 {
-                  refSet(st.spanTypes, refGet(st.spanTypes).push({ span: sp, ty: fr.valTy }))
-                } else { () }
-            })
-          } else { () }
-          TELetIn(fr.name, fr.tVal, fr.valTy, acc, zTailTy)
-      })
-    },
+    ELetIn(_, _, _, _) => inferLetInWithTailHint(st, ctx, expr, None),
 
-    ELetMut(name, tyOpt, val, body) => {
-      let tVal = match tyOpt {
-        None => inferExpr(st, ctx, val),
-        Some(te) => {
-          let annTy = elaborateLocalTyExpr(st, ctx, te)
-          let tv = inferOneArgWithHint(st, ctx, val, annTy)
-          unifyTy(st, texprTy(tv), annTy)
-          tv
-        }
-      }
-      let varTy = zonkTy(st, texprTy(tVal))
-      let regionId = freshId(st)
-      let effLbl = `Local(${name})\$${regionId}`
-      let outerEff = ctx.currEff
-      let ctxBody = {
-        ...ctx,
-        env: ctx.env.set(name, EnvMutLocal(varTy, effLbl, ctx.frameId)),
-        activeLocals: ctx.activeLocals.push(effLbl)
-      }
-      let tBody = inferExpr(st, ctxBody, body)
-      let resTy = zonkTy(st, texprTy(tBody))
-      let zOuterEff = zonkRow(st, outerEff)
-      let envEscapes = ctx.env.fold(false, fn(acc, _, ent) => acc || rowLblInEnvEntry(st, effLbl, ent))
-      let effEscapes = ctx.effects.fold(false, fn(acc, _, ei) => acc || rowLblInEffectInfo(st, effLbl, ei))
-      if rowLblInTy(effLbl, resTy) || rowLblInRow(effLbl, zOuterEff) || envEscapes || effEscapes {
-        fail("type error: local mutable variable '" ++ name ++ "' cannot escape its lexical scope")
-      } else {
-        TELetMut(name, tVal, zonkTy(st, varTy), tBody, resTy)
-      }
-    },
+    ELetMut(name, tyOpt, val, body) => inferLetMutWithTailHint(st, ctx, name, tyOpt, val, body, None),
 
     EAssign(name, rhs) => {
       match ctx.env.get(name) {
         Some(EnvMutLocal(varTy, effLbl, declFrame)) => {
-          let tRhs = inferExpr(st, ctx, rhs)
+          let tRhs = inferOneArgWithHint(st, ctx, rhs, varTy)
           unifyTy(st, texprTy(tRhs), varTy)
           let _ = if ctx.frameId != declFrame {
             let restEff = freshRowVar(st)
@@ -1277,7 +1676,8 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       match isBuiltin {
         Some(bi) => inferBuiltinCall(st, ctx, bi.bName, bi.arity, args),
         None => {
-          let tFn = inferExpr(st, ctx, fnExpr)
+          let tFn0 = inferExpr(st, ctx, fnExpr)
+          let tFn = instantiateForallExpr(st, tFn0)
           let zFnTy = zonkTy(st, texprTy(tFn))
           let tArgs = match zFnTy {
             TArrow(expPs, _, _) => {
@@ -1542,7 +1942,8 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                           _ => None
                         }
                         match nomFieldOpt {
-                          Some(tField) => {
+                          Some(tField0) => {
+                            let tField = instantiateForallExpr(st, tField0)
                             let fTy = zonkTy(st, texprTy(tField))
                             let tArgs = match fTy {
                               TArrow(expPs, _, _) => {
@@ -1619,11 +2020,22 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     let fieldTy = freshTyVar(st)
                     let restRow = freshRowVar(st)
                     unifyTy(st, zRecv, TRecord(RExtend(mName, fieldTy, restRow)))
-                    let tField = TEField(tRecv, mName, zonkTy(st, fieldTy))
-                    let tArgs = args.map(fn(a) => inferExpr(st, ctx, a))
+                    let tField0 = TEField(tRecv, mName, zonkTy(st, fieldTy))
+                    let tField = instantiateForallExpr(st, tField0)
+                    let fTy = zonkTy(st, texprTy(tField))
+                    let tArgs = match fTy {
+                      TArrow(expPs, _, _) => {
+                        if expPs.len() == args.len() {
+                          inferArgsWithHintsLoop(st, ctx, args, expPs, 0, [])
+                        } else {
+                          args.map(fn(a) => inferExpr(st, ctx, a))
+                        }
+                      },
+                      _ => args.map(fn(a) => inferExpr(st, ctx, a))
+                    }
                     let retTy = freshTyVar(st)
                     let callEff = freshRowVar(st)
-                    unifyTy(st, zonkTy(st, fieldTy), TArrow(tArgs.map(texprTy), retTy, callEff))
+                    unifyTy(st, fTy, TArrow(tArgs.map(texprTy), retTy, callEff))
                     dischargeLocalEffs(st, ctx, ctx.currEff, callEff)
                     TEApp(tField, tArgs, zonkRow(st, callEff), zonkTy(st, retTy))
                   }
@@ -1760,44 +2172,7 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
-    EMatch(scrutinee, arms) => {
-      if arms.len() == 0 {
-        fail("match expression must have at least one arm")
-      } else {
-        let tScr = inferExpr(st, ctx, scrutinee)
-        let scrTy = texprTy(tScr)
-        let resTy = freshTyVar(st)
-        let tArms = arms.map(fn(arm) => {
-            let pRes = inferPat(st, ctx, scrTy, arm.pat)
-            let armEnv = pRes.binds.fold(ctx.env, fn(e, b) => e.set(b.name, EnvLocal(zonkTy(st, b.ty))))
-            let armCtx = { ...ctx, env: armEnv }
-            let tGuard = match arm.guard {
-              Some(ge) => {
-                let tg = inferExpr(st, armCtx, ge)
-                unifyTy(st, texprTy(tg), TBool)
-                Some(tg)
-              },
-              None => None
-            }
-            let tBody = inferExpr(st, armCtx, arm.body)
-            unifyTy(st, texprTy(tBody), resTy)
-            { pat: zonkTPat(st, pRes.tpat), guard: tGuard, body: tBody }
-        })
-        // Guarded arms may evaluate to false at runtime, so exhaustiveness must hold over unguarded arms alone
-        let unguardedArms = tArms.filter(fn(ta) => ta.guard.isNone())
-        let patMatrix = unguardedArms.map(fn(ta) => [zonkTPat(st, ta.pat)])
-        match checkExhaustiveMatrix(st, ctx.enums, patMatrix, [zonkTy(st, scrTy)]) {
-          Some(errMsg) => fail("type error: " ++ errMsg),
-          None => ()
-        }
-        let zScr = zonkTExpr(st, tScr)
-        let zArms = tArms.map(fn(ta) => {
-            let zg = match ta.guard { Some(ge) => Some(zonkTExpr(st, ge)), None => None }
-            { pat: zonkTPat(st, ta.pat), guard: zg, body: zonkTExpr(st, ta.body) }
-        })
-        TEMatch(zScr, zArms, zonkTy(st, resTy))
-      }
-    },
+    EMatch(scrutinee, arms) => inferMatchWithHint(st, ctx, scrutinee, arms, None),
 
     EPerform(effName, opName, args) => {
       match ctx.effects.get(effName) {
@@ -2062,7 +2437,11 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
             } else if item.args.len() != effInfo.tyParams.len() {
               fail(`effect '${effInfo.name}' expects ${effInfo.tyParams.len()} type argument(s), got ${item.args.len()}`)
             } else {
-              item.args.map(fn(te) => elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te))
+              item.args.map(fn(te) => {
+                  let elabTy = elaborateTyExpr(st, ctx.typeAliases, ctx.enumArities, localEnv, te)
+                  validatePhantomRank2InTy(ctx.enums, ctx.effects, elabTy)
+                  elabTy
+              })
             }
             let payload = if instTys.len() == 0 { TUnit } else { TEnum("$args", instTys) }
             let nextEff = freshRowVar(st)

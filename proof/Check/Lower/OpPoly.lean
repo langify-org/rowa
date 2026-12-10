@@ -88,7 +88,8 @@ structure OpPolyClauseSpec where
 
 def exprUsesHandled (handled : List String) : Nat → DumpExpr → Bool
   | 0, _ => true
-  | _ + 1, .lit _ | _ + 1, .var _ _ | _ + 1, .topFn _ _ _ _ | _ + 1, .mutGet _ _ | _ + 1, .lam _ _ _ _ => false
+  | _ + 1, .lit _ | _ + 1, .var _ _ | _ + 1, .topFn _ _ _ _ | _ + 1, .mutGet _ _
+  | _ + 1, .lam _ _ _ _ | _ + 1, .tyLam _ _ _ => false
   | fuel + 1, .perform ef _ args _ =>
       handled.contains ef || args.any (exprUsesHandled handled fuel)
   | fuel + 1, .mask ef body _ =>
@@ -98,7 +99,8 @@ def exprUsesHandled (handled : List String) : Nat → DumpExpr → Bool
       args.any (exprUsesHandled handled fuel)
   | fuel + 1, .letIn _ v _ b _ | fuel + 1, .letMut _ v _ b _ =>
       exprUsesHandled handled fuel v || exprUsesHandled handled fuel b
-  | fuel + 1, .mutSet _ v _ | fuel + 1, .field v _ _ | fuel + 1, .variant _ v _ | fuel + 1, .resume v _ =>
+  | fuel + 1, .mutSet _ v _ | fuel + 1, .field v _ _ | fuel + 1, .variant _ v _
+  | fuel + 1, .resume v _ | fuel + 1, .tyApp v _ _ =>
       exprUsesHandled handled fuel v
   | fuel + 1, .ifElse c tb eb _ =>
       exprUsesHandled handled fuel c || exprUsesHandled handled fuel tb || exprUsesHandled handled fuel eb
@@ -288,6 +290,11 @@ def lowerOpPolyBody
               | _ => none)
         | .mask mef mbody _ =>
             cps (curH.erase mef) curEnv mbody k
+        | .tyApp poly ts tt =>
+            atomized [poly] (fun vs =>
+              match vs with
+              | [v] => some (.tyApp v ts tt)
+              | _ => none)
         | .matchExpr scr arms mt =>
             cps curH curEnv scr
               (fun env1 lscr => do

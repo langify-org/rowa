@@ -2,6 +2,7 @@ import { Eq, Ord } from "../trait/cmp.rowa"
 import { Debug } from "../trait/fmt.rowa"
 import { Opt(..) } from "../control/option.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
+import { runSt, refNew, refGet, refSet } from "../control/st.rowa"
 
 // packages/std/collections/map.rowa — Deterministic O(log N) persistent AVL map (`Map<k, v>`) over `k: Ord`.
 // Iteration order is strictly sorted by key, guaranteeing 100% deterministic builds.
@@ -10,6 +11,27 @@ pub type Map<k, v> [
   MEmpty |
   MNode(Int, Int, k, v, Map<k, v>, Map<k, v>)
 ]
+
+type MBSlot<h, k, v> {
+  ht: Int,
+  sz: Int,
+  key: k,
+  val: v,
+  left: MBTree<h, k, v>,
+  right: MBTree<h, k, v>
+}
+
+type MBTree<h, k, v> [
+  MBEmpty |
+  MBShared(Map<k, v>) |
+  MBNode(Ref<h, MBSlot<h, k, v>>)
+]
+
+// Region-scoped Copy-on-Write transient builder for `Map<k, v>`.
+// Constructed solely by `Map.build(fn(b) => ...)` and `m.edit(fn(b) => ...)`;
+// Rank-2 quantification over `h` statically prevents `MapBuilder` from escaping,
+// and `MBShared` shares untouched persistent subtrees in O(1) across `edit` / `freeze`.
+pub type MapBuilder<h, k, v>(Ref<h, MBTree<h, k, v>>)
 
 fn maxInt(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
@@ -215,9 +237,376 @@ fn joinComma(parts: Array<String>) -> String {
   }
 }
 
+fn mbShare<h, k, v>(m: Map<k, v>) -> MBTree<h, k, v> / {} {
+  match m {
+    MEmpty => MBEmpty,
+    _ => MBShared(m)
+  }
+}
+
+fn mbNewLeaf<h, k, v>(key: k, val: v) -> MBTree<h, k, v> / { St<h> | e } {
+  MBNode(refNew(MBSlot { ht: 1, sz: 1, key: key, val: val, left: MBEmpty, right: MBEmpty }))
+}
+
+fn mbEnsureSlot<h, k, v>(t: MBTree<h, k, v>) -> Opt<Ref<h, MBSlot<h, k, v>>> / { St<h> | e } {
+  match t {
+    MBEmpty => None,
+    MBNode(cell) => Some(cell),
+    MBShared(m) => {
+      match m {
+        MEmpty => None,
+        MNode(ht, sz, k, v, l, r) => {
+          Some(refNew(MBSlot { ht: ht, sz: sz, key: k, val: v, left: mbShare(l), right: mbShare(r) }))
+        }
+      }
+    }
+  }
+}
+
+fn mbHeight<h, k, v>(t: MBTree<h, k, v>) -> Int / { St<h> | e } {
+  match t {
+    MBEmpty => 0,
+    MBShared(m) => mHeight(m),
+    MBNode(cell) => refGet(cell).ht
+  }
+}
+
+fn mbSize<h, k, v>(t: MBTree<h, k, v>) -> Int / { St<h> | e } {
+  match t {
+    MBEmpty => 0,
+    MBShared(m) => mSize(m),
+    MBNode(cell) => refGet(cell).sz
+  }
+}
+
+fn mbChildHeights<h, k, v>(t: MBTree<h, k, v>) -> (Int, Int) / { St<h> | e } {
+  match t {
+    MBEmpty => (0, 0),
+    MBShared(m) => {
+      match m {
+        MEmpty => (0, 0),
+        MNode(_, _, _, _, l, r) => (mHeight(l), mHeight(r))
+      }
+    },
+    MBNode(cell) => {
+      let s = refGet(cell)
+      (mbHeight(s.left), mbHeight(s.right))
+    }
+  }
+}
+
+fn mbRotateRight<h, k, v>(y: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(y) {
+    None => MBEmpty,
+    Some(yCell) => {
+      let ys = refGet(yCell)
+      match mbEnsureSlot(ys.left) {
+        None => MBNode(yCell),
+        Some(xCell) => {
+          let xs = refGet(xCell)
+          let xr = xs.right
+          let yHt = 1 + maxInt(mbHeight(xr), mbHeight(ys.right))
+          let ySz = 1 + mbSize(xr) + mbSize(ys.right)
+          refSet(yCell, MBSlot { ...ys, ht: yHt, sz: ySz, left: xr })
+          let yNode = MBNode(yCell)
+          let xHt = 1 + maxInt(mbHeight(xs.left), yHt)
+          let xSz = 1 + mbSize(xs.left) + ySz
+          refSet(xCell, MBSlot { ...xs, ht: xHt, sz: xSz, right: yNode })
+          MBNode(xCell)
+        }
+      }
+    }
+  }
+}
+
+fn mbRotateLeft<h, k, v>(x: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(x) {
+    None => MBEmpty,
+    Some(xCell) => {
+      let xs = refGet(xCell)
+      match mbEnsureSlot(xs.right) {
+        None => MBNode(xCell),
+        Some(yCell) => {
+          let ys = refGet(yCell)
+          let yl = ys.left
+          let xHt = 1 + maxInt(mbHeight(xs.left), mbHeight(yl))
+          let xSz = 1 + mbSize(xs.left) + mbSize(yl)
+          refSet(xCell, MBSlot { ...xs, ht: xHt, sz: xSz, right: yl })
+          let xNode = MBNode(xCell)
+          let yHt = 1 + maxInt(xHt, mbHeight(ys.right))
+          let ySz = 1 + xSz + mbSize(ys.right)
+          refSet(yCell, MBSlot { ...ys, ht: yHt, sz: ySz, left: xNode })
+          MBNode(yCell)
+        }
+      }
+    }
+  }
+}
+
+fn mbBalance<h, k, v>(node: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(node) {
+    None => MBEmpty,
+    Some(cell) => {
+      let s = refGet(cell)
+      let lh = mbHeight(s.left)
+      let rh = mbHeight(s.right)
+      let bf = lh - rh
+      if bf > 1 {
+        let ch = mbChildHeights(s.left)
+        if ch.0 < ch.1 {
+          let lRot = mbRotateLeft(s.left)
+          refSet(cell, MBSlot { ...s, left: lRot })
+        } else { () }
+        mbRotateRight(MBNode(cell))
+      } else if bf < -1 {
+        let ch = mbChildHeights(s.right)
+        if ch.1 < ch.0 {
+          let rRot = mbRotateRight(s.right)
+          refSet(cell, MBSlot { ...s, right: rRot })
+        } else { () }
+        mbRotateLeft(MBNode(cell))
+      } else {
+        refSet(cell, MBSlot { ...s, ht: 1 + maxInt(lh, rh), sz: 1 + mbSize(s.left) + mbSize(s.right) })
+        MBNode(cell)
+      }
+    }
+  }
+}
+
+fn mbGetLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> Opt<v> / { St<h> | e } {
+  match t {
+    MBEmpty => None,
+    MBShared(m) => getLoop(m, key),
+    MBNode(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c == 0 {
+        Some(s.val)
+      } else if c < 0 {
+        mbGetLoop(s.left, key)
+      } else {
+        mbGetLoop(s.right, key)
+      }
+    }
+  }
+}
+
+fn mbGetOrLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, fallback: v) -> v / { St<h> | e } {
+  match t {
+    MBEmpty => fallback,
+    MBShared(m) => getOrLoop(m, key, fallback),
+    MBNode(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c == 0 {
+        s.val
+      } else if c < 0 {
+        mbGetOrLoop(s.left, key, fallback)
+      } else {
+        mbGetOrLoop(s.right, key, fallback)
+      }
+    }
+  }
+}
+
+fn mbHasLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> Bool / { St<h> | e } {
+  match t {
+    MBEmpty => false,
+    MBShared(m) => hasLoop(m, key),
+    MBNode(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c == 0 {
+        true
+      } else if c < 0 {
+        mbHasLoop(s.left, key)
+      } else {
+        mbHasLoop(s.right, key)
+      }
+    }
+  }
+}
+
+fn mbSetLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, val: v) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(t) {
+    None => mbNewLeaf(key, val),
+    Some(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c == 0 {
+        refSet(cell, MBSlot { ...s, key: key, val: val })
+        MBNode(cell)
+      } else if c < 0 {
+        let l1 = mbSetLoop(s.left, key, val)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, left: l1 })
+        mbBalance(MBNode(cell))
+      } else {
+        let r1 = mbSetLoop(s.right, key, val)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, right: r1 })
+        mbBalance(MBNode(cell))
+      }
+    }
+  }
+}
+
+fn mbUpdateLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, defaultVal: v, f: (v) -> v / { St<h> | e }) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(t) {
+    None => {
+      let initV = f(defaultVal)
+      mbNewLeaf(key, initV)
+    },
+    Some(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c == 0 {
+        let nextV = f(s.val)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, key: key, val: nextV })
+        MBNode(cell)
+      } else if c < 0 {
+        let l1 = mbUpdateLoop(s.left, key, defaultVal, f)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, left: l1 })
+        mbBalance(MBNode(cell))
+      } else {
+        let r1 = mbUpdateLoop(s.right, key, defaultVal, f)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, right: r1 })
+        mbBalance(MBNode(cell))
+      }
+    }
+  }
+}
+
+fn mbExtractMin<h, k, v>(t: MBTree<h, k, v>, outK: Ref<h, Opt<k>>, outV: Ref<h, Opt<v>>) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(t) {
+    None => MBEmpty,
+    Some(cell) => {
+      let s = refGet(cell)
+      match s.left {
+        MBEmpty => {
+          refSet(outK, Some(s.key))
+          refSet(outV, Some(s.val))
+          s.right
+        },
+        l => {
+          let l1 = mbExtractMin(l, outK, outV)
+          let sNow = refGet(cell)
+          refSet(cell, MBSlot { ...sNow, left: l1 })
+          mbBalance(MBNode(cell))
+        }
+      }
+    }
+  }
+}
+
+fn mbRemoveLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> MBTree<h, k, v> / { St<h> | e } {
+  match mbEnsureSlot(t) {
+    None => MBEmpty,
+    Some(cell) => {
+      let s = refGet(cell)
+      let c = key.cmp(s.key)
+      if c < 0 {
+        let l1 = mbRemoveLoop(s.left, key)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, left: l1 })
+        mbBalance(MBNode(cell))
+      } else if c > 0 {
+        let r1 = mbRemoveLoop(s.right, key)
+        let sNow = refGet(cell)
+        refSet(cell, MBSlot { ...sNow, right: r1 })
+        mbBalance(MBNode(cell))
+      } else {
+        match s.right {
+          MBEmpty => s.left,
+          r => {
+            let minKRef = refNew(None)
+            let minVRef = refNew(None)
+            let rRest = mbExtractMin(r, minKRef, minVRef)
+            match (refGet(minKRef), refGet(minVRef)) {
+              (Some(mk), Some(mv)) => {
+                let sNow = refGet(cell)
+                refSet(cell, MBSlot { ...sNow, key: mk, val: mv, right: rRest })
+                mbBalance(MBNode(cell))
+              },
+              _ => s.left
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn mbFreeze<h, k, v>(t: MBTree<h, k, v>) -> Map<k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => MEmpty,
+    MBShared(m) => m,
+    MBNode(cell) => {
+      let s = refGet(cell)
+      MNode(s.ht, s.sz, s.key, s.val, mbFreeze(s.left), mbFreeze(s.right))
+    }
+  }
+}
+
+pub impl<h, k, v> MapBuilder<h, k, v> {
+  pub fn isEmpty(self) -> Bool / { St<h> | e } {
+    mbSize(refGet(self.0)) == 0
+  }
+
+  pub fn size(self) -> Int / { St<h> | e } {
+    mbSize(refGet(self.0))
+  }
+
+  pub fn get<k: Ord>(self, key: k) -> Opt<v> / { St<h> | e } {
+    mbGetLoop(refGet(self.0), key)
+  }
+
+  pub fn getOr<k: Ord>(self, key: k, fallback: v) -> v / { St<h> | e } {
+    mbGetOrLoop(refGet(self.0), key, fallback)
+  }
+
+  pub fn has<k: Ord>(self, key: k) -> Bool / { St<h> | e } {
+    mbHasLoop(refGet(self.0), key)
+  }
+
+  pub fn set<k: Ord>(self, key: k, val: v) -> Unit / { St<h> | e } {
+    let next = mbSetLoop(refGet(self.0), key, val)
+    refSet(self.0, next)
+  }
+
+  pub fn update<k: Ord>(self, key: k, defaultVal: v, f: (v) -> v / { St<h> | e }) -> Unit / { St<h> | e } {
+    let next = mbUpdateLoop(refGet(self.0), key, defaultVal, f)
+    refSet(self.0, next)
+  }
+
+  pub fn remove<k: Ord>(self, key: k) -> Unit / { St<h> | e } {
+    let next = mbRemoveLoop(refGet(self.0), key)
+    refSet(self.0, next)
+  }
+}
+
 pub impl<k, v> Map<k, v> {
   pub fn empty() -> Map<k, v> {
     MEmpty
+  }
+
+  pub fn build(f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let rootRef = refNew(MBEmpty)
+        f(MapBuilder(rootRef))
+        mbFreeze(refGet(rootRef))
+    })
+  }
+
+  pub fn edit(self, f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let rootRef = refNew(mbShare(self))
+        f(MapBuilder(rootRef))
+        mbFreeze(refGet(rootRef))
+    })
   }
 
   pub fn fromEntries<k: Ord>(entries: Array<{ k: k, v: v }>) -> Map<k, v> {

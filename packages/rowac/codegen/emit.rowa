@@ -2,7 +2,7 @@ import { Opt(..), Step(..), loop, repeat, range, runSt, refNew, refGet, refSet, 
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { flattenRow, ppTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, collectCorePatBoundVars, closeTy, closeRow, canonRowFields, canonEffNames, multisetEffNames, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
-import { specializeCoreBody } from "../core/lower.rowa"
+import { specializeCoreBody, eraseRank2ForCodegen } from "../core/lower.rowa"
 import { LowRtOp(..), LowOp(..), LowExpr(..), LowClause(..), lowExprTy, coreToLowExpr } from "./ir.rowa"
 import { encodeModuleWithMemAndGlobals, insUnreachable, insDrop, insRet, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32LtS, insI32GtS, insI32LeS, insI32GeS, insI32GtU, insI32GeU, insI32Add, insI32Sub, insI32Mul, insI32DivS, insI32RemS, insI32And, insI32Or, insI32Xor, insI32Shl, insI32ShrS, insI32ShrU, insI64ConstSmall, insI64ConstDec, insF64ConstDec, insI64Eq, insI64Ne, insI64LtS, insI64GtS, insI64LeS, insI64GeS, insI64Add, insI64Sub, insI64Mul, insI64DivS, insI64RemS, insI64And, insI64Or, insI64Xor, insI64Shl, insI64ShrS, insI64ShrU, insF64Eq, insF64Ne, insF64Lt, insF64Gt, insF64Le, insF64Ge, insF64Abs, insF64Neg, insF64Ceil, insF64Floor, insF64Trunc, insF64Sqrt, insF64Add, insF64Sub, insF64Mul, insF64Div, insI32WrapI64, insI32TruncSatF64S, insI64ExtendI32S, insI64TruncSatF64S, insF64ConvertI32S, insF64ConvertI64S, insI64ReinterpretF64, insF64ReinterpretI64, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefIsNull, insCall, insReturnCall, insCallRef, insReturnCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayNewDefault, insArrayNewFixed, insArrayNewData, insArrayGet, insArrayGetU, insArraySet, insArrayLen, insArrayCopy, insRefCastNonNull, insRefCastNull, insIfElse, insBlock, insLoop, insBr, insBrIf, insThrowTag, insCatchTagBlock, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
 import { WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
@@ -1901,7 +1901,8 @@ pub fn isExportablePubFn(f: CoreFnDecl) -> Bool {
   f.isPub && f.constraints.len() == 0
 }
 
-pub fn compileProgramToWasm(cprog: CoreProgram) -> Bytes {
+pub fn compileProgramToWasm(cprog0: CoreProgram) -> Bytes {
+  let cprog = eraseRank2ForCodegen(cprog0)
   let pubFns = cprog.fns.filter(isExportablePubFn)
   if pubFns.len() == 0 {
     fail("no 'pub fn' found to export — mark at least one entry function with 'pub fn'")

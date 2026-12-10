@@ -154,6 +154,7 @@ pub type alias CompRtInfo = {
 
 pub type alias CGState = {
   prog: CoreProgram,
+  enumMap: Map<String, TEnumInfo>,
   fnMap: Map<String, CoreFnDecl>,
   implMap: Map<String, TImplInfo>,
   preSingleTypes: Ref<Array<SubTypeDef>>,
@@ -207,10 +208,12 @@ pub type alias CGState = {
 }
 
 pub fn mkCGStateWithExactDeep(cprog: CoreProgram, exactDeepEffs: Array<String>) -> CGState {
+  let eMap = cprog.enums.fold(Map.empty(), fn(m, e) => m.set(e.name, e))
   let fMap = cprog.fns.fold(Map.empty(), fn(m, f) => m.set(f.name, f))
   let iMap = cprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
   {
     prog: cprog,
+    enumMap: eMap,
     fnMap: fMap,
     implMap: iMap,
     preSingleTypes: refNew([STArrayStorage(STPackedI8, true)]),
@@ -419,8 +422,51 @@ pub fn cpsTy(cg: CGState, t: Ty) -> Ty { cpsTyByEffs(cg.deepEffs, t) }
 // Invariant: slots `0 ..< b.used` in `b.raw` are permanently immutable once written.
 // When `v.len == v.buf.used && v.len < array.len(v.buf.raw)`, `arrPush(v, x)` claims slot `v.len` in O(1)
 // without copying or disturbing any older alias `v_old` (whose `v_old.len <= v.len`)!
+fn normalizeEnumLayoutArgs(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Array<Ty> {
+  match cg.enumMap.get(enumName) {
+    Some(eInfo) => {
+      if eInfo.hasPhantomSummary {
+        tyArgs.mapIdx(fn(i, a) => {
+            if eInfo.phantomIdxs.contains(i) { TUnit } else { normalizeLayoutTy(cg, a) }
+        })
+      } else {
+        tyArgs.map(fn(a) => normalizeLayoutTy(cg, a))
+      }
+    },
+    None => tyArgs.map(fn(a) => normalizeLayoutTy(cg, a))
+  }
+}
+
+pub fn normalizeLayoutRow(cg: CGState, r: Row) -> Row {
+  match r {
+    REmpty | RVar(_) => REmpty,
+    RExtend(l, t, tl) => RExtend(l, normalizeLayoutTy(cg, t), normalizeLayoutRow(cg, tl))
+  }
+}
+
+pub fn normalizeLayoutTy(cg: CGState, t: Ty) -> Ty {
+  match t {
+    TInt => TInt,
+    TInt64 => TInt64,
+    TFloat => TFloat,
+    TBool => TBool,
+    TStr => TStr,
+    TBytes => TBytes,
+    TUnit | TRegion(_) => TUnit,
+    TVar(id) => if id < 0 { TVar(id) } else { TUnit },
+    TArray(el) => TArray(normalizeLayoutTy(cg, el)),
+    TRef(_, inn) => TRef(TUnit, normalizeLayoutTy(cg, inn)),
+    TEnum(n, as) => TEnum(n, normalizeEnumLayoutArgs(cg, n, as)),
+    TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => {
+      TArrow(ps.map(fn(p) => normalizeLayoutTy(cg, p)), normalizeLayoutTy(cg, ret), normalizeLayoutRow(cg, eff))
+    },
+    TRecord(r) => TRecord(normalizeLayoutRow(cg, r)),
+    TVariant(r) => TVariant(normalizeLayoutRow(cg, r))
+  }
+}
+
 pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
-  let closedElem = closeTy(elemTy)
+  let closedElem = normalizeLayoutTy(cg, elemTy)
   let key = tyKey(TArray(closedElem))
   match refGet(cg.arrCache).get(key) {
     Some(lay) => lay,
@@ -452,7 +498,7 @@ pub fn getArrayLayout(cg: CGState, elemTy: Ty) -> ArrayLayout {
 }
 
 pub fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
-  let closedInner = closeTy(innerTy)
+  let closedInner = normalizeLayoutTy(cg, innerTy)
   let key = `ref<${tyKey(closedInner)}>`
   match refGet(cg.refCache).get(key) {
     Some(idx) => idx,
@@ -467,8 +513,9 @@ pub fn getRefLayout(cg: CGState, innerTy: Ty) -> Int {
 }
 
 pub fn getRecordLayout(cg: CGState, r: Row) -> { structIdx: Int, fields: Array<{ label: String, ty: Ty }> } {
-  let fields = canonRowFields(r)
-  let key = tyKey(TRecord(r))
+  let normR = normalizeLayoutRow(cg, r)
+  let fields = canonRowFields(normR)
+  let key = tyKey(TRecord(normR))
   match refGet(cg.recCache).get(key) {
     Some(info) => info,
     None => {
@@ -519,7 +566,7 @@ pub fn getVariantPayloadSubType(cg: CGState, payVt: ValType) -> Int {
 }
 
 pub fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
-  let closedArgs = tyArgs.map(closeTy)
+  let closedArgs = normalizeEnumLayoutArgs(cg, enumName, tyArgs)
   let key = tyKey(TEnum(enumName, closedArgs))
   match refGet(cg.enumBaseCache).get(key) {
     Some(bIdx) => bIdx,
@@ -528,12 +575,12 @@ pub fn getEnumBaseIdx(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> Int {
 }
 
 pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLayout {
-  let closedArgs = tyArgs.map(closeTy)
+  let closedArgs = normalizeEnumLayoutArgs(cg, enumName, tyArgs)
   let key = tyKey(TEnum(enumName, closedArgs))
   match refGet(cg.enumFullCache).get(key) {
     Some(lay) => lay,
     None => {
-      let eInfo = match cg.prog.enums.find(fn(e) => e.name == enumName) {
+      let eInfo = match cg.enumMap.get(enumName) {
         Some(info) => info,
         None => fail(`codegen error: unknown enum '${enumName}'`)
       }
@@ -547,7 +594,7 @@ pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLa
       }
       let tm = zipSubstTyMap(eInfo.tyVars, closedArgs)
       let ctorLayouts = eInfo.ctors.map(fn(c) => {
-          let instFields = c.fields.map(fn(ft) => cpsTy(cg, closeTy(substVarsTy(tm, Map.empty(), ft))))
+          let instFields = c.fields.map(fn(ft) => normalizeLayoutTy(cg, cpsTy(cg, closeTy(substVarsTy(tm, Map.empty(), ft)))))
           let subRes = reserveRecSlot(cg)
           let wasmFields = [{ vt: VTI32, isMut: false }].concat(instFields.map(fn(ft) => { vt: toValType(cg, ft), isMut: false }))
           fillRecSlot(cg, subRes.slotPos, STStructSubFinal([baseIdx], wasmFields))
@@ -561,7 +608,10 @@ pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLa
 }
 
 pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> ClosureLayout {
-  let key = tyKey(TArrow(params, ret, eff))
+  let normPs = params.map(fn(p) => normalizeLayoutTy(cg, p))
+  let normRet = normalizeLayoutTy(cg, ret)
+  let normEff = normalizeLayoutRow(cg, eff)
+  let key = tyKey(TArrow(normPs, normRet, normEff))
   match refGet(cg.closCache).get(key) {
     Some(lay) => lay,
     None => {
@@ -569,10 +619,10 @@ pub fn getClosureLayout(cg: CGState, params: Array<Ty>, ret: Ty, eff: Row) -> Cl
       let codeSlot = reserveRecSlot(cg)
       let lay = { closBaseIdx: closSlot.typeIdx, codeSigIdx: codeSlot.typeIdx }
       refSet(cg.closCache, refGet(cg.closCache).set(key, lay))
-      let effNames = multisetEffNames(eff)
+      let effNames = multisetEffNames(normEff)
       let evVts = effNames.map(fn(en) => VTRefNull(getEvStructLayout(cg, en).structTypeIdx))
-      let paramVts = params.map(fn(pt) => toValType(cg, pt))
-      let retVt = toValType(cg, ret)
+      let paramVts = normPs.map(fn(pt) => toValType(cg, pt))
+      let retVt = toValType(cg, normRet)
       fillRecSlot(cg, closSlot.slotPos, STStructOpen([], [{ vt: VTRefNonNull(codeSlot.typeIdx), isMut: false }]))
       let sigParams = [VTRefNull(closSlot.typeIdx)].concat(evVts.concat(paramVts))
       fillRecSlot(cg, codeSlot.slotPos, STFunc(sigParams, [retVt]))
@@ -738,7 +788,7 @@ pub fn toValType(cg: CGState, t: Ty) -> ValType {
     TVar(_) => VTAnyRef,
     TRecord(r) => VTRefNull(getRecordLayout(cg, r).structIdx),
     TVariant(_) => VTRefNull(ensureVariantBaseType(cg)),
-    TArrow(ps, ret, ef) => VTRefNull(getClosureLayout(cg, ps, ret, ef).closBaseIdx)
+    TArrow(ps, ret, ef) | TForall(_, ps, ret, ef) => VTRefNull(getClosureLayout(cg, ps, ret, ef).closBaseIdx)
   }
 }
 

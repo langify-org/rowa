@@ -229,7 +229,7 @@ fn isDisallowedInsideTypeAngle(tok: FmtTok) -> Bool / {} {
     }
   } else {
     match tok.text {
-      "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "<<" | "+" | "*" | "%" | "=" | "=>" | ";" | "!" => true,
+      "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "+" | "*" | "%" | "=" | "=>" | ";" | "!" => true,
       _ => false
     }
   }
@@ -257,16 +257,26 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
       if i >= n {
         Done(())
       } else {
-        if toks[i].kind == "sym" && toks[i].text == "<" && i > 0 {
-          let prev = toks[i - 1]
-          let canOpenGen = prev.kind == "word" && (
-            isUpper(prev.text.byteAt(0)) ||
-            prev.text == "impl" ||
-            prev.text == "mask" ||
+        if toks[i].kind == "sym" && (toks[i].text == "<" || toks[i].text == "<<") {
+          let openDepth = if toks[i].text == "<<" { 2 } else { 1 }
+          let canOpenWordGen = i > 0 && toks[i - 1].kind == "word" && (
+            isUpper(toks[i - 1].text.byteAt(0)) ||
+            toks[i - 1].text == "impl" ||
+            toks[i - 1].text == "mask" ||
             (i >= 2 && toks[i - 2].text == "fn")
           )
-          if canOpenGen {
-            let scan = loop({ k: i + 1, depth: 1, ok: true }, fn(st) => {
+          let canOpenRank2Arrow = i == 0 || (
+            toks[i - 1].kind == "sym" && (
+              toks[i - 1].text == ":" ||
+              toks[i - 1].text == "=" ||
+              toks[i - 1].text == "," ||
+              toks[i - 1].text == "(" ||
+              toks[i - 1].text == "[" ||
+              toks[i - 1].text == "->"
+            )
+          )
+          if canOpenWordGen || canOpenRank2Arrow {
+            let scan = loop({ k: i + 1, depth: openDepth, ok: true }, fn(st) => {
                 if st.k >= n || st.depth <= 0 || !st.ok {
                   Done(st)
                 } else {
@@ -275,6 +285,8 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
                     (st.depth, false)
                   } else if tk.kind == "sym" && tk.text == "<" {
                     (st.depth + 1, true)
+                  } else if tk.kind == "sym" && tk.text == "<<" {
+                    (st.depth + 2, true)
                   } else if tk.kind == "sym" && tk.text == ">" {
                     (st.depth - 1, true)
                   } else if tk.kind == "sym" && tk.text == ">>" {
@@ -291,13 +303,19 @@ fn computeTokenRolesOnLine(toks: Array<FmtTok>) -> Array<String> / {} {
                   }
                 }
             })
-            if scan.ok && scan.depth == 0 && scan.k < n {
-              // Second pass over `[i .. scan.k]` to mark every nested `<`, `>`, `>>` inside this verified generic list!
+            let rank2FollowedByParen = scan.k + 1 < n && toks[scan.k + 1].kind == "sym" && toks[scan.k + 1].text == "("
+            if scan.ok && scan.depth == 0 && scan.k < n && (canOpenWordGen || rank2FollowedByParen) {
+              // Second pass over `[i .. scan.k]` to mark every nested `<`, `<<`, `>`, `>>`, `>>>` inside this verified generic list!
               let mut d2 = 0
               range(i, scan.k + 1, fn(m) => {
                   if toks[m].kind == "sym" && toks[m].text == "<" {
-                    roles = roles.set(m, "gen_lt")
+                    let ltRole = if m == i && !canOpenWordGen { "rank2_lt" } else { "gen_lt" }
+                    roles = roles.set(m, ltRole)
                     d2 = d2 + 1
+                  } else if toks[m].kind == "sym" && toks[m].text == "<<" {
+                    let ltRole = if m == i && !canOpenWordGen { "rank2_lt2" } else { "gen_lt2" }
+                    roles = roles.set(m, ltRole)
+                    d2 = d2 + 2
                   } else if toks[m].kind == "sym" && toks[m].text == ">" && d2 > 0 {
                     roles = roles.set(m, "gen_gt")
                     d2 = d2 - 1
@@ -357,11 +375,11 @@ fn needsSpaceBetween(prev: FmtTok, prevRole: String, curr: FmtTok, currRole: Str
     false
   } else if prevRole == "{" || currRole == "}" {
     true
-  } else if prevRole == "(" || prevRole == "[" || prevRole == "!" || prevRole == "#" || prevRole == "..." || prevRole == "." || prevRole == "gen_lt" || prevRole == "unary_minus" {
+  } else if prevRole == "(" || prevRole == "[" || prevRole == "!" || prevRole == "#" || prevRole == "..." || prevRole == "." || prevRole == "gen_lt" || prevRole == "gen_lt2" || prevRole == "rank2_lt" || prevRole == "rank2_lt2" || prevRole == "unary_minus" {
     false
   } else if currRole == ")" || currRole == "]" || currRole == "," || currRole == ";" || currRole == ":" || currRole == "." || currRole == "gen_gt" || currRole == "gen_gt2" || currRole == "gen_gt3" {
     false
-  } else if currRole == "gen_lt" {
+  } else if currRole == "gen_lt" || currRole == "gen_lt2" {
     false
   } else if currRole == "[" {
     if prev.kind == "word" {

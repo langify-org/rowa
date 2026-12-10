@@ -1,10 +1,10 @@
 import { Opt(..), Step(..), loop, repeat, range, min, runSt, refNew, refGet, refSet, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
-import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, texprTy, flattenRow, ppTy, tyHeadKeyOpt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr, finalizeSccRefs, bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr } from "./types.rowa"
+import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr, finalizeSccRefs, texprHasSccRef, collectVarsTExpr, occursTyInTy, bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr, isPhantomOnlyInTy, validatePhantomRank2InRow, validatePhantomRank2InTy } from "./types.rowa"
 import { CallableSummary, SpawnSoundnessRes, spawnSchemeMetaEq, analyzeSpawnSoundnessExpr } from "./spawn_check.rowa"
 import { checkFnResourceLinearity } from "./resource_check.rowa"
-import { MonoIntrinsicSpec, monoIntrinsicSpecs, finalizeLamRowTails, inferExpr } from "./expr.rowa"
+import { MonoIntrinsicSpec, monoIntrinsicSpecs, finalizeLamRowTails, inferOneArgWithHint, inferExpr } from "./expr.rowa"
 
 // packages/rowac/infer/engine.rowa — Tarjan SCCs, Trait Solver, Rigid Contract Validation & Module Inferencer
 
@@ -262,7 +262,7 @@ fn stripExprSpans(e: Expr) -> Expr {
 }
 
 fn matchRank2StdForwarder(allowStdIntrinsics: Bool, fd: FnDecl) -> Opt<String> {
-  if !allowStdIntrinsics || fd.params.len() != 1 || fd.tyParams.len() != 0 {
+  if !allowStdIntrinsics || fd.params.len() != 1 || fd.tyParams.len() > 1 {
     None
   } else {
     let p0 = fd.params[0].name
@@ -294,13 +294,13 @@ fn matchRank2StdForwarder(allowStdIntrinsics: Bool, fd: FnDecl) -> Opt<String> {
 }
 
 fn mkRank2ForwarderScheme(st: InferSt, bName: String) -> Scheme {
-  let hTv = freshId(st)
+  let hTv = opSkolemId(freshId(st))
   let aTv = freshId(st)
   let eRv = freshId(st)
   if bName == "__rt_async_scope" {
-    let cbTy = TArrow([TEnum("AsyncScope", [TVar(hTv)])], TVar(aTv), RExtend("AsyncScope", TVar(hTv), RVar(eRv)))
+    let cbTy = TForall([hTv], [TEnum("AsyncScope", [TVar(hTv)])], TVar(aTv), RExtend("AsyncScope", TVar(hTv), RVar(eRv)))
     {
-      tyVars: [hTv, aTv],
+      tyVars: [aTv],
       rowVars: [eRv],
       constraints: [],
       ty: TArrow([cbTy], TVar(aTv), RVar(eRv)),
@@ -310,9 +310,9 @@ fn mkRank2ForwarderScheme(st: InferSt, bName: String) -> Scheme {
       rank2BuiltinOpt: Some(bName)
     }
   } else {
-    let thunkTy = TArrow([], TVar(aTv), RExtend("St", TVar(hTv), RVar(eRv)))
+    let thunkTy = TForall([hTv], [], TVar(aTv), RExtend("St", TVar(hTv), RVar(eRv)))
     {
-      tyVars: [hTv, aTv],
+      tyVars: [aTv],
       rowVars: [eRv],
       constraints: [],
       ty: TArrow([thunkTy], TVar(aTv), RVar(eRv)),
@@ -420,7 +420,11 @@ fn collectTyExprVars(te: TyExpr, acc: Array<String>) -> Array<String> {
     TyApp(_, args) => args.fold(acc, fn(a, x) => collectTyExprVars(x, a)),
     TyRecord(fs, _) => fs.fold(acc, fn(a, f) => collectTyExprVars(f.ty, a)),
     TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { Some(p) => collectTyExprVars(p, a), None => a }),
-    TyArrow(ps, ret, _) => collectTyExprVars(ret, ps.fold(acc, fn(a, p) => collectTyExprVars(p, a)))
+    TyArrow(ps, ret, _) => collectTyExprVars(ret, ps.fold(acc, fn(a, p) => collectTyExprVars(p, a))),
+    TyForall(qs, ps, ret, _) => {
+      let inner = collectTyExprVars(ret, ps.fold([], fn(a, p) => collectTyExprVars(p, a)))
+      inner.fold(acc, fn(a, v) => if qs.contains(v) { a } else { a.pushUnique(v) })
+    }
   }
 }
 
@@ -564,7 +568,7 @@ fn hasOpPolyLayoutDepTy(explicitRvs: Array<Int>, t: Ty) -> Bool {
       let rvs = collectVarsRow(r, { tvs: [], rvs: [] }).rvs
       rvs.any(fn(rv) => explicitRvs.contains(rv)) || hasOpPolyLayoutDepRow(explicitRvs, r)
     },
-    TArrow(ps, ret, eff) => {
+    TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => {
       let effRvs = collectVarsRow(eff, { tvs: [], rvs: [] }).rvs
       effRvs.any(fn(rv) => explicitRvs.contains(rv)) ||
       ps.any(fn(p) => hasOpPolyLayoutDepTy(explicitRvs, p)) ||
@@ -601,6 +605,8 @@ fn inferModuleBody(
       isPub: false,
       name: "Stream",
       tyVars: [sTv],
+      hasPhantomSummary: true,
+      phantomIdxs: [],
       shape: "variant",
       recordFields: [],
       ctors: [
@@ -612,6 +618,8 @@ fn inferModuleBody(
       isPub: false,
       name: "StreamWriter",
       tyVars: [freshId(st)],
+      hasPhantomSummary: true,
+      phantomIdxs: [],
       shape: "variant",
       recordFields: [],
       ctors: [
@@ -623,6 +631,8 @@ fn inferModuleBody(
       isPub: false,
       name: "Future",
       tyVars: [fTv],
+      hasPhantomSummary: true,
+      phantomIdxs: [],
       shape: "variant",
       recordFields: [],
       ctors: [
@@ -634,6 +644,8 @@ fn inferModuleBody(
       isPub: false,
       name: "FutureWriter",
       tyVars: [freshId(st)],
+      hasPhantomSummary: true,
+      phantomIdxs: [],
       shape: "variant",
       recordFields: [],
       ctors: [
@@ -641,17 +653,17 @@ fn inferModuleBody(
         { name: "__FutureWriterLocal", fields: [TEnum("Task", [TUnit, TUnit])] }
       ]
     },
-    { isPub: false, name: "__StreamQueue", tyVars: [], shape: "variant", recordFields: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
-    { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__AsyncScope", fields: [] }] },
-    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__TaskHandle", fields: [] }] },
-    { isPub: false, name: "__Own", tyVars: [], shape: "variant", recordFields: [], ctors: [] },
-    { isPub: false, name: "__AnyMode", tyVars: [], shape: "variant", recordFields: [], ctors: [] },
-    { isPub: false, name: "__Borrow", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [] }
+    { isPub: false, name: "__StreamQueue", tyVars: [], hasPhantomSummary: true, phantomIdxs: [], shape: "variant", recordFields: [], ctors: [{ name: "__StreamQueue", fields: [] }] },
+    { isPub: false, name: "AsyncScope", tyVars: [freshId(st)], hasPhantomSummary: true, phantomIdxs: [0], shape: "variant", recordFields: [], ctors: [{ name: "__AsyncScope", fields: [] }] },
+    { isPub: false, name: "Task", tyVars: [freshId(st), freshId(st)], hasPhantomSummary: true, phantomIdxs: [0], shape: "variant", recordFields: [], ctors: [{ name: "__TaskHandle", fields: [] }] },
+    { isPub: false, name: "__Own", tyVars: [], hasPhantomSummary: true, phantomIdxs: [], shape: "variant", recordFields: [], ctors: [] },
+    { isPub: false, name: "__AnyMode", tyVars: [], hasPhantomSummary: true, phantomIdxs: [], shape: "variant", recordFields: [], ctors: [] },
+    { isPub: false, name: "__Borrow", tyVars: [freshId(st)], hasPhantomSummary: true, phantomIdxs: [0], shape: "variant", recordFields: [], ctors: [] }
   ]
   let stdRawArrEnums = if allowStdIntrinsics {
     [
-      { isPub: false, name: "WasmI8Array", tyVars: [freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__WasmI8Array", fields: [] }] },
-      { isPub: false, name: "WasmArray", tyVars: [freshId(st), freshId(st)], shape: "variant", recordFields: [], ctors: [{ name: "__WasmArray", fields: [] }] }
+      { isPub: false, name: "WasmI8Array", tyVars: [freshId(st)], hasPhantomSummary: true, phantomIdxs: [0], shape: "variant", recordFields: [], ctors: [{ name: "__WasmI8Array", fields: [] }] },
+      { isPub: false, name: "WasmArray", tyVars: [freshId(st), freshId(st)], hasPhantomSummary: true, phantomIdxs: [0], shape: "variant", recordFields: [], ctors: [{ name: "__WasmArray", fields: [] }] }
     ]
   } else {
     []
@@ -779,7 +791,16 @@ fn inferModuleBody(
             cs.push({ name: c.name, fields: fTys })
           }
       })
-      let info = { isPub: ed.isPub, name: ed.name, tyVars: pInit.vars, shape: ed.shape, recordFields: ed.recordFields, ctors: elabCtors }
+      let info = {
+        isPub: ed.isPub,
+        name: ed.name,
+        tyVars: pInit.vars,
+        hasPhantomSummary: false,
+        phantomIdxs: [],
+        shape: ed.shape,
+        recordFields: ed.recordFields,
+        ctors: elabCtors
+      }
       enumMap = enumMap.set(ed.name, info)
       elabCtors.each(fn(c) => {
           unqualCtors = addUnqualCtor(unqualCtors, c.name, ed.name)
@@ -867,6 +888,41 @@ fn inferModuleBody(
       }
   })
 
+  // Compute cross-module phantom parameter summaries once all local types and effects are in scope
+  let localEnumInfos = localEnumInfos.map(fn(info) => {
+      let phIdxs = info.tyVars.fold({ k: 0, out: [] }, fn(acc, tv) => {
+          let isPh = info.ctors.all(fn(c) => {
+              c.fields.all(fn(ft) => isPhantomOnlyInTy(enumMap, effMap, [info.name], [], tv, ft))
+          })
+          { k: acc.k + 1, out: if isPh { acc.out.push(acc.k) } else { acc.out } }
+      }).out
+      let updated = { ...info, hasPhantomSummary: true, phantomIdxs: phIdxs }
+      enumMap = enumMap.set(info.name, updated)
+      updated
+  })
+
+  // Validate Rank-2 phantomness across all local type aliases, nominal types, and effects
+  prog.typeAliases.each(fn(a) => {
+      refSet(st.currSpan, a.span)
+      let pNames = a.params.fold(Map.empty(), fn(acc, p) => acc.set(p, freshTyVar(st)))
+      let aEnv = mkTyNameEnv(pNames)
+      let elabBody = elaborateTyExpr(st, aliasMap, enumArityMap, aEnv, a.body)
+      validatePhantomRank2InTy(enumMap, effMap, elabBody)
+  })
+  prog.enums.eachIdx(fn(i, ed) => {
+      refSet(st.currSpan, ed.span)
+      localEnumInfos[i].ctors.each(fn(c) => {
+          c.fields.each(fn(ft) => validatePhantomRank2InTy(enumMap, effMap, ft))
+      })
+  })
+  prog.effects.eachIdx(fn(i, effDecl) => {
+      refSet(st.currSpan, effDecl.span)
+      localEffInfos[i].ops.each(fn(op) => {
+          op.paramTys.each(fn(pt) => validatePhantomRank2InTy(enumMap, effMap, pt))
+          validatePhantomRank2InTy(enumMap, effMap, op.retTy)
+      })
+  })
+
   // 4b. Elaborate local `trait` declarations
   prog.traits.each(fn(td) => {
       refSet(st.currSpan, td.span)
@@ -926,6 +982,9 @@ fn inferModuleBody(
               let allRvs = refGet(nameEnv.rowNames).fold([], fn(acc, _, v) => {
                   match v { RVar(id) => acc.pushUnique(id), _ => acc }
               }).sort()
+              pTys.each(fn(pt) => validatePhantomRank2InTy(enumMap, effMap, pt))
+              validatePhantomRank2InTy(enumMap, effMap, rTy)
+              validatePhantomRank2InRow(enumMap, effMap, effRow)
               mAcc.push({
                   name: md.name,
                   selfTyVar: selfVid,
@@ -1308,6 +1367,9 @@ fn inferModuleBody(
             }
           }
 
+          paramPairs.each(fn(p) => validatePhantomRank2InTy(enumMap, effMap, p.ty))
+          validatePhantomRank2InTy(enumMap, effMap, fnRetTy)
+          validatePhantomRank2InRow(enumMap, effMap, fnEff)
           let monoTy = TArrow(paramPairs.map(fn(p) => p.ty), fnRetTy, fnEff)
           {
             specs: acc.specs.push({
@@ -1385,7 +1447,7 @@ fn inferModuleBody(
             resumeCtx: None,
             lamRowTails: Some(bodyReqTails)
           }
-          let tBody = inferExpr(st, ctx, sp.fnDecl.body)
+          let tBody = inferOneArgWithHint(st, ctx, sp.fnDecl.body, sp.fnRetTy)
           refSet(st.currSpan, sp.fnDecl.span)
           finalizeLamRowTails(st, sp.fnEff, refGet(bodyReqTails))
           unifyTy(st, texprTy(tBody), sp.fnRetTy)
@@ -1457,9 +1519,27 @@ fn inferModuleBody(
           match zonkTy(st, TVar(v)) { TVar(zv) => zv == v, _ => false }
       })
       let finalConstraints = sccConstraints.filter(fn(c) => finalTvs.contains(c.tyVar))
+      let sccHasMutualRefs = rawBodies.any(fn(rb) => texprHasSccRef(rb.tBody))
 
       let finalizedBodies = rawBodies.map(fn(rb) => {
           refSet(st.currSpan, rb.fnDecl.span)
+          let finalParams = rb.paramPairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
+          let finalRet = zonkTy(st, rb.fnRetTy)
+          let finalEff = zonkRow(st, rb.fnEff)
+          let zonkedBody = zonkTExpr(st, rb.tBody)
+          let fullFnTy = TArrow(finalParams.map(fn(p) => p.ty), finalRet, finalEff)
+          let (fnTvs, fnRvs, fnConstraints) = if sccHasMutualRefs || rawBodies.len() <= 1 {
+            (finalTvs, rvs, finalConstraints)
+          } else {
+            let ownPins = rb.pinIds.fold([], fn(a, vid) => {
+                match zonkTy(st, TVar(vid)) { TVar(zId) => a.pushUnique(zId), _ => a }
+            })
+            let used = collectVarsTExpr(zonkedBody, collectVarsTy(fullFnTy, { tvs: ownPins, rvs: [] }))
+            let fTvs = finalTvs.filter(fn(v) => used.tvs.contains(v))
+            let fRvs = rvs.filter(fn(rv) => used.rvs.contains(rv))
+            let fCs = finalConstraints.filter(fn(c) => fTvs.contains(c.tyVar))
+            (fTvs, fRvs, fCs)
+          }
           // Verify `impl` methods do not demand undeclared trait bounds on `impl` type variables!
           match implMethodSpecs.get(rb.fnDecl.name) {
             Some(ims) => {
@@ -1469,7 +1549,7 @@ fn inferModuleBody(
                     _ => acc
                   }
               })
-              finalConstraints.each(fn(reqC) => {
+              fnConstraints.each(fn(reqC) => {
                   if !declaredZonked.any(fn(dc) => dc.traitName == reqC.traitName && dc.tyVar == reqC.tyVar) {
                     fail("type error: impl of '" ++ ims.traitName ++ "' for '" ++ ims.headKey ++ "' requires bound '" ++ reqC.traitName ++ "' in impl header")
                   }
@@ -1478,16 +1558,11 @@ fn inferModuleBody(
             None => ()
           }
 
-          let finalParams = rb.paramPairs.map(fn(p) => { name: p.name, ty: zonkTy(st, p.ty) })
-          let finalRet = zonkTy(st, rb.fnRetTy)
-          let finalEff = zonkRow(st, rb.fnEff)
-          let zonkedBody = zonkTExpr(st, rb.tBody)
-          let finalBody = finalizeSccRefs(finalTvs, rvs, zonkedBody)
-          let fullFnTy = TArrow(finalParams.map(fn(p) => p.ty), finalRet, finalEff)
+          let finalBody = finalizeSccRefs(fnTvs, fnRvs, zonkedBody)
           let initScheme = {
-            tyVars: finalTvs,
-            rowVars: rvs,
-            constraints: finalConstraints,
+            tyVars: fnTvs,
+            rowVars: fnRvs,
+            constraints: fnConstraints,
             ty: fullFnTy,
             spawnEffs: [],
             spawnParamIdxs: [],
@@ -1497,6 +1572,9 @@ fn inferModuleBody(
           refSet(canonSchemeRef, refGet(canonSchemeRef).set(rb.fnDecl.name, initScheme))
           {
             fnDecl: rb.fnDecl,
+            fnTvs: fnTvs,
+            fnRvs: fnRvs,
+            fnConstraints: fnConstraints,
             finalParams: finalParams,
             finalRet: finalRet,
             finalEff: finalEff,
@@ -1513,7 +1591,7 @@ fn inferModuleBody(
               let pNames = fb.finalParams.map(fn(p) => p.name)
               let pRowVars = fb.finalParams.map(fn(p) => collectVarsTy(p.ty, { tvs: [], rvs: [] }).rvs)
               let prevSch = curSchemes.getOr(fb.fnDecl.name, {
-                  tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
+                  tyVars: fb.fnTvs, rowVars: fb.fnRvs, constraints: fb.fnConstraints, ty: fb.fullFnTy,
                   spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: [], rank2BuiltinOpt: None
               })
               let res = analyzeSpawnSoundnessExpr(curSchemes, pNames, pRowVars, Map.empty(), [], fb.finalBody)
@@ -1542,7 +1620,7 @@ fn inferModuleBody(
             None => ()
           }
           let scheme = curSchemes.getOr(fb.fnDecl.name, {
-              tyVars: finalTvs, rowVars: rvs, constraints: finalConstraints, ty: fb.fullFnTy,
+              tyVars: fb.fnTvs, rowVars: fb.fnRvs, constraints: fb.fnConstraints, ty: fb.fullFnTy,
               spawnEffs: [], spawnParamIdxs: [], forbidSpawnArgs: [], rank2BuiltinOpt: None
           })
           env = env.set(fb.fnDecl.name, EnvPoly(fb.fnDecl.name, scheme))
@@ -1567,9 +1645,9 @@ fn inferModuleBody(
           let tf = {
             isPub: fb.fnDecl.isPub,
             name: fb.fnDecl.name,
-            tyVars: finalTvs,
-            rowVars: rvs,
-            constraints: finalConstraints,
+            tyVars: fb.fnTvs,
+            rowVars: fb.fnRvs,
+            constraints: fb.fnConstraints,
             params: fb.finalParams,
             retTy: fb.finalRet,
             effRow: fb.finalEff,
@@ -1780,6 +1858,21 @@ fn expandTyExprAliases(
         }
       }
       TyArrow(ps1, ret1, eff1)
+    },
+    TyForall(qs, ps, ret, effOpt) => {
+      let sub1 = qs.fold(subst, fn(m, q) => m.remove(q))
+      let ps1 = ps.map(fn(p) => expandTyExprAliases(aliasMap, enumArityMap, sub1, visiting, p))
+      let ret1 = expandTyExprAliases(aliasMap, enumArityMap, sub1, visiting, ret)
+      let eff1 = match effOpt {
+        None => None,
+        Some(er) => {
+          let items1 = er.effs.map(fn(it) => {
+              { name: it.name, args: it.args.map(fn(a) => expandTyExprAliases(aliasMap, enumArityMap, sub1, visiting, a)) }
+          })
+          Some({ effs: items1, rest: er.rest })
+        }
+      }
+      TyForall(qs, ps1, ret1, eff1)
     }
   }
 }

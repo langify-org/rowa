@@ -2,7 +2,7 @@ import { Opt(..), Result(..), Step(..), loop, repeat, findRange, findRangeRev, r
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { parseProgramAt, parseModuleHeaderQuiet } from "../frontend/parser.rowa"
-import { flattenRow, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty, Row(..) } from "../infer/types.rowa"
+import { flattenRow, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..) } from "../infer/types.rowa"
 import { inferModuleWithSpans, inferModuleBestEffortSpans, inferModule } from "../infer/engine.rowa"
 import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, witTyToRowaEffectOpTyExpr, WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./idl.rowa"
 
@@ -196,6 +196,18 @@ fn renameTyExpr(
         None => None
       }
       TyArrow(ps.map(fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
+    },
+    TyForall(qs, ps, ret, effOpt) => {
+      let eff1 = match effOpt {
+        Some(er) => {
+          let items1 = er.effs.map(fn(it) => {
+              { name: effRen.getOr(it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
+          })
+          Some({ effs: items1, rest: er.rest })
+        },
+        None => None
+      }
+      TyForall(qs, ps.map(fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
     }
   }
 }
@@ -777,7 +789,7 @@ fn collectTyExprTypeCons(te: TyExpr, acc: Array<String>) -> Array<String> {
     TyVar(_) => acc,
     TyRecord(fs, _) => fs.fold(acc, fn(a, f) => collectTyExprTypeCons(f.ty, a)),
     TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { Some(p) => collectTyExprTypeCons(p, a), None => a }),
-    TyArrow(ps, ret, effOpt) => {
+    TyArrow(ps, ret, effOpt) | TyForall(_, ps, ret, effOpt) => {
       let a1 = collectTyExprTypeCons(ret, ps.fold(acc, fn(a, p) => collectTyExprTypeCons(p, a)))
       match effOpt {
         Some(er) => er.effs.fold(a1, fn(a2, it) => it.args.fold(a2, fn(a3, x) => collectTyExprTypeCons(x, a3))),
@@ -806,6 +818,30 @@ fn closeImportedAliasDeps(allPubAliases: Array<TypeAliasDecl>, initial: Array<Ty
         Next({ out: nextOut, idx: st.idx + 1 })
       }
   })
+}
+
+fn collectRowTypeCons(r: Row, acc: Array<String>) -> Array<String> / {} {
+  match r {
+    REmpty | RVar(_) => acc,
+    RExtend(_, t, tl) => collectRowTypeCons(tl, collectTyTypeCons(t, acc))
+  }
+}
+
+fn collectTyTypeCons(t: Ty, acc: Array<String>) -> Array<String> / {} {
+  match t {
+    TArray(el) => collectTyTypeCons(el, acc),
+    TRef(h, inn) => collectTyTypeCons(inn, collectTyTypeCons(h, acc)),
+    TEnum(nm, args) => {
+      let a1 = if nm == "$args" { acc } else { acc.pushUnique(nm) }
+      args.fold(a1, fn(a, x) => collectTyTypeCons(x, a))
+    },
+    TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => {
+      let a1 = ps.fold(acc, fn(a, p) => collectTyTypeCons(p, a))
+      collectRowTypeCons(eff, collectTyTypeCons(ret, a1))
+    },
+    TRecord(r) | TVariant(r) => collectRowTypeCons(r, acc),
+    _ => acc
+  }
 }
 
 fn projectExplicitRowaImport(
@@ -932,8 +968,41 @@ fn projectExplicitRowaImport(
     })
 
     let closedAliases = closeImportedAliasDeps(depIface.pubAliases, outAliases)
+    let seedSigHeads0 = closedAliases.fold(importedTypeHeads, fn(acc, a) => collectTyExprTypeCons(a.body, acc))
+    let seedSigHeads1 = outUnqualCtors.fold(seedSigHeads0, fn(acc, uc) => acc.pushUnique(uc.enumName))
+    let seedSigHeads2 = outFns.fold(seedSigHeads1, fn(acc, f) => collectTyTypeCons(f.scheme.ty, acc))
+    let seedSigHeads3 = outEffects.fold(seedSigHeads2, fn(acc, ef) => {
+        ef.ops.fold(acc, fn(a1, op) => {
+            collectTyTypeCons(op.retTy, op.paramTys.fold(a1, fn(a2, pt) => collectTyTypeCons(pt, a2)))
+        })
+    })
+    let seedSigHeads = outTraits.fold(seedSigHeads3, fn(acc, tr) => {
+        tr.methods.fold(acc, fn(a1, m) => {
+            let a2 = m.paramTys.fold(a1, fn(a3, pt) => collectTyTypeCons(pt, a3))
+            collectRowTypeCons(m.effRow, collectTyTypeCons(m.retTy, a2))
+        })
+    })
+    let reachableSigHeads = loop(seedSigHeads, fn(curHeads) => {
+        let expanded = depIface.pubInherents.fold(curHeads, fn(acc, inh) => {
+            let active = isPrimitiveHeadKey(inh.headKey) ||
+            importedTypeHeads.contains(inh.headKey) ||
+            (inh.hasSelf && acc.contains(inh.headKey))
+            if active {
+              collectTyTypeCons(inh.scheme.ty, acc)
+            } else {
+              acc
+            }
+        })
+        if expanded.len() == curHeads.len() {
+          Done(expanded)
+        } else {
+          Next(expanded)
+        }
+    })
     let keptInhs = depIface.pubInherents.filter(fn(inh) => {
-        isPrimitiveHeadKey(inh.headKey) || importedTypeHeads.contains(inh.headKey)
+        isPrimitiveHeadKey(inh.headKey) ||
+        importedTypeHeads.contains(inh.headKey) ||
+        (inh.hasSelf && reachableSigHeads.contains(inh.headKey))
     })
 
     {

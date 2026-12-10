@@ -28,6 +28,13 @@ Prevents values and unconstrained type variables from silently disappearing or c
 - **`Unit` enforcement on intermediate block expressions**: Requires every non-final expression `e1` in `{ e1; e2 }` to have type `Unit`, requiring `let _ = e1` to discard non-`Unit` results. This statically eliminates both newline unary-minus hazards (`a\n - b`) under semicolon elision and accidental dropping of `Result` values.
 - **Monomorphic local `let` and no silent `Unit` defaulting**: Restricts polymorphic generalization to top-level `fn` SCCs while keeping local `let` bindings monomorphic (*Let Should Not Be Generalized*), and rejects unconstrained ambiguous local type variables instead of silently defaulting them to `Unit`.
 
+### First-Class Phantom Rank-2 Arrow Types
+
+Supports first-class Rank-2 function types `<h>(...) -> Ret / { ... }` so region-scoped capabilities (`runSt`, `asyncScope`, `Map.build`, and user-defined scoped transactions) compose as ordinary values without dedicated keywords or runtime boxing.
+
+- **Strict phantom and region-only quantification**: Validates across every type annotation that each quantified parameter `<h>` appears solely in region slots (such as `Ref<h, T>`) or phantom type-argument positions of nominal `type` and `effect` declarations. Because runtime value layouts never depend on `<h>`, explicit Core IR `ty_lam` / `ty_app` nodes (certified in System F) erase cleanly at WasmGC codegen entry with zero boxing or ABI overhead.
+- **Static skolem non-escape**: Instantiates `<h>` as a fresh rigid skolem at each callback boundary and rejects any escape of scoped handles or `{ Eff<h> }` closures through return types, outer effect rows, row-variable tails, or captured environments.
+
 ## Operator and Total-Order Invariants
 
 ### Pure Operator Desugaring and Orphan Coherence

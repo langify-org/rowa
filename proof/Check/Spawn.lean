@@ -71,7 +71,8 @@ def containsDumpResume : Nat → DumpExpr → Bool
   | _ + 1, .lit _ | _ + 1, .var _ _ | _ + 1, .mutGet _ _ | _ + 1, .topFn _ _ _ _ => false
   | _ + 1, .resume _ _ => true
   | fuel + 1, .field x _ _ | fuel + 1, .variant _ x _
-  | fuel + 1, .mutSet _ x _ | fuel + 1, .mask _ x _ | fuel + 1, .lam _ x _ _ =>
+  | fuel + 1, .mutSet _ x _ | fuel + 1, .mask _ x _ | fuel + 1, .lam _ x _ _
+  | fuel + 1, .tyLam _ x _ | fuel + 1, .tyApp x _ _ =>
       containsDumpResume fuel x
   | fuel + 1, .letIn _ v _ b _ | fuel + 1, .letMut _ v _ b _ =>
       containsDumpResume fuel v || containsDumpResume fuel b
@@ -203,7 +204,7 @@ def dischargedEffsOnDeclArg (declTy : DumpTy) (argIdx : Nat) : List String :=
   match declTy with
   | .arrow ps _ retEff =>
       match ps[argIdx]? with
-      | some (.arrow _ _ pEff) =>
+      | some (.arrow _ _ pEff) | some (.forallTy _ _ _ pEff) =>
           let paramEffs := concreteRowEffNames pEff
           let outEffs := concreteRowEffNames retEff
           paramEffs.filter (fun en => !outEffs.contains en)
@@ -213,7 +214,7 @@ def dischargedEffsOnDeclArg (declTy : DumpTy) (argIdx : Nat) : List String :=
 mutual
   def canCarryCallableTy : Nat → DumpTy → Bool
     | 0, _ => true
-    | _ + 1, .arrow _ _ _ | _ + 1, .var _ => true
+    | _ + 1, .arrow _ _ _ | _ + 1, .forallTy _ _ _ _ | _ + 1, .var _ => true
     | f + 1, .array el => canCarryCallableTy f el
     | f + 1, .ref _ el => canCarryCallableTy f el
     | f + 1, .enumTy _ args => args.any (canCarryCallableTy f)
@@ -334,7 +335,7 @@ mutual
                   (walkSpawnExpr fuel' fnName summaries fnParams paramRowVars localMap [] rhs).callable
               else acc
             collectMutAssignedCallables fuel' fnName summaries fnParams paramRowVars localMap varName rhs a1
-        | .field x _ _ | .variant _ x _ | .resume x _ | .mask _ x _ =>
+        | .field x _ _ | .variant _ x _ | .resume x _ | .mask _ x _ | .tyLam _ x _ | .tyApp x _ _ =>
             collectMutAssignedCallables fuel' fnName summaries fnParams paramRowVars localMap varName x acc
         | .letIn x v vt b _ | .letMut x v vt b _ =>
             let a1 := collectMutAssignedCallables fuel' fnName summaries fnParams paramRowVars localMap varName v acc
@@ -435,6 +436,8 @@ mutual
         | .lam ps body _ _ =>
             let sub := go (dropShadowedLocals localMap (ps.map Prod.fst)) stacks body
             { spawn := sub.spawn, direct := {}, callable := sub.direct }
+        | .tyLam _ body _ | .tyApp body _ _ =>
+            go localMap stacks body
         | .letIn x v _ b _ =>
             let tv := go localMap stacks v
             let lm1 :=

@@ -1,7 +1,47 @@
-import { Debug, Opt(..), Result(Ok), Step(..), loop, repeat, whileDo, range, findRange, findRangeRev, withBreak, breakWith, runSt, refNew, refGet, refSet } from "std"
+import { Debug, Opt(..), Result(Ok), Step(..), loop, repeat, whileDo, range, findRange, findRangeRev, withBreak, breakWith, runSt, refNew, refGet, refSet, Map, Set } from "std"
 
 effect Tick {
   fn step(delta: Int) -> Int
+}
+
+effect SqlTx<h> {
+  fn exec(sql: String) -> Int
+}
+
+type TxConn<h> {
+  tag: String
+}
+
+impl<h> TxConn<h> {
+  fn query(self, sql: String) -> Int / { SqlTx<h> | e } {
+    SqlTx.exec(`${self.tag}:${sql}`)
+  }
+}
+
+fn withSqlTx<a>(tag: String, f: <h>(TxConn<h>) -> a / { SqlTx<h> | e }) -> (a, Array<String>) / { e } {
+  let mut log: Array<String> = []
+  let out = handle {
+    f(TxConn { tag: tag })
+  } with {
+    SqlTx.exec(stmt) => {
+      log = log.push(stmt)
+      resume(log.len())
+    }
+  }
+  (out, log)
+}
+
+type PairCap<h1, h2> {
+  label: String
+}
+
+fn withPairCap<a>(label: String, f: <h1, h2>(PairCap<h1, h2>) -> a / { e }) -> a / { e } {
+  f(PairCap { label: label })
+}
+
+fn makeTxHook(sql: String) -> <h>(TxConn<h>) -> Int / { SqlTx<h> } {
+  let stmt = `RET:${sql}`
+  fn(tx) => tx.query(stmt)
 }
 
 // 1. Coinductive `loop` / `repeat` (`Next` / `Done`) compiled directly to unboxed Wasm locals + `block`/`loop`/`br`!
@@ -174,10 +214,112 @@ pub fn testUserDefinedCombinatorInlining() -> String / {} {
   `${foldedBreak}:${mutAcc}|${whileBreak}:${evenSum}|${fullFold}:${fullSum}`
 }
 
+pub fn testFirstClassRank2AndTransientBuildersBool() -> Bool / {} {
+  let freq = Map.build(fn(b) => {
+      ["wasm", "rowa", "gc", "rowa", "wasm", "rowa", "wit"].each(fn(w) => {
+          b.update(w, 0, fn(n) => n + 1)
+      })
+      b.set("temp", 99)
+      b.remove("temp")
+  })
+
+  let edited = freq.edit(fn(b) => {
+      b.set("wit", 10)
+      b.remove("gc")
+  })
+
+  let nested = Map.build(fn(b1) => {
+      b1.set("outer", 1)
+      let inner = Map.build(fn(b2) => {
+          b1.update("outer", 0, fn(v) => v + 40)
+          b2.set("inner", 2)
+      })
+      b1.set("sum", b1.getOr("outer", 0) + inner.getOr("inner", 0))
+  })
+
+  let s0 = Set.build(fn(b) => {
+      b.add(30)
+      b.add(10)
+      b.add(20)
+      b.add(10)
+      b.remove(20)
+  })
+  let s1 = s0.edit(fn(b) => {
+      b.add(5)
+  })
+
+  let reusableCb: <h>(TxConn<h>) -> Int / { SqlTx<h> } = fn(tx) => {
+    let a = tx.query("INSERT 1")
+    let b = tx.query("INSERT 2")
+    a + b
+  }
+  let (txSum, txLog) = withSqlTx("primary", reusableCb)
+
+  let (nestedRes, outerLog) = withSqlTx("outer", fn(tx1) => {
+      let a = tx1.query("BEGIN")
+      let (inVal, inLog) = withSqlTx("inner", fn(tx2) => {
+          let x = tx2.query("STEP")
+          let y = mask<SqlTx> { tx1.query("AUDIT") }
+          x * 10 + y
+      })
+      let c = tx1.query("COMMIT")
+      (a * 1000 + inVal * 10 + c, inLog)
+  })
+
+  let pairTag = withPairCap("ok", fn(p) => p.label)
+
+  // First-class Rank-2 storage in records, `let mut`, arrays, and function returns,
+  // plus direct invocation of projected/returned Rank-2 values and heterogeneous phantom witnesses
+  let hooks: { run: <h>(TxConn<h>) -> Int / { SqlTx<h> } } = {
+    run: fn(tx) => tx.query("REC")
+  }
+  let mut mutCb = reusableCb
+  mutCb = fn(tx) => tx.query("MUT")
+  let cbs: Array<<h>(TxConn<h>) -> Int / { SqlTx<h> }> = [hooks.run, mutCb, makeTxHook("ARR")]
+  let (fcVal, fcLog) = withSqlTx("fc", fn(tx) => {
+      let r1 = hooks.run(tx)
+      let r2 = mutCb(tx)
+      let r3 = makeTxHook("DIR")(tx)
+      let r4 = cbs[2](tx)
+      r1 * 1000 + r2 * 100 + r3 * 10 + r4
+  })
+  let (_, hookDirectLog) = withSqlTx("pass", hooks.run)
+  let pureReadTag: <p>(TxConn<p>) -> String / {} = fn(c) => c.tag
+  let connInt: TxConn<Int> = TxConn { tag: "i" }
+  let connBool: TxConn<Bool> = TxConn { tag: "b" }
+  let heteroPhantom = `${pureReadTag(connInt)}:${pureReadTag(connBool)}`
+
+  freq.size() == 4 &&
+  freq.getOr("rowa", 0) == 3 &&
+  freq.getOr("wasm", 0) == 2 &&
+  freq.getOr("gc", 0) == 1 &&
+  !freq.has("temp") &&
+  edited.size() == 3 &&
+  edited.getOr("wit", 0) == 10 &&
+  !edited.has("gc") &&
+  freq.has("gc") &&
+  freq.getOr("wit", 0) == 1 &&
+  nested.getOr("outer", 0) == 41 &&
+  nested.getOr("sum", 0) == 43 &&
+  s0.toArray() == [10, 30] &&
+  s1.toArray() == [5, 10, 30] &&
+  txSum == 3 &&
+  txLog == ["primary:INSERT 1", "primary:INSERT 2"] &&
+  nestedRes.0 == 1123 &&
+  nestedRes.1 == ["inner:STEP"] &&
+  outerLog == ["outer:BEGIN", "outer:AUDIT", "outer:COMMIT"] &&
+  pairTag == "ok" &&
+  fcVal == 1234 &&
+  fcLog == ["fc:REC", "fc:MUT", "fc:RET:DIR", "fc:RET:ARR"] &&
+  hookDirectLog == ["pass:REC"] &&
+  heteroPhantom == "i:b"
+}
+
 pub fn testUserDefinedCombinatorBool() -> Bool / {} {
   testLoopCombinatorsAndBreak() == "49:15|332" &&
   testScopedMutInClosures() == "45#9|105:10,25" &&
   testRunStRegions() == "35:230" &&
   testBreakEffectAndTemplates() == "v=5,hit=1:-7,r=14..16,inner=[Ok(\"ok\")]" &&
-  testUserDefinedCombinatorInlining() == "45:15|127:12|55:15"
+  testUserDefinedCombinatorInlining() == "45:15|127:12|55:15" &&
+  testFirstClassRank2AndTransientBuildersBool()
 }

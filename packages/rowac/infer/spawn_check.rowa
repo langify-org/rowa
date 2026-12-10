@@ -172,7 +172,7 @@ fn collectMutAssignedCallables(
       }
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, rhs, a1)
     },
-    TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) => {
+    TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => {
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, acc)
     },
     TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
@@ -259,6 +259,9 @@ fn callableEffectsOfExpr(
     TELam(ps, body, _, _) => {
       let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, body)
+    },
+    TETyLam(_, sub, _) | TETyApp(sub, _, _) => {
+      callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, sub)
     },
     TETopFnRef(fnName, _, _, fnTy) => {
       match canonSchemes.get(fnName) {
@@ -354,13 +357,13 @@ fn directEffectsOfBody(
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
-    TELam(_, _, _, _) => emptyCallableSummary(),
+    TELam(_, _, _, _) | TETyLam(_, _, _) => emptyCallableSummary(),
     TEPerform(en, _, args, _) => {
       let base = if isIntrinsicFiberSafeEff(en) { emptyCallableSummary() } else { { effs: [en], paramIdxs: [] } }
       args.fold(base, fn(acc, a) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a)))
     },
     TEField(x, _, _) | TETag(_, x, _) |
-    TEMutAssign(_, x, _) | TEResume(x, _) => {
+    TEMutAssign(_, x, _) | TEResume(x, _) | TETyApp(x, _, _) => {
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, x)
     },
     TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
@@ -604,7 +607,7 @@ fn analyzeSpawnExprWithStacks(
       }
     },
     TEField(x, _, _) | TETag(_, x, _) |
-    TEMutAssign(_, x, _) | TEResume(x, _) => {
+    TEMutAssign(_, x, _) | TEResume(x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => {
       analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, x)
     },
     TEMask(maskedEff, body, _) => {
