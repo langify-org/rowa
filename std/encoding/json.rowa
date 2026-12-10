@@ -111,68 +111,73 @@ type JsonStrTask [
   JSTLit(String)
 ]
 
+type JsonTaskList [
+  JTNil |
+  JTCons(JsonStrTask, JsonTaskList)
+]
+
 fn jsonStringify(root: Json) -> String {
-  let mut stack: Array<JsonStrTask> = [JSTVal(root)]
+  let mut stack = JTCons(JSTVal(root), JTNil)
   let mut acc = ByteSeq.empty()
   repeat(fn() => {
-      if stack.isEmpty() {
-        Done(())
-      } else {
-        let top = stack[stack.len() - 1]
-        stack = stack.slice(0, stack.len() - 1)
-        match top {
-          JSTLit(s) => { acc = acc.concat(ByteSeq.fromStr(s)) },
-          JSTVal(j) => {
-            match j {
-              JNull => { acc = acc.concat(ByteSeq.fromStr("null")) },
-              JBool(b) => { acc = acc.concat(ByteSeq.fromStr(if b { "true" } else { "false" })) },
-              JInt(n) => { acc = acc.concat(ByteSeq.fromStr(n.display())) },
-              JFloat(f) => { acc = acc.concat(ByteSeq.fromStr(if f.isFinite() { f.display() } else { "null" })) },
-              JStr(s) => { acc = acc.concat(ByteSeq.fromStr(jsonEscapeStr(s))) },
-              JArr(xs) => {
-                if xs.isEmpty() {
-                  acc = acc.concat(ByteSeq.fromStr("[]"))
-                } else {
-                  stack = stack.push(JSTLit("]"))
-                  let mut k = xs.len() - 1
-                  repeat(fn() => {
-                      stack = stack.push(JSTVal(xs[k]))
-                      if k == 0 {
-                        Done(())
-                      } else {
-                        stack = stack.push(JSTLit(","))
-                        k = k - 1
-                        Next(())
-                      }
-                  })
-                  acc = acc.concat(ByteSeq.fromStr("["))
-                }
-              },
-              JObj(kvs) => {
-                if kvs.isEmpty() {
-                  acc = acc.concat(ByteSeq.fromStr("{}"))
-                } else {
-                  stack = stack.push(JSTLit("}"))
-                  let mut k = kvs.len() - 1
-                  repeat(fn() => {
-                      let kv = kvs[k]
-                      stack = stack.push(JSTVal(kv.val))
-                      stack = stack.push(JSTLit(jsonEscapeStr(kv.key) ++ ":"))
-                      if k == 0 {
-                        Done(())
-                      } else {
-                        stack = stack.push(JSTLit(","))
-                        k = k - 1
-                        Next(())
-                      }
-                  })
-                  acc = acc.concat(ByteSeq.fromStr("{"))
+      match stack {
+        JTNil => Done(()),
+        JTCons(top, rest) => {
+          stack = rest
+          match top {
+            JSTLit(s) => { acc = acc.concat(ByteSeq.fromStr(s)) },
+            JSTVal(j) => {
+              match j {
+                JNull => { acc = acc.concat(ByteSeq.fromStr("null")) },
+                JBool(b) => { acc = acc.concat(ByteSeq.fromStr(if b { "true" } else { "false" })) },
+                JInt(n) => { acc = acc.concat(ByteSeq.fromStr(n.display())) },
+                JFloat(f) => { acc = acc.concat(ByteSeq.fromStr(if f.isFinite() { f.display() } else { "null" })) },
+                JStr(s) => { acc = acc.concat(ByteSeq.fromStr(jsonEscapeStr(s))) },
+                JArr(xs) => {
+                  if xs.isEmpty() {
+                    acc = acc.concat(ByteSeq.fromStr("[]"))
+                  } else {
+                    stack = JTCons(JSTLit("]"), stack)
+                    let mut k = xs.len() - 1
+                    repeat(fn() => {
+                        stack = JTCons(JSTVal(xs[k]), stack)
+                        if k == 0 {
+                          Done(())
+                        } else {
+                          stack = JTCons(JSTLit(","), stack)
+                          k = k - 1
+                          Next(())
+                        }
+                    })
+                    acc = acc.concat(ByteSeq.fromStr("["))
+                  }
+                },
+                JObj(kvs) => {
+                  if kvs.isEmpty() {
+                    acc = acc.concat(ByteSeq.fromStr("{}"))
+                  } else {
+                    stack = JTCons(JSTLit("}"), stack)
+                    let mut k = kvs.len() - 1
+                    repeat(fn() => {
+                        let kv = kvs[k]
+                        stack = JTCons(JSTVal(kv.val), stack)
+                        stack = JTCons(JSTLit(jsonEscapeStr(kv.key) ++ ":"), stack)
+                        if k == 0 {
+                          Done(())
+                        } else {
+                          stack = JTCons(JSTLit(","), stack)
+                          k = k - 1
+                          Next(())
+                        }
+                    })
+                    acc = acc.concat(ByteSeq.fromStr("{"))
+                  }
                 }
               }
             }
           }
+          Next(())
         }
-        Next(())
       }
   })
   acc.toStr()
