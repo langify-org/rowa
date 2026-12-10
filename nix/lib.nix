@@ -10,10 +10,12 @@ let
   wasmtimeBin = lib.getExe pkgs.wasmtime;
   wasmToolsBin = "${pkgs.wasm-tools}/bin/wasm-tools";
 
+  wasmtimeTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+
   compileCwasm =
     name: wasm:
     pkgs.runCommand "${name}.cwasm" { } ''
-      ${wasmtimeBin} compile -C parallel-compilation=y -S p3=y ${wasmFlags} ${wasm} -o "$out"
+      ${wasmtimeBin} compile --target ${wasmtimeTarget} -C parallel-compilation=y -S p3=y ${wasmFlags} ${wasm} -o "$out"
     '';
 
   # Assemble a single self-contained directory of named Rowa packages for `ROWA_PATH`.
