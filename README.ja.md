@@ -15,27 +15,33 @@ Scoped Row Polymorphism によってデータ構造と代数的エフェクト�
 ## コード例
 
 ```rowa
+world "wasi:http/service@0.3.0"
+
 import { Fail, Result(..), tryResult } from "std"
+import { intoWasiResponse, requestPathWithQuery, specText } from "std/wasi/http"
+import { MonotonicClock } from "wasi:clocks@0.3.0"
+import { ErrorCode, Request, Response } from "wasi:http/types@0.3.0"
+import { Handler } from "wasi:http/handler@0.3.0"
 
-effect Store {
-  fn load(id: Int) -> { id: Int, name: String, active: Bool }
-}
-
-fn activeName(user) {
-  if user.active { user.name } else { Fail.fail(#inactive(user.name)) }
-}
-
-fn greetUser(id: Int) {
-  if id <= 0 { Fail.fail(#invalidId(id)) } else { `Hello, ${activeName(Store.load(id))}!` }
-}
-
-pub fn demo() -> Bool / {} {
-  let res = handle {
-    tryResult(fn() => greetUser(1))
-  } with {
-    Store.load(id) => resume({ id: id, name: "Rowa", active: true })
+pub impl Handler {
+  fn handle_(req: Request) -> Result<Response, ErrorCode> {
+    let path = requestPathWithQuery(req)
+    req.drop()
+    let spec = match tryResult(fn() => route({ path: path })) {
+      Ok(body) => specText(200, body),
+      Err(#forbidden) => specText(403, "forbidden"),
+      Err(#notFound(p)) => specText(404, `not found: ${p}`)
+    }
+    intoWasiResponse(spec)
   }
-  res == Ok("Hello, Rowa!")
+}
+
+fn route(req) {
+  match req.path {
+    "/healthz" => `ok (t=${MonotonicClock.now()})`,
+    "/admin" => Fail.fail(#forbidden),
+    p => Fail.fail(#notFound(p))
+  }
 }
 ```
 

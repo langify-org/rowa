@@ -117,6 +117,11 @@ let
     src = readmeExampleSrc;
     entry = "readme_example.rowa";
   };
+  readmeExampleCoreJson = stage2Tc.dumpCore {
+    name = "readme-example";
+    src = readmeExampleSrc;
+    entry = "readme_example.rowa";
+  };
 
   # Declarative build derivations for unit, compiler, WASI 0.3, HTTP, compose & LSP targets
   seedJudgeWasm = seedTc.build {
@@ -277,11 +282,6 @@ let
   coreExportsCheck = stage2Tc.verifyCoreExports {
     name = "rowa-check-core-wasm";
     cases = [
-      {
-        wasm = readmeExampleWasm;
-        export = "demo";
-        expected = "1";
-      }
       {
         wasm = wtShowcaseWasm;
         export = "demoClosuresAndRec";
@@ -662,7 +662,8 @@ in
       ${patsCoreJson} \
       ${mockPureCoreJson} \
       ${cryptoCoreJson} \
-      ${mockFullCoreJson}
+      ${mockFullCoreJson} \
+      ${readmeExampleCoreJson}
     touch "$out"
   '';
 
@@ -736,6 +737,7 @@ in
       {
         deps = [
           readmeExampleFmt
+          readmeExampleWasm
           tplDefaultTests
           tplHttpTests
           tplHttpWasm
