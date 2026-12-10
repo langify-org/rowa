@@ -2333,13 +2333,13 @@ theorem effect_soundness {sig : EffSig} {prog : CoreExpr} {cfg : Config} {τ : C
     (hSource : NoActiveFrames prog = true)
     (ht : HasType sig emptyStore [] .empty prog τ)
     (hsteps : ConfigSteps (initConfig prog) cfg) :
-    (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+    (IsValue cfg.main ∧ (∀ t ∈ cfg.tasks, IsValue t.expr) ∧
       ∃ S, HasType sig S [] .empty cfg.main τ) ∨
     ∃ cfg', ConfigStep cfg cfg' := by
   obtain ⟨S, _, hwf⟩ := config_steps_preservation (initConfig_wf hSource ht) hsteps
   rcases config_progress hwf with ⟨hvMain, hvTasks⟩ | hStep
   · obtain ⟨_, _, hp⟩ := hwf
-    exact .inl ⟨hvMain, fun t htMem => ⟨hvTasks t htMem, S, hp.mainTy⟩⟩
+    exact .inl ⟨hvMain, hvTasks, S, hp.mainTy⟩
   · exact .inr hStep
 
 

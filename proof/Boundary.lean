@@ -96,7 +96,7 @@ theorem theorem_effect_soundness :
       NoActiveFrames prog = true →
       HasType sig emptyStore [] .empty prog τ →
       ConfigSteps (initConfig prog) cfg →
-      (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+      (IsValue cfg.main ∧ (∀ t ∈ cfg.tasks, IsValue t.expr) ∧
         ∃ S, HasType sig S [] .empty cfg.main τ) ∨
       ∃ cfg', ConfigStep cfg cfg' :=
   @Rowa.Soundness.effect_soundness
@@ -144,7 +144,7 @@ theorem theorem_certified_effect_soundness :
       NoActiveFrames e.erase = true →
       checkCalculusExpr sig [] .empty e = .ok τ →
       ConfigSteps (initConfig e.erase) cfg →
-      (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+      (IsValue cfg.main ∧ (∀ t ∈ cfg.tasks, IsValue t.expr) ∧
         ∃ S, HasType sig S [] .empty cfg.main τ) ∨
       ∃ cfg', ConfigStep cfg cfg' :=
   @Rowa.Check.checkCalculusExpr_effect_soundness

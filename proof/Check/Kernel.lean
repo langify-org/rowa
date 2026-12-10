@@ -677,7 +677,7 @@ theorem checkCalculusExpr_effect_soundness
     (hSource : NoActiveFrames e.erase = true)
     (hCheck : checkCalculusExpr sig [] .empty e = .ok τ)
     (hSteps : ConfigSteps (initConfig e.erase) cfg) :
-    (IsValue cfg.main ∧ ∀ t ∈ cfg.tasks, IsValue t.expr ∧
+    (IsValue cfg.main ∧ (∀ t ∈ cfg.tasks, IsValue t.expr) ∧
       ∃ S, HasType sig S [] .empty cfg.main τ) ∨
     ∃ cfg', ConfigStep cfg cfg' :=
   effect_soundness hSource (checkCalculusExpr_sound hCheck) hSteps
