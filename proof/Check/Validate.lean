@@ -38,8 +38,13 @@ open Rowa.Bridge
 
 /-! ### Scope of rigid variables -/
 
+def hasDupInt : List Int → Bool
+  | [] => false
+  | x :: xs => xs.contains x || hasDupInt xs
+
 mutual
-  /-- Every negative type or row variable of `t` is bound in `rigid`. -/
+  /-- Every negative type or row variable of `t` is bound in `rigid`, and every `.forallTy`
+      binder list is non-empty, negative, duplicate-free, and disjoint from enclosing `rigid`. -/
   def rigidScopedTy (fuel : Nat) (rigid : List Int) (t : DumpTy) : Bool :=
     match fuel with
     | 0 => false
@@ -52,6 +57,11 @@ mutual
         | .arrow ps ret eff =>
             ps.all (rigidScopedTy fuel' rigid) && rigidScopedTy fuel' rigid ret &&
               rigidScopedRow fuel' rigid eff
+        | .forallTy qs ps ret eff =>
+            !qs.isEmpty && qs.all (· < 0) && !hasDupInt qs && !qs.any rigid.contains &&
+            let scope := qs ++ rigid
+            ps.all (rigidScopedTy fuel' scope) && rigidScopedTy fuel' scope ret &&
+              rigidScopedRow fuel' scope eff
         | .record r | .variant r => rigidScopedRow fuel' rigid r
         | _ => true
 
@@ -63,6 +73,133 @@ mutual
         | .empty => true
         | .var rv => rv ≥ 0 || rigid.contains rv
         | .extend _ ty tl => rigidScopedTy fuel' rigid ty && rigidScopedRow fuel' rigid tl
+end
+
+mutual
+  def occursVarInDumpTy : Nat → Int → DumpTy → Bool
+    | 0, _, _ => false
+    | _ + 1, qv, .var id => id == qv
+    | f + 1, qv, .array el => occursVarInDumpTy f qv el
+    | f + 1, qv, .ref h inn => occursVarInDumpTy f qv h || occursVarInDumpTy f qv inn
+    | f + 1, qv, .enumTy _ as => as.any (occursVarInDumpTy f qv)
+    | f + 1, qv, .arrow ps ret eff =>
+        ps.any (occursVarInDumpTy f qv) || occursVarInDumpTy f qv ret || occursVarInDumpRow f qv eff
+    | f + 1, qv, .forallTy qs ps ret eff =>
+        if qs.contains qv then false
+        else ps.any (occursVarInDumpTy f qv) || occursVarInDumpTy f qv ret || occursVarInDumpRow f qv eff
+    | f + 1, qv, .record r | f + 1, qv, .variant r => occursVarInDumpRow f qv r
+    | _ + 1, _, _ => false
+
+  def occursVarInDumpRow : Nat → Int → DumpRow DumpTy → Bool
+    | 0, _, _ => false
+    | _ + 1, _, .empty | _ + 1, _, .var _ => false
+    | f + 1, qv, .extend _ ty tl => occursVarInDumpTy f qv ty || occursVarInDumpRow f qv tl
+end
+
+mutual
+  /-- Verifies from `g.enums` and `g.effects` that Rank-2 binder `qv` appears only in
+      phantom/region positions (never carrying a runtime value). -/
+  def isPhantomOnlyDumpTy (fuel : Nat) (g : ValidatorGlobal) (visEnums visEffs : List String)
+      (qv : Int) (t : DumpTy) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        match t with
+        | .var id => id != qv
+        | .int | .int64 | .float | .bool | .str | .bytes | .unit | .region _ => true
+        | .array el => isPhantomOnlyDumpTy fuel' g visEnums visEffs qv el
+        | .ref _ inn => isPhantomOnlyDumpTy fuel' g visEnums visEffs qv inn
+        | .arrow ps ret eff =>
+            ps.all (isPhantomOnlyDumpTy fuel' g visEnums visEffs qv) &&
+            isPhantomOnlyDumpTy fuel' g visEnums visEffs qv ret &&
+            isPhantomOnlyDumpRow fuel' g visEnums visEffs qv eff
+        | .forallTy qs ps ret eff =>
+            if qs.contains qv then true
+            else
+              ps.all (isPhantomOnlyDumpTy fuel' g visEnums visEffs qv) &&
+              isPhantomOnlyDumpTy fuel' g visEnums visEffs qv ret &&
+              isPhantomOnlyDumpRow fuel' g visEnums visEffs qv eff
+        | .record r | .variant r =>
+            let (items, _) := flattenDumpRow r
+            items.all (fun (_, ft) => isPhantomOnlyDumpTy fuel' g visEnums visEffs qv ft)
+        | .enumTy nm args =>
+            if !args.any (occursVarInDumpTy dumpTyFuel qv) then true
+            else if nm == "Stream" || nm == "StreamWriter" || nm == "Future" || nm == "FutureWriter" then false
+            else if nm == "AsyncScope" || nm == "WasmI8Array" then true
+            else if (nm == "Task" || nm == "WasmArray") && args.length == 2 then
+              match args with
+              | [_, valTy] => isPhantomOnlyDumpTy fuel' g visEnums visEffs qv valTy
+              | _ => false
+            else if visEnums.contains nm then true
+            else
+              match g.enums.find? (fun e => e.name == nm) with
+              | none => false
+              | some ei =>
+                  if ei.tyVars.length != args.length then false
+                  else
+                    let tm := ei.tyVars.zip args
+                    let vis1 := nm :: visEnums
+                    ei.ctors.all (fun c =>
+                      c.fields.all (fun ft =>
+                        isPhantomOnlyDumpTy fuel' g vis1 visEffs qv (substDumpTy dumpTyFuel tm [] ft)))
+
+  def isPhantomOnlyDumpRow (fuel : Nat) (g : ValidatorGlobal) (visEnums visEffs : List String)
+      (qv : Int) (r : DumpRow DumpTy) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        let (items, _) := flattenDumpRow r
+        items.all (fun (lbl, pay) =>
+          if lbl == "St" || lbl == "AsyncScope" then true
+          else if !occursVarInDumpTy dumpTyFuel qv pay then true
+          else
+            match g.effects.find? (fun e => e.name == lbl) with
+            | none => isPhantomOnlyDumpTy fuel' g visEnums visEffs qv pay
+            | some ei =>
+                let argTys := match pay with
+                  | .enumTy "$args" as => as
+                  | _ => if ei.tyParams.length == 1 then [pay] else []
+                if visEffs.contains lbl || argTys.length != ei.tyParams.length then true
+                else
+                  let tm := ei.tyParams.zip argTys
+                  let vis1 := lbl :: visEffs
+                  ei.ops.all (fun op =>
+                    let tmOp := tm.filter (fun (k, _) => !op.tyVars.contains k)
+                    op.params.all (fun pt =>
+                      isPhantomOnlyDumpTy fuel' g visEnums vis1 qv (substDumpTy dumpTyFuel tmOp [] pt)) &&
+                    isPhantomOnlyDumpTy fuel' g visEnums vis1 qv (substDumpTy dumpTyFuel tmOp [] op.ret)))
+end
+
+mutual
+  /-- Every `.forallTy` inside `t` uses its bound variables strictly in phantom/region positions. -/
+  def wfPhantomRank2Ty (fuel : Nat) (g : ValidatorGlobal) (t : DumpTy) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        match t with
+        | .array el => wfPhantomRank2Ty fuel' g el
+        | .ref h inn => wfPhantomRank2Ty fuel' g h && wfPhantomRank2Ty fuel' g inn
+        | .enumTy _ as => as.all (wfPhantomRank2Ty fuel' g)
+        | .arrow ps ret eff =>
+            ps.all (wfPhantomRank2Ty fuel' g) && wfPhantomRank2Ty fuel' g ret &&
+              wfPhantomRank2Row fuel' g eff
+        | .forallTy qs ps ret eff =>
+            qs.all (fun qv =>
+              ps.all (isPhantomOnlyDumpTy dumpTyFuel g [] [] qv) &&
+              isPhantomOnlyDumpTy dumpTyFuel g [] [] qv ret &&
+              isPhantomOnlyDumpRow dumpTyFuel g [] [] qv eff) &&
+            ps.all (wfPhantomRank2Ty fuel' g) && wfPhantomRank2Ty fuel' g ret &&
+              wfPhantomRank2Row fuel' g eff
+        | .record r | .variant r => wfPhantomRank2Row fuel' g r
+        | _ => true
+
+  def wfPhantomRank2Row (fuel : Nat) (g : ValidatorGlobal) (r : DumpRow DumpTy) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+        match r with
+        | .empty | .var _ => true
+        | .extend _ ty tl => wfPhantomRank2Ty fuel' g ty && wfPhantomRank2Row fuel' g tl
 end
 
 /-- Type annotations written on a pattern and its sub-patterns. -/
@@ -80,7 +217,9 @@ def patAnnTys : Nat → DumpPat → List DumpTy
 def exprAnnTys : DumpExpr → List DumpTy × List (DumpRow DumpTy)
   | .lit _ => ([], [])
   | .var _ t | .mutGet _ t | .ifElse _ _ _ t | .recLit _ t | .recUpdate _ _ t | .field _ _ t
-  | .variant _ _ t | .enumCtor _ _ _ t | .perform _ _ _ t | .resume _ t | .mask _ _ t => ([t], [])
+  | .variant _ _ t | .enumCtor _ _ _ t | .perform _ _ _ t | .resume _ t | .mask _ _ t
+  | .tyLam _ _ t => ([t], [])
+  | .tyApp _ ts t => (t :: ts, [])
   | .mutSet _ _ vt => ([vt], [])
   | .topFn _ ts rs t => (t :: ts, rs)
   | .prim _ elOpt _ t => (t :: elOpt.toList, [])
@@ -91,13 +230,10 @@ def exprAnnTys : DumpExpr → List DumpTy × List (DumpRow DumpTy)
   | .traitCall _ _ selfTy extraTys rowArgs _ ef t => (t :: selfTy :: extraTys, ef :: rowArgs)
   | .handle _ _ _ outEff t => ([t], [outEff])
 
-def exprAnnScoped (rigid : List Int) (e : DumpExpr) : Bool :=
+def exprAnnWf (g : ValidatorGlobal) (rigid : List Int) (e : DumpExpr) : Bool :=
   let (ts, rs) := exprAnnTys e
-  ts.all (rigidScopedTy dumpTyFuel rigid) && rs.all (rigidScopedRow dumpTyFuel rigid)
-
-def hasDupInt : List Int → Bool
-  | [] => false
-  | x :: xs => xs.contains x || hasDupInt xs
+  ts.all (fun t => rigidScopedTy dumpTyFuel rigid t && wfPhantomRank2Ty dumpTyFuel g t) &&
+    rs.all (fun r => rigidScopedRow dumpTyFuel rigid r && wfPhantomRank2Row dumpTyFuel g r)
 
 /-- Rules 2 to 5 for the binders of one clause; returns the scope of the clause body. -/
 def checkClauseBinders (fnName : String) (rigid : List Int) (cl : DumpClause) :
@@ -256,8 +392,8 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
   match fuel with
   | 0 => .error s!"[{ctx.fnName}] checkDumpExpr: fuel exhausted"
   | fuel' + 1 =>
-      if !exprAnnScoped ctx.rigid expr then
-        .error s!"[{ctx.fnName}] rigid type variable used outside the handler clause that binds it"
+      if !exprAnnWf g ctx.rigid expr then
+        .error s!"[{ctx.fnName}] out-of-scope rigid variable or non-phantom Rank-2 binder on expression"
       else
       match expr with
       | .lit l => .ok (dumpExprTy (.lit l))
@@ -316,6 +452,27 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
           let arrowTy := DumpTy.arrow (ps.map Prod.snd) tb eff
           if dumpTyEq dumpTyFuel arrowTy t then .ok arrowTy
           else .error s!"[{ctx.fnName}] lam signature mismatch"
+      | .tyLam qs body t => do
+          if qs.isEmpty || qs.any (· ≥ 0) || hasDupInt qs || qs.any ctx.rigid.contains then
+            .error s!"[{ctx.fnName}] tyLam binds invalid or duplicate rigid variable"
+          match body, t with
+          | .lam _ _ _ _, .forallTy fQs fPs fRet fEff =>
+              if qs != fQs then
+                .error s!"[{ctx.fnName}] tyLam binder list does not match forall type"
+              let tb ← checkDumpExpr fuel' g { ctx with rigid := qs ++ ctx.rigid } body
+              if dumpTyEq dumpTyFuel tb (.arrow fPs fRet fEff) then .ok t
+              else .error s!"[{ctx.fnName}] tyLam body does not match forall arrow type"
+          | _, _ => .error s!"[{ctx.fnName}] tyLam expects lam body and forall type"
+      | .tyApp poly tyArgs t => do
+          let tPoly ← checkDumpExpr fuel' g ctx poly
+          match tPoly with
+          | .forallTy qVars qPs qRet qEff =>
+              if tyArgs.length != qVars.length then
+                .error s!"[{ctx.fnName}] tyApp type argument count mismatch"
+              let instArrow := substDumpTy dumpTyFuel (qVars.zip tyArgs) [] (.arrow qPs qRet qEff)
+              if dumpTyEq dumpTyFuel instArrow t then .ok instArrow
+              else .error s!"[{ctx.fnName}] tyApp instantiated type mismatch"
+          | _ => .error s!"[{ctx.fnName}] tyApp operand is not a forall type"
       | .app f args eff t => do
           let tf ← checkDumpExpr fuel' g ctx f
           let tArgs ← args.mapM (checkDumpExpr fuel' g ctx)
@@ -435,8 +592,8 @@ def checkDumpExpr (fuel : Nat) (g : ValidatorGlobal) (ctx : ValidatorCtx) (expr 
     declared signature mentions a negative id. -/
 def checkDeclIds (g : ValidatorGlobal) : Except String Unit := do
   let neg (xs : List Int) : Bool := xs.any (· < 0)
-  let closedTy (t : DumpTy) : Bool := rigidScopedTy dumpTyFuel [] t
-  let closedRow (r : DumpRow DumpTy) : Bool := rigidScopedRow dumpTyFuel [] r
+  let closedTy (t : DumpTy) : Bool := rigidScopedTy dumpTyFuel [] t && wfPhantomRank2Ty dumpTyFuel g t
+  let closedRow (r : DumpRow DumpTy) : Bool := rigidScopedRow dumpTyFuel [] r && wfPhantomRank2Row dumpTyFuel g r
   if g.enums.any (fun e => neg e.tyVars || e.ctors.any (fun c => !c.fields.all closedTy)) then
     .error "enum declaration uses a negative type variable id"
   if g.effects.any (fun e => neg e.tyParams || e.ops.any (fun o =>
@@ -459,10 +616,12 @@ structure ValidatedFn (g : ValidatorGlobal) where
   decl : DumpFnDecl
 
 def validateFn (g : ValidatorGlobal) (decl : DumpFnDecl) : Except String (ValidatedFn g) := do
+  let closedTy (t : DumpTy) : Bool := rigidScopedTy dumpTyFuel [] t && wfPhantomRank2Ty dumpTyFuel g t
+  let closedRow (r : DumpRow DumpTy) : Bool := rigidScopedRow dumpTyFuel [] r && wfPhantomRank2Row dumpTyFuel g r
   if (decl.tyVars ++ decl.rowVars).any (· < 0) ||
-     !decl.params.all (fun (_, pt) => rigidScopedTy dumpTyFuel [] pt) ||
-     !rigidScopedTy dumpTyFuel [] decl.ret || !rigidScopedRow dumpTyFuel [] decl.eff then
-    .error s!"[{decl.name}] function signature uses a negative type or row variable id"
+     !decl.params.all (fun (_, pt) => closedTy pt) ||
+     !closedTy decl.ret || !closedRow decl.eff then
+    .error s!"[{decl.name}] function signature uses an out-of-scope rigid variable or non-phantom Rank-2 binder"
   let ctx : ValidatorCtx := {
     fnName := decl.name
     constraints := decl.constraints

@@ -127,6 +127,15 @@ mutual
         | .enumTy n₁ as₁, .enumTy n₂ as₂ => n₁ == n₂ && dumpTyListEq fuel' as₁ as₂
         | .arrow ps₁ r₁ ef₁, .arrow ps₂ r₂ ef₂ =>
             dumpTyListEq fuel' ps₁ ps₂ && dumpTyEq fuel' r₁ r₂ && dumpEffCompat fuel' ef₁ ef₂
+        | .forallTy q₁ ps₁ r₁ ef₁, .forallTy q₂ ps₂ r₂ ef₂ =>
+            q₁.length == q₂.length &&
+            (if q₁ == q₂ then
+              dumpTyListEq fuel' ps₁ ps₂ && dumpTyEq fuel' r₁ r₂ && dumpEffCompat fuel' ef₁ ef₂
+             else
+              let alpha := q₂.zip (q₁.map DumpTy.var)
+              dumpTyListEq fuel' ps₁ (ps₂.map (substAlphaTy fuel' alpha)) &&
+              dumpTyEq fuel' r₁ (substAlphaTy fuel' alpha r₂) &&
+              dumpEffCompat fuel' ef₁ (substAlphaRow fuel' alpha ef₂))
         | .record r₁, .record r₂ => dumpRowEq fuel' r₁ r₂
         | .variant r₁, .variant r₂ => dumpRowEq fuel' r₁ r₂
         | _, _ => false
@@ -160,6 +169,36 @@ mutual
     let sub12 := names₁.all (fun n => names₂.contains n || tl₂.isSome)
     let sub21 := names₂.all (fun n => names₁.contains n || tl₁.isSome)
     sub12 && sub21
+
+  def substAlphaTy (fuel : Nat) (tm : List (Int × DumpTy)) (t : DumpTy) : DumpTy :=
+    match fuel with
+    | 0 => t
+    | fuel' + 1 =>
+        match t with
+        | .var id =>
+            match tm.find? (fun (k, _) => k == id) with
+            | some (_, v) => v
+            | none => .var id
+        | .array el => .array (substAlphaTy fuel' tm el)
+        | .ref h inn => .ref (substAlphaTy fuel' tm h) (substAlphaTy fuel' tm inn)
+        | .enumTy n args => .enumTy n (args.map (substAlphaTy fuel' tm))
+        | .arrow ps ret eff =>
+            .arrow (ps.map (substAlphaTy fuel' tm)) (substAlphaTy fuel' tm ret) (substAlphaRow fuel' tm eff)
+        | .forallTy qs ps ret eff =>
+            let tm1 := tm.filter (fun (k, _) => !qs.contains k)
+            .forallTy qs (ps.map (substAlphaTy fuel' tm1)) (substAlphaTy fuel' tm1 ret) (substAlphaRow fuel' tm1 eff)
+        | .record r => .record (substAlphaRow fuel' tm r)
+        | .variant r => .variant (substAlphaRow fuel' tm r)
+        | other => other
+
+  def substAlphaRow (fuel : Nat) (tm : List (Int × DumpTy)) (r : DumpRow DumpTy) : DumpRow DumpTy :=
+    match fuel with
+    | 0 => r
+    | fuel' + 1 =>
+        match r with
+        | .empty => .empty
+        | .var rv => .var rv
+        | .extend l ty tl => .extend l (substAlphaTy fuel' tm ty) (substAlphaRow fuel' tm tl)
 end
 
 def effCoversLabel (activeEff : DumpRow DumpTy) (lbl : String) : Bool :=
@@ -194,6 +233,9 @@ mutual
         | .enumTy n args => .enumTy n (args.map (substDumpTy fuel' tm rm))
         | .arrow ps ret eff =>
             .arrow (ps.map (substDumpTy fuel' tm rm)) (substDumpTy fuel' tm rm ret) (substDumpRow fuel' tm rm eff)
+        | .forallTy qs ps ret eff =>
+            let tm1 := tm.filter (fun (k, _) => !qs.contains k)
+            .forallTy qs (ps.map (substDumpTy fuel' tm1 rm)) (substDumpTy fuel' tm1 rm ret) (substDumpRow fuel' tm1 rm eff)
         | .record r => .record (substDumpRow fuel' tm rm r)
         | .variant r => .variant (substDumpRow fuel' tm rm r)
         | other => other
@@ -221,7 +263,7 @@ mutual
         | .array el => dumpRegionFreeTy fuel' regId el
         | .ref h inn => dumpRegionFreeTy fuel' regId h && dumpRegionFreeTy fuel' regId inn
         | .enumTy _ args => args.all (dumpRegionFreeTy fuel' regId)
-        | .arrow ps ret eff =>
+        | .arrow ps ret eff | .forallTy _ ps ret eff =>
             ps.all (dumpRegionFreeTy fuel' regId) &&
             dumpRegionFreeTy fuel' regId ret &&
             dumpRegionFreeRow fuel' regId eff
@@ -250,7 +292,7 @@ def dumpExprTy : DumpExpr → DumpTy
   | .app _ _ _ t | .recLit _ t | .recUpdate _ _ t | .field _ _ t
   | .variant _ _ t | .enumCtor _ _ _ t | .matchExpr _ _ t
   | .traitCall _ _ _ _ _ _ _ t | .perform _ _ _ t | .handle _ _ _ _ t
-  | .resume _ t | .mask _ _ t => t
+  | .resume _ t | .mask _ _ t | .tyLam _ _ t | .tyApp _ _ t => t
   | .mutSet _ _ _ => .unit
 
 def extractFirstDumpField (target : String) : List (String × DumpTy) → Option (DumpTy × List (String × DumpTy))
@@ -319,6 +361,20 @@ mutual
                 let st2 ← unifySchemeTy fuel' flexTvs flexRvs pRet aRet st1
                 unifySchemeRow fuel' true flexTvs flexRvs (stripPhantomDumpRow pEff) (stripPhantomDumpRow aEff) st2
             | _ => .error "expected arrow type"
+        | .forallTy pQs pPs pRet pEff =>
+            match actualTy with
+            | .forallTy aQs aPs aRet aEff => do
+                if pQs.length != aQs.length || pPs.length != aPs.length then
+                  .error "forall parameter count mismatch"
+                let alpha := aQs.zip (pQs.map DumpTy.var)
+                let aPs1 := aPs.map (substAlphaTy fuel' alpha)
+                let aRet1 := substAlphaTy fuel' alpha aRet
+                let aEff1 := substAlphaRow fuel' alpha aEff
+                let flex1 := flexTvs.filter (fun v => !pQs.contains v)
+                let st1 ← unifySchemeTys fuel' flex1 flexRvs pPs aPs1 st
+                let st2 ← unifySchemeTy fuel' flex1 flexRvs pRet aRet1 st1
+                unifySchemeRow fuel' true flex1 flexRvs (stripPhantomDumpRow pEff) (stripPhantomDumpRow aEff1) st2
+            | _ => .error "expected forall type"
         | .record pRow =>
             match actualTy with
             | .record aRow => unifySchemeRow fuel' false flexTvs flexRvs pRow aRow st
@@ -387,6 +443,11 @@ mutual
             let a1 := ps.foldl (fun a x => collectTyVarsInTy fuel' x a) acc
             let a2 := collectTyVarsInTy fuel' ret a1
             collectTyVarsInRow fuel' eff a2
+        | .forallTy qs ps ret eff =>
+            let sub0 := ps.foldl (fun a x => collectTyVarsInTy fuel' x a) []
+            let sub1 := collectTyVarsInTy fuel' ret sub0
+            let sub := collectTyVarsInRow fuel' eff sub1
+            sub.foldl (fun a v => if qs.contains v || a.contains v then a else a ++ [v]) acc
         | .record r | .variant r => collectTyVarsInRow fuel' r acc
         | _ => acc
 
@@ -408,7 +469,7 @@ mutual
         | .array el => collectRowVarsInTy fuel' el acc
         | .ref h inn => collectRowVarsInTy fuel' inn (collectRowVarsInTy fuel' h acc)
         | .enumTy _ as => as.foldl (fun a x => collectRowVarsInTy fuel' x a) acc
-        | .arrow ps ret eff =>
+        | .arrow ps ret eff | .forallTy _ ps ret eff =>
             let a1 := ps.foldl (fun a x => collectRowVarsInTy fuel' x a) acc
             let a2 := collectRowVarsInTy fuel' ret a1
             collectRowVarsInRow fuel' eff a2

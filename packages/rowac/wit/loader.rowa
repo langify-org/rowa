@@ -196,6 +196,18 @@ fn renameTyExpr(
         None => None
       }
       TyArrow(ps.map(fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
+    },
+    TyForall(qs, ps, ret, effOpt) => {
+      let eff1 = match effOpt {
+        Some(er) => {
+          let items1 = er.effs.map(fn(it) => {
+              { name: effRen.getOr(it.name, it.name), args: it.args.map(fn(a) => renameTyExpr(tyRen, effRen, a)) }
+          })
+          Some({ effs: items1, rest: er.rest })
+        },
+        None => None
+      }
+      TyForall(qs, ps.map(fn(p) => renameTyExpr(tyRen, effRen, p)), renameTyExpr(tyRen, effRen, ret), eff1)
     }
   }
 }
@@ -757,7 +769,7 @@ fn collectTyExprTypeCons(te: TyExpr, acc: Array<String>) -> Array<String> {
     TyVar(_) => acc,
     TyRecord(fs, _) => fs.fold(acc, fn(a, f) => collectTyExprTypeCons(f.ty, a)),
     TyVariant(cs, _) => cs.fold(acc, fn(a, c) => match c.payload { Some(p) => collectTyExprTypeCons(p, a), None => a }),
-    TyArrow(ps, ret, effOpt) => {
+    TyArrow(ps, ret, effOpt) | TyForall(_, ps, ret, effOpt) => {
       let a1 = collectTyExprTypeCons(ret, ps.fold(acc, fn(a, p) => collectTyExprTypeCons(p, a)))
       match effOpt {
         Some(er) => er.effs.fold(a1, fn(a2, it) => it.args.fold(a2, fn(a3, x) => collectTyExprTypeCons(x, a3))),
@@ -913,7 +925,7 @@ fn projectExplicitRowaImport(
 
     let closedAliases = closeImportedAliasDeps(depIface.pubAliases, outAliases)
     let keptInhs = depIface.pubInherents.filter(fn(inh) => {
-        isPrimitiveHeadKey(inh.headKey) || importedTypeHeads.contains(inh.headKey)
+        inh.hasSelf || isPrimitiveHeadKey(inh.headKey) || importedTypeHeads.contains(inh.headKey)
     })
 
     {

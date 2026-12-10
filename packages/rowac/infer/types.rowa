@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, refNew, refGet, refSet, Map } from "std"
+import { Opt(..), Step(..), loop, runSt, refNew, refGet, refSet, Map } from "std"
 import { emptySpan, demangleIdent, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
@@ -34,6 +34,7 @@ pub type Ty [
   TEnum(String, Array<Ty>) |
   TVar(Int) |
   TArrow(Array<Ty>, Ty, Row) |
+  TForall(Array<Int>, Array<Ty>, Ty, Row) |
   TRecord(Row) |
   TVariant(Row)
 ]
@@ -111,7 +112,9 @@ pub type TExpr [
   TEPerform(String, String, Array<TExpr>, Ty) |
   TEHandle(Array<String>, TExpr, Array<THandlerClause>, Row, Ty) |
   TEResume(TExpr, Ty) |
-  TEMask(String, TExpr, Ty)
+  TEMask(String, TExpr, Ty) |
+  TETyLam(Array<Int>, TExpr, Ty) |
+  TETyApp(TExpr, Array<Ty>, Ty)
 ]
 
 pub type THandlerClause [
@@ -126,6 +129,8 @@ pub type alias TEnumInfo = {
   isPub: Bool,
   name: String,
   tyVars: Array<Int>,
+  hasPhantomSummary: Bool,
+  phantomIdxs: Array<Int>,
   shape: String,
   recordFields: Array<String>,
   ctors: Array<{ name: String, fields: Array<Ty> }>
@@ -260,7 +265,9 @@ pub fn texprTy(e: TExpr) -> Ty {
     TEPerform(_, _, _, t) => t,
     TEHandle(_, _, _, _, t) => t,
     TEResume(_, t) => t,
-    TEMask(_, _, t) => t
+    TEMask(_, _, t) => t,
+    TETyLam(_, _, t) => t,
+    TETyApp(_, _, t) => t
   }
 }
 
@@ -345,6 +352,17 @@ pub fn ppTy(t: Ty) -> String {
     TVar(id) => `t${id}`,
     TArrow(ps, ret, eff) => {
       `(${String.join(ps.map(ppTy), ", ")}) -> ${ppTy(ret)}${ppEffRow(eff)}`
+    },
+    TForall(qs, ps, ret, eff) => {
+      let qStrs = qs.mapIdx(fn(i, _) => if i == 0 { "h" } else { `h${i}` })
+      let tm = qs.fold({ m: Map.empty(), i: 0 }, fn(acc, qv) => {
+          let nm = if acc.i == 0 { "h" } else { `h${acc.i}` }
+          { m: acc.m.set(qv, TEnum(nm, [])), i: acc.i + 1 }
+      }).m
+      let psDisp = ps.map(fn(p) => ppTy(substVarsTy(tm, Map.empty(), p)))
+      let retDisp = ppTy(substVarsTy(tm, Map.empty(), ret))
+      let effDisp = ppEffRow(substVarsRow(tm, Map.empty(), eff))
+      `<${String.join(qStrs, ", ")}>(${String.join(psDisp, ", ")}) -> ${retDisp}${effDisp}`
     },
     TRecord(r) => {
       let flat = flattenRow(r)
@@ -434,7 +452,7 @@ pub fn containsTResume(e: TExpr) -> Bool / {} {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => false,
     TEResume(_, _) => true,
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEMask(_, x, _) => containsTResume(x),
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEMask(_, x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => containsTResume(x),
     TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => containsTResume(l) || containsTResume(r),
     TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => containsTResume(v) || containsTResume(b),
     TEIf(c, tb, eb, _) => containsTResume(c) || containsTResume(tb) || containsTResume(eb),
@@ -604,7 +622,9 @@ pub fn mapChildrenTExpr(
       TEHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
     },
     TEResume(arg, t) => TEResume(fExpr(arg), fTy(t)),
-    TEMask(ef, body, t) => TEMask(ef, fExpr(body), fTy(t))
+    TEMask(ef, body, t) => TEMask(ef, fExpr(body), fTy(t)),
+    TETyLam(qs, body, t) => TETyLam(qs, fExpr(body), fTy(t)),
+    TETyApp(poly, ts, t) => TETyApp(fExpr(poly), ts.map(fTy), fTy(t))
   }
 }
 
@@ -793,6 +813,9 @@ pub fn zonkTy(st: InferSt, t: Ty) -> Ty {
     TArrow(ps, ret, eff) => {
       TArrow(ps.map(fn(p) => zonkTy(st, p)), zonkTy(st, ret), zonkRow(st, eff))
     },
+    TForall(qs, ps, ret, eff) => {
+      TForall(qs, ps.map(fn(p) => zonkTy(st, p)), zonkTy(st, ret), zonkRow(st, eff))
+    },
     TRecord(r) => TRecord(zonkRow(st, r)),
     TVariant(r) => TVariant(zonkRow(st, r))
   }
@@ -846,6 +869,57 @@ pub fn finalizeSccRefs(tyVars: Array<Int>, rowVars: Array<Int>, expr: TExpr) -> 
   }
 }
 
+pub fn texprHasSccRef(expr: TExpr) -> Bool / {} {
+  match expr {
+    TESccFnRef(_, _) => true,
+    other => {
+      runSt(fn() => {
+          let hit = refNew(false)
+          let _ = mapChildrenTExpr(
+            fn(x) => {
+              if texprHasSccRef(x) { refSet(hit, true) } else { () }
+              x
+            },
+            fn(p) => p,
+            fn(t) => t,
+            fn(r) => r,
+            other
+          )
+          refGet(hit)
+      })
+    }
+  }
+}
+
+pub fn collectVarsTExpr(expr: TExpr, acc0: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } / {} {
+  runSt(fn() => {
+      let accRef = refNew(acc0)
+      let visitPat = fn(p: TPat) => {
+        mapTypesTPat(fn(t) => {
+            refSet(accRef, collectVarsTy(t, refGet(accRef)))
+            t
+          }, p)
+      }
+      let _ = mapChildrenTExpr(
+        fn(x) => {
+          refSet(accRef, collectVarsTExpr(x, refGet(accRef)))
+          x
+        },
+        visitPat,
+        fn(t) => {
+          refSet(accRef, collectVarsTy(t, refGet(accRef)))
+          t
+        },
+        fn(r) => {
+          refSet(accRef, collectVarsRow(r, refGet(accRef)))
+          r
+        },
+        expr
+      )
+      refGet(accRef)
+  })
+}
+
 // --- Occurs Checks & Unified Row/Type Unification ---
 
 pub fn occursTyInTy(v: Int, t: Ty) -> Bool {
@@ -863,6 +937,13 @@ pub fn occursTyInTy(v: Int, t: Ty) -> Bool {
     TEnum(_, as) => as.any(fn(a) => occursTyInTy(v, a)),
     TVar(id) => v == id,
     TArrow(ps, r, ef) => ps.any(fn(p) => occursTyInTy(v, p)) || occursTyInTy(v, r) || occursTyInRow(v, ef),
+    TForall(qs, ps, r, ef) => {
+      if qs.contains(v) {
+        false
+      } else {
+        ps.any(fn(p) => occursTyInTy(v, p)) || occursTyInTy(v, r) || occursTyInRow(v, ef)
+      }
+    },
     TRecord(row) => occursTyInRow(v, row),
     TVariant(row) => occursTyInRow(v, row)
   }
@@ -890,7 +971,7 @@ pub fn occursRowInTy(rv: Int, t: Ty) -> Bool {
     TArray(el) => occursRowInTy(rv, el),
     TRef(h, inn) => occursRowInTy(rv, h) || occursRowInTy(rv, inn),
     TEnum(_, as) => as.any(fn(a) => occursRowInTy(rv, a)),
-    TArrow(ps, r, ef) => ps.any(fn(p) => occursRowInTy(rv, p)) || occursRowInTy(rv, r) || occursRowInRow(rv, ef),
+    TArrow(ps, r, ef) | TForall(_, ps, r, ef) => ps.any(fn(p) => occursRowInTy(rv, p)) || occursRowInTy(rv, r) || occursRowInRow(rv, ef),
     TRecord(row) => occursRowInRow(rv, row),
     TVariant(row) => occursRowInRow(rv, row)
   }
@@ -918,7 +999,7 @@ pub fn rowLblInTy(lbl: String, t: Ty) -> Bool {
     TArray(el) => rowLblInTy(lbl, el),
     TRef(h, inn) => rowLblInTy(lbl, h) || rowLblInTy(lbl, inn),
     TEnum(_, as) => as.any(fn(a) => rowLblInTy(lbl, a)),
-    TArrow(ps, r, ef) => ps.any(fn(p) => rowLblInTy(lbl, p)) || rowLblInTy(lbl, r) || rowLblInRow(lbl, ef),
+    TArrow(ps, r, ef) | TForall(_, ps, r, ef) => ps.any(fn(p) => rowLblInTy(lbl, p)) || rowLblInTy(lbl, r) || rowLblInRow(lbl, ef),
     TRecord(row) => rowLblInRow(lbl, row),
     TVariant(row) => rowLblInRow(lbl, row)
   }
@@ -939,7 +1020,7 @@ pub fn regionInTy(regId: Int, t: Ty) -> Bool {
     TArray(el) => regionInTy(regId, el),
     TRef(h, inn) => regionInTy(regId, h) || regionInTy(regId, inn),
     TEnum(_, as) => as.any(fn(a) => regionInTy(regId, a)),
-    TArrow(ps, r, ef) => ps.any(fn(p) => regionInTy(regId, p)) || regionInTy(regId, r) || regionInRow(regId, ef),
+    TArrow(ps, r, ef) | TForall(_, ps, r, ef) => ps.any(fn(p) => regionInTy(regId, p)) || regionInTy(regId, r) || regionInRow(regId, ef),
     TRecord(row) => regionInRow(regId, row),
     TVariant(row) => regionInRow(regId, row)
   }
@@ -1086,13 +1167,8 @@ pub fn extractRowLabel(st: InferSt, ctxDesc: String, forbidTail: Opt<Int>, lbl: 
     REmpty => fail("type error: missing " ++ ctxDesc ++ " '" ++ lbl ++ "'"),
     RExtend(l, t, tail) => {
       let distinctStRegions = if l == lbl && (lbl == "St" || lbl == "AsyncScope") {
-        match zonkTy(st, reqTy) {
-          TRegion(id1) => {
-            match zonkTy(st, t) {
-              TRegion(id2) => id1 != id2,
-              _ => false
-            }
-          },
+        match (zonkTy(st, reqTy), zonkTy(st, t)) {
+          (TRegion(id1), TRegion(id2)) => id1 != id2,
           _ => false
         }
       } else {
@@ -1244,6 +1320,38 @@ pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
                 _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
               }
             },
+            TForall(q1, ps1, ret1, eff1) => {
+              match t2 {
+                TForall(q2, ps2, ret2, eff2) => {
+                  if q1.len() != q2.len() || ps1.len() != ps2.len() {
+                    fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
+                  } else {
+                    let sks = q1.map(fn(_) => {
+                        let rid = freshId(st)
+                        { rid: rid, ty: TRegion(rid) }
+                    })
+                    let tm1 = q1.mapIdx(fn(i, v) => (v, sks[i].ty)).fold(Map.empty(), fn(m, kv) => m.set(kv.0, kv.1))
+                    let tm2 = q2.mapIdx(fn(i, v) => (v, sks[i].ty)).fold(Map.empty(), fn(m, kv) => m.set(kv.0, kv.1))
+                    unifyTyListLoop(
+                      st,
+                      ps1.map(fn(p) => substVarsTy(tm1, Map.empty(), p)),
+                      ps2.map(fn(p) => substVarsTy(tm2, Map.empty(), p)),
+                      0
+                    )
+                    unifyTy(st, substVarsTy(tm1, Map.empty(), ret1), substVarsTy(tm2, Map.empty(), ret2))
+                    unifyRow(st, "effect", substVarsRow(tm1, Map.empty(), eff1), substVarsRow(tm2, Map.empty(), eff2))
+                    let z1 = zonkTy(st, t1)
+                    let z2 = zonkTy(st, t2)
+                    sks.each(fn(sk) => {
+                        if regionInTy(sk.rid, z1) || regionInTy(sk.rid, z2) {
+                          fail("type error: Rank-2 type parameter cannot escape when unifying " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
+                        } else { () }
+                    })
+                  }
+                },
+                _ => fail("type error: cannot unify " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
+              }
+            },
             TRecord(r1) => {
               match t2 {
                 TRecord(r2) => unifyRow(st, "record field", r1, r2),
@@ -1285,6 +1393,14 @@ pub fn collectVarsTy(t: Ty, acc: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs:
       let acc2 = collectVarsTy(ret, acc1)
       collectVarsRow(eff, acc2)
     },
+    TForall(qs, ps, ret, eff) => {
+      let inner0 = ps.fold({ tvs: [], rvs: [] }, fn(a, p) => collectVarsTy(p, a))
+      let inner1 = collectVarsTy(ret, inner0)
+      let inner = collectVarsRow(eff, inner1)
+      let tvs1 = inner.tvs.fold(acc.tvs, fn(ts, v) => if qs.contains(v) { ts } else { ts.pushUnique(v) })
+      let rvs1 = inner.rvs.fold(acc.rvs, fn(rs, rv) => rs.pushUnique(rv))
+      { tvs: tvs1, rvs: rvs1 }
+    },
     TRecord(r) => collectVarsRow(r, acc),
     TVariant(r) => collectVarsRow(r, acc)
   }
@@ -1314,6 +1430,10 @@ pub fn substVarsTy(tm: Map<Int, Ty>, rm: Map<Int, Row>, t: Ty) -> Ty {
     TVar(id) => tm.getOr(id, TVar(id)),
     TArrow(ps, ret, eff) => {
       TArrow(ps.map(fn(p) => substVarsTy(tm, rm, p)), substVarsTy(tm, rm, ret), substVarsRow(tm, rm, eff))
+    },
+    TForall(qs, ps, ret, eff) => {
+      let tm1 = qs.fold(tm, fn(m, qv) => m.remove(qv))
+      TForall(qs, ps.map(fn(p) => substVarsTy(tm1, rm, p)), substVarsTy(tm1, rm, ret), substVarsRow(tm1, rm, eff))
     },
     TRecord(r) => TRecord(substVarsRow(tm, rm, r)),
     TVariant(r) => TVariant(substVarsRow(tm, rm, r))
@@ -1631,6 +1751,35 @@ pub fn elaborateTyExpr(
         }
       }
       TArrow(pts, rt, effRow)
+    },
+    TyForall(qNames, ps, ret, effOpt) => {
+      let _ = qNames.fold([], fn(seen, qn) => {
+          if seen.contains(qn) {
+            fail("duplicate Rank-2 type parameter '" ++ qn ++ "'")
+          } else {
+            seen.push(qn)
+          }
+      })
+      let savedTyNames = refGet(nameEnv.tyNames)
+      let qSetup = qNames.fold({ ids: [], names: savedTyNames }, fn(acc, qn) => {
+          let qid = opSkolemId(freshId(st))
+          { ids: acc.ids.push(qid), names: acc.names.set(qn, TVar(qid)) }
+      })
+      refSet(nameEnv.tyNames, qSetup.names)
+      let pts = ps.map(fn(p) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, p))
+      let rt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ret)
+      let effRow = match effOpt {
+        None => freshRowVar(st),
+        Some(er) => {
+          let tail = match er.rest {
+            None => REmpty,
+            Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
+          }
+          er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
+        }
+      }
+      refSet(nameEnv.tyNames, savedTyNames)
+      TForall(qSetup.ids, pts, rt, effRow)
     }
   }
 }

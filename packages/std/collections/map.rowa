@@ -2,6 +2,7 @@ import { Eq, Ord } from "../trait/cmp.rowa"
 import { Debug } from "../trait/fmt.rowa"
 import { Opt(..) } from "../control/option.rowa"
 import { Step(..), loop } from "../control/loop.rowa"
+import { runSt, refNew, refGet, refSet } from "../control/st.rowa"
 
 // packages/std/collections/map.rowa — Deterministic O(log N) persistent AVL map (`Map<k, v>`) over `k: Ord`.
 // Iteration order is strictly sorted by key, guaranteeing 100% deterministic builds.
@@ -10,6 +11,23 @@ pub type Map<k, v> [
   MEmpty |
   MNode(Int, Int, k, v, Map<k, v>, Map<k, v>)
 ]
+
+type MBTree<h, k, v> [
+  MBEmpty |
+  MBNode(
+    Ref<h, Int>,
+    Ref<h, Int>,
+    Ref<h, k>,
+    Ref<h, v>,
+    Ref<h, MBTree<h, k, v>>,
+    Ref<h, MBTree<h, k, v>>
+  )
+]
+
+// Region-scoped transient builder for `Map<k, v>`.
+// Constructed solely by `Map.build(fn(b) => ...)` and `m.edit(fn(b) => ...)`;
+// Rank-2 quantification over `h` statically prevents `MapBuilder` from escaping.
+pub type MapBuilder<h, k, v>(Ref<h, MBTree<h, k, v>>)
 
 fn maxInt(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
@@ -215,9 +233,331 @@ fn joinComma(parts: Array<String>) -> String {
   }
 }
 
+fn mbHeight<h, k, v>(t: MBTree<h, k, v>) -> Int / { St<h> | e } {
+  match t {
+    MBEmpty => 0,
+    MBNode(hRef, _, _, _, _, _) => refGet(hRef)
+  }
+}
+
+fn mbSize<h, k, v>(t: MBTree<h, k, v>) -> Int / { St<h> | e } {
+  match t {
+    MBEmpty => 0,
+    MBNode(_, szRef, _, _, _, _) => refGet(szRef)
+  }
+}
+
+fn mbRefresh<h, k, v>(hRef: Ref<h, Int>, szRef: Ref<h, Int>, l: MBTree<h, k, v>, r: MBTree<h, k, v>) -> Unit / { St<h> | e } {
+  refSet(hRef, 1 + maxInt(mbHeight(l), mbHeight(r)))
+  refSet(szRef, 1 + mbSize(l) + mbSize(r))
+}
+
+fn mbRotateRight<h, k, v>(y: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match y {
+    MBNode(yh, ysz, _, _, ylRef, yrRef) => {
+      let x = refGet(ylRef)
+      match x {
+        MBNode(xh, xsz, _, _, xlRef, xrRef) => {
+          let xr = refGet(xrRef)
+          refSet(ylRef, xr)
+          mbRefresh(yh, ysz, xr, refGet(yrRef))
+          refSet(xrRef, y)
+          mbRefresh(xh, xsz, refGet(xlRef), y)
+          x
+        },
+        MBEmpty => y
+      }
+    },
+    MBEmpty => MBEmpty
+  }
+}
+
+fn mbRotateLeft<h, k, v>(x: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match x {
+    MBNode(xh, xsz, _, _, xlRef, xrRef) => {
+      let y = refGet(xrRef)
+      match y {
+        MBNode(yh, ysz, _, _, ylRef, yrRef) => {
+          let yl = refGet(ylRef)
+          refSet(xrRef, yl)
+          mbRefresh(xh, xsz, refGet(xlRef), yl)
+          refSet(ylRef, x)
+          mbRefresh(yh, ysz, x, refGet(yrRef))
+          y
+        },
+        MBEmpty => x
+      }
+    },
+    MBEmpty => MBEmpty
+  }
+}
+
+fn mbBalance<h, k, v>(node: MBTree<h, k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match node {
+    MBEmpty => MBEmpty,
+    MBNode(hRef, szRef, _, _, lRef, rRef) => {
+      let l = refGet(lRef)
+      let r = refGet(rRef)
+      let bf = mbHeight(l) - mbHeight(r)
+      if bf > 1 {
+        let _ = match l {
+          MBNode(_, _, _, _, llRef, lrRef) => {
+            if mbHeight(refGet(llRef)) < mbHeight(refGet(lrRef)) {
+              refSet(lRef, mbRotateLeft(l))
+            } else { () }
+          },
+          MBEmpty => ()
+        }
+        mbRotateRight(node)
+      } else if bf < -1 {
+        let _ = match r {
+          MBNode(_, _, _, _, rlRef, rrRef) => {
+            if mbHeight(refGet(rrRef)) < mbHeight(refGet(rlRef)) {
+              refSet(rRef, mbRotateRight(r))
+            } else { () }
+          },
+          MBEmpty => ()
+        }
+        mbRotateLeft(node)
+      } else {
+        mbRefresh(hRef, szRef, l, r)
+        node
+      }
+    }
+  }
+}
+
+fn mbGetLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> Opt<v> / { St<h> | e } {
+  match t {
+    MBEmpty => None,
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c == 0 {
+        Some(refGet(vRef))
+      } else if c < 0 {
+        mbGetLoop(refGet(lRef), key)
+      } else {
+        mbGetLoop(refGet(rRef), key)
+      }
+    }
+  }
+}
+
+fn mbGetOrLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, fallback: v) -> v / { St<h> | e } {
+  match t {
+    MBEmpty => fallback,
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c == 0 {
+        refGet(vRef)
+      } else if c < 0 {
+        mbGetOrLoop(refGet(lRef), key, fallback)
+      } else {
+        mbGetOrLoop(refGet(rRef), key, fallback)
+      }
+    }
+  }
+}
+
+fn mbHasLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> Bool / { St<h> | e } {
+  match t {
+    MBEmpty => false,
+    MBNode(_, _, kRef, _, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c == 0 {
+        true
+      } else if c < 0 {
+        mbHasLoop(refGet(lRef), key)
+      } else {
+        mbHasLoop(refGet(rRef), key)
+      }
+    }
+  }
+}
+
+fn mbSetLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, val: v) -> MBTree<h, k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => MBNode(refNew(1), refNew(1), refNew(key), refNew(val), refNew(MBEmpty), refNew(MBEmpty)),
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c == 0 {
+        refSet(kRef, key)
+        refSet(vRef, val)
+        t
+      } else if c < 0 {
+        let l1 = mbSetLoop(refGet(lRef), key, val)
+        refSet(lRef, l1)
+        mbBalance(t)
+      } else {
+        let r1 = mbSetLoop(refGet(rRef), key, val)
+        refSet(rRef, r1)
+        mbBalance(t)
+      }
+    }
+  }
+}
+
+fn mbUpdateLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k, defaultVal: v, f: (v) -> v / { St<h> | e }) -> MBTree<h, k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => {
+      let initV = f(defaultVal)
+      MBNode(refNew(1), refNew(1), refNew(key), refNew(initV), refNew(MBEmpty), refNew(MBEmpty))
+    },
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c == 0 {
+        let nextV = f(refGet(vRef))
+        refSet(kRef, key)
+        refSet(vRef, nextV)
+        t
+      } else if c < 0 {
+        let l1 = mbUpdateLoop(refGet(lRef), key, defaultVal, f)
+        refSet(lRef, l1)
+        mbBalance(t)
+      } else {
+        let r1 = mbUpdateLoop(refGet(rRef), key, defaultVal, f)
+        refSet(rRef, r1)
+        mbBalance(t)
+      }
+    }
+  }
+}
+
+fn mbExtractMin<h, k, v>(t: MBTree<h, k, v>, outK: Ref<h, Opt<k>>, outV: Ref<h, Opt<v>>) -> MBTree<h, k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => MBEmpty,
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      match refGet(lRef) {
+        MBEmpty => {
+          refSet(outK, Some(refGet(kRef)))
+          refSet(outV, Some(refGet(vRef)))
+          refGet(rRef)
+        },
+        l => {
+          let l1 = mbExtractMin(l, outK, outV)
+          refSet(lRef, l1)
+          mbBalance(t)
+        }
+      }
+    }
+  }
+}
+
+fn mbRemoveLoop<h, k: Ord, v>(t: MBTree<h, k, v>, key: k) -> MBTree<h, k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => MBEmpty,
+    MBNode(_, _, kRef, vRef, lRef, rRef) => {
+      let c = key.cmp(refGet(kRef))
+      if c < 0 {
+        let l1 = mbRemoveLoop(refGet(lRef), key)
+        refSet(lRef, l1)
+        mbBalance(t)
+      } else if c > 0 {
+        let r1 = mbRemoveLoop(refGet(rRef), key)
+        refSet(rRef, r1)
+        mbBalance(t)
+      } else {
+        let l = refGet(lRef)
+        let r = refGet(rRef)
+        match r {
+          MBEmpty => l,
+          _ => {
+            let minKRef = refNew(None)
+            let minVRef = refNew(None)
+            let rRest = mbExtractMin(r, minKRef, minVRef)
+            match (refGet(minKRef), refGet(minVRef)) {
+              (Some(mk), Some(mv)) => {
+                refSet(kRef, mk)
+                refSet(vRef, mv)
+                refSet(rRef, rRest)
+                mbBalance(t)
+              },
+              _ => l
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn mbThaw<h, k, v>(m: Map<k, v>) -> MBTree<h, k, v> / { St<h> | e } {
+  match m {
+    MEmpty => MBEmpty,
+    MNode(ht, sz, k, v, l, r) => {
+      MBNode(refNew(ht), refNew(sz), refNew(k), refNew(v), refNew(mbThaw(l)), refNew(mbThaw(r)))
+    }
+  }
+}
+
+fn mbFreeze<h, k, v>(t: MBTree<h, k, v>) -> Map<k, v> / { St<h> | e } {
+  match t {
+    MBEmpty => MEmpty,
+    MBNode(hRef, szRef, kRef, vRef, lRef, rRef) => {
+      MNode(refGet(hRef), refGet(szRef), refGet(kRef), refGet(vRef), mbFreeze(refGet(lRef)), mbFreeze(refGet(rRef)))
+    }
+  }
+}
+
+pub impl<h, k, v> MapBuilder<h, k, v> {
+  pub fn isEmpty(self) -> Bool / { St<h> | e } {
+    match refGet(self.0) {
+      MBEmpty => true,
+      _ => false
+    }
+  }
+
+  pub fn size(self) -> Int / { St<h> | e } {
+    mbSize(refGet(self.0))
+  }
+
+  pub fn get<k: Ord>(self, key: k) -> Opt<v> / { St<h> | e } {
+    mbGetLoop(refGet(self.0), key)
+  }
+
+  pub fn getOr<k: Ord>(self, key: k, fallback: v) -> v / { St<h> | e } {
+    mbGetOrLoop(refGet(self.0), key, fallback)
+  }
+
+  pub fn has<k: Ord>(self, key: k) -> Bool / { St<h> | e } {
+    mbHasLoop(refGet(self.0), key)
+  }
+
+  pub fn set<k: Ord>(self, key: k, val: v) -> Unit / { St<h> | e } {
+    let next = mbSetLoop(refGet(self.0), key, val)
+    refSet(self.0, next)
+  }
+
+  pub fn update<k: Ord>(self, key: k, defaultVal: v, f: (v) -> v / { St<h> | e }) -> Unit / { St<h> | e } {
+    let next = mbUpdateLoop(refGet(self.0), key, defaultVal, f)
+    refSet(self.0, next)
+  }
+
+  pub fn remove<k: Ord>(self, key: k) -> Unit / { St<h> | e } {
+    let next = mbRemoveLoop(refGet(self.0), key)
+    refSet(self.0, next)
+  }
+}
+
 pub impl<k, v> Map<k, v> {
   pub fn empty() -> Map<k, v> {
     MEmpty
+  }
+
+  pub fn build(f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let rootRef = refNew(MBEmpty)
+        f(MapBuilder(rootRef))
+        mbFreeze(refGet(rootRef))
+    })
+  }
+
+  pub fn edit(self, f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let rootRef = refNew(mbThaw(self))
+        f(MapBuilder(rootRef))
+        mbFreeze(refGet(rootRef))
+    })
   }
 
   pub fn fromEntries<k: Ord>(entries: Array<{ k: k, v: v }>) -> Map<k, v> {

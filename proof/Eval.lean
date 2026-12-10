@@ -669,6 +669,10 @@ mutual
         | .mask ef body _ => do
             let bodyOut ← evalExpr fuel' prog env body st
             .ok (.underMask ef bodyOut (fun v st' => .ok (.done v st')))
+        | .tyLam _ body _ =>
+            evalExpr fuel' prog env body st
+        | .tyApp poly _ _ =>
+            evalExpr fuel' prog env poly st
 
   def evalList (fuel : Nat) (prog : DumpProgram) (env : EvalEnv) (es : List DumpExpr)
       (st : EvalStore) (k : List Val → EvalStore → EvalM) : EvalM :=

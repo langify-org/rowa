@@ -105,7 +105,7 @@ def exprLocalIds (pre : String) : Nat → DumpExpr → List String → List Stri
       | .handle _ body clauses outEff _ =>
           clauses.foldl (fun a cl => go cl.body a) (go body (rowLocalIds pre outEff acc))
       | .resume arg _ => go arg acc
-      | .mask _ body _ => go body acc
+      | .mask _ body _ | .tyLam _ body _ | .tyApp body _ _ => go body acc
 
 /-- Distinct capture ids `id` of the labels `Local(x)$id` that occur in the dumped scope `body`. -/
 def localMutLabelIds (x : String) (body : DumpExpr) : List String :=

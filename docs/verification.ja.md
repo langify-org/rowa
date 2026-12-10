@@ -68,6 +68,7 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 - **可変束縛（`let mut`）**: セル専用ラベル `Local(x)$id` の状態渡し `handle`（`get` / `set`）と、セル非捕捉呼び出しを包む `mask` へ降下する（`Boundary.tamper_let_mut_wrong_write_rejected`）。
 - **パターン分岐（`match`）**: 名目 `type` の 1 段展開 `nominalElim` と `matchVar` / `absurdVar` / `ifElse` の決定木へ降下し、網羅されない分岐にはカーネル項が存在しない構成とする（`Boundary.tamper_missing_ctor_match_rejected` / `Boundary.tamper_guard_only_match_rejected`）。
 - **Rank-2 リージョンと `spawn` ファイバ線形性**: `__rt_run_st*` と `__rt_async_scope`（`std` の `runSt`・`asyncScope`）はリージョン `h` を量化する System F の `tyLam` と能力ラベル `Region(St)$r<h>` / `Region(AsyncScope)$r<h>` のスコープ付き `handle` へ降下し、`Ref<h, T>`・`Task<h, T>`・`WasmArray<h, T>` や `{ St<h> }` クロージャの脱出を遮断する（`Boundary.tamper_runSt_region_escape_rejected` / `Boundary.tamper_asyncScope_region_escape_rejected`）。さらに `proof/Check/Spawn.lean` が関数間不動点と `mask` 深さ付きフレームスタックを独立に再検査し、非末尾再開・multi-shot ハンドラおよび `mask` 経由の非携帯ハンドラ捕捉が `__rt_task_spawn` / `__rt_fiber_spawn_bg` を跨ぐことを拒否する（`Boundary.tamper_spawn_control_escape_rejected` / `Boundary.tamper_spawn_masked_escape_rejected`）。
+- **第一級ファントム Rank-2 関数型（`<h>(...) -> ...`）**: Core IR が明示する `forall` / `ty_lam` / `ty_app` の負の剛体束縛子について、ファントムまたはリージョン位置のみへの出現を宣言表から再検査したうえで System F の `forallTy` / `tyLam` / `tyApp` へ直接降下し、ハンドル値の脱出・エフェクト行のみを介したサンク脱出・非ファントム値量化を拒否する（`Boundary.tamper_rank2_handle_escape_rejected` / `Boundary.tamper_rank2_effect_thunk_escape_rejected` / `Boundary.tamper_rank2_non_phantom_rejected`）。
 
 ## 信頼境界と未証明の範囲
 

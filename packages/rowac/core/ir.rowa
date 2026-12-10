@@ -112,7 +112,9 @@ pub type CoreExpr [
   CPerform(String, String, Array<CoreExpr>, Ty) |
   CHandle(Array<String>, CoreExpr, Array<CoreClause>, Row, Ty) |
   CResume(CoreExpr, Ty) |
-  CMask(String, CoreExpr, Ty)
+  CMask(String, CoreExpr, Ty) |
+  CTyLam(Array<Int>, CoreExpr, Ty) |
+  CTyApp(CoreExpr, Array<Ty>, Ty)
 ]
 
 pub type CoreClause [
@@ -320,7 +322,9 @@ pub fn coreExprTy(e: CoreExpr) -> Ty {
     CPerform(_, _, _, t) => t,
     CHandle(_, _, _, _, t) => t,
     CResume(_, t) => t,
-    CMask(_, _, t) => t
+    CMask(_, _, t) => t,
+    CTyLam(_, _, t) => t,
+    CTyApp(_, _, t) => t
   }
 }
 
@@ -430,7 +434,9 @@ pub fn mapChildrenCoreExpr(
       CHandle(efs, fExpr(body), cs1, fRow(outEff), fTy(t))
     },
     CResume(arg, t) => CResume(fExpr(arg), fTy(t)),
-    CMask(ef, body, t) => CMask(ef, fExpr(body), fTy(t))
+    CMask(ef, body, t) => CMask(ef, fExpr(body), fTy(t)),
+    CTyLam(qs, body, t) => CTyLam(qs, fExpr(body), fTy(t)),
+    CTyApp(poly, ts, t) => CTyApp(fExpr(poly), ts.map(fTy), fTy(t))
   }
 }
 
@@ -448,7 +454,7 @@ pub fn containsCoreResume(e: CoreExpr) -> Bool {
   match e {
     CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CMutGet(_, _) => false,
     CResume(_, _) => true,
-    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CLam(_, x, _, _) | CMask(_, x, _) => containsCoreResume(x),
+    CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CLam(_, x, _, _) | CMask(_, x, _) | CTyLam(_, x, _) | CTyApp(x, _, _) => containsCoreResume(x),
     CLet(_, v, _, b, _) | CLetMut(_, v, _, b, _) => containsCoreResume(v) || containsCoreResume(b),
     CIf(c, tb, eb, _) => containsCoreResume(c) || containsCoreResume(tb) || containsCoreResume(eb),
     CApp(f, args, _, _) => containsCoreResume(f) || args.any(containsCoreResume),
@@ -502,7 +508,7 @@ pub fn closeTy(t: Ty) -> Ty {
     TRef(h, inn) => TRef(closeTy(h), closeTy(inn)),
     TEnum(n, as) => TEnum(n, as.map(closeTy)),
     TVar(id) => if id < 0 { TVar(id) } else { TUnit },
-    TArrow(ps, ret, eff) => TArrow(ps.map(closeTy), closeTy(ret), closeRow(eff)),
+    TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => TArrow(ps.map(closeTy), closeTy(ret), closeRow(eff)),
     TRecord(r) => TRecord(closeRow(r)),
     TVariant(r) => TVariant(closeRow(r))
   }
@@ -567,7 +573,7 @@ pub fn tyKey(t: Ty) -> String {
     TRef(_, inn) => `ref<${tyKey(inn)}>`,
     TEnum(n, as) => `enum:${n}<${String.join(as.map(tyKey), ",")}>`,
     TVar(id) => `?${id}`,
-    TArrow(ps, ret, eff) => {
+    TArrow(ps, ret, eff) | TForall(_, ps, ret, eff) => {
       `fn(${String.join(ps.map(tyKey), ",")})->${tyKey(ret)}/[${String.join(multisetEffNames(eff), ",")}]`
     },
     TRecord(r) => {
