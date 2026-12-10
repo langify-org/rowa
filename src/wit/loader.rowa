@@ -264,19 +264,51 @@ fn renameExpr(
     EBinOp(op, l, r) => {
       EBinOp(op, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, l), renameExpr(fnRen, tyRen, ctorRen, effRen, bound, r))
     },
-    ELetIn(x, tyOpt, v, b) => {
-      let tyOpt1 = match tyOpt {
-        Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
-        None => None
-      }
-      ELetIn(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
-    },
-    ELetMut(x, tyOpt, v, b) => {
-      let tyOpt1 = match tyOpt {
-        Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
-        None => None
-      }
-      ELetMut(x, tyOpt1, renameExpr(fnRen, tyRen, ctorRen, effRen, bound, v), renameExpr(fnRen, tyRen, ctorRen, effRen, bound.push(x), b))
+    ELetIn(_, _, _, _) | ELetMut(_, _, _, _) => {
+      let unrolled = loop({ cur: e, bnd: bound, frames: [] }, fn(st) => {
+          let peeled = loop({ node: st.cur, spans: [] }, fn(spSt) => {
+              match spSt.node {
+                ESpan(sp, inner) => Next({ node: inner, spans: spSt.spans.push(sp) }),
+                _ => Done(spSt)
+              }
+          })
+          match peeled.node {
+            ELetIn(x, tyOpt, v, b) => {
+              let tyOpt1 = match tyOpt {
+                Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
+                None => None
+              }
+              let v1 = renameExpr(fnRen, tyRen, ctorRen, effRen, st.bnd, v)
+              Next({
+                  cur: b,
+                  bnd: st.bnd.push(x),
+                  frames: st.frames.push({ isMut: false, spans: peeled.spans, name: x, tyOpt: tyOpt1, val: v1 })
+              })
+            },
+            ELetMut(x, tyOpt, v, b) => {
+              let tyOpt1 = match tyOpt {
+                Some(te) => Some(renameTyExpr(tyRen, effRen, te)),
+                None => None
+              }
+              let v1 = renameExpr(fnRen, tyRen, ctorRen, effRen, st.bnd, v)
+              Next({
+                  cur: b,
+                  bnd: st.bnd.push(x),
+                  frames: st.frames.push({ isMut: true, spans: peeled.spans, name: x, tyOpt: tyOpt1, val: v1 })
+              })
+            },
+            _ => Done({ tail: st.cur, bnd: st.bnd, frames: st.frames })
+          }
+      })
+      let tail1 = renameExpr(fnRen, tyRen, ctorRen, effRen, unrolled.bnd, unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          let node = if fr.isMut {
+            ELetMut(fr.name, fr.tyOpt, fr.val, acc)
+          } else {
+            ELetIn(fr.name, fr.tyOpt, fr.val, acc)
+          }
+          fr.spans.reverse().fold(node, fn(sub, sp) => ESpan(sp, sub))
+      })
     },
     EAssign(x, rhs) => {
       let x1 = if bound.contains(x) { x } else { fnRen.getOr(x, x) }

@@ -534,8 +534,33 @@ pub fn mapChildrenTExpr(
     TEUnaryNeg(x) => TEUnaryNeg(fExpr(x)),
     TEUnaryNot(x) => TEUnaryNot(fExpr(x)),
     TEBinOp(op, l, r, t) => TEBinOp(op, fExpr(l), fExpr(r), fTy(t)),
-    TELetIn(x, v, vt, b, t) => TELetIn(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
-    TELetMut(x, v, vt, b, t) => TELetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            TELetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = fExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            TELetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            TELetIn(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
     TEMutVarGet(x, t) => TEMutVarGet(x, fTy(t)),
     TEMutAssign(x, r, vt) => TEMutAssign(x, fExpr(r), fTy(vt)),
     TEIf(c, tb, eb, t) => TEIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),

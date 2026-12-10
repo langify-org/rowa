@@ -641,13 +641,13 @@ fn bindHandlerParamsLoop(
   }
 }
 
-fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr) -> ByteSeq {
+fn emitBinOpCode(cg: CGState, fnSt: FnCG, inTail: Bool, op: BinOp, lhs: LowExpr, rhs: LowExpr) -> ByteSeq {
   match op {
     OpAnd => {
       let lCode = emitExpr(cg, fnSt, lhs)
       let d0 = refGet(fnSt.blockDepth)
       refSet(fnSt.blockDepth, d0 + 1)
-      let rCode = emitExpr(cg, fnSt, rhs)
+      let rCode = emitExprAt(cg, fnSt, inTail, rhs)
       refSet(fnSt.blockDepth, d0)
       lCode.concat(insIfElse(BTVal(VTI32), rCode, Some(insI32Const(0))))
     },
@@ -655,7 +655,7 @@ fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr)
       let lCode = emitExpr(cg, fnSt, lhs)
       let d0 = refGet(fnSt.blockDepth)
       refSet(fnSt.blockDepth, d0 + 1)
-      let rCode = emitExpr(cg, fnSt, rhs)
+      let rCode = emitExprAt(cg, fnSt, inTail, rhs)
       refSet(fnSt.blockDepth, d0)
       lCode.concat(insIfElse(BTVal(VTI32), insI32Const(1), Some(rCode)))
     },
@@ -1211,7 +1211,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
               }
             },
             PNot => emitExpr(cg, fnSt, args[0]).concat(insI32Eqz()),
-            PBin(bop) => emitBinOpCode(cg, fnSt, bop, args[0], args[1]),
+            PBin(bop) => emitBinOpCode(cg, fnSt, inTail, bop, args[0], args[1]),
             PArrLit(elemTy) => {
               let lay = getArrayLayout(cg, elemTy)
               let k = args.len()
@@ -1473,28 +1473,30 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       }
     },
 
-    LLet(x, val, valTy, body, _) => {
-      let valVt = toValType(cg, valTy)
-      let xLocal = allocTempLocal(fnSt, valVt)
-      let valCode = emitExpr(cg, fnSt, val)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
       let saved = refGet(fnSt.localMap)
       let savedCells = refGet(fnSt.cellMap)
-      refSet(fnSt.localMap, saved.set(x, xLocal))
-      refSet(fnSt.cellMap, savedCells.remove(x))
-      let bodyCode = emitExprAt(cg, fnSt, inTail, body)
+      let unrolled = loop({ cur: e, chunks: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, val, valTy, body, _) => {
+              let valVt = toValType(cg, valTy)
+              let xLocal = allocTempLocal(fnSt, valVt)
+              let valCode = emitExpr(cg, fnSt, val)
+              refSet(fnSt.localMap, refGet(fnSt.localMap).set(x, xLocal))
+              refSet(fnSt.cellMap, refGet(fnSt.cellMap).remove(x))
+              Next({ cur: body, chunks: st.chunks.push(valCode).push(insLocalSet(xLocal)) })
+            },
+            LLetMut(x, val, varTy, body, _) => {
+              let setup = emitLetMutSetup(cg, fnSt, x, val, varTy, body)
+              Next({ cur: body, chunks: st.chunks.push(setup) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tailCode = emitExprAt(cg, fnSt, inTail, unrolled.cur)
       refSet(fnSt.localMap, saved)
       refSet(fnSt.cellMap, savedCells)
-      ByteSeq.concatAll([valCode, insLocalSet(xLocal), bodyCode])
-    },
-
-    LLetMut(x, val, varTy, body, _) => {
-      let saved = refGet(fnSt.localMap)
-      let savedCells = refGet(fnSt.cellMap)
-      let setup = emitLetMutSetup(cg, fnSt, x, val, varTy, body)
-      let bodyCode = emitExprAt(cg, fnSt, inTail, body)
-      refSet(fnSt.localMap, saved)
-      refSet(fnSt.cellMap, savedCells)
-      setup.concat(bodyCode)
+      ByteSeq.concatAll(unrolled.chunks.push(tailCode))
     },
 
     LIf(cond, tb, eb, ty) => {

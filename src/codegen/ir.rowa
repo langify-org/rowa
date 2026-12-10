@@ -1,4 +1,4 @@
-import { Opt(..) } from "std"
+import { Opt(..), Step(..), loop } from "std"
 import { fail } from "../diag.rowa"
 import { Ty(..), Row(..) } from "../infer/types.rowa"
 import {
@@ -126,8 +126,33 @@ pub fn mapChildrenLowExpr(
     LVar(x, t) => LVar(x, fTy(t)),
     LTopFn(f, ts, rs, t) => LTopFn(f, ts.map(fTy), rs.map(fRow), fTy(t)),
     LOp(op, args, t) => LOp(mapTypesLowOp(fTy, op), args.map(fExpr), fTy(t)),
-    LLet(x, v, vt, b, t) => LLet(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
-    LLetMut(x, v, vt, b, t) => LLetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = fExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
     LMutGet(x, t) => LMutGet(x, fTy(t)),
     LMutSet(x, r, vt) => LMutSet(x, fExpr(r), fTy(vt)),
     LIf(c, tb, eb, t) => LIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),
@@ -178,8 +203,33 @@ pub fn coreToLowExpr(expr: CoreExpr) -> LowExpr {
     CVar(x, t) => LVar(x, t),
     CTopFn(f, ts, rs, t) => LTopFn(f, ts, rs, t),
     CPrim(op, args, t) => LOp(LPrim(op), args.map(coreToLowExpr), t),
-    CLet(x, v, vt, b, t) => LLet(x, coreToLowExpr(v), vt, coreToLowExpr(b), t),
-    CLetMut(x, v, vt, b, t) => LLetMut(x, coreToLowExpr(v), vt, coreToLowExpr(b), t),
+    CLet(_, _, _, _, _) | CLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            CLet(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: coreToLowExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            CLetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: coreToLowExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = coreToLowExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
     CMutGet(x, t) => LMutGet(x, t),
     CMutSet(x, r, vt) => LMutSet(x, coreToLowExpr(r), vt),
     CIf(c, tb, eb, t) => LIf(coreToLowExpr(c), coreToLowExpr(tb), coreToLowExpr(eb), t),

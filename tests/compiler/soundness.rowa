@@ -14,7 +14,7 @@ import {
   loadAndInferEntryWithStd,
   Fs
 } from "../../src/wit/loader.rowa"
-import { lowerToCore } from "../../src/core/lower.rowa"
+import { lowerToCore, coreProgramToJson } from "../../src/core/lower.rowa"
 import { compileProgramToWasm } from "../../src/codegen/emit.rowa"
 import { composeComponentBytes } from "../../src/codegen/compose.rowa"
 import { compileComponentToWasm } from "../../src/codegen/world.rowa"
@@ -469,6 +469,39 @@ fn verifyLinearWitResourceSafety(base: Map<String, Result<String, String>>) -> U
     ["cannot consume outer WIT resource 'b' inside a closure"])
 }
 
+fn verifyDeepBlockSpineCompilation(base: Map<String, Result<String, String>>) -> Unit {
+  let mut lines: Array<String> = ["pub fn deepSpine() -> Int / {} {", "  let x0 = 1"]
+  range(1, 1200, fn(i) => {
+      lines = lines.push(`  let x${i} = x${i - 1} + 1`)
+  })
+  lines = lines.push("  x1199")
+  lines = lines.push("}")
+  let src = String.join(lines, "\n") ++ "\n"
+  let cache = withOverlay(base, [("deep_spine.rowa", src)])
+  let res = handle {
+    handle {
+      let loaded = loadAndInferEntryWithStd("std", "deep_spine.rowa")
+      let cprog = lowerToCore(loaded.linked)
+      let coreJsonText = `${coreProgramToJson(cprog)}`
+      let wasmBytes = compileProgramToWasm(cprog)
+      Ok((coreJsonText.len(), wasmBytes.len()))
+    } with {
+      Fs.tryReadFile(p) => resume(lookupVirtual(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+  match res {
+    Err(e) => Fail.fail(`4zt: expected 1200-statement block spine compile + dump-core to succeed, got:\n${e}`),
+    Ok((jLen, wLen)) => {
+      if jLen <= 0 || wLen <= 0 {
+        Fail.fail("4zt: empty Core JSON or Wasm emitted for 1200-statement block spine")
+      } else { () }
+    }
+  }
+}
+
 fn runAllCompilerSoundnessChecks() -> Unit {
   let loaded = loadBaseCache("std")
   let base = loaded.cache
@@ -885,6 +918,9 @@ fn runAllCompilerSoundnessChecks() -> Unit {
   // 4zs. Strict linear WIT `resource` ownership, `Borrow<R>`, Rank-2 `.use(...)`, and multi-shot isolation
   verifyLinearWitResourceSafety(base)
 
+  // 4zt. O(1)-stack iterative block-spine compilation & Core JSON serialization (1,200 sequential `let`s)
+  verifyDeepBlockSpineCompilation(base)
+
   // Post-formatter full typecheck with `std`
   let messy = "import {Eq,Opt} from \"std\"\ntype alias Pair = { x: Int, y: Int }\ntype Tag [ A | B(Int) ]\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { let {x,..}={x:n>>>1,y:2}; let _ = #ok(Tag.A); if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; x + xs.len() + m } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
@@ -893,7 +929,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 98 negative soundness, linear WIT resource, module encapsulation, ROWA_PATH, HostExec capability, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 99 negative soundness, linear WIT resource, deep block-spine, module encapsulation, ROWA_PATH, HostExec capability, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {

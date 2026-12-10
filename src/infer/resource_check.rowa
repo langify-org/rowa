@@ -1,4 +1,4 @@
-import { Opt(..), max, min, Map } from "std"
+import { Opt(..), Step(..), loop, max, min, Map } from "std"
 import { fail, Diag } from "../diag.rowa"
 import {
   Ty(..), Row,
@@ -119,7 +119,19 @@ fn maxResumes(e: TExpr) -> Int / {} {
     TEResume(arg, _) => min(2, 1 + maxResumes(arg)),
     TELam(_, b, _, _) => if containsTResume(b) { 2 } else { 0 },
     TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEMask(_, x, _) => maxResumes(x),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) | TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => min(2, maxResumes(l) + maxResumes(r)),
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => min(2, maxResumes(l) + maxResumes(r)),
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: e, acc: 0 }, fn(st) => {
+          if st.acc >= 2 {
+            Done(2)
+          } else {
+            match st.cur {
+              TELetIn(_, l, _, r, _) | TELetMut(_, l, _, r, _) => Next({ cur: r, acc: min(2, st.acc + maxResumes(l)) }),
+              other => Done(min(2, st.acc + maxResumes(other)))
+            }
+          }
+      })
+    },
     TEIf(c, tb, eb, _) => min(2, maxResumes(c) + max(maxResumes(tb), maxResumes(eb))),
     TEApp(f, args, _, _) => args.fold(maxResumes(f), fn(acc, a) => min(2, acc + maxResumes(a))),
     TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
@@ -447,21 +459,33 @@ fn checkLinExpr(ctx: ResCheckCtx, st0: LinState, inConsumePos: Bool, expr: TExpr
       }
     },
 
-    TELetIn(x, rhs, rhsTy, body, _) => {
-      let st1 = checkLinExpr(ctx, st0, containsLinearWitRes(rhsTy), rhs)
-      let nextDepth = ctx.currDepth + 1
-      let pushed = pushLinearVar(st1, x, rhsTy, nextDepth, false)
-      let st2 = checkLinExpr({ ...ctx, currDepth: nextDepth }, pushed.st, inConsumePos, body)
-      popLinearVar(st2, pushed.saved)
-    },
-
-    TELetMut(x, rhs, rhsTy, body, _) => {
-      if containsLinearWitRes(rhsTy) {
-        fail("type error: owned WIT resource '" ++ x ++ "' cannot be stored in a 'let mut' variable")
-      } else {
-        let st1 = checkLinExpr(ctx, st0, false, rhs)
-        checkLinExpr(ctx, st1, inConsumePos, body)
-      }
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, curCtx: ctx, curSt: st0, saved: [] }, fn(s) => {
+          match s.cur {
+            TELetIn(x, rhs, rhsTy, body, _) => {
+              let st1 = checkLinExpr(s.curCtx, s.curSt, containsLinearWitRes(rhsTy), rhs)
+              let nextDepth = s.curCtx.currDepth + 1
+              let pushed = pushLinearVar(st1, x, rhsTy, nextDepth, false)
+              Next({
+                  cur: body,
+                  curCtx: { ...s.curCtx, currDepth: nextDepth },
+                  curSt: pushed.st,
+                  saved: s.saved.push(pushed.saved)
+              })
+            },
+            TELetMut(x, rhs, rhsTy, body, _) => {
+              if containsLinearWitRes(rhsTy) {
+                fail("type error: owned WIT resource '" ++ x ++ "' cannot be stored in a 'let mut' variable")
+              } else {
+                let st1 = checkLinExpr(s.curCtx, s.curSt, false, rhs)
+                Next({ cur: body, curCtx: s.curCtx, curSt: st1, saved: s.saved })
+              }
+            },
+            _ => Done(s)
+          }
+      })
+      let stTail = checkLinExpr(unrolled.curCtx, unrolled.curSt, inConsumePos, unrolled.cur)
+      popLinearVarsRev(stTail, unrolled.saved)
     },
 
     TEIf(cond, tb, eb, _) => {

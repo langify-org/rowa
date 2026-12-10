@@ -497,8 +497,33 @@ fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
     TEUnaryNeg(x) => CPrim(PNeg, [lowerTExpr(x)], texprTy(x)),
     TEUnaryNot(x) => CPrim(PNot, [lowerTExpr(x)], TBool),
     TEBinOp(op, l, r, t) => CPrim(PBin(op), [lowerTExpr(l), lowerTExpr(r)], t),
-    TELetIn(x, v, vt, b, t) => CLet(x, lowerTExpr(v), vt, lowerTExpr(b), t),
-    TELetMut(x, v, vt, b, t) => CLetMut(x, lowerTExpr(v), vt, lowerTExpr(b), t),
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: lowerTExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            TELetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: lowerTExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = lowerTExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            CLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            CLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
     TEMutVarGet(x, t) => CMutGet(x, t),
     TEMutAssign(x, r, vt) => CMutSet(x, lowerTExpr(r), vt),
     TEIf(c, tb, eb, t) => CIf(lowerTExpr(c), lowerTExpr(tb), lowerTExpr(eb), t),
@@ -1145,22 +1170,36 @@ fn exprToJson(e: CoreExpr) -> Json {
           jkv("ty", tyToJson(t))
         ].concat(elemEntries))
     },
-    CLet(x, v, vt, b, t) => JObj([
-        jkv("tag", JStr("let")),
-        jkv("name", JStr(x)),
-        jkv("val", exprToJson(v)),
-        jkv("valTy", tyToJson(vt)),
-        jkv("body", exprToJson(b)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CLetMut(x, v, vt, b, t) => JObj([
-        jkv("tag", JStr("letMut")),
-        jkv("name", JStr(x)),
-        jkv("val", exprToJson(v)),
-        jkv("valTy", tyToJson(vt)),
-        jkv("body", exprToJson(b)),
-        jkv("ty", tyToJson(t))
-    ]),
+    CLet(_, _, _, _, _) | CLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            CLet(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ tag: "let", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
+              })
+            },
+            CLetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ tag: "letMut", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tailJ = exprToJson(unrolled.tail)
+      unrolled.frames.reverse().fold(tailJ, fn(accJ, fr) => {
+          JObj([
+              jkv("tag", JStr(fr.tag)),
+              jkv("name", JStr(fr.name)),
+              jkv("val", fr.valJ),
+              jkv("valTy", fr.vtJ),
+              jkv("body", accJ),
+              jkv("ty", fr.tJ)
+          ])
+      })
+    },
     CMutGet(x, t) => JObj([jkv("tag", JStr("mutGet")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
     CMutSet(x, r, vt) => JObj([jkv("tag", JStr("mutSet")), jkv("name", JStr(x)), jkv("val", exprToJson(r)), jkv("valTy", tyToJson(vt))]),
     CIf(c, tb, eb, t) => JObj([

@@ -1023,11 +1023,34 @@ pub fn directLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr) -> LowExpr {
       LTopFn(f, ts.map(fn(x) => cpsTy(cg, x)), rs.map(fn(r) => cpsRow(cg, r)), cpsTy(cg, t))
     },
     LMutSet(x, rhs, vt) => LMutSet(x, directLowerExpr(cg, ctx, rhs), cpsTy(cg, vt)),
-    LLet(x, v, vt, b, t) => {
-      LLet(x, directLowerExpr(cg, ctx, v), cpsTy(cg, vt), directLowerExpr(cg, ctx, b), cpsTy(cg, t))
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(x, directLowerExpr(cg, ctx, v), cpsTy(cg, vt), directLowerExpr(cg, ctx, b), cpsTy(cg, t))
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = directLowerExpr(cg, ctx, v)
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: cpsTy(cg, vt), resTy: cpsTy(cg, t) })
+              })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = directLowerExpr(cg, ctx, v)
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: cpsTy(cg, vt), resTy: cpsTy(cg, t) })
+              })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = directLowerExpr(cg, ctx, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(directLowerExpr(cg, ctx, c), directLowerExpr(cg, ctx, tb), directLowerExpr(cg, ctx, eb), cpsTy(cg, t))
@@ -1281,13 +1304,31 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr, k: CpsCont) -> Low
     applyCont(k, directLowerExpr(cg, ctx, expr))
   } else {
     match expr {
-      LLet(x, val, valTy, body, _) => {
-        let vt1 = cpsTy(cg, valTy)
-        if !exprCanPerformDeep(cg, ctx, val) {
-          LLet(x, directLowerExpr(cg, ctx, val), vt1, cpsLowerExpr(cg, ctx, body, k), TVar(-1))
-        } else {
-          cpsLowerExpr(cg, ctx, val, KInline(x, vt1, cpsLowerExpr(cg, ctx, body, k)))
+      LLet(_, _, _, _, _) => {
+        let unrolled = loop({ cur: expr, directFrames: [] }, fn(st) => {
+            match st.cur {
+              LLet(x, val, valTy, body, _) => {
+                if !exprCanPerformDeep(cg, ctx, val) {
+                  let vt1 = cpsTy(cg, valTy)
+                  let v1 = directLowerExpr(cg, ctx, val)
+                  Next({ cur: body, directFrames: st.directFrames.push({ name: x, val: v1, valTy: vt1 }) })
+                } else {
+                  Done(st)
+                }
+              },
+              _ => Done(st)
+            }
+        })
+        let tailCps = match unrolled.cur {
+          LLet(x, val, valTy, body, _) => {
+            let vt1 = cpsTy(cg, valTy)
+            cpsLowerExpr(cg, ctx, val, KInline(x, vt1, cpsLowerExpr(cg, ctx, body, k)))
+          },
+          other => cpsLowerExpr(cg, ctx, other, k)
         }
+        unrolled.directFrames.reverse().fold(tailCps, fn(acc, fr) => {
+            LLet(fr.name, fr.val, fr.valTy, acc, TVar(-1))
+        })
       },
       LLetMut(x, val, varTy, body, bodyResTy) => {
         let vt1 = cpsTy(cg, varTy)

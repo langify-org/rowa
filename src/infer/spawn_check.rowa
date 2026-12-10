@@ -1,4 +1,4 @@
-import { Opt(..), Map } from "std"
+import { Opt(..), Step(..), loop, Map } from "std"
 import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import {
   Ty(..), Row(..),
@@ -373,16 +373,23 @@ fn directEffectsOfBody(
         directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, r)
       )
     },
-    TELetIn(x, v, _, b, _) => {
-      let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, v)
-      let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
-      mergeCallableSummary(vDir, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap.set(x, vCall), b))
-    },
-    TELetMut(x, v, _, b, _) => {
-      let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, v)
-      let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
-      let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, x, b, vCall)
-      mergeCallableSummary(vDir, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap.set(x, allCall), b))
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: e, lm: localMap, acc: emptyCallableSummary() }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, _, b, _) => {
+              let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              Next({ cur: b, lm: st.lm.set(x, vCall), acc: mergeCallableSummary(st.acc, vDir) })
+            },
+            TELetMut(x, v, _, b, _) => {
+              let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, st.lm, x, b, vCall)
+              Next({ cur: b, lm: st.lm.set(x, allCall), acc: mergeCallableSummary(st.acc, vDir) })
+            },
+            other => Done(mergeCallableSummary(st.acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, other)))
+          }
+      })
     },
     TEIf(c, tb, eb, _) => {
       mergeCallableSummary(
@@ -624,16 +631,23 @@ fn analyzeSpawnExprWithStacks(
         analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, r)
       )
     },
-    TELetIn(x, v, _, b, _) => {
-      let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, v)
-      let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
-      mergeSpawnRes(vRes, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap.set(x, vCall), stacks, b))
-    },
-    TELetMut(x, v, _, b, _) => {
-      let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, v)
-      let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
-      let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, x, b, vCall)
-      mergeSpawnRes(vRes, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap.set(x, allCall), stacks, b))
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: e, lm: localMap, acc: emptySpawnRes() }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, _, b, _) => {
+              let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              Next({ cur: b, lm: st.lm.set(x, vCall), acc: mergeSpawnRes(st.acc, vRes) })
+            },
+            TELetMut(x, v, _, b, _) => {
+              let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, st.lm, x, b, vCall)
+              Next({ cur: b, lm: st.lm.set(x, allCall), acc: mergeSpawnRes(st.acc, vRes) })
+            },
+            other => Done(mergeSpawnRes(st.acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, other)))
+          }
+      })
     },
     TEIf(c, tb, eb, _) => {
       mergeSpawnRes(

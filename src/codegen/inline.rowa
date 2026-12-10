@@ -201,8 +201,13 @@ fn astSize(e: LowExpr) -> Int {
     LField(x, _, _) | LVariant(_, x, _) | LMutSet(_, x, _) | LResume(x, _) | LLam(_, x, _, _) | LMask(_, x, _) => {
       1 + astSize(x)
     },
-    LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => {
-      1 + astSize(l) + astSize(r)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      loop({ cur: e, acc: 0 }, fn(st) => {
+          match st.cur {
+            LLet(_, l, _, r, _) | LLetMut(_, l, _, r, _) => Next({ cur: r, acc: st.acc + 1 + astSize(l) }),
+            other => Done(st.acc + astSize(other))
+          }
+      })
     },
     LIf(c, tb, eb, _) => 1 + astSize(c) + astSize(tb) + astSize(eb),
     LApp(f, args, _, _) => args.fold(1 + astSize(f), fn(n, a) => n + astSize(a)),
@@ -277,13 +282,38 @@ fn alphaRenameExpr(cpsSt: CpsState, ren: Map<String, String>, e: LowExpr) -> Low
     LVariant(c, x, t) => LVariant(c, alphaRenameExpr(cpsSt, ren, x), t),
     LResume(x, t) => LResume(alphaRenameExpr(cpsSt, ren, x), t),
     LMask(ef, x, t) => LMask(ef, alphaRenameExpr(cpsSt, ren, x), t),
-    LLet(x, v, vt, b, t) => {
-      let fx = freshInlVar(cpsSt, x)
-      LLet(fx, alphaRenameExpr(cpsSt, ren, v), vt, alphaRenameExpr(cpsSt, ren.set(x, fx), b), t)
-    },
-    LLetMut(x, v, vt, b, t) => {
-      let fx = freshInlVar(cpsSt, x)
-      LLetMut(fx, alphaRenameExpr(cpsSt, ren, v), vt, alphaRenameExpr(cpsSt, ren.set(x, fx), b), t)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, curRen: ren, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let fx = freshInlVar(cpsSt, x)
+              let v1 = alphaRenameExpr(cpsSt, st.curRen, v)
+              Next({
+                  cur: b,
+                  curRen: st.curRen.set(x, fx),
+                  frames: st.frames.push({ isMut: false, name: fx, val: v1, valTy: vt, resTy: t })
+              })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let fx = freshInlVar(cpsSt, x)
+              let v1 = alphaRenameExpr(cpsSt, st.curRen, v)
+              Next({
+                  cur: b,
+                  curRen: st.curRen.set(x, fx),
+                  frames: st.frames.push({ isMut: true, name: fx, val: v1, valTy: vt, resTy: t })
+              })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = alphaRenameExpr(cpsSt, unrolled.curRen, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(alphaRenameExpr(cpsSt, ren, c), alphaRenameExpr(cpsSt, ren, tb), alphaRenameExpr(cpsSt, ren, eb), t)
@@ -568,9 +598,20 @@ fn checkCallbackUsage(
     LField(x, _, _) | LVariant(_, x, _) | LResume(x, _) | LMask(_, x, _) => {
       checkCallbackUsage(cbName, selfTailOpt, x)
     },
-    LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
-      let u1 = checkCallbackUsage(cbName, selfTailOpt, v)
-      if x == cbName { u1 } else { mergeCbUse(u1, checkCallbackUsage(cbName, selfTailOpt, b)) }
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      loop({ cur: e, acc: ok0 }, fn(st) => {
+          match st.cur {
+            LLet(x, v, _, b, _) | LLetMut(x, v, _, b, _) => {
+              let nextAcc = mergeCbUse(st.acc, checkCallbackUsage(cbName, selfTailOpt, v))
+              if !nextAcc.ok || x == cbName {
+                Done(nextAcc)
+              } else {
+                Next({ cur: b, acc: nextAcc })
+              }
+            },
+            other => Done(mergeCbUse(st.acc, checkCallbackUsage(cbName, selfTailOpt, other)))
+          }
+      })
     },
     LIf(c, tb, eb, _) => {
       mergeCbUse(
@@ -709,23 +750,28 @@ fn rewriteInlinedBody(
     LVariant(c, x, t) => LVariant(c, rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
     LResume(x, t) => LResume(rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, x), t),
     LMask(ef, x, t) => LMask(ef, rewriteInlinedBody(cpsSt, cbMap, None, false, x), t),
-    LLet(x, v, vt, b, t) => {
-      LLet(
-        x,
-        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v),
-        vt,
-        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, b),
-        t
-      )
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(
-        x,
-        rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v),
-        vt,
-        rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, b),
-        t
-      )
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = rewriteInlinedBody(cpsSt, cbMap, tailOpt, false, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = rewriteInlinedBody(cpsSt, cbMap, tailOpt, inTail, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -1482,11 +1528,28 @@ fn inlineExpr(
     LVariant(c, x, t) => LVariant(c, inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LResume(x, t) => LResume(inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
     LMask(ef, x, t) => LMask(ef, inlineExpr(cpsSt, fnMap, implMap, depth, x), t),
-    LLet(x, v, vt, b, t) => {
-      mkFlatLet(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(x, inlineExpr(cpsSt, fnMap, implMap, depth, v), vt, inlineExpr(cpsSt, fnMap, implMap, depth, b), t)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = inlineExpr(cpsSt, fnMap, implMap, depth, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = inlineExpr(cpsSt, fnMap, implMap, depth, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = inlineExpr(cpsSt, fnMap, implMap, depth, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            mkFlatLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -1659,8 +1722,23 @@ fn isStrictTailResumptiveBody(e: LowExpr) -> Bool {
 fn stripTailResumes(resTy: Ty, e: LowExpr) -> LowExpr {
   match e {
     LResume(arg, _) => arg,
-    LLet(x, v, vt, b, _) => LLet(x, v, vt, stripTailResumes(resTy, b), resTy),
-    LLetMut(x, v, vt, b, _) => LLetMut(x, v, vt, stripTailResumes(resTy, b), resTy),
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, _) => Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v, valTy: vt }) }),
+            LLetMut(x, v, vt, b, _) => Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v, valTy: vt }) }),
+            _ => Done(st)
+          }
+      })
+      let tail1 = stripTailResumes(resTy, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, resTy)
+          }
+      })
+    },
     LIf(c, tb, eb, _) => LIf(c, stripTailResumes(resTy, tb), stripTailResumes(resTy, eb), resTy),
     LMatch(s, arms, _) => {
       let arms1 = arms.map(fn(a) => { ...a, body: stripTailResumes(resTy, a.body) })
@@ -1816,23 +1894,28 @@ fn rewriteHandleEff(
         LMask(me, rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, nextShifts, sub), t)
       }
     },
-    LLet(x, v, vt, b, t) => {
-      LLet(
-        x,
-        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v),
-        vt,
-        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, b),
-        t
-      )
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(
-        x,
-        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v),
-        vt,
-        rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, b),
-        t
-      )
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = rewriteHandleEff(cpsSt, fnMap, en, keptEffs, enClauses, shifts, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -2059,11 +2142,28 @@ fn stripFrameMasksAtDepth(en: String, depth: Int, e: LowExpr) -> LowExpr {
         LMask(me, stripFrameMasksAtDepth(en, depth, sub), t)
       }
     },
-    LLet(x, v, vt, b, t) => {
-      LLet(x, stripFrameMasksAtDepth(en, depth, v), vt, stripFrameMasksAtDepth(en, depth, b), t)
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(x, stripFrameMasksAtDepth(en, depth, v), vt, stripFrameMasksAtDepth(en, depth, b), t)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = stripFrameMasksAtDepth(en, depth, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = stripFrameMasksAtDepth(en, depth, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = stripFrameMasksAtDepth(en, depth, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -2150,11 +2250,28 @@ fn specializeLexicalHandlers(
     LVariant(c, x, t) => LVariant(c, specializeLexicalHandlers(cpsSt, fnMap, x), t),
     LResume(x, t) => LResume(specializeLexicalHandlers(cpsSt, fnMap, x), t),
     LMask(ef, x, t) => LMask(ef, specializeLexicalHandlers(cpsSt, fnMap, x), t),
-    LLet(x, v, vt, b, t) => {
-      LLet(x, specializeLexicalHandlers(cpsSt, fnMap, v), vt, specializeLexicalHandlers(cpsSt, fnMap, b), t)
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(x, specializeLexicalHandlers(cpsSt, fnMap, v), vt, specializeLexicalHandlers(cpsSt, fnMap, b), t)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              let v1 = specializeLexicalHandlers(cpsSt, fnMap, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              let v1 = specializeLexicalHandlers(cpsSt, fnMap, v)
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = specializeLexicalHandlers(cpsSt, fnMap, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -2250,6 +2367,9 @@ fn countTailSelfCalls(
       countTailSelfCalls(selfName, expTAs, expRAs, arity, tb) +
       countTailSelfCalls(selfName, expTAs, expRAs, arity, eb)
     },
+    LOp(LPrim(PBin(OpAnd)), bArgs, _) | LOp(LPrim(PBin(OpOr)), bArgs, _) => {
+      if bArgs.len() == 2 { countTailSelfCalls(selfName, expTAs, expRAs, arity, bArgs[1]) } else { 0 }
+    },
     LMatch(_, arms, _) => {
       arms.fold(0, fn(n, arm) => n + countTailSelfCalls(selfName, expTAs, expRAs, arity, arm.body))
     },
@@ -2274,11 +2394,26 @@ fn rewriteTopTailSelfCalls(
   e: LowExpr
 ) -> LowExpr {
   match e {
-    LLet(x, v, vt, b, t) => {
-      LLet(x, v, vt, rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, b), t)
-    },
-    LLetMut(x, v, vt, b, t) => {
-      LLetMut(x, v, vt, rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, b), t)
+    LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            LLet(x, v, vt, b, t) => {
+              Next({ cur: b, frames: st.frames.push({ isMut: false, name: x, val: v, valTy: vt, resTy: t }) })
+            },
+            LLetMut(x, v, vt, b, t) => {
+              Next({ cur: b, frames: st.frames.push({ isMut: true, name: x, val: v, valTy: vt, resTy: t }) })
+            },
+            _ => Done(st)
+          }
+      })
+      let tail1 = rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, unrolled.cur)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
     },
     LIf(c, tb, eb, t) => {
       LIf(
@@ -2287,6 +2422,20 @@ fn rewriteTopTailSelfCalls(
         rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, eb),
         t
       )
+    },
+    LOp(LPrim(PBin(OpAnd)), bArgs, t) => {
+      if bArgs.len() == 2 {
+        LOp(LPrim(PBin(OpAnd)), [bArgs[0], rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, bArgs[1])], t)
+      } else {
+        e
+      }
+    },
+    LOp(LPrim(PBin(OpOr)), bArgs, t) => {
+      if bArgs.len() == 2 {
+        LOp(LPrim(PBin(OpOr)), [bArgs[0], rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, bArgs[1])], t)
+      } else {
+        e
+      }
     },
     LMatch(scr, arms, t) => {
       let arms1 = arms.map(fn(arm) => {
@@ -2318,13 +2467,36 @@ fn renameFreeLocalsOnly(ren: Map<String, String>, e: LowExpr) -> LowExpr {
       LVariant(c, x, t) => LVariant(c, renameFreeLocalsOnly(ren, x), t),
       LResume(x, t) => LResume(renameFreeLocalsOnly(ren, x), t),
       LMask(ef, x, t) => LMask(ef, renameFreeLocalsOnly(ren, x), t),
-      LLet(x, v, vt, b, t) => {
-        let ren1 = ren.remove(x)
-        LLet(x, renameFreeLocalsOnly(ren, v), vt, renameFreeLocalsOnly(ren1, b), t)
-      },
-      LLetMut(x, v, vt, b, t) => {
-        let ren1 = ren.remove(x)
-        LLetMut(x, renameFreeLocalsOnly(ren, v), vt, renameFreeLocalsOnly(ren1, b), t)
+      LLet(_, _, _, _, _) | LLetMut(_, _, _, _, _) => {
+        let unrolled = loop({ cur: e, curRen: ren, frames: [] }, fn(st) => {
+            match st.cur {
+              LLet(x, v, vt, b, t) => {
+                let v1 = renameFreeLocalsOnly(st.curRen, v)
+                Next({
+                    cur: b,
+                    curRen: st.curRen.remove(x),
+                    frames: st.frames.push({ isMut: false, name: x, val: v1, valTy: vt, resTy: t })
+                })
+              },
+              LLetMut(x, v, vt, b, t) => {
+                let v1 = renameFreeLocalsOnly(st.curRen, v)
+                Next({
+                    cur: b,
+                    curRen: st.curRen.remove(x),
+                    frames: st.frames.push({ isMut: true, name: x, val: v1, valTy: vt, resTy: t })
+                })
+              },
+              _ => Done(st)
+            }
+        })
+        let tail1 = renameFreeLocalsOnly(unrolled.curRen, unrolled.cur)
+        unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+            if fr.isMut {
+              LLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+            } else {
+              LLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+            }
+        })
       },
       LIf(c, tb, eb, t) => {
         LIf(renameFreeLocalsOnly(ren, c), renameFreeLocalsOnly(ren, tb), renameFreeLocalsOnly(ren, eb), t)

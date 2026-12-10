@@ -365,8 +365,33 @@ pub fn mapChildrenCoreExpr(
     CVar(x, t) => CVar(x, fTy(t)),
     CTopFn(f, ts, rs, t) => CTopFn(f, ts.map(fTy), rs.map(fRow), fTy(t)),
     CPrim(op, args, t) => CPrim(mapTypesPrimOp(fTy, op), args.map(fExpr), fTy(t)),
-    CLet(x, v, vt, b, t) => CLet(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
-    CLetMut(x, v, vt, b, t) => CLetMut(x, fExpr(v), fTy(vt), fExpr(b), fTy(t)),
+    CLet(_, _, _, _, _) | CLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            CLet(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            CLetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: fExpr(v), valTy: fTy(vt), resTy: fTy(t) })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = fExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            CLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            CLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
     CMutGet(x, t) => CMutGet(x, fTy(t)),
     CMutSet(x, r, vt) => CMutSet(x, fExpr(r), fTy(vt)),
     CIf(c, tb, eb, t) => CIf(fExpr(c), fExpr(tb), fExpr(eb), fTy(t)),

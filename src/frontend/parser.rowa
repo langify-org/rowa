@@ -1092,45 +1092,71 @@ fn parseBlock() -> Expr {
   }
 }
 
+type BlockSpineStep [
+  BSLetMut(Token, String, Opt<TyExpr>, Expr) |
+  BSLetVar(Token, String, Opt<TyExpr>, Expr) |
+  BSLetPat(Token, Pattern, Opt<TyExpr>, Expr) |
+  BSSeq(Expr)
+]
+
 fn parseBlockItems() -> Expr {
-  let startTok = Parse.peek(0)
-  if eat("let") {
-    if eat("mut") {
-      let name = expectLower("mutable variable name")
-      let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
-      let _ = expect("=", "'='")
-      let val = parseExpr()
-      let _ = eat(";")
-      let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
-      wrapSpanFrom(startTok, ELetMut(name, tyOpt, val, cont))
-    } else {
-      let pat = parsePatAtom()
-      let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
-      let _ = expect("=", "'='")
-      let val = parseExpr()
-      let _ = eat(";")
-      let cont = if Parse.peek(0).tag == "}" { ELitUnit } else { parseBlockItems() }
-      let built = match pat {
-        PatVar(name) => ELetIn(name, tyOpt, val, cont),
-        PatWild => ELetIn("_", tyOpt, val, cont),
-        _ => {
-          match tyOpt {
+  let parsed = loop([], fn(steps) => {
+      let startTok = Parse.peek(0)
+      if eat("let") {
+        if eat("mut") {
+          let name = expectLower("mutable variable name")
+          let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
+          let _ = expect("=", "'='")
+          let val = parseExpr()
+          let _ = eat(";")
+          let nextSteps = steps.push(BSLetMut(startTok, name, tyOpt, val))
+          if Parse.peek(0).tag == "}" {
+            Done({ steps: nextSteps, tail: ELitUnit })
+          } else {
+            Next(nextSteps)
+          }
+        } else {
+          let pat = parsePatAtom()
+          let tyOpt = if eat(":") { Some(parseTyExpr()) } else { None }
+          let _ = expect("=", "'='")
+          let val = parseExpr()
+          let _ = eat(";")
+          let step = match pat {
+            PatVar(name) => BSLetVar(startTok, name, tyOpt, val),
+            PatWild => BSLetVar(startTok, "_", tyOpt, val),
+            _ => BSLetPat(startTok, pat, tyOpt, val)
+          }
+          let nextSteps = steps.push(step)
+          if Parse.peek(0).tag == "}" {
+            Done({ steps: nextSteps, tail: ELitUnit })
+          } else {
+            Next(nextSteps)
+          }
+        }
+      } else {
+        let e = parseExpr()
+        let _ = eat(";")
+        if Parse.peek(0).tag == "}" {
+          Done({ steps: steps, tail: e })
+        } else {
+          Next(steps.push(BSSeq(e)))
+        }
+      }
+  })
+  parsed.steps.reverse().fold(parsed.tail, fn(cont, step) => {
+      match step {
+        BSLetMut(tok, name, tyOpt, val) => wrapSpanFrom(tok, ELetMut(name, tyOpt, val, cont)),
+        BSLetVar(tok, name, tyOpt, val) => wrapSpanFrom(tok, ELetIn(name, tyOpt, val, cont)),
+        BSLetPat(tok, pat, tyOpt, val) => {
+          let built = match tyOpt {
             None => EMatch(val, [{ pat: pat, guard: None, body: cont }]),
             Some(_) => ELetIn("__let_pat", tyOpt, val, EMatch(EVar("__let_pat"), [{ pat: pat, guard: None, body: cont }]))
           }
-        }
+          wrapSpanFrom(tok, built)
+        },
+        BSSeq(e) => ELetIn("_seq", None, e, cont)
       }
-      wrapSpanFrom(startTok, built)
-    }
-  } else {
-    let e = parseExpr()
-    let _ = eat(";")
-    if Parse.peek(0).tag == "}" {
-      e
-    } else {
-      ELetIn("_seq", None, e, parseBlockItems())
-    }
-  }
+  })
 }
 
 fn parseIf() -> Expr {

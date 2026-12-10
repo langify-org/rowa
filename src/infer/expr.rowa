@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), range, refNew, refGet, refSet, Map } from "std"
+import { Opt(..), Step(..), loop, range, refNew, refGet, refSet, Map } from "std"
 import { fail, Span, Diag } from "../diag.rowa"
 import { EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, addWanted, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTPat, zonkTExpr, rowLblInRow, rowLblInTy, regionInRow, regionInTy, regionInEnvEntry, regionInEffectInfo, rowLblInEnvEntry, rowLblInEffectInfo, occursTyInTy, occursTyInRow, occursRowInTy, occursRowInRow, occursTyInEnvEntry, occursRowInEnvEntry, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, substVarsTy, substVarsRow, substVarsTExpr, instantiateScheme, elaborateTyExpr, findEnumByCtor } from "./types.rowa"
@@ -923,31 +923,64 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
       }
     },
 
-    ELetIn(name, tyOpt, val, body) => {
-      let tVal = match tyOpt {
-        None => inferExpr(st, ctx, val),
-        Some(te) => {
-          let annTy = elaborateLocalTyExpr(st, ctx, te)
-          let tv = inferOneArgWithHint(st, ctx, val, annTy)
-          unifyTy(st, texprTy(tv), annTy)
-          tv
-        }
-      }
-      if name == "_seq" {
-        let zSeqTy = zonkTy(st, texprTy(tVal))
-        let isNonUnit = match zSeqTy {
-          TUnit | TVar(_) => false,
-          _ => true
-        }
-        if isNonUnit {
-          fail("type error: unused value of type '" ++ ppTy(zSeqTy) ++ "' in block; bind with 'let _ = ...' to discard")
-        } else { () }
-        unifyTy(st, texprTy(tVal), TUnit)
-      } else { () }
-      let valTy = zonkTy(st, texprTy(tVal))
-      let ctxBody = { ...ctx, env: ctx.env.set(name, EnvLocal(valTy)) }
-      let tBody = inferExpr(st, ctxBody, body)
-      TELetIn(name, tVal, valTy, tBody, zonkTy(st, texprTy(tBody)))
+    ELetIn(_, _, _, _) => {
+      let prevSpan0 = refGet(st.currSpan)
+      let unrolled = loop({ cur: expr, curCtx: ctx, frames: [] }, fn(s) => {
+          let peeled = loop({ node: s.cur, spans: [] }, fn(spSt) => {
+              match spSt.node {
+                ESpan(sp, inner) => Next({ node: inner, spans: spSt.spans.push(sp) }),
+                _ => Done(spSt)
+              }
+          })
+          match peeled.node {
+            ELetIn(name, tyOpt, val, body) => {
+              if peeled.spans.len() > 0 {
+                refSet(st.currSpan, peeled.spans[peeled.spans.len() - 1])
+              } else { () }
+              let tVal = match tyOpt {
+                None => inferExpr(st, s.curCtx, val),
+                Some(te) => {
+                  let annTy = elaborateLocalTyExpr(st, s.curCtx, te)
+                  let tv = inferOneArgWithHint(st, s.curCtx, val, annTy)
+                  unifyTy(st, texprTy(tv), annTy)
+                  tv
+                }
+              }
+              if name == "_seq" {
+                let zSeqTy = zonkTy(st, texprTy(tVal))
+                let isNonUnit = match zSeqTy {
+                  TUnit | TVar(_) => false,
+                  _ => true
+                }
+                if isNonUnit {
+                  fail("type error: unused value of type '" ++ ppTy(zSeqTy) ++ "' in block; bind with 'let _ = ...' to discard")
+                } else { () }
+                unifyTy(st, texprTy(tVal), TUnit)
+              } else { () }
+              let valTy = zonkTy(st, texprTy(tVal))
+              let nextCtx = { ...s.curCtx, env: s.curCtx.env.set(name, EnvLocal(valTy)) }
+              Next({
+                  cur: body,
+                  curCtx: nextCtx,
+                  frames: s.frames.push({ spans: peeled.spans, name: name, tVal: tVal, valTy: valTy })
+              })
+            },
+            _ => Done({ tail: s.cur, curCtx: s.curCtx, frames: s.frames })
+          }
+      })
+      refSet(st.currSpan, prevSpan0)
+      let tTail = inferExpr(st, unrolled.curCtx, unrolled.tail)
+      let zTailTy = zonkTy(st, texprTy(tTail))
+      unrolled.frames.reverse().fold(tTail, fn(acc, fr) => {
+          if st.recordSpans {
+            fr.spans.reverse().each(fn(sp) => {
+                if sp.line > 0 {
+                  refSet(st.spanTypes, refGet(st.spanTypes).push({ span: sp, ty: fr.valTy }))
+                } else { () }
+            })
+          } else { () }
+          TELetIn(fr.name, fr.tVal, fr.valTy, acc, zTailTy)
+      })
     },
 
     ELetMut(name, tyOpt, val, body) => {
