@@ -18,7 +18,7 @@ Builds `std/` as ordinary pure Rowa code atop thin 1:1 WebAssembly wrappers rath
 
 Unifies value comparison, formatting traits, and associative collections under a single deterministic model.
 
-- Provides core comparison/formatting traits (`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`) alongside pure (`/ {}`) operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Concat`), omitting a `Hash` trait and hash-table containers from `std/`.
+- Provides core comparison/formatting traits (`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`) alongside pure (`/ {}`) operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Semigroup`), omitting a `Hash` trait and hash-table containers from `std/`.
 - Standardizes maps and sets (`Map`, `Set`) on persistent balanced trees keyed by `Ord` (composable with automatic structural `Ord` derivation), guaranteeing purity (`/ {}`), insertion-order-independent determinism, and worst-case `O(log N)` complexity (structural HashDoS immunity).
 - Omits `Ord` for `Float` (whose IEEE 754 `NaN` violates transitivity and would corrupt balanced-tree invariants; `<`, `<=`, `>`, `>=` resolve through `PartialOrd`), providing explicit bit-level total ordering via `Float.totalCmp` instead.
 
@@ -42,7 +42,7 @@ Organizes `std/` as an acyclic hierarchy where adding standard modules imposes z
 
 | Import Path | Exported Boundary |
 |---|---|
-| `"std"` | Core and operator traits (`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Concat`), ASCII classification, control & scoped state (`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`), opaque persistent collections (`ByteSeq`, `Deque`, `Map`, `Set`), structured concurrency (`asyncScope`, `parMap`, `race`, etc.) |
+| `"std"` | Core and operator traits (`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Semigroup`), ASCII classification, control & scoped state (`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`), opaque persistent collections (`ByteSeq`, `Deque`, `Map`, `Set`), structured concurrency (`asyncScope`, `parMap`, `race`, etc.) |
 | `"std/encoding/hex"` | RFC 4648 Base16 encoding and decoding (`hexEncode`, `hexEncodeUpper`, `hexDecode`) |
 | `"std/encoding/base64"` | RFC 4648 standard and URL-safe Base64 encoding and canonical-checked decoding |
 | `"std/encoding/json"` | RFC 8259 strict JSON AST (`Json`, `JsonEntry`), parser, and serializer |

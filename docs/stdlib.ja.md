@@ -18,7 +18,7 @@
 
 値比較・整形の基本トレイトと連想コレクションを単一の決定論的モデルに統一する。
 
-- 基本比較・整形トレイト（`Eq`・`PartialOrd`・`Ord`・`Display`・`Debug`）と純粋（`/ {}`）演算子トレイト（`Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Not`・`BitAnd`・`BitOr`・`BitXor`・`Shl`・`Shr`・`UShr`・`Concat`）を備え、`Hash` トレイトおよびシード管理や衝突劣化を伴うハッシュコンテナを `std/` に持たない。
+- 基本比較・整形トレイト（`Eq`・`PartialOrd`・`Ord`・`Display`・`Debug`）と純粋（`/ {}`）演算子トレイト（`Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Not`・`BitAnd`・`BitOr`・`BitXor`・`Shl`・`Shr`・`UShr`・`Semigroup`）を備え、`Hash` トレイトおよびシード管理や衝突劣化を伴うハッシュコンテナを `std/` に持たない。
 - 辞書・集合（`Map`・`Set`）を構造的 `Ord` 自動導出と直交する永続平衡木に一本化し、純粋性（`/ {}`）・挿入順非依存の完全決定論・最悪 `O(log N)` 計算量（HashDoS 耐性）を同時に保証する。
 - IEEE 754 `NaN` により推移律を満たさない `Float` には `Ord` を実装せず（比較演算子 `<`, `<=`, `>`, `>=` は `PartialOrd` で提供）、平衡木の不変条件破壊を型で防いだ上でビット表現上の全順序 `Float.totalCmp` を別メソッドとして提供する。
 
@@ -42,7 +42,7 @@
 
 | import パス | 提供する公開境界 |
 |---|---|
-| `"std"` | 基本・演算子トレイト（`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Concat`）、文字判定、制御・局所状態（`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`）、不透明コレクション（`ByteSeq`, `Deque`, `Map`, `Set`）、構造化並行コンビネータ（`asyncScope`, `parMap`, `race` 等） |
+| `"std"` | 基本・演算子トレイト（`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Semigroup`）、文字判定、制御・局所状態（`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`）、不透明コレクション（`ByteSeq`, `Deque`, `Map`, `Set`）、構造化並行コンビネータ（`asyncScope`, `parMap`, `race` 等） |
 | `"std/encoding/hex"` | RFC 4648 Base16 符号化・復号（`hexEncode`, `hexEncodeUpper`, `hexDecode`） |
 | `"std/encoding/base64"` | RFC 4648 標準 / URL-safe Base64 符号化と正規パディング検査付き復号 |
 | `"std/encoding/json"` | RFC 8259 厳格 JSON AST（`Json`, `JsonEntry`）・解析・直列化 |
