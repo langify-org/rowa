@@ -1,0 +1,197 @@
+import { Result(..), Fail } from "std"
+import {
+  runWithStdCache,
+  checkVirtualFiles,
+  buildVirtualFiles,
+  expectCheckErr,
+  expectMultiCheckErr
+} from "./harness.rowa"
+
+// tests/compiler/typing.rowa — Row/Pattern/Trait/Nominal Typing & Strict Surface Validation Suite
+
+pub fn testRowPatternAndTraitTypingErrors() -> String {
+  runWithStdCache(fn(base) => {
+      expectCheckErr(base, "missing-rec-field", "bad_rec.rowa",
+        "fn greet(u) { u.name }\npub fn main() -> String { greet({ age: 20 }) }\n",
+        ["bad_rec.rowa:2:27: type error: missing record field 'name'", "^^^^^^^^^^^^^^^^^^"])
+
+      expectCheckErr(base, "non-exhaustive-variant", "bad_var.rowa",
+        "fn make(b) { if b { #ok(1) } else { #err(\"no\") } }\npub fn main() -> Int { match make(true) { #ok(x) => x } }\n",
+        ["missing variant case 'err'"])
+
+      expectCheckErr(base, "array-invariance", "bad_arr_cov.rowa",
+        "fn readNames(xs: Array<{ name: String }>) -> String { xs[0].name }\npub fn main() -> String { readNames([{ name: \"Alice\", age: 20 }]) }\n",
+        ["record field 'age'"])
+
+      expectCheckErr(base, "or-pattern-bindings", "bad_or_pat.rowa",
+        "fn bad(x) -> Int { match x { #a(a) | #b(b) => 1 } }\npub fn main() -> Int { bad(#a(1)) }\n",
+        ["OR-pattern"])
+
+      expectCheckErr(base, "nested-enum-exhaustiveness", "bad_nested_exh.rowa",
+        "type Box<a> [ MkBox(a) | EmptyBox ]\npub fn main() -> Int {\n  match MkBox(true) {\n    MkBox(true) => 1,\n    EmptyBox => 0\n  }\n}\n",
+        ["missing enum case 'Box.MkBox'"])
+
+      expectCheckErr(base, "template-display-bound", "bad_tmpl_display.rowa",
+        "type Secret [ MkSecret ]\npub fn main() -> String { `secret=${MkSecret}` }\n",
+        ["type 'Secret' does not implement trait 'Display'"])
+
+      expectCheckErr(base, "no-imperative-while", "bad_while_loop.rowa",
+        "pub fn main() -> () { while true { () } }\n",
+        ["unbound variable 'while'"])
+
+      expectCheckErr(base, "missing-trait-impl", "bad_missing_trait.rowa",
+        "import { Debug } from \"std\"\ntype Opaque [ MkOpaque ]\npub fn main() -> String { MkOpaque.debug() }\n",
+        ["type 'Opaque' does not implement trait 'Debug'"])
+
+      expectCheckErr(base, "duplicate-trait-impl", "bad_dup_impl.rowa",
+        "import { Debug } from \"std\"\ntype Color [ Red ]\nimpl Debug for Color { fn debug(self) -> String { \"r1\" } }\nimpl Debug for Color { fn debug(self) -> String { \"r2\" } }\npub fn main() -> String { Red.debug() }\n",
+        ["duplicate impl of trait 'Debug' for type 'Color'"])
+
+      expectCheckErr(base, "missing-generic-impl-bound", "bad_impl_bound.rowa",
+        "import { Debug } from \"std\"\ntype Wrap<a> [ MkWrap(a) ]\nimpl<a> Debug for Wrap<a> {\n  fn debug(self) -> String {\n    match self { MkWrap(x) => x.debug() }\n  }\n}\npub fn main() -> Int { 0 }\n",
+        ["impl of 'Debug' for 'Wrap' requires bound 'Debug' in impl header"])
+
+      expectCheckErr(base, "int-int64-no-implicit-cast", "bad_int_int64_mix.rowa",
+        "pub fn main() -> Int64 { 10L + 5 }\n",
+        ["cannot unify Int with Int64"])
+
+      expectCheckErr(base, "float-mod-rejected", "bad_float_mod.rowa",
+        "pub fn main() -> Float { 3.5 % 1.2 }\n",
+        ["integer/bitwise operator is not supported on Float"])
+
+      expectCheckErr(base, "fail-payload-unification", "bad_fail_ty_mismatch.rowa",
+        "import { Fail, Result, tryResult } from \"std\"\npub fn main() -> Result<Int, String> {\n  tryResult(fn() => {\n    let _ = Fail.fail(\"boom\")\n    Fail.fail(404)\n  })\n}\n",
+        ["cannot unify String with Int"])
+
+      expectCheckErr(base, "guarded-arm-non-exhaustive", "bad_guard_exh.rowa",
+        "pub fn main() -> Int {\n  let x = true\n  match x {\n    true if 1 > 2 => 10,\n    false => 0\n  }\n}\n",
+        ["missing boolean case 'true'"])
+
+      expectCheckErr(base, "rigid-tyvar-contract", "bad_rigid_tyvar.rowa",
+        "pub fn bad(x: a) -> a { 1 }\n",
+        ["cannot unify rigid type variable 'a' with 'Int'"])
+
+      expectCheckErr(base, "let-type-annotation", "bad_let_ann.rowa",
+        "pub fn bad() -> String {\n  let x: Int = \"not-an-int\"\n  \"ok\"\n}\n",
+        ["cannot unify String with Int"])
+
+      expectCheckErr(base, "open-row-structural-trait-rejected", "bad_open_row_trait.rowa",
+        "import { Debug } from \"std\"\npub fn bad(r: { x: Int | row }) -> String {\n  Debug.debug(r)\n}\n",
+        ["open row type"])
+  })
+}
+
+pub fn testUnifiedNominalAndStrictSurfaceTyping() -> String {
+  runWithStdCache(fn(base) => {
+      expectCheckErr(base, "legacy-enum-abolished", "bad_legacy_enum.rowa",
+        "enum Old { A, B }\npub fn main() -> Int { 0 }\n",
+        ["'enum' has been unified into 'type Name [ Ctor1 | Ctor2 ]'"])
+
+      expectCheckErr(base, "bare-type-alias-rejected", "bad_bare_type_alias.rowa",
+        "type Bare = Int\npub fn main() -> Int { 0 }\n",
+        ["use 'type alias Bare = ...' for transparent type aliases"])
+
+      let opaqueNomMod = "pub type SecretRec { code: Int }\npub type SecretId(Int)\npub fn mkRec() -> SecretRec { SecretRec { code: 7 } }\npub fn mkId() -> SecretId { SecretId(9) }\n"
+      let _ = expectMultiCheckErr(base, "opaque-rec-field", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_rec_field.rowa", "import { SecretRec, mkRec } from \"./opaque_nom.rowa\"\npub fn bad() -> Int { mkRec().code }\n")
+        ], "use_rec_field.rowa", ["fields of 'SecretRec' are private"])
+      let _ = expectMultiCheckErr(base, "opaque-rec-pat", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_rec_pat.rowa", "import { SecretRec, mkRec } from \"./opaque_nom.rowa\"\npub fn bad() -> Int { let SecretRec { code } = mkRec(); code }\n")
+        ], "use_rec_pat.rowa", ["cannot destructure private fields of 'SecretRec'"])
+      let _ = expectMultiCheckErr(base, "opaque-tup-ctor", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_tup_ctor.rowa", "import { SecretId } from \"./opaque_nom.rowa\"\npub fn bad() -> SecretId { SecretId(1) }\n")
+        ], "use_tup_ctor.rowa", ["unknown constructor 'SecretId'"])
+      let _ = expectMultiCheckErr(base, "opaque-tup-qctor", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_tup_qctor.rowa", "import { SecretId } from \"./opaque_nom.rowa\"\npub fn bad() -> SecretId { SecretId.SecretId(1) }\n")
+        ], "use_tup_qctor.rowa", ["constructor of 'SecretId' is private"])
+      let _ = expectMultiCheckErr(base, "opaque-tup-proj", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_tup_proj.rowa", "import { SecretId, mkId } from \"./opaque_nom.rowa\"\npub fn bad() -> Int { mkId().0 }\n")
+        ], "use_tup_proj.rowa", ["fields of 'SecretId' are private"])
+      let _ = expectMultiCheckErr(base, "opaque-tup-pat", [
+          ("opaque_nom.rowa", opaqueNomMod),
+          ("use_tup_pat.rowa", "import { SecretId, mkId } from \"./opaque_nom.rowa\"\npub fn bad() -> Int { let SecretId(n) = mkId(); n }\n")
+        ], "use_tup_pat.rowa", ["cannot destructure private fields of 'SecretId'"])
+
+      expectCheckErr(base, "closed-rec-pat", "bad_closed_rec_pat.rowa",
+        "pub fn bad() -> Int {\n  let { x } = { x: 1, y: 2 }\n  x\n}\n",
+        ["record field 'y'"])
+      expectCheckErr(base, "rest-rec-pat-rejected", "bad_rest_rec_pat.rowa",
+        "pub fn bad() -> Int {\n  let { x, ...rest } = { x: 1, y: 2 }\n  x\n}\n",
+        ["use '..' for open record patterns"])
+
+      expectCheckErr(base, "ctor-typo-no-open-variant-fallback", "bad_ctor_typo.rowa",
+        "import { Opt(..) } from \"std\"\npub fn bad() -> Opt<Int> { Noen }\n",
+        ["unknown constructor 'Noen'"])
+      expectCheckErr(base, "uppercase-hash-tag-rejected", "bad_upper_hash_tag.rowa",
+        "pub fn bad() -> Int { let v = #Bad(1); 0 }\n",
+        ["lowercase variant tag after '#'"])
+
+      expectCheckErr(base, "lambda-param-annotation-checked", "bad_lambda_param_ann.rowa",
+        "pub fn bad() -> Int {\n  let f = fn(x: String) => x + 1\n  f(\"hi\")\n}\n",
+        ["cannot unify String with Int"])
+
+      expectCheckErr(base, "non-unit-stmt-rejected", "bad_non_unit_stmt.rowa",
+        "pub fn bad() -> Int {\n  1 + 2\n  3\n}\n",
+        ["unused value of type 'Int' in block; bind with 'let _ = ...' to discard"])
+      expectCheckErr(base, "newline-unary-minus-caught", "bad_newline_unary_minus.rowa",
+        "pub fn bad(a: Int, b: Int) -> Int {\n  a\n  -b\n}\n",
+        ["unused value of type 'Int' in block; bind with 'let _ = ...' to discard"])
+
+      expectCheckErr(base, "ambiguous-local-no-unit-default", "bad_ambig_default_unit.rowa",
+        "import { Opt(..), Debug } from \"std\"\npub fn bad() -> String {\n  let x = None\n  x.debug()\n}\n",
+        ["ambiguous type variable requires 'Debug' annotation"])
+
+      expectCheckErr(base, "int32-literal-overflow", "bad_int32_overflow.rowa",
+        "pub fn bad() -> Int { 9999999999 }\n",
+        ["32-bit Int literal '9999999999' overflows [-2147483648, 2147483647]"])
+      expectCheckErr(base, "int64-literal-overflow", "bad_int64_overflow.rowa",
+        "pub fn bad() -> Int64 { 999999999999999999999L }\n",
+        ["64-bit Int64 literal '999999999999999999999L' overflows"])
+
+      expectCheckErr(base, "arrow-unknown-effect", "bad_arrow_unknown_eff.rowa",
+        "pub fn bad(f: () -> Int / { NoSuchEff }) -> Int { 0 }\n",
+        ["unknown effect 'NoSuchEff'"])
+      expectCheckErr(base, "arrow-effect-arity", "bad_arrow_eff_arity.rowa",
+        "import { Fail } from \"std\"\npub fn bad(f: () -> Int / { Fail }) -> Int { 0 }\n",
+        ["effect 'Fail' expects 1 type argument(s), got 0"])
+
+      expectCheckErr(base, "cyclic-type-alias", "bad_cyclic_alias.rowa",
+        "type alias Loop = Loop\npub fn main() -> Int { 0 }\n",
+        ["cyclic type alias 'Loop'"])
+
+      expectCheckErr(base, "trait-missing-effect-row", "bad_trait_missing_eff.rowa",
+        "trait Runner<a> { fn run(self) -> Int }\npub fn main() -> Int { 0 }\n",
+        ["trait method 'run' must specify an explicit effect row"])
+
+      expectCheckErr(base, "float-has-no-ord", "bad_float_ord_map.rowa",
+        "import { Map } from \"std\"\npub fn bad() -> Int {\n  let m = Map.empty().set(1.0, \"a\")\n  m.size()\n}\n",
+        ["type 'Float' does not implement trait 'Ord'"])
+  })
+}
+
+pub fn testCrossModuleTypeAliasHygiene() -> String {
+  runWithStdCache(fn(base) => {
+      let files = [
+        ("loc.rowa", "pub type alias HiddenLoc = { line: Int, col: Int }\n"),
+        ("mid.rowa", "import { HiddenLoc } from \"./loc.rowa\"\ntype alias LocalPair<a, b> = { fst: a, snd: b }\npub type alias BoxedItem<a> = LocalPair<HiddenLoc, a>\n"),
+        ("consumer.rowa", "import { BoxedItem } from \"./mid.rowa\"\npub fn extractLine(it: BoxedItem<String>) -> Int / {} { it.fst.line }\n")
+      ]
+      match buildVirtualFiles(base, files, "consumer.rowa") {
+        Ok(bs) => if bs.len() == 0 { Fail.fail("empty wasm emitted for cross-module type alias consumer") } else { () },
+        Err(e) => Fail.fail(`expected cross-module pub type alias hygiene to succeed without importing HiddenLoc, got:\n${e}`)
+      }
+      // Verify `HiddenLoc` itself was NOT implicitly exported by `mid.rowa`!
+      let _ = expectMultiCheckErr(base, "private-imported-alias-stays-unexported",
+        files.push(("bad_leak.rowa", "import { HiddenLoc } from \"./mid.rowa\"\npub fn bad() -> Int { 0 }\n")),
+        "bad_leak.rowa", ["does not export 'HiddenLoc'"])
+      match checkVirtualFiles(base, files, "consumer.rowa") {
+        Ok(_) => (),
+        Err(e) => Fail.fail(`check failed on cross-module alias hygiene: ${e}`)
+      }
+  })
+}

@@ -18,7 +18,6 @@ import {
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import {
-  Fs,
   normalizePath,
   witDepsDirForStd,
   resolveStdRoot,
@@ -44,15 +43,6 @@ import {
 // Statically and physically isolated from `HostExec` and `packages/rowa`: `rowac` performs
 // pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `compile-test`,
 // `fmt`, `lsp`) and serves as the sole self-hosting bootstrap seed (`bootstrap/rowac.wasm`).
-
-fn withHostFs(thunk) {
-  handle {
-    thunk()
-  } with {
-    Fs.tryReadFile(p) => resume(readFile(p)),
-    Fs.tryWriteBytes(p, bs) => resume(writeBytes(p, bs))
-  }
-}
 
 fn printUsage() -> Unit {
   eprintln(String.join([
@@ -97,7 +87,7 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
                 }
               }
               let overlays = previewDocs.map(fn(d) => { path: d.path, src: d.src })
-              cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, info.path, overlays, cache))
+              cache = preloadFilesForEntry(stdRoot, info.path, overlays, readFile, cache)
             }
           }
           let step = pureLspStepWithCache(stdRoot, st, frame, cache)
@@ -136,10 +126,8 @@ fn compileTestSuiteFromFs(
       if files.len() == 0 {
         Err("No .rowa test files found")
       } else {
-        let cache = withHostFs(fn() => {
-            let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
-            preloadVirtualHarnessDeps(stdRoot, cache0)
-        })
+        let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], readFile, c))
+        let cache = preloadVirtualHarnessDeps(stdRoot, readFile, cache0)
         pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache)
       }
     }
@@ -239,7 +227,7 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
         Err(())
       } else {
         let inPath = args[1]
-        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        let cache = preloadFilesForEntry(stdRoot, inPath, [], readFile, Map.empty())
         match pureCheckWithCache(stdRoot, inPath, cache) {
           Ok(summary) => {
             if summary.len() > 0 { println(summary) } else { () }
@@ -271,7 +259,7 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
               Next(())
             }
         })
-        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        let cache = preloadFilesForEntry(stdRoot, inPath, [], readFile, Map.empty())
         match pureDumpCoreWithCache(stdRoot, inPath, cache) {
           Err(err) => {
             eprintln(`✗ ${err}`)
@@ -316,7 +304,7 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
               Next(())
             }
         })
-        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        let cache = preloadFilesForEntry(stdRoot, inPath, [], readFile, Map.empty())
         match pureBuildWithCache(stdRoot, inPath, cache) {
           Err(err) => {
             eprintln(`✗ ${err}`)

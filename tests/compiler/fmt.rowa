@@ -1,8 +1,8 @@
-import { Opt(..), Result(..) } from "std"
-import { Diag, formatRowaSource } from "rowac"
-import { parseProgramAt } from "rowac/frontend/parser"
+import { Opt(..), Result(..), Fail } from "std"
+import { Diag, parseProgramAt, formatRowaSource } from "rowac"
+import { runWithStdCache, checkVirtualFiles } from "./harness.rowa"
 
-// tests/compiler/fmt.rowa — Comment-preserving formatter idempotency, unformatted detection & AST roundtrip
+// tests/compiler/fmt.rowa — Comment-Preserving Formatter Idempotency, AST Roundtrip & Post-Format Typechecking
 
 fn messySample() -> String / {} {
   String.join([
@@ -56,4 +56,15 @@ pub fn testFormatterIdempotencyAndCommentsBool() -> Bool / {} {
       parsesCleanly("messy_fmt.rowa", formatted)
     }
   }
+}
+
+pub fn testPostFormatterFullTypecheck() -> String {
+  runWithStdCache(fn(base) => {
+      let messy = "import {Eq,Opt} from \"std\"\ntype alias Pair = { x: Int, y: Int }\ntype Tag [ A | B(Int) ]\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { let {x,..}={x:n>>>1,y:2}; let _ = #ok(Tag.A); if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; x + xs.len() + m } }\n"
+      let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
+      match checkVirtualFiles(base, [("messy_fmt.rowa", formatted)], "messy_fmt.rowa") {
+        Ok(_) => (),
+        Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
+      }
+  })
 }

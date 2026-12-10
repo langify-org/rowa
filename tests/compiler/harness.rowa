@@ -1,0 +1,158 @@
+import { Result(..), Fail, Map, tryResult } from "std"
+import { readFile, collectFilesWithExt } from "std/wasi"
+import {
+  normalizePath,
+  witDepsDirForStd,
+  cacheLookupRead,
+  pureCheckWithCache,
+  pureBuildWithCache,
+  pureDumpCoreWithCache
+} from "rowac"
+
+// tests/compiler/harness.rowa — Shared In-Memory Virtual-FS Compiler Verification Helpers over `"rowac"` SDK
+
+pub fn loadStdBaseCache() -> { stdFiles: Array<String>, cache: Map<String, Result<String, String>> } {
+  let stdRoot = "packages/std"
+  let rawStdFiles = match collectFilesWithExt([stdRoot], ".rowa") {
+    Ok(fs) => fs,
+    Err(e) => Fail.fail(`failed to enumerate '${stdRoot}' .rowa files: ${e}`)
+  }
+  let stdFiles = rawStdFiles.map(normalizePath).sort()
+  let mut cache: Map<String, Result<String, String>> = Map.empty()
+  stdFiles.each(fn(p) => {
+      cache = cache.set(p, readFile(p))
+  })
+  let depsDir = witDepsDirForStd(stdRoot)
+  let witFiles = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
+  witFiles.each(fn(wf) => {
+      let wp = normalizePath(`${depsDir}/${wf}`)
+      cache = cache.set(wp, readFile(wp))
+  })
+  let extraFiles = ["tests/unit/wit_demo.wit", "examples/webapp/array_lib.rowa"]
+  extraFiles.each(fn(ef) => {
+      let ep = normalizePath(ef)
+      cache = cache.set(ep, readFile(ep))
+  })
+  { stdFiles: stdFiles, cache: cache }
+}
+
+pub fn runWithStdCache(body) -> String {
+  let outcome: Result<String, String> = tryResult(fn() => {
+      let loaded = loadStdBaseCache()
+      body(loaded.cache)
+      "ok"
+  })
+  match outcome {
+    Ok(s) => s,
+    Err(msg) => "FAIL: " ++ msg
+  }
+}
+
+pub fn withOverlay(
+  base: Map<String, Result<String, String>>,
+  files: Array<(String, String)>
+) -> Map<String, Result<String, String>> / {} {
+  files.fold(base, fn(m, kv) => m.set(normalizePath(kv.0), Ok(kv.1)))
+}
+
+pub fn lookupVirtual(cache: Map<String, Result<String, String>>, rawPath: String) -> Result<String, String> / {} {
+  cacheLookupRead(cache, rawPath)
+}
+
+pub fn checkVirtualFilesWithStd(
+  stdSpec: String,
+  base: Map<String, Result<String, String>>,
+  files: Array<(String, String)>,
+  entry: String
+) -> Result<Unit, String> / {} {
+  let cache = withOverlay(base, files)
+  match pureCheckWithCache(stdSpec, entry, cache) {
+    Ok(_) => Ok(()),
+    Err(e) => Err(e)
+  }
+}
+
+pub fn checkVirtualFiles(
+  base: Map<String, Result<String, String>>,
+  files: Array<(String, String)>,
+  entry: String
+) -> Result<Unit, String> / {} {
+  checkVirtualFilesWithStd("packages/std", base, files, entry)
+}
+
+pub fn buildVirtualFiles(
+  base: Map<String, Result<String, String>>,
+  files: Array<(String, String)>,
+  entry: String
+) -> Result<Bytes, String> / {} {
+  let cache = withOverlay(base, files)
+  match pureBuildWithCache("packages/std", entry, cache) {
+    Ok(built) => Ok(built.bytes),
+    Err(e) => Err(e)
+  }
+}
+
+pub fn dumpCoreVirtualFiles(
+  base: Map<String, Result<String, String>>,
+  files: Array<(String, String)>,
+  entry: String
+) -> Result<String, String> / {} {
+  let cache = withOverlay(base, files)
+  pureDumpCoreWithCache("packages/std", entry, cache)
+}
+
+pub fn expectCheckErr(
+  base: Map<String, Result<String, String>>,
+  label: String,
+  path: String,
+  src: String,
+  expectedSubstrings: Array<String>
+) -> Unit {
+  match checkVirtualFiles(base, [(path, src)], path) {
+    Ok(_) => Fail.fail(`${label}: expected compile error, but succeeded`),
+    Err(err) => {
+      expectedSubstrings.each(fn(sub) => {
+          if !err.contains(sub) {
+            Fail.fail(`${label}: expected '${sub}' in diagnostic:\n${err}`)
+          } else { () }
+      })
+    }
+  }
+}
+
+pub fn expectMultiCheckErr(
+  base: Map<String, Result<String, String>>,
+  label: String,
+  files: Array<(String, String)>,
+  entry: String,
+  expectedSubstrings: Array<String>
+) -> String {
+  match checkVirtualFiles(base, files, entry) {
+    Ok(_) => Fail.fail(`${label}: expected compile error, but succeeded`),
+    Err(err) => {
+      expectedSubstrings.each(fn(sub) => {
+          if !err.contains(sub) {
+            Fail.fail(`${label}: expected '${sub}' in diagnostic:\n${err}`)
+          } else { () }
+      })
+      err
+    }
+  }
+}
+
+pub fn expectBuildErr(
+  base: Map<String, Result<String, String>>,
+  label: String,
+  path: String,
+  src: String,
+  expectedSub: String
+) -> Unit {
+  match buildVirtualFiles(base, [(path, src)], path) {
+    Ok(_) => Fail.fail(`${label}: expected build error, but succeeded`),
+    Err(err) => {
+      if !err.contains(expectedSub) {
+        Fail.fail(`${label}: expected '${expectedSub}' in diagnostic:\n${err}`)
+      } else { () }
+    }
+  }
+}

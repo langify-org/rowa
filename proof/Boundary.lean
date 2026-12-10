@@ -21,9 +21,9 @@ verification architecture documentation (`docs/verification.ja.md`, `docs/verifi
    variable of an enclosing clause, non-exhaustive `match` expressions, ill-typed `resume`,
    Rank-2 region escapes from `runSt` and `asyncScope`, and non-portable or `mask`-tunneled
    handlers crossing `spawn` fiber boundaries are rejected by `certifyDumpProgram`.
-4. **Bidirectional Documentation Lock**: `nix/checks.nix` (`docBoundarySyncHolds`) parses every
+4. **Bidirectional Documentation Lock**: `tests/compiler/arch.rowa` (`checks.arch`) parses every
    public declaration in this file and every `` `Boundary.<ident>` `` reference in both
-   `docs/verification.ja.md` and `docs/verification.md`, failing Nix evaluation on any mismatch.
+   `docs/verification.ja.md` and `docs/verification.md`, failing `nix flake check` on any mismatch.
 -/
 
 namespace Rowa.Boundary

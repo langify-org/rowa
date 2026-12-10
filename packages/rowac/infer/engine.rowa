@@ -1635,9 +1635,13 @@ fn inferModuleBody(
       checkFnResourceLinearity(fnTables.pTys, fnTables.eNms, allKnownEffects, zf.params, zf.retTy, zf.body)
   })
 
+  let expandedPubAliases = allKnownAliases.filter(fn(a) => a.isPub).map(fn(a) => {
+      { ...a, body: expandTyExprAliases(aliasMap, enumArityMap, Map.empty(), [a.name], a.body) }
+  })
+
   let iface = {
     modPath: modPath,
-    pubAliases: allKnownAliases.filter(fn(a) => a.isPub),
+    pubAliases: expandedPubAliases,
     pubEnums: allKnownEnums.filter(fn(e) => e.isPub),
     pubEffects: allKnownEffects.filter(fn(e) => e.isPub),
     pubTraits: allKnownTraits.filter(fn(t) => t.isPub),
@@ -1658,6 +1662,90 @@ fn inferModuleBody(
     iface: iface,
     nextId: refGet(st.nextId),
     spanTypes: zonedSpans
+  }
+}
+
+fn isBuiltinScalarTyName(nm: String) -> Bool / {} {
+  nm == "Int" || nm == "Int64" || nm == "Float" || nm == "Bool" || nm == "String" || nm == "Bytes" || nm == "Unit"
+}
+
+fn isBuiltinAppTyName(nm: String) -> Bool / {} {
+  nm == "Array" || nm == "Ref" || nm == "Borrow" || nm == "__AnyBorrow" || nm == "Extern"
+}
+
+fn expandTyExprAliases(
+  aliasMap: Map<String, TypeAliasDecl>,
+  enumArityMap: Map<String, Int>,
+  subst: Map<String, TyExpr>,
+  visiting: Array<String>,
+  te: TyExpr
+) -> TyExpr / {} {
+  match te {
+    TyVar(v) => subst.getOr(v, TyVar(v)),
+    TyCon(nm) => {
+      if isBuiltinScalarTyName(nm) || enumArityMap.has(nm) || visiting.contains(nm) {
+        TyCon(nm)
+      } else {
+        match aliasMap.get(nm) {
+          Some(decl) => {
+            if decl.params.len() == 0 {
+              expandTyExprAliases(aliasMap, enumArityMap, Map.empty(), visiting.push(nm), decl.body)
+            } else {
+              TyCon(nm)
+            }
+          },
+          None => TyCon(nm)
+        }
+      }
+    },
+    TyApp(nm, args) => {
+      let args1 = args.map(fn(a) => expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, a))
+      if isBuiltinAppTyName(nm) || enumArityMap.has(nm) || visiting.contains(nm) {
+        TyApp(nm, args1)
+      } else {
+        match aliasMap.get(nm) {
+          Some(decl) => {
+            if decl.params.len() == args1.len() {
+              let mut sub1: Map<String, TyExpr> = Map.empty()
+              range(0, decl.params.len(), fn(i) => {
+                  sub1 = sub1.set(decl.params[i], args1[i])
+              })
+              expandTyExprAliases(aliasMap, enumArityMap, sub1, visiting.push(nm), decl.body)
+            } else {
+              TyApp(nm, args1)
+            }
+          },
+          None => TyApp(nm, args1)
+        }
+      }
+    },
+    TyRecord(fs, restOpt) => {
+      TyRecord(fs.map(fn(f) => { label: f.label, ty: expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, f.ty) }), restOpt)
+    },
+    TyVariant(cs, restOpt) => {
+      let cs1 = cs.map(fn(c) => {
+          let pay1 = match c.payload {
+            Some(p) => Some(expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, p)),
+            None => None
+          }
+          { tag: c.tag, payload: pay1 }
+      })
+      TyVariant(cs1, restOpt)
+    },
+    TyArrow(ps, ret, effOpt) => {
+      let ps1 = ps.map(fn(p) => expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, p))
+      let ret1 = expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, ret)
+      let eff1 = match effOpt {
+        None => None,
+        Some(er) => {
+          let items1 = er.effs.map(fn(it) => {
+              { name: it.name, args: it.args.map(fn(a) => expandTyExprAliases(aliasMap, enumArityMap, subst, visiting, a)) }
+          })
+          Some({ effs: items1, rest: er.rest })
+        }
+      }
+      TyArrow(ps1, ret1, eff1)
+    }
   }
 }
 

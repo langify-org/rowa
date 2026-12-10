@@ -1,0 +1,105 @@
+import {
+  runWithStdCache,
+  expectCheckErr,
+  expectBuildErr
+} from "./harness.rowa"
+
+// tests/compiler/linearity.rowa — Rank-2 Region Isolation, `spawn` Fiber Linearity & Linear WIT `resource` Lifecycle
+
+pub fn testRank2RegionAndSpawnFiberLinearity() -> String {
+  runWithStdCache(fn(base) => {
+      expectBuildErr(base, "unhandled-st-region", "bad_unhandled_st.rowa",
+        "import { refNew, refGet, refSet } from \"std\"\npub fn main() -> Int {\n  let r = refNew(41)\n  refSet(r, refGet(r) + 1)\n  refGet(r)\n}\n",
+        "unhandled state effect 'St'")
+
+      expectCheckErr(base, "ref-escape-from-runst", "bad_ref_escape.rowa",
+        "import { runSt, refNew, refGet } from \"std\"\npub fn main() -> Int {\n  let leaked = runSt(fn() => refNew(42))\n  runSt(fn() => refGet(leaked))\n}\n",
+        ["stateful 'Ref' or 'St' closure cannot escape 'runSt' scope"])
+
+      expectCheckErr(base, "st-closure-escape-from-runst", "bad_st_clos_escape.rowa",
+        "import { runSt, refNew, refGet, refSet } from \"std\"\npub fn main() -> Int {\n  let bump = runSt(fn() => {\n    let r = refNew(0)\n    fn() => { refSet(r, refGet(r) + 1); refGet(r) }\n  })\n  runSt(fn() => bump())\n}\n",
+        ["stateful 'Ref' or 'St' closure cannot escape 'runSt' scope"])
+
+      expectCheckErr(base, "task-escape-from-async-scope", "bad_task_escape.rowa",
+        "import { asyncScope } from \"std\"\npub fn main() -> Int {\n  let leaked = asyncScope(fn(s) => s.spawn(fn() => 42))\n  asyncScope(fn(_) => leaked.await())\n}\n",
+        ["region-scoped 'Task' or 'AsyncScope' cannot escape 'asyncScope'"])
+
+      expectBuildErr(base, "unhandled-async-scope", "bad_unhandled_async_scope.rowa",
+        "pub fn leakScope(s: AsyncScope<h>) -> Int {\n  let t = s.spawn(fn() => 1)\n  t.await()\n}\n",
+        "unhandled concurrency scope effect 'AsyncScope'")
+
+      expectCheckErr(base, "spawn-multishot-handler-crossing", "bad_spawn_multishot.rowa",
+        "import { asyncScope } from \"std\"\neffect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    asyncScope(fn(s) => {\n      let t = s.spawn(fn() => if Amb.flip() { [1] } else { [2] })\n      t.await()\n    })\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+        ["non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary"])
+
+      expectCheckErr(base, "spawn-abort-handler-crossing", "bad_spawn_abort.rowa",
+        "import { Fail, tryResult, Result, parMap } from \"std\"\npub fn bad() -> Result<Array<Int>, String> {\n  tryResult(fn() => parMap([1, 2], fn(x) => if x == 2 { Fail.fail(\"boom\") } else { x }))\n}\n",
+        ["non-tail-resumptive or multi-shot handler for 'Fail' cannot intercept operations across 'spawn' fiber boundary"])
+
+      expectCheckErr(base, "spawn-delegated-multishot-crossing", "bad_spawn_delegated.rowa",
+        "import { asyncScope } from \"std\"\neffect Clock { fn tick() -> Int }\neffect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    handle {\n      asyncScope(fn(s) => {\n        let t = s.spawn(fn() => [Clock.tick()])\n        t.await()\n      })\n    } with {\n      Clock.tick() => {\n        let b = Amb.flip()\n        resume(if b { 10 } else { 20 })\n      }\n    }\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+        ["non-tail-resumptive or multi-shot handler for 'Amb' cannot intercept operations across 'spawn' fiber boundary"])
+  })
+}
+
+pub fn testLinearWitResourceLifecycleSafety() -> String {
+  runWithStdCache(fn(base) => {
+      let pfx = "import { Opt(..), Result(..), runSt, refNew, refSet } from \"std\"\nimport { Store } from \"tests/unit/wit_demo.wit\"\nimport { Bucket } from \"tests/unit/wit_demo.wit#store\"\n"
+
+      expectCheckErr(base, "res-leak", "bad_res_leak.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  let _ = b.getItem(\"k\")\n  0\n}\n",
+        ["linear WIT resource 'b' is not consumed"])
+
+      expectCheckErr(base, "res-double-drop", "bad_res_double_drop.rowa",
+        pfx ++ "pub fn bad() -> Unit {\n  let b = Bucket.create(\"a\")\n  b.drop()\n  b.drop()\n}\n",
+        ["cannot use WIT resource 'b' after it has been consumed"])
+
+      expectCheckErr(base, "res-use-after-drop", "bad_res_use_after_drop.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  b.drop()\n  let _ = b.getItem(\"k\")\n  0\n}\n",
+        ["cannot use WIT resource 'b' after it has been consumed"])
+
+      expectCheckErr(base, "res-branch-mismatch", "bad_res_branch_mismatch.rowa",
+        pfx ++ "pub fn bad(c: Bool) -> Unit {\n  let b = Bucket.create(\"a\")\n  if c { b.drop() } else { () }\n}\n",
+        ["linear WIT resource 'b' is consumed in one branch of 'if' but not all branches"])
+
+      expectCheckErr(base, "borrow-drop-param", "bad_borrow_drop_param.rowa",
+        pfx ++ "pub fn bad(b: Borrow<Bucket>) -> Unit { b.drop() }\n",
+        ["cannot unify rigid type variable 'Borrow"])
+
+      expectCheckErr(base, "borrow-use-inner-drop", "bad_use_inner_drop.rowa",
+        pfx ++ "pub fn bad() -> Unit {\n  Bucket.create(\"a\").use(fn(r) => r.drop())\n}\n",
+        ["cannot unify Borrow"])
+
+      expectCheckErr(base, "borrow-use-return-escape", "bad_use_return_escape.rowa",
+        pfx ++ "pub fn bad() {\n  Bucket.create(\"a\").use(fn(r) => r)\n}\n",
+        ["borrowed WIT resource cannot escape '.use' scope"])
+
+      expectCheckErr(base, "borrow-use-ref-escape", "bad_use_ref_escape.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  runSt(fn() => {\n    let slot = refNew(None)\n    Bucket.create(\"a\").use(fn(r) => refSet(slot, Some(r)))\n    0\n  })\n}\n",
+        ["borrowed WIT resource cannot escape '.use' scope"])
+
+      expectCheckErr(base, "use-outer-touch-after-move", "bad_use_outer_touch.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  let b = Bucket.create(\"a\")\n  b.use(fn(_) => { let _ = b.getItem(\"k\"); 0 })\n}\n",
+        ["cannot use WIT resource 'b' after it has been consumed"])
+
+      expectCheckErr(base, "res-let-discard", "bad_res_let_discard.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  let _ = Bucket.create(\"a\")\n  0\n}\n",
+        ["cannot discard value of type"])
+
+      expectCheckErr(base, "res-pat-discard", "bad_res_pat_discard.rowa",
+        pfx ++ "pub fn bad() -> Int {\n  let r: Result<Bucket, String> = Ok(Bucket.create(\"a\"))\n  match r { _ => 0 }\n}\n",
+        ["cannot discard owned WIT resource"])
+
+      expectCheckErr(base, "res-let-mut", "bad_res_let_mut.rowa",
+        pfx ++ "pub fn bad() -> Unit {\n  let mut b = Bucket.create(\"a\")\n  b.drop()\n}\n",
+        ["cannot be stored in a 'let mut' variable"])
+
+      expectCheckErr(base, "res-held-across-multishot", "bad_res_multishot.rowa",
+        pfx ++ "effect Amb { fn flip() -> Bool }\npub fn bad() -> Array<Int> {\n  handle {\n    let b = Bucket.create(\"a\")\n    let x = if Amb.flip() { 1 } else { 2 }\n    b.drop()\n    [x]\n  } with {\n    Amb.flip() => resume(true).concat(resume(false))\n  }\n}\n",
+        ["owned WIT resource 'b' cannot be held alive across multi-shot effect"])
+
+      expectCheckErr(base, "res-consumed-in-closure", "bad_res_closure_drop.rowa",
+        pfx ++ "pub fn bad() -> Unit {\n  let b = Bucket.create(\"a\")\n  [1, 2].each(fn(_) => b.drop())\n}\n",
+        ["cannot consume outer WIT resource 'b' inside a closure"])
+  })
+}

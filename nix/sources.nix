@@ -46,14 +46,33 @@ in
 
   proofSrc = "${sourceOf [ proofFiles ]}/proof";
 
-  verificationDocsSrc = sourceOf [
-    ../docs/verification.ja.md
-    ../docs/verification.md
-  ];
-
   readmeDocsSrc = sourceOf [
     ../README.ja.md
     ../README.md
+  ];
+
+  archSrc = sourceOf [
+    ../README.ja.md
+    ../README.md
+    ../PHILOSOPHY.ja.md
+    ../PHILOSOPHY.md
+    ../CONTRIBUTING.ja.md
+    ../CONTRIBUTING.md
+    ../docs
+    proofFiles
+    ../packages
+    bootstrapRowaOnly
+    ../examples
+    ../templates
+    ../tests
+  ];
+
+  certifyRepoSrc = sourceOf [
+    ../packages
+    bootstrapRowaOnly
+    ../examples
+    ../templates
+    ../tests
   ];
 
   fmtSrc = sourceOf [
@@ -75,7 +94,7 @@ in
   ];
 
   compilerTestSrc = sourceOf [
-    ../packages
+    ../packages/std
     ../examples/webapp/array_lib.rowa
     ../tests/unit/wit_demo.wit
     ../tests/compiler
@@ -83,15 +102,18 @@ in
 
   wasiSrc = sourceOf [
     ../packages/std
-    ../examples/showcase.rowa
-    ../examples/webapp
-    ../tests/unit
     ../tests/e2e/wasi_p3_cli.rowa
     ../tests/e2e/wasi_p3_concur.rowa
     ../tests/e2e/wasi_p3_sockets.rowa
     ../tests/e2e/wasi_mock_world.wit
     ../tests/e2e/wasi_mock_provider.rowa
     ../tests/e2e/wasi_mock_consumer.rowa
+  ];
+
+  conformanceSrc = sourceOf [
+    ../packages/std
+    ../examples/showcase.rowa
+    ../tests/unit
   ];
 
   httpSrc = sourceOf [

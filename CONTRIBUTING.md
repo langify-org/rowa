@@ -40,7 +40,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── examples/                     # Showcase, algebraic-effect & model-checking patterns, WASI 0.3 HTTP service + middleware, webapp examples
 └── tests/                        # 100% Pure Rowa verification suite (executed in parallel by `nix/checks.nix`)
     ├── unit/                     #   Language, standard library, and `std/wasi/mock` unit tests (`rowa test`)
-    ├── compiler/                 #   In-memory negative soundness, boundary, and formatter checks via `"rowac"` / `"rowa"` SDKs
+    ├── compiler/                 #   Repository architecture (`arch.rowa`), negative type/effect/linearity, boundary, and formatter checks (`rowa test`)
     └── e2e/                      #   Live WASI 0.3 CLI, sockets, concurrent fibers, composed component virtualization, HTTP, and LSP stdio checks
 ```
 
@@ -73,8 +73,8 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 - `rowac check packages/rowac/main.rowa`: Type- and effect-check the pure compiler
 - `rowac check packages/rowa/main.rowa`: Type- and effect-check the runner CLI
 - `rowac dump-core <entry.rowa> [-o <out.json>]`: Emit canonical deterministic Core IR JSON
-- `rowa test tests/unit`: Run unit tests (or pass `tests/unit/<file>.rowa`)
-- `rowa run tests/compiler/soundness.rowa`: Run in-memory negative soundness, `ROWA_PATH`, and module encapsulation checks
+- `rowa test tests/unit`: Run language and standard library unit tests (or pass `tests/unit/<file>.rowa`)
+- `rowa test tests/compiler`: Run repository architecture (`arch.rowa`), negative soundness, `ROWA_PATH`, capability, and formatter checks
 - `rowac fmt`: Format all `.rowa` files idempotently across the repository
 
 ### Full Promotion and Verification
@@ -82,4 +82,4 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 Seed invariants are documented at the top of `bootstrap/seed.rowa`, and the declarative build/verification DAG lives under `nix/`. Entering `nix develop` / `direnv` links `.git/hooks/pre-commit` (`nix flake check`), and `nix run .#sync-wit` syncs vendored WASI 0.3 `.wit` definitions from Nix-pinned Wasmtime.
 
 1. `nix run .#promote`: Verifies `stage2` across all parallel checks and the 3-stage fixed point (`stage2.wasm == stage3.wasm`) before updating `bootstrap/rowac.wasm` and `SEED_SHA256`
-2. `nix flake check`: Evaluates and runs all 12 parallel checks (`seed`, `proof`, `certify`, `conformance`, `wit`, `fmt`, `unit`, `compiler`, `wasi`, `http`, `lsp`, `downstream`), returning immediately from the Nix store for unchanged inputs
+2. `nix flake check`: Evaluates and runs all 13 parallel checks (`seed`, `arch`, `wit`, `fmt`, `proof`, `certify`, `conformance`, `unit`, `compiler`, `wasi`, `http`, `lsp`, `downstream`), returning immediately from the Nix store for unchanged inputs

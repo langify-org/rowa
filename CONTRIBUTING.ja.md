@@ -40,7 +40,7 @@
 ├── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
 └── tests/                        # 100% Pure Rowa 検証スイート (`nix/checks.nix` が並列実行)
     ├── unit/                     #   言語・標準ライブラリ・`std/wasi/mock` 単体テスト (`rowa test`)
-    ├── compiler/                 #   `"rowac"` / `"rowa"` SDK を介したインメモリ否定健全性・境界・フォーマッタ検証
+    ├── compiler/                 #   `"rowac"` / `"rowa"` SDK を介した構造規約 (`arch.rowa`)・否定型/エフェクト/線形性・フォーマッタ検証 (`rowa test`)
     └── e2e/                      #   WASI 0.3 実機 CLI・ソケット・並行ファイバ・コンポーネント合成・HTTP・LSP stdio 検証
 ```
 
@@ -73,8 +73,8 @@
 - `rowac check packages/rowac/main.rowa`: 純コンパイラ全体の型・エフェクト検査
 - `rowac check packages/rowa/main.rowa`: ランナー CLI の型・エフェクト検査
 - `rowac dump-core <entry.rowa> [-o <out.json>]`: 正規 Core IR の決定論的 JSON 出力
-- `rowa test tests/unit`: 単体テストの実行（個別指定は `tests/unit/<file>.rowa`）
-- `rowa run tests/compiler/soundness.rowa`: インメモリエフェクトモックによる否定健全性・`ROWA_PATH`・モジュール境界検査
+- `rowa test tests/unit`: 言語・標準ライブラリ単体テストの実行（個別指定は `tests/unit/<file>.rowa`）
+- `rowa test tests/compiler`: 構造・思想規約（`arch.rowa`）および否定型・エフェクト・線形性・境界・フォーマッタ検査の実行
 - `rowac fmt`: リポジトリ内全 `.rowa` ソースの冪等整形
 
 ### 変更時の通し確認
@@ -82,4 +82,4 @@
 シード判定の意味は `bootstrap/seed.rowa` の先頭コメント、宣言的ビルドと並列チェックの依存関係は `nix/` に定義されている。`nix develop` / `direnv` 入室時に `.git/hooks/pre-commit`（`nix flake check`）が自動リンクされ、上流 Wasmtime 更新時の WIT 同期は `nix run .#sync-wit` で行う。
 
 1. `nix run .#promote`: `packages/rowac/`・`packages/std/` 変更時のシード昇格。stage2 による並列検証通過と 3 ステージ不動点（`stage2.wasm == stage3.wasm`）を確認したうえで `bootstrap/rowac.wasm` と `SEED_SHA256` を更新
-2. `nix flake check`: `seed`・`proof`・`certify`・`conformance`・`wit`・`fmt`・`unit`・`compiler`・`wasi`・`http`・`lsp`・`downstream` の全 12 導出を並列検証（未変更入力は Nix ストアから即座に返る）
+2. `nix flake check`: `seed`・`arch`・`wit`・`fmt`・`proof`・`certify`・`conformance`・`unit`・`compiler`・`wasi`・`http`・`lsp`・`downstream` の全 13 導出を並列検証（未変更入力は Nix ストアから即座に返る）

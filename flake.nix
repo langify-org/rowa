@@ -101,19 +101,9 @@
             inherit (stagesPkg) stage2Tc stages;
           };
 
-          promoteApp = stagesPkg.mkPromote [
-            checks.proof
-            checks.certify
-            checks.conformance
-            checks.wit
-            checks.fmt
-            checks.unit
-            checks.compiler
-            checks.wasi
-            checks.http
-            checks.lsp
-            checks.downstream
-          ];
+          promoteApp = stagesPkg.mkPromote (
+            lib.attrValues (removeAttrs checks [ "seed" ])
+          );
 
           preCommitHook = pkgs.writeShellScript "rowa-pre-commit" "exec nix flake check";
         in

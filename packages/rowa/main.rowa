@@ -15,7 +15,6 @@ import {
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import {
-  Fs,
   resolveStdRoot,
   preloadFilesForEntry,
   preloadVirtualHarnessDeps,
@@ -35,15 +34,6 @@ import {
 //
 // Orthogonal to `rowac`: handles only execution commands (`run`, `test`, `serve`), compiling `.rowa`
 // sources in memory via the `"rowac"` SDK and discharging `HostExec` with unhandled-WIT least privilege.
-
-fn withHostFs(thunk) {
-  handle {
-    thunk()
-  } with {
-    Fs.tryReadFile(p) => resume(readFile(p)),
-    Fs.tryWriteBytes(p, bs) => resume(writeBytes(p, bs))
-  }
-}
 
 fn printRowaUsage() -> Unit {
   eprintln(String.join([
@@ -81,10 +71,8 @@ fn compileTestSuiteFromFs(
       if files.len() == 0 {
         Err("No .rowa test files found")
       } else {
-        let cache = withHostFs(fn() => {
-            let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
-            preloadVirtualHarnessDeps(stdRoot, cache0)
-        })
+        let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], readFile, c))
+        let cache = preloadVirtualHarnessDeps(stdRoot, readFile, cache0)
         pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache)
       }
     }
@@ -239,10 +227,8 @@ fn runRowaCli(
                     } else {
                       ""
                     }
-                    let cache = withHostFs(fn() => {
-                        let cache0 = preloadFilesForEntry(stdRoot, target, [], Map.empty())
-                        preloadVirtualHarnessDeps(stdRoot, cache0)
-                    })
+                    let cache0 = preloadFilesForEntry(stdRoot, target, [], readFile, Map.empty())
+                    let cache = preloadVirtualHarnessDeps(stdRoot, readFile, cache0)
                     match pureCompileRunWithCache(stdRoot, target, fnHint, cache) {
                       Err(ce) => {
                         eprintln(`✗ ${ce}`)
@@ -446,7 +432,7 @@ fn runRowaCli(
                     }
                   } else {
                     let stdRoot = resolveStdRoot(explicitStdOpt, cliPkgDirs, envPkgDirs, hasDir)
-                    let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, target, [], Map.empty()))
+                    let cache = preloadFilesForEntry(stdRoot, target, [], readFile, Map.empty())
                     match pureBuildWithCache(stdRoot, target, cache) {
                       Err(ce) => {
                         eprintln(`✗ ${ce}`)

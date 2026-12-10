@@ -19,7 +19,7 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 日英両文書と Lean 証明の乖離を以下の 2 段階で機械的に遮断する。
 
 1. **Lean 型ロック**（`lake build Boundary`）: [`proof/Boundary.lean`](../proof/Boundary.lean) が全定理の型シグネチャ、仮定の網羅分類、および改ざん拒否定理のカーネル簡約証明（`rfl`）をコンパイル時に固定する。
-2. **Nix 評価時ロック**（`nix/checks.nix` の `docBoundarySyncHolds`）: [`proof/Boundary.lean`](../proof/Boundary.lean) の公開宣言集合と日英両文書内の `` `Boundary.<識別子>` `` 参照集合の完全一致を検査する。
+2. **構造検査ロック**（`tests/compiler/arch.rowa` / `checks.arch`）: [`proof/Boundary.lean`](../proof/Boundary.lean) の公開宣言集合と日英両文書内の `` `Boundary.<識別子>` `` 参照集合の完全一致および見出し木構造の対称性を機械検査する。
 
 ## 核計算の機械証明
 

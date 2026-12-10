@@ -1,4 +1,19 @@
-# nix/checks.nix — Pure declarative Nix verification DAG (`nix flake check`)
+# nix/checks.nix — Orthogonal declarative verification DAG (`nix flake check`)
+#
+# Suite taxonomy (each top-level check owns a single non-overlapping axis):
+# - `seed`:        Self-hosting bootstrap fingerprint, currency (`seed == stage1`), and fixed point (`stage2 == stage3`)
+# - `arch`:        Pure Rowa philosophy & repository invariants (import DAGs, 48 single-use intrinsics, bilingual doc trees, `Boundary.lean` lock, `README` example)
+# - `wit`:         Byte-for-byte parity with Nix-pinned Wasmtime WASI 0.3 `.wit` definitions
+# - `fmt`:         Idempotent formatting across all `.rowa` sources
+# - `proof`:       Lean 4 mechanized soundness metatheory (`0 sorry`), `Boundary.lean` type lock, and `rowa-certify`
+# - `certify`:     100% repository-wide Lean 4 kernel translation validation (`rowa-certify check --max-gap 0`)
+# - `conformance`: Differential conformance (`Eval.lean` vs Wasmtime Core Wasm 3.0) and pure Core Wasm 3.0 execution
+# - `unit`:        Language, `std`, and virtualized WASI 0.3 mock unit suite (`rowa test tests/unit`)
+# - `compiler`:    Modular compiler, typing, effect, linearity, module, runner-capability & formatter suite (`rowa test`)
+# - `wasi`:        Live WASI 0.3 host CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition E2E
+# - `http`:        Live WASI 0.3 HTTP server, composed policy middleware, and Rowa HTTP client loopback E2E
+# - `lsp`:         Live LSP 3.17 JSON-RPC 2.0 stdio session E2E
+# - `downstream`:  External Flake consumer (`ROWA_PATH` + `.wit`), starter templates, and live `rowa run` E2E
 {
   pkgs,
   lib,
@@ -12,7 +27,12 @@
 let
   wasmtimeBin = lib.getExe pkgs.wasmtime;
 
-  # Pure Nix evaluation-time check: `std/wasi/wit/*.wit` matches Nix-pinned Wasmtime P3 WITs byte-for-byte.
+  workspaceDeps = {
+    rowac = sources.rowacPkgSrc;
+    rowa = sources.rowaPkgSrc;
+  };
+
+  # 1. `wit`: Pure Nix evaluation-time parity between `packages/std/wasi/wit/*.wit` and Nix-pinned Wasmtime P3 WITs.
   wasiCoreWits = [
     "cli.wit"
     "clocks.wit"
@@ -31,201 +51,104 @@ let
       == builtins.readFile "${sources.stdWitSrc}/http.wit"
     );
 
-  # Pure Nix evaluation-time check: zero escape-hatch tokens across every `*.lean` file under `proof/` (including submodules).
-  leanModuleFiles = builtins.filter (p: lib.hasSuffix ".lean" (toString p)) (
-    lib.filesystem.listFilesRecursive sources.proofSrc
-  );
-  proofText = " " + lib.concatMapStringsSep " " builtins.readFile leanModuleFiles + " ";
-  proofHasNoSorry =
-    builtins.length (
-      builtins.split "[^A-Za-z0-9_](sorry|axiom|admit|native_decide|implemented_by|unsafe|extern)[^A-Za-z0-9_]" proofText
-    ) == 1;
-
-  # Pure Nix evaluation-time bidirectional drift lock between `proof/Boundary.lean` and `docs/verification.{ja.,}md`.
-  boundaryLines = lib.splitString "\n" (builtins.readFile "${sources.proofSrc}/Boundary.lean");
-  leanBoundaryIdents = lib.unique (
-    lib.naturalSort (
-      lib.concatMap (
-        line:
-        let
-          m = builtins.match "^(theorem|def|abbrev|inductive|structure) ([A-Za-z0-9_]+).*" line;
-        in
-        if m == null then [ ] else [ (builtins.elemAt m 1) ]
-      ) boundaryLines
-    )
-  );
-  extractDocBoundaryIdents =
-    docPath:
-    let
-      parts = builtins.split "`Boundary\\.([A-Za-z0-9_]+)`" (builtins.readFile docPath);
-    in
-    lib.unique (
-      lib.naturalSort (map (m: builtins.elemAt m 0) (builtins.filter builtins.isList parts))
-    );
-  jaBoundaryIdents = extractDocBoundaryIdents "${sources.verificationDocsSrc}/docs/verification.ja.md";
-  enBoundaryIdents = extractDocBoundaryIdents "${sources.verificationDocsSrc}/docs/verification.md";
-  missingInJa = lib.subtractLists jaBoundaryIdents leanBoundaryIdents;
-  extraInJa = lib.subtractLists leanBoundaryIdents jaBoundaryIdents;
-  missingInEn = lib.subtractLists enBoundaryIdents leanBoundaryIdents;
-  extraInEn = lib.subtractLists leanBoundaryIdents enBoundaryIdents;
-  docBoundarySyncHolds =
-    leanBoundaryIdents != [ ]
-    && missingInJa == [ ]
-    && extraInJa == [ ]
-    && missingInEn == [ ]
-    && extraInEn == [ ];
-
+  # 2. `proof`: Lean 4 soundness metatheory, type-locked TCB manifest (`Boundary`), and `rowa-certify` binary.
   proofPkg =
-    if !proofHasNoSorry then
-      throw "proof/*.lean contains a forbidden sorry, axiom, or admit"
-    else if !docBoundarySyncHolds then
-      throw (
-        "Boundary.lean <-> docs/verification.{ja.,}md drift detected: "
-        + "missingInJa=${builtins.toJSON missingInJa} extraInJa=${builtins.toJSON extraInJa} "
-        + "missingInEn=${builtins.toJSON missingInEn} extraInEn=${builtins.toJSON extraInEn}"
-      )
-    else
-      pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
-        export HOME="$TMPDIR"
-        cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
-        lake build Soundness Boundary rowa-certify
-        mkdir -p "$out/bin"
-        cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
-      '';
+    pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+      export HOME="$TMPDIR"
+      cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
+      lake build Soundness Boundary rowa-certify
+      mkdir -p "$out/bin"
+      cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
+    '';
 
-  # Pure Nix extraction and verification of ```rowa``` examples in `README.{md,ja.md}`.
-  extractRowaBlocks =
-    mdPath:
-    let
-      afterOpen = lib.tail (lib.splitString "```rowa\n" (builtins.readFile mdPath));
-    in
-    map (seg: builtins.head (lib.splitString "\n```" seg)) afterOpen;
-  enReadmeBlocks = extractRowaBlocks "${sources.readmeDocsSrc}/README.md";
-  jaReadmeBlocks = extractRowaBlocks "${sources.readmeDocsSrc}/README.ja.md";
-  readmeExampleCode =
-    if enReadmeBlocks == [ ] || enReadmeBlocks != jaReadmeBlocks then
-      throw "README.md and README.ja.md must contain identical ```rowa``` code blocks"
-    else
-      (lib.concatStringsSep "\n\n" enReadmeBlocks) + "\n";
-  readmeExampleSrc = pkgs.writeTextDir "readme_example.rowa" readmeExampleCode;
-  readmeExampleFmt = stage2Tc.checkFmt {
-    name = "rowa-check-readme-fmt";
-    src = readmeExampleSrc;
-  };
-  readmeExampleWasm = stage2Tc.build {
-    name = "readme-example";
-    src = readmeExampleSrc;
-    entry = "readme_example.rowa";
-  };
-  readmeExampleCoreJson = stage2Tc.dumpCore {
-    name = "readme-example";
-    src = readmeExampleSrc;
-    entry = "readme_example.rowa";
-  };
-
-  # Declarative build derivations for unit, compiler, WASI 0.3, HTTP, compose & LSP targets
+  # 3. `seed`: Bootstrap judge compiled by the existing seed (never by the stage under judgement).
   seedJudgeWasm = seedTc.build {
     name = "seed-judge";
     src = sources.judgeSrc;
     entry = "bootstrap/seed.rowa";
   };
 
+  # 4. `arch`: Pure Rowa repository architecture, import-DAG, intrinsic-confinement & bilingual doc checker.
+  archSuiteWasm = stage2Tc.buildTestSuite {
+    name = "arch-suite";
+    src = sources.archSrc;
+    targets = [ "tests/compiler/arch.rowa" ];
+    deps = workspaceDeps;
+  };
+
+  # 5. `unit`: Standard library, language semantics & virtualized WASI 0.3 mock unit suite (+ failure exit-code guard).
   unitSuiteWasm = stage2Tc.buildTestSuite {
     name = "unit-suite";
     src = sources.unitSrc;
     targets = [ "tests/unit" ];
   };
-
   failingSpecSrc = pkgs.writeTextDir "failing_spec.rowa" ''
     pub fn testPass() -> Bool { 2 + 2 == 4 }
     pub fn testBroken() -> Bool { 1 == 2 }
   '';
-  failingSuiteWasm = stage2Tc.buildTestSuite {
-    name = "failing-suite";
-    src = failingSpecSrc;
-    targets = [ "failing_spec.rowa" ];
-  };
   failingSuiteCheck = stage2Tc.runComponent {
     name = "rowa-check-failing-test";
-    wasm = failingSuiteWasm;
+    wasm = stage2Tc.buildTestSuite {
+      name = "failing-suite";
+      src = failingSpecSrc;
+      targets = [ "failing_spec.rowa" ];
+    };
     expectFailure = true;
   };
 
-  workspaceDeps = {
-    rowac = sources.rowacPkgSrc;
-    rowa = sources.rowaPkgSrc;
-  };
-  fmtUnitWasm = stage2Tc.buildTestSuite {
-    name = "fmt-unit";
+  # 6. `compiler`: Modular negative/positive compiler specification suite (`rowa test`).
+  compilerSuiteTargets = [
+    "tests/compiler/typing.rowa"
+    "tests/compiler/effects.rowa"
+    "tests/compiler/linearity.rowa"
+    "tests/compiler/modules_and_runner.rowa"
+    "tests/compiler/fmt.rowa"
+  ];
+  compilerSuiteWasm = stage2Tc.buildTestSuite {
+    name = "compiler-suite";
     src = sources.compilerTestSrc;
-    targets = [ "tests/compiler/fmt.rowa" ];
-    deps = workspaceDeps;
-  };
-  fmtUnitCheck = stage2Tc.runComponent {
-    name = "rowa-check-fmt-unit";
-    wasm = fmtUnitWasm;
-  };
-  soundnessWasm = stage2Tc.build {
-    name = "compiler-soundness";
-    src = sources.compilerTestSrc;
-    entry = "tests/compiler/soundness.rowa";
+    targets = compilerSuiteTargets;
     deps = workspaceDeps;
   };
 
-  webappWasm = stage2Tc.build {
-    name = "webapp";
-    src = sources.wasiSrc;
-    entry = "examples/webapp/app.rowa";
-  };
-  wtShowcaseWasm = stage2Tc.build {
-    name = "wt-showcase";
-    src = sources.wasiSrc;
-    entry = "examples/showcase.rowa";
-  };
-  wtEdgeWasm = stage2Tc.build {
-    name = "wt-edge";
-    src = sources.wasiSrc;
-    entry = "tests/unit/edge_cases.rowa";
-  };
-  wtNumWasm = stage2Tc.build {
-    name = "wt-num";
-    src = sources.wasiSrc;
-    entry = "tests/unit/primitives_num.rowa";
-  };
-  wtJsonWasm = stage2Tc.build {
-    name = "wt-json";
-    src = sources.wasiSrc;
-    entry = "tests/unit/json.rowa";
-  };
-  wtDeepWasm = stage2Tc.build {
-    name = "wt-deep";
-    src = sources.wasiSrc;
-    entry = "tests/unit/deep_effects.rowa";
-  };
+  # 7. `certify` & `conformance`: Comprehensive Core IR JSON dumps and Pure Core Wasm 3.0 targets.
+  extractRowaBlocks =
+    mdPath:
+    let
+      afterOpen = lib.tail (lib.splitString "```rowa\n" (builtins.readFile mdPath));
+    in
+    map (seg: builtins.head (lib.splitString "\n```" seg)) afterOpen;
+  readmeExampleSrc = pkgs.writeTextDir "readme_example.rowa" (
+    (lib.concatStringsSep "\n\n" (extractRowaBlocks "${sources.readmeDocsSrc}/README.md")) + "\n"
+  );
+
+  buildConformanceTarget =
+    name: entry:
+    {
+      wasm = stage2Tc.build {
+        inherit name entry;
+        src = sources.conformanceSrc;
+      };
+      coreJson = stage2Tc.dumpCore {
+        inherit name entry;
+        src = sources.conformanceSrc;
+      };
+    };
+
+  cfShowcase = buildConformanceTarget "showcase" "examples/showcase.rowa";
+  cfEdge = buildConformanceTarget "edge-cases" "tests/unit/edge_cases.rowa";
+  cfNum = buildConformanceTarget "primitives-num" "tests/unit/primitives_num.rowa";
+  cfJson = buildConformanceTarget "json" "tests/unit/json.rowa";
+  cfDeep = buildConformanceTarget "deep-effects" "tests/unit/deep_effects.rowa";
+  cfMut = buildConformanceTarget "local-mut-loops" "tests/unit/local_mut_loops.rowa";
+  cfPats = buildConformanceTarget "rich-patterns" "tests/unit/rich_patterns.rowa";
+  cfMockPure = buildConformanceTarget "wasi-mock-pure" "tests/unit/wasi_clocks_random.rowa";
+  cfCrypto = buildConformanceTarget "crypto-encoding" "tests/unit/crypto_encoding.rowa";
+
   wtConcurWasm = stage2Tc.build {
     name = "wt-concur";
-    src = sources.wasiSrc;
+    src = sources.conformanceSrc;
     entry = "tests/unit/async_concur.rowa";
-  };
-  wtMutWasm = stage2Tc.build {
-    name = "wt-mut";
-    src = sources.wasiSrc;
-    entry = "tests/unit/local_mut_loops.rowa";
-  };
-  wtPatsWasm = stage2Tc.build {
-    name = "wt-pats";
-    src = sources.wasiSrc;
-    entry = "tests/unit/rich_patterns.rowa";
-  };
-  wtMockPureWasm = stage2Tc.build {
-    name = "wt-mock-pure";
-    src = sources.wasiSrc;
-    entry = "tests/unit/wasi_clocks_random.rowa";
-  };
-  wtCryptoWasm = stage2Tc.build {
-    name = "wt-crypto";
-    src = sources.wasiSrc;
-    entry = "tests/unit/crypto_encoding.rowa";
   };
   wtWasiMockFullWasm = stage2Tc.build {
     name = "wt-wasi-mock-full";
@@ -233,246 +156,202 @@ let
     entry = "tests/unit/wasi_mock.rowa";
   };
 
-  # Canonical Core IR JSON dumps (`rowac dump-core`) for Lean translation validation & differential conformance
-  compilerCoreJson = stage2Tc.dumpCore {
-    name = "rowac-self";
-    src = sources.compilerSrc;
-    entry = "packages/rowac/main.rowa";
-  };
-  rowaCliCoreJson = stage2Tc.dumpCore {
-    name = "rowa-cli";
-    src = sources.rowaCliSrc;
-    entry = "packages/rowa/main.rowa";
-    deps = {
-      rowac = sources.rowacPkgSrc;
-    };
-  };
-  showcaseCoreJson = stage2Tc.dumpCore {
-    name = "showcase";
-    src = sources.wasiSrc;
-    entry = "examples/showcase.rowa";
-  };
-  edgeCoreJson = stage2Tc.dumpCore {
-    name = "edge-cases";
-    src = sources.wasiSrc;
-    entry = "tests/unit/edge_cases.rowa";
-  };
-  numCoreJson = stage2Tc.dumpCore {
-    name = "primitives-num";
-    src = sources.wasiSrc;
-    entry = "tests/unit/primitives_num.rowa";
-  };
-  deepCoreJson = stage2Tc.dumpCore {
-    name = "deep-effects";
-    src = sources.wasiSrc;
-    entry = "tests/unit/deep_effects.rowa";
-  };
-  mutCoreJson = stage2Tc.dumpCore {
-    name = "local-mut-loops";
-    src = sources.wasiSrc;
-    entry = "tests/unit/local_mut_loops.rowa";
-  };
-  patsCoreJson = stage2Tc.dumpCore {
-    name = "rich-patterns";
-    src = sources.wasiSrc;
-    entry = "tests/unit/rich_patterns.rowa";
-  };
-  mockPureCoreJson = stage2Tc.dumpCore {
-    name = "wasi-mock-pure";
-    src = sources.wasiSrc;
-    entry = "tests/unit/wasi_clocks_random.rowa";
-  };
-  cryptoCoreJson = stage2Tc.dumpCore {
-    name = "crypto-encoding";
-    src = sources.wasiSrc;
-    entry = "tests/unit/crypto_encoding.rowa";
-  };
-  mockFullCoreJson = stage2Tc.dumpCore {
-    name = "wasi-mock-full";
-    src = sources.unitSrc;
-    entry = "tests/unit/wasi_mock.rowa";
-  };
-
-  coreExportsCheck = stage2Tc.verifyCoreExports {
-    name = "rowa-check-core-wasm";
-    cases = [
-      {
-        wasm = wtShowcaseWasm;
-        export = "demoClosuresAndRec";
-        expected = "140";
-      }
-      {
-        wasm = wtEdgeWasm;
-        export = "testHigherOrderEffect";
-        expected = "45";
-      }
-      {
-        wasm = wtNumWasm;
-        export = "testDirectInt64";
-        expected = "7000000000042";
-      }
-      {
-        wasm = wtNumWasm;
-        export = "testDirectFloat";
-        expected = "6.25";
-      }
-      {
-        wasm = wtJsonWasm;
-        export = "testWasmtimeNativeChecksum";
-        expected = "164";
-      }
-      {
-        wasm = wtDeepWasm;
-        export = "testWasmtimeDeepEffects";
-        expected = "42";
-      }
-      {
-        wasm = wtConcurWasm;
-        export = "testAsyncConcurBool";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testVirtualClockAndSeededRngKit";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testVirtualCliAndStdioStreams";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testMemFsAndChaosFaultInjection";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testMockHttpChaosRetryAndVirtualBackoff";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testUnifiedChannelsAndMethods";
-        expected = "1";
-      }
-      {
-        wasm = wtWasiMockFullWasm;
-        export = "testVirtualSocketsTcpUdpDnsAndChaos";
-        expected = "1";
-      }
-    ];
-  };
-
-  conformanceCases = [
+  # Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0)
+  differentialCases = [
     {
-      coreJson = showcaseCoreJson;
-      wasm = wtShowcaseWasm;
+      target = cfShowcase;
       export = "demoClosuresAndRec";
       expected = "140";
     }
     {
-      coreJson = edgeCoreJson;
-      wasm = wtEdgeWasm;
+      target = cfEdge;
       export = "testHigherOrderEffect";
       expected = "45";
     }
     {
-      coreJson = edgeCoreJson;
-      wasm = wtEdgeWasm;
+      target = cfEdge;
       export = "testMiddlewareForwarding";
       expected = "73";
     }
     {
-      coreJson = numCoreJson;
-      wasm = wtNumWasm;
+      target = cfNum;
       export = "testDirectInt64";
       expected = "7000000000042";
     }
     {
-      coreJson = numCoreJson;
-      wasm = wtNumWasm;
+      target = cfNum;
       export = "testDirectFloat";
       expected = "6.25";
     }
     {
-      coreJson = numCoreJson;
-      wasm = wtNumWasm;
+      target = cfNum;
       export = "testLosslessInt32AndOpPolyBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = deepCoreJson;
-      wasm = wtDeepWasm;
+      target = cfJson;
+      export = "testWasmtimeNativeChecksum";
+      expected = "164";
+    }
+    {
+      target = cfDeep;
       export = "testWasmtimeDeepEffects";
       expected = "42";
     }
     {
-      coreJson = deepCoreJson;
-      wasm = wtDeepWasm;
+      target = cfDeep;
       export = "testScopedMutMultiShotBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = deepCoreJson;
-      wasm = wtDeepWasm;
+      target = cfDeep;
       export = "testOpenVariantErrorUnionBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = deepCoreJson;
-      wasm = wtDeepWasm;
+      target = cfDeep;
       export = "testModelCheckerInterleavingsBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = deepCoreJson;
-      wasm = wtDeepWasm;
+      target = cfDeep;
       export = "testLexicalScopedMaskBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = mutCoreJson;
-      wasm = wtMutWasm;
+      target = cfMut;
       export = "testUserDefinedCombinatorBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = patsCoreJson;
-      wasm = wtPatsWasm;
+      target = cfPats;
       export = "testRichPatternsBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = mockPureCoreJson;
-      wasm = wtMockPureWasm;
+      target = cfMockPure;
       export = "testPureVirtualKitConformanceBool";
       isBool = true;
       expected = "true";
     }
     {
-      coreJson = cryptoCoreJson;
-      wasm = wtCryptoWasm;
+      target = cfCrypto;
       export = "testCryptoConformanceSmokeBool";
       isBool = true;
       expected = "true";
     }
   ];
-  wasiCliWasm = stage2Tc.build {
-    name = "wasi-p3-cli";
-    src = sources.wasiSrc;
-    entry = "tests/e2e/wasi_p3_cli.rowa";
+
+  # Pure Core Wasm 3.0 execution cases (structured fibers & virtualized WASI 0.3 channels without Component ABI)
+  pureCoreOnlyCases = [
+    {
+      wasm = wtConcurWasm;
+      export = "testAsyncConcurBool";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testVirtualClockAndSeededRngKit";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testVirtualCliAndStdioStreams";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testMemFsAndChaosFaultInjection";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testMockHttpChaosRetryAndVirtualBackoff";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testUnifiedChannelsAndMethods";
+      expected = "1";
+    }
+    {
+      wasm = wtWasiMockFullWasm;
+      export = "testVirtualSocketsTcpUdpDnsAndChaos";
+      expected = "1";
+    }
+  ];
+
+  # Every remaining repository `.rowa` entrypoint not already dumped in `cf*` above, certified with `C(gap) = 0`.
+  extraCertifyEntries = [
+    "packages/rowac/main.rowa"
+    "packages/rowa/main.rowa"
+    "bootstrap/seed.rowa"
+    "examples/effect_patterns.rowa"
+    "examples/http_service/server.rowa"
+    "examples/http_service/middleware.rowa"
+    "examples/webapp/app.rowa"
+    "templates/default/src/main.rowa"
+    "templates/default/tests/lib_test.rowa"
+    "templates/http-service/src/server.rowa"
+    "templates/http-service/tests/router_test.rowa"
+    "tests/unit/async_concur.rowa"
+    "tests/unit/examples_check.rowa"
+    "tests/unit/http.rowa"
+    "tests/unit/sha256.rowa"
+    "tests/unit/std_lib.rowa"
+    "tests/unit/traits_and_methods.rowa"
+    "tests/unit/wasi_mock.rowa"
+    "tests/unit/wit_frontend.rowa"
+    "tests/compiler/arch.rowa"
+    "tests/compiler/typing.rowa"
+    "tests/compiler/effects.rowa"
+    "tests/compiler/linearity.rowa"
+    "tests/compiler/modules_and_runner.rowa"
+    "tests/compiler/fmt.rowa"
+    "tests/e2e/lsp_stdio.rowa"
+    "tests/e2e/wasi_mock_consumer.rowa"
+    "tests/e2e/wasi_mock_provider.rowa"
+    "tests/e2e/wasi_p3_cli.rowa"
+    "tests/e2e/wasi_p3_concur.rowa"
+    "tests/e2e/wasi_p3_http.rowa"
+    "tests/e2e/wasi_p3_sockets.rowa"
+  ];
+  readmeExampleCoreJson = stage2Tc.dumpCore {
+    name = "readme-example";
+    src = readmeExampleSrc;
+    entry = "readme_example.rowa";
   };
+  repoExtraCoreJsons =
+    let
+      dumpCmds = lib.imap0 (
+        i: entry:
+        "${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${sources.stdOnlySrc} --env ROWA_PATH=${rowaLib.mkRowaPath workspaceDeps} ${stage2Tc.compilerCwasm} dump-core ${lib.escapeShellArg entry} -o \"$out/${toString i}.core.json\" >/dev/null"
+      ) extraCertifyEntries;
+    in
+    pkgs.runCommand "rowa-repo-core-jsons" { } ''
+      mkdir -p "$out"
+      cd ${sources.certifyRepoSrc}
+      ${lib.concatStringsSep "\n" dumpCmds}
+    '';
+
+  # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
+  certifyMaxGap = 0;
+
+  # 8. `wasi`: Live WASI 0.3 CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition.
   wasiCliCheck = stage2Tc.runComponent {
     name = "rowa-check-wasi-cli";
-    wasm = wasiCliWasm;
+    wasm = stage2Tc.build {
+      name = "wasi-p3-cli";
+      src = sources.wasiSrc;
+      entry = "tests/e2e/wasi_p3_cli.rowa";
+    };
     src = sources.wasiSrc;
     writableWorkdir = true;
     args = [
@@ -486,38 +365,35 @@ let
     src = sources.wasiSrc;
     entry = "tests/e2e/wasi_p3_concur.rowa";
   };
-  wasiSocketsWasm = stage2Tc.build {
-    name = "wasi-p3-sockets";
-    src = sources.wasiSrc;
-    entry = "tests/e2e/wasi_p3_sockets.rowa";
-  };
   wasiSocketsCheck = stage2Tc.runComponent {
     name = "rowa-check-wasi-sockets";
-    wasm = wasiSocketsWasm;
+    wasm = stage2Tc.build {
+      name = "wasi-p3-sockets";
+      src = sources.wasiSrc;
+      entry = "tests/e2e/wasi_p3_sockets.rowa";
+    };
     network = true;
-  };
-  wasiMockProviderWasm = stage2Tc.build {
-    name = "wasi-mock-provider";
-    src = sources.wasiSrc;
-    entry = "tests/e2e/wasi_mock_provider.rowa";
-  };
-  wasiMockConsumerWasm = stage2Tc.build {
-    name = "wasi-mock-consumer";
-    src = sources.wasiSrc;
-    entry = "tests/e2e/wasi_mock_consumer.rowa";
-  };
-  wasiMockComposedWasm = stage2Tc.compose {
-    name = "wasi-mock-composed";
-    components = [
-      wasiMockConsumerWasm
-      wasiMockProviderWasm
-    ];
   };
   wasiMockComposedCheck = stage2Tc.runComponent {
     name = "rowa-check-wasi-mock-compose";
-    wasm = wasiMockComposedWasm;
+    wasm = stage2Tc.compose {
+      name = "wasi-mock-composed";
+      components = [
+        (stage2Tc.build {
+          name = "wasi-mock-consumer";
+          src = sources.wasiSrc;
+          entry = "tests/e2e/wasi_mock_consumer.rowa";
+        })
+        (stage2Tc.build {
+          name = "wasi-mock-provider";
+          src = sources.wasiSrc;
+          entry = "tests/e2e/wasi_mock_provider.rowa";
+        })
+      ];
+    };
   };
 
+  # 9. `http`: Live WASI 0.3 HTTP server, composed middleware, and Rowa HTTP client loopback.
   httpServerWasm = stage2Tc.build {
     name = "http-server";
     src = sources.httpSrc;
@@ -528,13 +404,16 @@ let
     src = sources.httpSrc;
     entry = "examples/http_service/middleware.rowa";
   };
-  httpComposedWasm = stage2Tc.compose {
-    name = "http-composed";
-    components = [
-      httpMiddlewareWasm
-      httpServerWasm
-    ];
-  };
+  httpServerCwasm = rowaLib.compileCwasm "http-server" httpServerWasm;
+  httpComposedCwasm = rowaLib.compileCwasm "http-composed" (
+    stage2Tc.compose {
+      name = "http-composed";
+      components = [
+        httpMiddlewareWasm
+        httpServerWasm
+      ];
+    }
+  );
   httpClientCwasm = rowaLib.compileCwasm "http-client" (
     stage2Tc.build {
       name = "http-client";
@@ -543,10 +422,7 @@ let
     }
   );
 
-  httpServerCwasm = rowaLib.compileCwasm "http-server" httpServerWasm;
-  httpComposedCwasm = rowaLib.compileCwasm "http-composed" httpComposedWasm;
-
-  # End-to-end downstream Flake consumer, `ROWA_PATH`, and `HostExec` `rowa` CLI verification
+  # 10. `downstream`: External Flake consumer (`ROWA_PATH` + custom `.wit`), templates & `rowa` runner CLI.
   extPkgSrc = pkgs.symlinkJoin {
     name = "rowa-ext-pkg-src";
     paths = [
@@ -628,6 +504,7 @@ let
     };
   };
 
+  # 11. `lsp`: Live `rowac lsp` JSON-RPC 2.0 stdio session E2E.
   lspStdioWasm = stage2Tc.build {
     name = "lsp-stdio";
     src = sources.lspSrc;
@@ -645,8 +522,6 @@ let
   lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
     ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=${sources.lspSrc} --env ROWA_STD_DIR=${sources.lspSrc}/packages/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
-  # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
-  certifyMaxGap = 0;
 in
 {
   seed = seedTc.runComponent {
@@ -663,46 +538,11 @@ in
     ];
   };
 
-  proof = proofPkg;
-
-  certify = pkgs.runCommand "rowa-check-certify" { } ''
-    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
-      ${compilerCoreJson} \
-      ${rowaCliCoreJson} \
-      ${showcaseCoreJson} \
-      ${edgeCoreJson} \
-      ${numCoreJson} \
-      ${deepCoreJson} \
-      ${mutCoreJson} \
-      ${patsCoreJson} \
-      ${mockPureCoreJson} \
-      ${cryptoCoreJson} \
-      ${mockFullCoreJson} \
-      ${readmeExampleCoreJson}
-    touch "$out"
-  '';
-
-  conformance =
-    let
-      lines = map (
-        c:
-        let
-          fnArg = lib.escapeShellArg c.export;
-          expLean = lib.escapeShellArg c.expected;
-          expWasm = lib.escapeShellArg (
-            if (c.isBool or false) then (if c.expected == "true" then "1" else "0") else c.expected
-          );
-        in
-        ''
-          test "$(${proofPkg}/bin/rowa-certify eval ${c.coreJson} ${fnArg})" = ${expLean}
-          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.wasm} 2>/dev/null)" = ${expWasm}
-        ''
-      ) conformanceCases;
-    in
-    pkgs.runCommand "rowa-check-conformance" { } ''
-      ${lib.concatStringsSep "\n" lines}
-      touch "$out"
-    '';
+  arch = stage2Tc.runComponent {
+    name = "rowa-check-arch";
+    wasm = archSuiteWasm;
+    src = sources.archSrc;
+  };
 
   wit =
     if !witParityHolds then
@@ -714,6 +554,52 @@ in
     src = sources.fmtSrc;
   };
 
+  proof = proofPkg;
+
+  certify = pkgs.runCommand "rowa-check-certify" { } ''
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${cfShowcase.coreJson} \
+      ${cfEdge.coreJson} \
+      ${cfNum.coreJson} \
+      ${cfJson.coreJson} \
+      ${cfDeep.coreJson} \
+      ${cfMut.coreJson} \
+      ${cfPats.coreJson} \
+      ${cfMockPure.coreJson} \
+      ${cfCrypto.coreJson} \
+      ${readmeExampleCoreJson} \
+      ${repoExtraCoreJsons}/*.core.json
+    touch "$out"
+  '';
+
+  conformance =
+    let
+      diffLines = map (
+        c:
+        let
+          fnArg = lib.escapeShellArg c.export;
+          expLean = lib.escapeShellArg c.expected;
+          expWasm = lib.escapeShellArg (
+            if (c.isBool or false) then (if c.expected == "true" then "1" else "0") else c.expected
+          );
+        in
+        ''
+          test "$(${proofPkg}/bin/rowa-certify eval ${c.target.coreJson} ${fnArg})" = ${expLean}
+          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.target.wasm} 2>/dev/null)" = ${expWasm}
+        ''
+      ) differentialCases;
+      coreLines = map (
+        c:
+        ''
+          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${lib.escapeShellArg c.export} ${c.wasm} 2>/dev/null)" = ${lib.escapeShellArg c.expected}
+        ''
+      ) pureCoreOnlyCases;
+    in
+    pkgs.runCommand "rowa-check-conformance" { } ''
+      ${lib.concatStringsSep "\n" (diffLines ++ coreLines)}
+      touch "$out"
+    '';
+
   unit = stage2Tc.runComponent {
     name = "rowa-check-unit";
     wasm = unitSuiteWasm;
@@ -722,17 +608,14 @@ in
 
   compiler = stage2Tc.runComponent {
     name = "rowa-check-compiler";
-    wasm = soundnessWasm;
+    wasm = compilerSuiteWasm;
     src = sources.compilerTestSrc;
-    extraDeps = [ fmtUnitCheck ];
   };
 
   wasi = stage2Tc.runComponent {
     name = "rowa-check-wasi";
     wasm = wasiConcurWasm;
     extraDeps = [
-      webappWasm
-      coreExportsCheck
       wasiCliCheck
       wasiSocketsCheck
       wasiMockComposedCheck
@@ -751,8 +634,6 @@ in
     pkgs.runCommand "rowa-check-downstream"
       {
         deps = [
-          readmeExampleFmt
-          readmeExampleWasm
           tplDefaultTests
           tplHttpTests
           tplHttpWasm

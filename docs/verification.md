@@ -19,7 +19,7 @@ Proving the entire compiler in Lean (CompCert style) would freeze language evolu
 Two mechanical gates prevent the Japanese and English documents from drifting out of sync with the Lean proofs.
 
 1. **Lean type lock** (`lake build Boundary`): [`proof/Boundary.lean`](../proof/Boundary.lean) pins every theorem signature, the exhaustive assumption classification, and the kernel `rfl` tamper-rejection proofs at compile time.
-2. **Nix evaluation-time lock** (`docBoundarySyncHolds` in `nix/checks.nix`): Verifies exact set equality between the public declarations of [`proof/Boundary.lean`](../proof/Boundary.lean) and the `` `Boundary.<ident>` `` references in both documents.
+2. **Architecture check lock** (`tests/compiler/arch.rowa` / `checks.arch`): Mechanically verifies exact set equality between the public declarations of [`proof/Boundary.lean`](../proof/Boundary.lean) and the `` `Boundary.<ident>` `` references in both documents alongside heading-tree parity.
 
 ## Mechanized Kernel Theorems
 

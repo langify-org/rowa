@@ -1950,110 +1950,111 @@ pub fn preloadFilesForEntry(
   stdRoot: String,
   entryPath: String,
   overlays: Array<{ path: String, src: String }>,
+  readFn: (String) -> Result<String, String>,
   initCache: Map<String, Result<String, String>>
-) -> Map<String, Result<String, String>> / { Fs } {
-  let mut cache = initCache
-  let mut queue: Array<String> = []
-  let mut queued: Map<String, Bool> = Map.empty()
-
+) -> Map<String, Result<String, String>> {
   let depsDir = witDepsDirForStd(stdRoot)
   let witFiles = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
-  witFiles.each(fn(wf) => {
+  let cacheWithWits = witFiles.fold(initCache, fn(c, wf) => {
       let wp = normalizePath(`${depsDir}/${wf}`)
-      if !cache.has(wp) {
-        cache = cache.set(wp, Fs.tryReadFile(wp))
-      } else { () }
+      if c.has(wp) { c } else { c.set(wp, readFn(wp)) }
   })
 
   let entryCanon = normalizePath(entryPath)
-  queued = queued.set(entryCanon, true)
-  queue = queue.push(entryCanon)
+  let initQueued: Map<String, Bool> = Map.empty().set(entryCanon, true)
+  let initQueue: Array<String> = [entryCanon]
 
-  let mut qHead = 0
-  repeat(fn() => {
-      if qHead >= queue.len() {
-        Done(())
+  loop({ cache: cacheWithWits, queue: initQueue, queued: initQueued, qHead: 0 }, fn(st) => {
+      if st.qHead >= st.queue.len() {
+        Done(st.cache)
       } else {
-        let curPath = queue[qHead]
-        qHead = qHead + 1
+        let curPath = st.queue[st.qHead]
+        let nextHead = st.qHead + 1
 
-        let srcOpt = match overlays.find(fn(d) => d.path == curPath) {
-          Some(doc) => Some(doc.src),
+        let readStep = match overlays.find(fn(d) => d.path == curPath) {
+          Some(doc) => { cache: st.cache, srcOpt: Some(doc.src) },
           None => {
-            match cache.get(curPath) {
-              Some(Ok(s)) => Some(s),
-              Some(Err(_)) => None,
+            match st.cache.get(curPath) {
+              Some(Ok(s)) => { cache: st.cache, srcOpt: Some(s) },
+              Some(Err(_)) => { cache: st.cache, srcOpt: None },
               None => {
-                let r = Fs.tryReadFile(curPath)
-                cache = cache.set(curPath, r)
+                let r = readFn(curPath)
+                let c1 = st.cache.set(curPath, r)
                 match r {
-                  Ok(s) => Some(s),
-                  Err(_) => None
+                  Ok(s) => { cache: c1, srcOpt: Some(s) },
+                  Err(_) => { cache: c1, srcOpt: None }
                 }
               }
             }
           }
         }
 
-        match srcOpt {
-          None => (),
+        match readStep.srcOpt {
+          None => Next({ ...st, cache: readStep.cache, qHead: nextHead }),
           Some(src) => {
-            if curPath.endsWith(".rowa") {
+            if !curPath.endsWith(".rowa") {
+              Next({ ...st, cache: readStep.cache, qHead: nextHead })
+            } else {
               let hdr = parseModuleHeaderQuiet(src)
               let usesWit = !hdr.ok || hdr.worldOpt.isSome() || hdr.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
               let implicitSpecs = implicitSpecsForModule(stdRoot, curPath, usesWit)
               let explicitSpecs = hdr.importDecls.fold([], fn(acc, id) => {
                   if isWitSpec(id.fromSpec) { acc } else { acc.push(id.fromSpec) }
               })
-              implicitSpecs.concat(explicitSpecs).each(fn(imp) => {
-                  let cands = resolveImportCandidatesWithStd(stdRoot, curPath, imp)
-                  cands.each(fn(dep) => {
-                      if !queued.has(dep) {
-                        queued = queued.set(dep, true)
-                        queue = queue.push(dep)
-                      } else { () }
+              let qStep = implicitSpecs.concat(explicitSpecs).fold(
+                { queue: st.queue, queued: st.queued },
+                fn(qs, imp) => {
+                  resolveImportCandidatesWithStd(stdRoot, curPath, imp).fold(qs, fn(qs2, dep) => {
+                      if qs2.queued.has(dep) {
+                        qs2
+                      } else {
+                        { queue: qs2.queue.push(dep), queued: qs2.queued.set(dep, true) }
+                      }
                   })
-              })
-              hdr.importDecls.each(fn(id) => {
+                }
+              )
+              let cAfterImpWits = hdr.importDecls.fold(readStep.cache, fn(cAcc, id) => {
                   let spec = id.fromSpec
                   if isWitSpec(spec) {
                     let base = stripWitFragment(spec)
                     if base.endsWith(".wit") {
-                      resolveWitCandidatesWithStd(stdRoot, curPath, base).each(fn(wp) => {
-                          if !cache.has(wp) {
-                            cache = cache.set(wp, Fs.tryReadFile(wp))
-                          } else { () }
+                      resolveWitCandidatesWithStd(stdRoot, curPath, base).fold(cAcc, fn(cAcc2, wp) => {
+                          if cAcc2.has(wp) { cAcc2 } else { cAcc2.set(wp, readFn(wp)) }
                       })
-                    } else { () }
-                  } else { () }
+                    } else {
+                      cAcc
+                    }
+                  } else {
+                    cAcc
+                  }
               })
-              match hdr.worldOpt {
+              let cFinal = match hdr.worldOpt {
+                None => cAfterImpWits,
                 Some(wd) => {
                   let base = stripWitFragment(wd.spec)
                   if base.endsWith(".wit") {
-                    resolveWitCandidatesWithStd(stdRoot, curPath, base).each(fn(wp) => {
-                        if !cache.has(wp) {
-                          cache = cache.set(wp, Fs.tryReadFile(wp))
-                        } else { () }
+                    resolveWitCandidatesWithStd(stdRoot, curPath, base).fold(cAfterImpWits, fn(cAcc2, wp) => {
+                        if cAcc2.has(wp) { cAcc2 } else { cAcc2.set(wp, readFn(wp)) }
                     })
-                  } else { () }
-                },
-                None => ()
+                  } else {
+                    cAfterImpWits
+                  }
+                }
               }
-            } else { () }
+              Next({ cache: cFinal, queue: qStep.queue, queued: qStep.queued, qHead: nextHead })
+            }
           }
         }
-        Next(())
       }
   })
-  cache
 }
 
 pub fn preloadVirtualHarnessDeps(
   stdRoot: String,
+  readFn: (String) -> Result<String, String>,
   initCache: Map<String, Result<String, String>>
-) -> Map<String, Result<String, String>> / { Fs } {
+) -> Map<String, Result<String, String>> {
   let vPath = "__rowa_harness_deps__.rowa"
   let vSrc = "world \"wasi:cli/command@0.3.0\"\nimport { Result(..), Display } from \"std\"\nimport { println, eprintln, monoNowNs } from \"std/wasi\"\n"
-  preloadFilesForEntry(stdRoot, vPath, [{ path: vPath, src: vSrc }], initCache)
+  preloadFilesForEntry(stdRoot, vPath, [{ path: vPath, src: vSrc }], readFn, initCache)
 }
