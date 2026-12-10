@@ -21,7 +21,7 @@ nix flake init -t github:langify-org/rowa#http-service
 
 nix develop
 
-# Developer workflow CLI (rowa: run, test & serve components on Wasmtime)
+# Developer workflow CLI (rowa: runs & serves components with only unhandled-effect capabilities)
 rowa run examples/showcase.rowa
 rowa test tests/unit
 rowa serve examples/http_service/server.rowa --addr 127.0.0.1:8080
@@ -38,26 +38,24 @@ rowac lsp
 
 ## Flake Integration
 
-Downstream repositories consume `rowa.lib.${system}` (`buildCliApp`, `buildHttpService`, `build`, `compose`, `buildTestSuite`, `mkDevShell`) directly from `flake.nix`. External packages in `deps` are assembled onto `ROWA_PATH` by Nix and shared across builds, `rowa`, and `rowac lsp` with zero custom manifest files.
+Downstream repositories consume `rowa.lib.${system}` (`build`, `compose`, `buildTestSuite`, `checkFmt`, `mkDevShell`) directly from `flake.nix` to produce standard, host-agnostic `.wasm` Components. External packages in `deps` are assembled onto `ROWA_PATH` by Nix and shared across builds, `rowa`, and `rowac lsp` with zero custom manifest files.
 
 ```nix
 {
   inputs.rowa.url = "github:langify-org/rowa";
   inputs.nixpkgs.follows = "rowa/nixpkgs";
 
-  outputs = { rowa, nixpkgs, ... }:
+  outputs = { rowa, ... }:
     let
       system = "x86_64-linux";
       rowaLib = rowa.lib.${system};
       deps = { /* my-lib = inputs.my-lib; */ };
     in {
-      packages.${system}.default = rowaLib.buildHttpService {
-        name = "my-service";
+      packages.${system}.default = rowaLib.build {
+        name = "my-app";
         src = ./.;
-        entry = "src/server.rowa";
+        entry = "src/main.rowa";
         inherit deps;
-        addr = "127.0.0.1:8080";
-        dirs = [ ];
       };
       devShells.${system}.default = rowaLib.mkDevShell { inherit deps; };
     };

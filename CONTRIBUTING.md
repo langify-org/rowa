@@ -14,7 +14,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── docs/                         # Domain philosophies and trust boundary (language/{model,data,typing}, stdlib, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
-├── src/                          # Self-hosted compiler, linker, and tooling (27 modules, Layer 0 -> Layer 7 unidirectional DAG)
+├── src/                          # Self-hosted compiler, linker, and tooling (28 modules, Layer 0 -> Layer 7 unidirectional DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag effect, demangler
 │   ├── frontend/                 # Layer 1: Surface AST, shared lexer primitives, parser
 │   │   ├── syntax.rowa
@@ -46,8 +46,9 @@ Repository architecture, development workflow, and self-hosting verification gui
 │   │   └── world.rowa            #   WASI 0.3 Component Model top-level builder
 │   ├── tools/                    # Layer 6: Developer tooling
 │   │   ├── fmt.rowa              #   Comment-preserving, idempotent formatter (`rowac fmt`)
-│   │   └── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
-│   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` entrypoint
+│   │   ├── lsp.rowa              #   LSP 3.17 server (`rowac lsp`)
+│   │   └── runner.rowa           #   `HostExec` effect and unhandled-WIT-import capability planner (`rowa`)
+│   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` entrypoint (`rowac` & `rowa`)
 ├── std/                          # Pure-Rowa standard library over 48 single-use Wasm primitives (unidirectional DAG + on-demand loading)
 │   ├── mod.rowa                  #   "std" re-export entrypoint
 │   ├── trait/                    #   Layer 1: Core trait contracts (`cmp.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Display`, `Debug`)

@@ -10,13 +10,21 @@ import { allStdIntrinsicNames } from "../../src/infer/engine.rowa"
 import {
   normalizePath,
   witDepsDirForStd,
+  loadWasiWitRegistry,
   loadAndInferEntryWithStd,
   Fs
 } from "../../src/wit/loader.rowa"
 import { lowerToCore } from "../../src/core/lower.rowa"
 import { compileProgramToWasm } from "../../src/codegen/emit.rowa"
+import { composeComponentBytes } from "../../src/codegen/compose.rowa"
 import { compileComponentToWasm } from "../../src/codegen/world.rowa"
 import { formatRowaSource } from "../../src/tools/fmt.rowa"
+import {
+  HostExec,
+  inferComponentWasiCaps,
+  scheduleComponentRun,
+  scheduleComponentServe
+} from "../../src/tools/runner.rowa"
 
 // tests/compiler/soundness.rowa — In-Memory Effect-Mocked Compiler Soundness & Negative Verification Suite
 //
@@ -288,6 +296,103 @@ fn hasMangledModuleIdent(s: String) -> Bool / {} {
       } else { () }
   })
   found
+}
+
+fn verifyHostExecCapabilityPlanner(base: Map<String, Result<String, String>>) -> Unit {
+  let argsOnlyCliWasm = buildVirtualFiles(base, [(
+        "args_only_cli.rowa",
+        "world \"wasi:cli/command@0.3.0\"\nimport { Opt(..), Result(..) } from \"std\"\nimport { getArgs, println, getEnvVar } from \"std/wasi\"\nimport { Environment, Run } from \"wasi:cli@0.3.0\"\nfn mockedEnv() -> Opt<String> / {} {\n  handle { getEnvVar(\"SECRET\") } with {\n    Environment.getEnvironment() => resume([]),\n    Environment.getArguments() => resume([]),\n    Environment.getInitialCwd() => resume(None)\n  }\n}\npub impl Run {\n  fn run() -> Result<Unit, Unit> {\n    let a = getArgs()\n    let _ = mockedEnv()\n    println(`${a.len()}`)\n    Ok(())\n  }\n}\n"
+    )], "args_only_cli.rowa").orFail()
+  let mut capturedArgsOnly: Array<String> = []
+  let argsOnlyPlanRes = handle {
+    scheduleComponentRun("args_only_cli.rowa", argsOnlyCliWasm, "/tmp/args_only.wasm", Some("/work"), [], [], ["hello world"])
+  } with {
+    HostExec.exec(prog, execArgs) => {
+      capturedArgsOnly = [prog].concat(execArgs)
+      resume(())
+    }
+  }
+  let _ = argsOnlyPlanRes.orFail()
+  if capturedArgsOnly[0] != "wasmtime" ||
+  capturedArgsOnly.contains("--dir=.") ||
+  capturedArgsOnly.contains("--dir=/") ||
+  capturedArgsOnly.contains("inherit-env=y") ||
+  capturedArgsOnly.contains("http=y") ||
+  capturedArgsOnly.contains("inherit-network=y") ||
+  capturedArgsOnly[capturedArgsOnly.len() - 1] != "hello world" {
+    Fail.fail(`4zr-1: unexpected capability grant for args-only/mocked CLI: ${String.join(capturedArgsOnly, " ")}`)
+  } else { () }
+
+  let fsEnvCliWasm = buildVirtualFiles(base, [(
+        "fs_env_cli.rowa",
+        "world \"wasi:cli/command@0.3.0\"\nimport { Result(..) } from \"std\"\nimport { getEnvVar, readFile } from \"std/wasi\"\nimport { Run } from \"wasi:cli@0.3.0\"\npub impl Run {\n  fn run() -> Result<Unit, Unit> {\n    let _ = getEnvVar(\"APP_ENV\")\n    let _ = readFile(\"local.txt\")\n    Ok(())\n  }\n}\n"
+    )], "fs_env_cli.rowa").orFail()
+  let mut capturedFsEnv: Array<String> = []
+  let fsEnvPlanRes = handle {
+    scheduleComponentRun("fs_env_cli.rowa", fsEnvCliWasm, "/tmp/fs_env.wasm", Some("/work"), [], [], [])
+  } with {
+    HostExec.exec(prog, execArgs) => {
+      capturedFsEnv = [prog].concat(execArgs)
+      resume(())
+    }
+  }
+  let _ = fsEnvPlanRes.orFail()
+  if !capturedFsEnv.contains("--dir=.") ||
+  !capturedFsEnv.contains("cwd=/work") ||
+  !capturedFsEnv.contains("inherit-env=y") ||
+  capturedFsEnv.contains("--dir=/") ||
+  capturedFsEnv.contains("http=y") ||
+  capturedFsEnv.contains("inherit-network=y") {
+    Fail.fail(`4zr-2: expected exact fs+env capabilities without root/network, got: ${String.join(capturedFsEnv, " ")}`)
+  } else { () }
+
+  let pureHttpSrvWasm = buildVirtualFiles(base, [(
+        "pure_http_srv.rowa",
+        "world \"wasi:http/service@0.3.0\"\nimport { Result(..) } from \"std\"\nimport { specText, intoWasiResponse } from \"std/wasi/http\"\nimport { Request, Response, ErrorCode } from \"wasi:http/types@0.3.0\"\nimport { Handler } from \"wasi:http/handler@0.3.0\"\npub impl Handler {\n  fn handle_(req: Request) -> Result<Response, ErrorCode> {\n    req.drop()\n    intoWasiResponse(specText(200, \"ok\"))\n  }\n}\n"
+    )], "pure_http_srv.rowa").orFail()
+  let mut capturedSrv: Array<String> = []
+  let srvPlanRes = handle {
+    scheduleComponentServe("pure_http_srv.rowa", pureHttpSrvWasm, "/tmp/srv.wasm", Some("/work"), [], [], "127.0.0.1:9090", [])
+  } with {
+    HostExec.exec(prog, execArgs) => {
+      capturedSrv = [prog].concat(execArgs)
+      resume(())
+    }
+  }
+  let _ = srvPlanRes.orFail()
+  if !capturedSrv.contains("cli=y") ||
+  capturedSrv.contains("http=y") ||
+  capturedSrv.contains("--dir=.") ||
+  capturedSrv.contains("inherit-env=y") ||
+  capturedSrv.contains("inherit-network=y") ||
+  !capturedSrv.contains("127.0.0.1:9090") {
+    Fail.fail(`4zr-3: expected pure HTTP service to omit http-client/fs/env/network authorities, got: ${String.join(capturedSrv, " ")}`)
+  } else { () }
+
+  let rndConsumerWasm = buildVirtualFiles(base, [(
+        "rnd_consumer.rowa",
+        "world \"wasi:cli/command@0.3.0\"\nimport { Result(..) } from \"std\"\nimport { Random } from \"wasi:random@0.3.0\"\nimport { Run } from \"wasi:cli@0.3.0\"\npub impl Run {\n  fn run() -> Result<Unit, Unit> {\n    let _ = Random.getRandomU64()\n    Ok(())\n  }\n}\n"
+    )], "rnd_consumer.rowa").orFail()
+  let rndProviderWasm = buildVirtualFiles(base, [
+      ("rnd_mock.wit", "package demo:rndmock@0.1.0;\nworld provider {\n  export wasi:random/random@0.3.0;\n}\n"),
+      ("rnd_provider.rowa", "world \"./rnd_mock.wit\"\nimport { Random } from \"wasi:random@0.3.0\"\npub impl Random {\n  fn getRandomU64() -> Int64 / {} { 7L }\n  fn getRandomBytes(len: Int64) -> Bytes / {} { Bytes.tabulate(len.toInt(), fn(_) => 7) }\n}\n")
+    ], "rnd_provider.rowa").orFail()
+  let preComposeCaps = inferComponentWasiCaps("rnd_consumer", rndConsumerWasm).orFail()
+  let composedRndRes = handle {
+    let reg = handle {
+      loadWasiWitRegistry("std")
+    } with {
+      Fs.tryReadFile(p) => resume(lookupVirtual(base, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+    Ok(composeComponentBytes(reg, "rnd_consumer", rndConsumerWasm, "rnd_provider", rndProviderWasm))
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+  let postComposeCaps = inferComponentWasiCaps("rnd_composed", composedRndRes.orFail().bytes).orFail()
+  if !preComposeCaps.cli || postComposeCaps.cli {
+    Fail.fail("4zr-4: expected component composition to discharge wasi:random host authority")
+  } else { () }
 }
 
 fn runAllCompilerSoundnessChecks() -> Unit {
@@ -700,6 +805,9 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`4zq-3: expected virtual ROWA_PATH package + WIT check to succeed, got:\n${e}`)
   }
 
+  // 4zr. `HostExec` algebraic effect & unhandled-WIT-import least-privilege Wasmtime capability planner
+  verifyHostExecCapabilityPlanner(base)
+
   // Post-formatter full typecheck with `std`
   let messy = "import {Eq,Opt} from \"std\"\ntype alias Pair = { x: Int, y: Int }\ntype Tag [ A | B(Int) ]\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { let {x,..}={x:n>>>1,y:2}; let _ = #ok(Tag.A); if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; x + xs.len() + m } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
@@ -708,7 +816,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 80 negative soundness, module encapsulation, ROWA_PATH, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 84 negative soundness, module encapsulation, ROWA_PATH, HostExec capability, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {

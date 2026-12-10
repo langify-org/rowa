@@ -21,26 +21,21 @@
         pkgs:
         let
           rowaLib = import ./nix/lib.nix { inherit pkgs lib; };
-          mkRowac = import ./nix/rowac.nix { inherit pkgs lib rowaLib; };
+          mkRowac = import ./nix/rowac.nix { inherit pkgs rowaLib; };
           mkRowa = import ./nix/rowa.nix { inherit pkgs rowaLib; };
-
-          rowacDev = mkRowac {
-            defaultWasm = ./bootstrap/rowac.wasm;
-            defaultStd = sources.stdOnlySrc;
-            allowWorktreeOverride = true;
-          };
-          rowaDev = mkRowa { rowac = rowacDev; };
-
-          rowacExt = mkRowac {
-            defaultWasm = ./bootstrap/rowac.wasm;
-            defaultStd = sources.stdOnlySrc;
-            allowWorktreeOverride = false;
-          };
-          rowaExt = mkRowa { rowac = rowacExt; };
 
           seedTc = rowaLib.mkToolchain {
             compilerWasm = ./bootstrap/rowac.wasm;
             stdDir = sources.stdOnlySrc;
+          };
+
+          rowac = mkRowac {
+            inherit (seedTc) compilerCwasm;
+            defaultStd = sources.stdOnlySrc;
+          };
+          rowa = mkRowa {
+            cliCwasm = seedTc.compilerCwasm;
+            defaultStd = sources.stdOnlySrc;
           };
 
           mkDevShell =
@@ -52,8 +47,8 @@
             pkgs.mkShell (
               {
                 packages = [
-                  rowaExt
-                  rowacExt
+                  rowa
+                  rowac
                   pkgs.wasmtime
                   pkgs.wasm-tools
                 ] ++ packages;
@@ -73,6 +68,11 @@
               ;
           };
 
+          stage2Rowa = mkRowa {
+            cliCwasm = stagesPkg.stage2Tc.compilerCwasm;
+            defaultStd = sources.stdOnlySrc;
+          };
+
           checks = import ./nix/checks.nix {
             inherit
               pkgs
@@ -80,6 +80,7 @@
               sources
               rowaLib
               seedTc
+              stage2Rowa
               ;
             inherit (stagesPkg) stage2Tc stages;
           };
@@ -102,14 +103,20 @@
         in
         {
           lib = seedTc // {
-            inherit (rowaLib) compileCwasm mkRowaPath mkToolchain;
+            inherit (rowaLib)
+              wasmOpt
+              wasmFlags
+              coreFlags
+              compileCwasm
+              mkRowaPath
+              mkToolchain
+              ;
             inherit mkDevShell;
           };
 
           packages = {
-            default = rowaExt;
-            rowa = rowaExt;
-            rowac = rowacExt;
+            default = rowa;
+            inherit rowa rowac;
             inherit (stagesPkg) stages;
           };
 
@@ -118,17 +125,17 @@
           apps = {
             default = {
               type = "app";
-              program = lib.getExe rowaExt;
-              meta.description = "Rowa developer workflow CLI (WASI 0.3 runner, test runner, HTTP server & compiler driver)";
+              program = lib.getExe rowa;
+              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner, test runner, HTTP server & compiler driver)";
             };
             rowa = {
               type = "app";
-              program = lib.getExe rowaExt;
+              program = lib.getExe rowa;
               meta.description = "Rowa developer workflow CLI (run, test, serve, check, build, compose, fmt, lsp)";
             };
             rowac = {
               type = "app";
-              program = lib.getExe rowacExt;
+              program = lib.getExe rowac;
               meta.description = "Pure Rowa WASI 0.3 compiler, component linker, formatter, and LSP server";
             };
             promote = {
@@ -145,8 +152,8 @@
 
           devShells.default = pkgs.mkShell {
             packages = [
-              rowaDev
-              rowacDev
+              rowa
+              rowac
               pkgs.lean4
               pkgs.wasmtime
               pkgs.wasm-tools
@@ -170,7 +177,7 @@
       templates = {
         default = {
           path = ./templates/default;
-          description = "Rowa WASI 0.3 CLI application and unit test suite";
+          description = "Rowa WASI 0.3 CLI component and unit test suite";
         };
         http-service = {
           path = ./templates/http-service;

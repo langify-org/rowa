@@ -6,6 +6,7 @@
   rowaLib,
   seedTc,
   stage2Tc,
+  stage2Rowa,
   stages,
 }:
 let
@@ -498,40 +499,32 @@ let
     }
   );
 
-  httpServerApp = stage2Tc.buildHttpService {
-    name = "rowa-http-server";
-    wasm = httpServerWasm;
-    addr = "127.0.0.1:18080";
-  };
-  httpComposedApp = stage2Tc.buildHttpService {
-    name = "rowa-http-composed";
-    wasm = httpComposedWasm;
-    addr = "127.0.0.1:18081";
-  };
+  httpServerCwasm = rowaLib.compileCwasm "http-server" httpServerWasm;
+  httpComposedCwasm = rowaLib.compileCwasm "http-composed" httpComposedWasm;
 
-  # End-to-end downstream Flake consumer & external `ROWA_PATH` x `linkFarm` verification
-  extPkgSrc = pkgs.runCommand "rowa-ext-pkg-src" { } ''
-    mkdir -p "$out/src"
-    cat > "$out/src/mod.rowa" <<'EOF'
-    pub fn banner(topic: String) -> String / {} {
-      `[ext:''${topic}]`
-    }
-    EOF
-    cat > "$out/src/extra.rowa" <<'EOF'
-    pub fn mulTag(n: Int) -> Int / {} {
-      n * 3
-    }
-    EOF
-    cat > "$out/src/ping.wit" <<'EOF'
-    package demo:ext@0.1.0;
-    interface ping {
-      echo-num: func(x: s32) -> s32;
-    }
-    EOF
-  '';
-  downstreamConsumerSrc = pkgs.runCommand "rowa-downstream-consumer-src" { } ''
-    mkdir -p "$out/src"
-    cat > "$out/src/main.rowa" <<'EOF'
+  # End-to-end downstream Flake consumer, `ROWA_PATH`, and `HostExec` `rowa` CLI verification
+  extPkgSrc = pkgs.symlinkJoin {
+    name = "rowa-ext-pkg-src";
+    paths = [
+      (pkgs.writeTextDir "src/mod.rowa" ''
+        pub fn banner(topic: String) -> String / {} {
+          `[ext:''${topic}]`
+        }
+      '')
+      (pkgs.writeTextDir "src/extra.rowa" ''
+        pub fn mulTag(n: Int) -> Int / {} {
+          n * 3
+        }
+      '')
+      (pkgs.writeTextDir "src/ping.wit" ''
+        package demo:ext@0.1.0;
+        interface ping {
+          echo-num: func(x: s32) -> s32;
+        }
+      '')
+    ];
+  };
+  downstreamConsumerSrc = pkgs.writeTextDir "src/main.rowa" ''
     world "wasi:cli/command@0.3.0"
 
     import { Result(..) } from "std"
@@ -557,9 +550,8 @@ let
         Ok(())
       }
     }
-    EOF
   '';
-  downstreamCliApp = stage2Tc.buildCliApp {
+  downstreamWasm = stage2Tc.build {
     name = "downstream-cli";
     src = downstreamConsumerSrc;
     entry = "src/main.rowa";
@@ -567,7 +559,7 @@ let
       ext-lib = extPkgSrc;
     };
   };
-  tplDefaultApp = stage2Tc.buildCliApp {
+  tplDefaultWasm = stage2Tc.build {
     name = "tpl-default-app";
     src = sources.templatesDefaultSrc;
     entry = "src/main.rowa";
@@ -579,11 +571,10 @@ let
       src = sources.templatesDefaultSrc;
     };
   };
-  tplHttpApp = stage2Tc.buildHttpService {
+  tplHttpWasm = stage2Tc.build {
     name = "tpl-http-service";
     src = sources.templatesHttpSrc;
     entry = "src/server.rowa";
-    addr = "127.0.0.1:18089";
   };
   tplHttpTests = stage2Tc.runComponent {
     name = "tpl-http-tests";
@@ -608,7 +599,7 @@ let
     captureStdout = true;
   };
   lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
-    ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=/ --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
+    ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=${sources.lspSrc} --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
   # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
   certifyMaxGap = 0;
@@ -617,6 +608,10 @@ in
   seed = seedTc.runComponent {
     name = "rowa-check-seed";
     wasm = seedJudgeWasm;
+    dirs = [
+      "${sources.judgeSrc}/bootstrap"
+      "${stages}"
+    ];
     args = [
       "check"
       "${sources.judgeSrc}/bootstrap"
@@ -646,21 +641,15 @@ in
       lines = map (
         c:
         let
-          isBool = c.isBool or false;
           fnArg = lib.escapeShellArg c.export;
-          expArg = lib.escapeShellArg c.expected;
-          normWasm =
-            if isBool then
-              "if [ \"$wasmRaw\" = \"1\" ]; then wasmOut=true; elif [ \"$wasmRaw\" = \"0\" ]; then wasmOut=false; else wasmOut=\"$wasmRaw\"; fi"
-            else
-              "wasmOut=\"$wasmRaw\"";
+          expLean = lib.escapeShellArg c.expected;
+          expWasm = lib.escapeShellArg (
+            if (c.isBool or false) then (if c.expected == "true" then "1" else "0") else c.expected
+          );
         in
         ''
-          leanOut="$(${proofPkg}/bin/rowa-certify eval ${c.coreJson} ${fnArg})"
-          wasmRaw="$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.wasm} 2>/dev/null)"
-          ${normWasm}
-          test "$leanOut" = "$wasmOut"
-          test "$leanOut" = ${expArg}
+          test "$(${proofPkg}/bin/rowa-certify eval ${c.coreJson} ${fnArg})" = ${expLean}
+          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.wasm} 2>/dev/null)" = ${expWasm}
         ''
       ) conformanceCases;
     in
@@ -682,7 +671,6 @@ in
   unit = stage2Tc.runComponent {
     name = "rowa-check-unit";
     wasm = unitSuiteWasm;
-    src = sources.unitSrc;
     extraDeps = [ failingSuiteCheck ];
   };
 
@@ -706,8 +694,8 @@ in
   };
 
   http = pkgs.runCommand "rowa-check-http" { } ''
-    ${lib.getExe httpServerApp} >/dev/null 2>&1 &
-    ${lib.getExe httpComposedApp} >/dev/null 2>&1 &
+    ${wasmtimeBin} serve --allow-precompiled -S p3=y -S cli=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18080 ${httpServerCwasm} >/dev/null 2>&1 &
+    ${wasmtimeBin} serve --allow-precompiled -S p3=y -S cli=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18081 ${httpComposedCwasm} >/dev/null 2>&1 &
     ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} direct 127.0.0.1:18080
     ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} composed 127.0.0.1:18081
     touch "$out"
@@ -719,18 +707,20 @@ in
         deps = [
           tplDefaultTests
           tplHttpTests
-          tplHttpApp
+          tplHttpWasm
         ];
       }
       ''
-        test "$(${lib.getExe downstreamCliApp})" = "[ext:ok]:42:sandbox=true"
-        test "$(${lib.getExe tplDefaultApp} Flake)" = "Hello, Flake!"
+        test "$(${lib.getExe stage2Rowa} run ${downstreamWasm})" = "[ext:ok]:42:sandbox=true"
+        test "$(${lib.getExe stage2Rowa} run ${tplDefaultWasm} Flake)" = "Hello, Flake!"
+        test "$(cd ${sources.templatesDefaultSrc} && ${lib.getExe stage2Rowa} run src/main.rowa Live)" = "Hello, Live!"
         touch "$out"
       '';
 
   lsp = stage2Tc.runComponent {
     name = "rowa-check-lsp";
     wasm = lspStdioWasm;
+    dirs = [ builtins.storeDir ];
     args = [
       "verify-responses"
       "${sources.lspSrc}"

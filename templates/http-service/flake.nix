@@ -1,5 +1,5 @@
 {
-  description = "Rowa WASI 0.3 HTTP service";
+  description = "Rowa WASI 0.3 HTTP service component";
 
   inputs = {
     rowa.url = "github:langify-org/rowa";
@@ -26,13 +26,7 @@
           deps = { };
         in
         {
-          default = rowaLib.buildHttpService {
-            name = "service";
-            inherit src deps;
-            entry = "src/server.rowa";
-            addr = "127.0.0.1:8080";
-          };
-          wasm = rowaLib.build {
+          default = rowaLib.build {
             name = "service";
             inherit src deps;
             entry = "src/server.rowa";

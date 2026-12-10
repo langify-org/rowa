@@ -1065,14 +1065,16 @@ pub fn collectCompReachability(cprog: CoreProgram, rootExportFnNames: Array<Stri
   runSt(fn() => {
       let freshCounter = refNew(0)
       let mut visited: Map<String, Bool> = Map.empty()
-      let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row> }> = rootExportFnNames.map(fn(nm) => {
+      let mut seenSpec: Map<String, Bool> = Map.empty()
+      let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>, depth: Map<String, Int> }> = rootExportFnNames.map(fn(nm) => {
           match fMap.get(nm) {
             Some(d) => {
               fnName: nm,
               tyArgs: d.tyVars.map(fn(_) => TUnit),
-              rowArgs: d.rowVars.map(fn(_) => REmpty)
+              rowArgs: d.rowVars.map(fn(_) => REmpty),
+              depth: Map.empty()
             },
-            None => { fnName: nm, tyArgs: [], rowArgs: [] }
+            None => { fnName: nm, tyArgs: [], rowArgs: [], depth: Map.empty() }
           }
       })
       let mut qHead = 0
@@ -1090,7 +1092,9 @@ pub fn collectCompReachability(cprog: CoreProgram, rootExportFnNames: Array<Stri
             let closedTAs = item.tyArgs.map(closeTy)
             let closedRAs = item.rowArgs.map(closeRow)
             let keyParts = closedTAs.map(tyKey).concat(closedRAs.map(rowKey))
-            let vKey = `${item.fnName}<${String.join(keyParts, ",")}>`
+            let baseKey = `${item.fnName}<${String.join(keyParts, ",")}>`
+            let depthParts = item.depth.entries().filter(fn(kv) => kv.v > 0).map(fn(kv) => `${kv.k}:${kv.v}`)
+            let vKey = `${baseKey}|${String.join(depthParts, ",")}`
             if !visited.has(vKey) {
               visited = visited.set(vKey, true)
               match fMap.get(item.fnName) {
@@ -1099,24 +1103,32 @@ pub fn collectCompReachability(cprog: CoreProgram, rootExportFnNames: Array<Stri
                   let tm = zipSubstTyMap(decl.tyVars, closedTAs)
                   let rm = zipSubstRowMap(decl.rowVars, closedRAs)
                   let specBody = specializeCoreBody(iMap, freshCounter, tm, rm, decl.body)
-                  specBodies = specBodies.push(specBody)
-                  loop({ work: [specBody], ei: 0 }, fn(st) => {
+                  if !seenSpec.has(baseKey) {
+                    seenSpec = seenSpec.set(baseKey, true)
+                    specBodies = specBodies.push(specBody)
+                  } else { () }
+                  loop({ work: [{ expr: specBody, depth: item.depth }], ei: 0 }, fn(st) => {
                       if st.ei >= st.work.len() {
                         Done(())
                       } else {
-                        let curExpr = st.work[st.ei]
+                        let curItem = st.work[st.ei]
+                        let curExpr = curItem.expr
+                        let curDepth = curItem.depth
+                        let pushSame = fn(w: Array<{ expr: CoreExpr, depth: Map<String, Int> }>, e: CoreExpr) => w.push({ expr: e, depth: curDepth })
+                        let pushListSame = fn(w: Array<{ expr: CoreExpr, depth: Map<String, Int> }>, es: Array<CoreExpr>) => es.fold(w, fn(acc, e) => acc.push({ expr: e, depth: curDepth }))
                         let nextWork = match curExpr {
                           CLit(_) | CVar(_, _) | CMutGet(_, _) => st.work,
                           CTopFn(fnNm, tAs, rAs, _) => {
-                            queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs })
+                            queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs, depth: Map.empty() })
                             st.work
                           },
-                          CTraitCall(_, _, _, _, _, args, _, _) => st.work.concat(args),
+                          CTraitCall(_, _, _, _, _, args, _, _) => pushListSame(st.work, args),
                           CPerform(en, on, args, _) => {
-                            if !usedOps.any(fn(u) => u.effName == en && u.opName == on) {
+                            let d = match curDepth.get(en) { Some(n) => n, None => 0 }
+                            if d <= 0 && !usedOps.any(fn(u) => u.effName == en && u.opName == on) {
                               usedOps = usedOps.push({ effName: en, opName: on })
                             } else { () }
-                            st.work.concat(args)
+                            pushListSame(st.work, args)
                           },
                           CPrim(op, args, _) => {
                             match op {
@@ -1125,38 +1137,58 @@ pub fn collectCompReachability(cprog: CoreProgram, rootExportFnNames: Array<Stri
                               },
                               _ => ()
                             }
-                            st.work.concat(args)
+                            pushListSame(st.work, args)
                           },
-                          CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) | CLam(_, x, _, _) | CMask(_, x, _) => {
-                            st.work.push(x)
+                          CLam(_, x, _, _) => {
+                            st.work.push({ expr: x, depth: Map.empty() })
+                          },
+                          CMask(mEff, x, _) => {
+                            let prev = match curDepth.get(mEff) { Some(n) => n, None => 0 }
+                            let nextD = if prev > 1 { curDepth.set(mEff, prev - 1) } else { curDepth.remove(mEff) }
+                            st.work.push({ expr: x, depth: nextD })
+                          },
+                          CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) => {
+                            pushSame(st.work, x)
                           },
                           CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
-                            st.work.push(l).push(r)
+                            pushSame(pushSame(st.work, l), r)
                           },
                           CIf(c, tb, eb, _) => {
-                            st.work.push(c).push(tb).push(eb)
+                            pushSame(pushSame(pushSame(st.work, c), tb), eb)
                           },
                           CApp(f, args, _, _) => {
-                            st.work.push(f).concat(args)
+                            let wAfterF = match f {
+                              CTopFn(fnNm, tAs, rAs, _) => {
+                                queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs, depth: curDepth })
+                                st.work
+                              },
+                              _ => pushSame(st.work, f)
+                            }
+                            pushListSame(wAfterF, args)
                           },
                           CEnum(_, _, args, _) => {
-                            st.work.concat(args)
+                            pushListSame(st.work, args)
                           },
                           CRecLit(fs, _) => {
-                            fs.fold(st.work, fn(w, f) => w.push(f.expr))
+                            fs.fold(st.work, fn(w, f) => pushSame(w, f.expr))
                           },
                           CRecUpdate(b, fs, _) => {
-                            fs.fold(st.work.push(b), fn(w, f) => w.push(f.expr))
+                            fs.fold(pushSame(st.work, b), fn(w, f) => pushSame(w, f.expr))
                           },
                           CMatch(s, arms, _) => {
-                            arms.fold(st.work.push(s), fn(w, arm) => {
-                                let w1 = match arm.guard { Some(g) => w.push(g), None => w }
-                                w1.push(arm.body)
+                            arms.fold(pushSame(st.work, s), fn(w, arm) => {
+                                let w1 = match arm.guard { Some(g) => pushSame(w, g), None => w }
+                                pushSame(w1, arm.body)
                             })
                           },
-                          CHandle(_, b, cs, _, _) => {
-                            cs.fold(st.work.push(b), fn(w, cl) => {
-                                match cl { CClause(_, _, _, _, _, _, cb) => w.push(cb) }
+                          CHandle(hEffs, b, cs, _, _) => {
+                            let bodyDepth = hEffs.fold(curDepth, fn(d, eff) => {
+                                let prev = match d.get(eff) { Some(n) => n, None => 0 }
+                                d.set(eff, prev + 1)
+                            })
+                            let wWithBody = st.work.push({ expr: b, depth: bodyDepth })
+                            cs.fold(wWithBody, fn(w, cl) => {
+                                match cl { CClause(_, _, _, _, _, _, cb) => pushSame(w, cb) }
                             })
                           }
                         }

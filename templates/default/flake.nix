@@ -1,5 +1,5 @@
 {
-  description = "Rowa WASI 0.3 CLI application";
+  description = "Rowa WASI 0.3 CLI component";
 
   inputs = {
     rowa.url = "github:langify-org/rowa";
@@ -26,12 +26,7 @@
           deps = { };
         in
         {
-          default = rowaLib.buildCliApp {
-            name = "app";
-            inherit src deps;
-            entry = "src/main.rowa";
-          };
-          wasm = rowaLib.build {
+          default = rowaLib.build {
             name = "app";
             inherit src deps;
             entry = "src/main.rowa";

@@ -14,7 +14,7 @@
 ├── docs/                         # 領域別の設計思想と信頼境界 (language/{model,data,typing}, stdlib, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
-├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (27 モジュール, Layer 0 -> Layer 7 単方向 DAG)
+├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (28 モジュール, Layer 0 -> Layer 7 単方向 DAG)
 │   ├── diag.rowa                 # Layer 0: Span, Diag エフェクト, デマングラ
 │   ├── frontend/                 # Layer 1: 表面 AST・字句走査プリミティブ・構文解析
 │   │   ├── syntax.rowa
@@ -46,8 +46,9 @@
 │   │   └── world.rowa            #   WASI 0.3 Component Model トップレベルビルダ
 │   ├── tools/                    # Layer 6: 開発ツール
 │   │   ├── fmt.rowa              #   コメント保持・冪等フォーマッタ (`rowac fmt`)
-│   │   └── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
-│   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` エントリポイント
+│   │   ├── lsp.rowa              #   LSP 3.17 サーバ (`rowac lsp`)
+│   │   └── runner.rowa           #   `HostExec` エフェクトと未処理 WIT import 最小権限プランナ (`rowa`)
+│   └── cli.rowa                  # Layer 7: `world "wasi:cli/command@0.3.0"` エントリポイント (`rowac` / `rowa`)
 ├── std/                          # 単一利用 48 Wasm 命令上の純 Rowa 標準ライブラリ (単方向 DAG + オンデマンド読み込み)
 │   ├── mod.rowa                  #   "std" 再エクスポート入口
 │   ├── trait/                    #   Layer 1: 基本トレイト契約 (`cmp.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Display`, `Debug`)
