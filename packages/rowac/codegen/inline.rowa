@@ -1514,6 +1514,95 @@ fn tryInlineTinyLeafCall(
   }
 }
 
+fn argsMatchExactParams(params: Array<{ name: String, ty: Ty }>, args: Array<CoreExpr>) -> Bool / {} {
+  if params.len() != args.len() {
+    false
+  } else {
+    loop(0, fn(i) => {
+        if i >= params.len() {
+          Done(true)
+        } else {
+          match args[i] {
+            CVar(vn, _) => if vn == params[i].name { Next(i + 1) } else { Done(false) },
+            _ => Done(false)
+          }
+        }
+    })
+  }
+}
+
+fn isEmptyEffRow(r: Row) -> Bool / {} {
+  match r {
+    REmpty => true,
+    _ => false
+  }
+}
+
+fn extractDirectForwarderPrim(decl: CoreFnDecl) -> Opt<PrimOp> / {} {
+  if decl.constraints.len() != 0 || decl.rowVars.len() != 0 || !isEmptyEffRow(decl.effRow) {
+    None
+  } else {
+    match decl.body {
+      CPrim(pop, primArgs, _) => {
+        let isSimplePrim = match pop {
+          PArrLit(_) | PRunSt | PRunStArr | PRunStI8Arr | PAsyncScope => false,
+          _ => true
+        }
+        if isSimplePrim && argsMatchExactParams(decl.params, primArgs) {
+          Some(pop)
+        } else {
+          None
+        }
+      },
+      _ => None
+    }
+  }
+}
+
+fn tryInlinePrimForwarder(
+  fnMap: Map<String, CoreFnDecl>,
+  calleeName: String,
+  inlinedArgs: Array<LowExpr>,
+  retTy: Ty
+) -> Opt<LowExpr> {
+  match fnMap.get(calleeName) {
+    None => None,
+    Some(decl) => {
+      if decl.params.len() != inlinedArgs.len() {
+        None
+      } else {
+        match extractDirectForwarderPrim(decl) {
+          Some(pop) => Some(LOp(LPrim(pop), inlinedArgs, retTy)),
+          None => {
+            if decl.constraints.len() != 0 || decl.rowVars.len() != 0 || !isEmptyEffRow(decl.effRow) {
+              None
+            } else {
+              match decl.body {
+                CApp(CTopFn(innerName, _, _, _), callArgs, REmpty, _) => {
+                  if argsMatchExactParams(decl.params, callArgs) {
+                    match fnMap.get(innerName) {
+                      Some(innerDecl) => {
+                        match extractDirectForwarderPrim(innerDecl) {
+                          Some(pop2) => Some(LOp(LPrim(pop2), inlinedArgs, retTy)),
+                          None => None
+                        }
+                      },
+                      None => None
+                    }
+                  } else {
+                    None
+                  }
+                },
+                _ => None
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 fn inlineExpr(
   cpsSt: CpsState,
   fnMap: Map<String, CoreFnDecl>,
@@ -1564,12 +1653,17 @@ fn inlineExpr(
       let args1 = args.map(fn(a) => inlineExpr(cpsSt, fnMap, implMap, depth, a))
       match f {
         LTopFn(calleeName, cTyArgs, cRowArgs, _) => {
-          match tryInlineHigherOrderCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
-            Some(inlined) => inlined,
+          match tryInlinePrimForwarder(fnMap, calleeName, args1, retTy) {
+            Some(primFast) => primFast,
             None => {
-              match tryInlineTinyLeafCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
-                Some(leafInlined) => leafInlined,
-                None => LApp(f, args1, callEff, retTy)
+              match tryInlineHigherOrderCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
+                Some(inlined) => inlined,
+                None => {
+                  match tryInlineTinyLeafCall(cpsSt, fnMap, implMap, depth, calleeName, cTyArgs, cRowArgs, args1, callEff, retTy) {
+                    Some(leafInlined) => leafInlined,
+                    None => LApp(f, args1, callEff, retTy)
+                  }
+                }
               }
             }
           }

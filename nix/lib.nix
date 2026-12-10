@@ -77,17 +77,18 @@ let
           ${wasmToolsBin} validate --features all "$out"
         '';
 
-      # Lower a `.rowa` entrypoint to canonical Core IR JSON (`rowac dump-core`).
+      # Lower one or more `.rowa` entrypoints (sharing a single module DAG) to canonical Core IR JSON (`rowac dump-core`).
       dumpCore =
         {
           name,
           src,
-          entry,
+          entry ? "",
+          entries ? [ entry ],
           deps ? { },
         }:
         pkgs.runCommand "${name}.core.json" { } ''
           cd ${src}
-          ${runCompilerWithDeps deps "dump-core ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
+          ${runCompilerWithDeps deps "dump-core ${lib.escapeShellArgs entries} -o \"$out\""} >/dev/null
         '';
 
       # Link an ordered chain of WASI 0.3 components (`upstream -> ... -> downstream`) in Pure Rowa.
@@ -138,7 +139,8 @@ let
           touch "$out"
         '';
 
-      # Execute a WASI 0.3 component (precompiled to `.cwasm` by Nix) under explicit default-deny capabilities.
+      # Execute a WASI 0.3 component under explicit default-deny capabilities.
+      # Single-shot test components run directly without redundant `.cwasm` AOT derivations unless `precompile = true`.
       runComponent =
         {
           name,
@@ -152,10 +154,12 @@ let
           writableWorkdir ? false,
           captureStdout ? false,
           expectFailure ? false,
+          precompile ? false,
           extraDeps ? [ ],
         }:
         let
-          cwasm = compileCwasm name wasm;
+          targetBin = if precompile then compileCwasm name wasm else wasm;
+          precompFlag = lib.optionalString precompile "--allow-precompiled";
           envFlags = lib.concatStringsSep " " (
             lib.mapAttrsToList (k: v: "--env ${lib.escapeShellArg "${k}=${v}"}") env
           );
@@ -175,7 +179,7 @@ let
               "cd ${src}";
           redirect = if captureStdout then "> \"$out\"" else "";
           touchCmd = lib.optionalString (!captureStdout) "touch \"$out\"";
-          invoc = "${wasmtimeBin} run --allow-precompiled -S p3=y ${httpFlag} ${netFlag} ${wasmFlags} ${dirFlags} ${envFlags} ${cwasm} ${lib.escapeShellArgs args} ${redirect}";
+          invoc = "${wasmtimeBin} run ${precompFlag} -S p3=y ${httpFlag} ${netFlag} ${wasmFlags} ${dirFlags} ${envFlags} ${targetBin} ${lib.escapeShellArgs args} ${redirect}";
         in
         pkgs.runCommand name { deps = extraDeps; } ''
           ${cdCmd}

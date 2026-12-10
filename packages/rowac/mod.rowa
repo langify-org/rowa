@@ -5,8 +5,13 @@ import {
   formatTEffectSignature,
   TProgram
 } from "./infer/types.rowa"
-import { ensureWitFileInRegistry } from "./wit/loader.rowa"
-import { lowerToCore, coreProgramToJson } from "./core/lower.rowa"
+import {
+  ensureWitFileInRegistry,
+  loadAndInferEntryWithStdCache,
+  loadAndInferMultiWithStd,
+  buildStdInferCacheWithStd
+} from "./wit/loader.rowa"
+import { lowerToCore, coreProgramToJsonStr } from "./core/lower.rowa"
 import { isExportablePubFn, compileProgramToWasm } from "./codegen/emit.rowa"
 import { compileComponentToWasm } from "./codegen/world.rowa"
 
@@ -24,6 +29,8 @@ pub import { parseProgramAt, parseModuleHeaderQuiet } from "./frontend/parser.ro
 pub import { allStdIntrinsicNames } from "./infer/engine.rowa"
 pub import {
   Fs,
+  StdInferCache,
+  emptyStdInferCache,
   isWitSpec,
   normalizePath,
   witDepsDirForStd,
@@ -31,6 +38,7 @@ pub import {
   resolveStdRoot,
   cacheLookupRead,
   preloadFilesForEntry,
+  preloadFilesForEntries,
   preloadVirtualHarnessDeps,
   loadWasiWitRegistry,
   loadAndInferEntryWithStd
@@ -137,15 +145,60 @@ fn formatRootDecls(root: TProgram) -> String / {} {
   String.join(enumLines.concat(effLines.concat(fnLines)), "\n")
 }
 
-pub fn pureCheckWithCache(
+pub fn pureBuildStdInferCache(
+  stdRoot: String,
+  pureStdEntries: Array<String>,
+  cache: Map<String, Result<String, String>>
+) -> Result<StdInferCache, String> / {} {
+  handle {
+    handle {
+      Ok(buildStdInferCacheWithStd(stdRoot, pureStdEntries))
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureCheckWithStdCache(
+  stdCache: StdInferCache,
   stdRoot: String,
   inPath: String,
   cache: Map<String, Result<String, String>>
 ) -> Result<String, String> / {} {
   handle {
     handle {
-      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let res = loadAndInferEntryWithStdCache(stdCache, stdRoot, inPath)
       Ok(formatRootDecls(res.root))
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureCheckWithCache(
+  stdRoot: String,
+  inPath: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<String, String> / {} {
+  pureCheckWithStdCache(emptyStdInferCache(), stdRoot, inPath, cache)
+}
+
+pub fn pureDumpCoreMultiWithCache(
+  stdRoot: String,
+  inPaths: Array<String>,
+  cache: Map<String, Result<String, String>>
+) -> Result<String, String> / {} {
+  handle {
+    handle {
+      let linked = loadAndInferMultiWithStd(stdRoot, inPaths)
+      let cprog = lowerToCore(linked)
+      Ok(coreProgramToJsonStr(cprog))
     } with {
       Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
       Fs.tryWriteBytes(_, _) => resume(Ok(()))
@@ -160,29 +213,18 @@ pub fn pureDumpCoreWithCache(
   inPath: String,
   cache: Map<String, Result<String, String>>
 ) -> Result<String, String> / {} {
-  handle {
-    handle {
-      let res = loadAndInferEntryWithStd(stdRoot, inPath)
-      let cprog = lowerToCore(res.linked)
-      let jsonStr = `${coreProgramToJson(cprog)}`
-      Ok(jsonStr)
-    } with {
-      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
-      Fs.tryWriteBytes(_, _) => resume(Ok(()))
-    }
-  } with {
-    Diag.raise(msg) => Err(msg)
-  }
+  pureDumpCoreMultiWithCache(stdRoot, [inPath], cache)
 }
 
-pub fn pureBuildWithCache(
+pub fn pureBuildWithStdCache(
+  stdCache: StdInferCache,
   stdRoot: String,
   inPath: String,
   cache: Map<String, Result<String, String>>
 ) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
   handle {
     handle {
-      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let res = loadAndInferEntryWithStdCache(stdCache, stdRoot, inPath)
       let cprog = lowerToCore(res.linked)
       let built = match res.worldOpt {
         Some(world) => {
@@ -204,6 +246,14 @@ pub fn pureBuildWithCache(
   } with {
     Diag.raise(msg) => Err(msg)
   }
+}
+
+pub fn pureBuildWithCache(
+  stdRoot: String,
+  inPath: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
+  pureBuildWithStdCache(emptyStdInferCache(), stdRoot, inPath, cache)
 }
 
 pub fn pureComposeComponents(

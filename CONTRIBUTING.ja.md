@@ -72,7 +72,7 @@
 
 - `rowac check packages/rowac/main.rowa`: 純コンパイラ全体の型・エフェクト検査
 - `rowac check packages/rowa/main.rowa`: ランナー CLI の型・エフェクト検査
-- `rowac dump-core <entry.rowa> [-o <out.json>]`: 正規 Core IR の決定論的 JSON 出力
+- `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: 正規 Core IR の決定論的 JSON 出力（複数指定時は共有モジュール DAG を 1 回のみ展開）
 - `rowa test tests/unit`: 言語・標準ライブラリ単体テストの実行（個別指定は `tests/unit/<file>.rowa`）
 - `rowa test tests/compiler`: 構造・思想規約（`arch.rowa`）および否定型・エフェクト・線形性・境界・フォーマッタ検査の実行
 - `rowac fmt`: リポジトリ内全 `.rowa` ソースの冪等整形

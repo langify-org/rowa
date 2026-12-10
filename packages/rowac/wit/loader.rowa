@@ -439,21 +439,23 @@ fn renameEffRowOpt(
   }
 }
 
-fn mangleModuleSymbols(
+fn mangleModuleSymbolsEx(
   modIdx: Int,
   onlyColliding: Bool,
+  mangleAllLocals: Bool,
+  keepPubFnNames: Array<String>,
   usedEnums: Array<TEnumInfo>,
   usedEffs: Array<TEffectInfo>,
   usedFns: Array<TFnDecl>,
   prog: Program
-) -> Program {
+) -> { prog: Program, origPubFnNames: Map<String, String> } {
   let idxStr = `${modIdx}`
   let tyRen0 = prog.typeAliases.fold(Map.empty(), fn(m, a) => {
-      if !a.isPub && !onlyColliding { m.set(a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
+      if (mangleAllLocals || !a.isPub) && !onlyColliding { m.set(a.name, "__T" ++ idxStr ++ "_" ++ a.name) } else { m }
   })
   let enumMangle = prog.enums.fold({ tyRen: tyRen0, ctorRen: Map.empty() }, fn(acc, ed) => {
       let collides = !onlyColliding || usedEnums.any(fn(ex) => ex.name == ed.name)
-      if !ed.isPub && collides {
+      if (mangleAllLocals || !ed.isPub) && collides {
         let tr1 = acc.tyRen.set(ed.name, "__N" ++ idxStr ++ "_" ++ ed.name)
         let cr1 = ed.ctors.fold(acc.ctorRen, fn(cm, c) => cm.set(c.name, "__C" ++ idxStr ++ "_" ++ c.name))
         { tyRen: tr1, ctorRen: cr1 }
@@ -462,7 +464,7 @@ fn mangleModuleSymbols(
       }
   })
   let traitMangle = prog.traits.fold({ tyRen: enumMangle.tyRen, effRen: Map.empty() }, fn(acc, td) => {
-      if !td.isPub && !onlyColliding {
+      if (mangleAllLocals || !td.isPub) && !onlyColliding {
         let mangled = "__Tr" ++ idxStr ++ "_" ++ td.name
         { tyRen: acc.tyRen.set(td.name, mangled), effRen: acc.effRen.set(td.name, mangled) }
       } else {
@@ -473,12 +475,21 @@ fn mangleModuleSymbols(
   let ctorRen = enumMangle.ctorRen
   let effRen = prog.effects.fold(traitMangle.effRen, fn(m, e) => {
       let collides = !onlyColliding || usedEffs.any(fn(ex) => ex.name == e.name)
-      if !e.isPub && collides { m.set(e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
+      if (mangleAllLocals || !e.isPub) && collides { m.set(e.name, "__E" ++ idxStr ++ "_" ++ e.name) } else { m }
   })
-  let fnRen = prog.fns.fold(Map.empty(), fn(m, f) => {
-      let collides = !onlyColliding || usedFns.any(fn(ex) => ex.name == f.name)
-      if !f.isPub && collides { m.set(f.name, "__m" ++ idxStr ++ "_" ++ f.name) } else { m }
+  let fnMangle = prog.fns.fold({ fnRen: Map.empty(), origPub: Map.empty() }, fn(acc, f) => {
+      let existsInUsed = usedFns.any(fn(ex) => ex.name == f.name)
+      let collides = !onlyColliding || existsInUsed
+      let shouldManglePub = f.isPub && !keepPubFnNames.contains(f.name) && (mangleAllLocals || (existsInUsed && !onlyColliding))
+      if (!f.isPub && collides) || shouldManglePub {
+        let mangled = "__m" ++ idxStr ++ "_" ++ f.name
+        let orig1 = if f.isPub { acc.origPub.set(mangled, f.name) } else { acc.origPub }
+        { fnRen: acc.fnRen.set(f.name, mangled), origPub: orig1 }
+      } else {
+        acc
+      }
   })
+  let fnRen = fnMangle.fnRen
 
   let aliases1 = prog.typeAliases.map(fn(a) => {
       { ...a, name: tyRen.getOr(a.name, a.name), body: renameTyExpr(tyRen, effRen, a.body) }
@@ -563,7 +574,10 @@ fn mangleModuleSymbols(
       }
   })
 
-  { ...prog, typeAliases: aliases1, enums: enums1, effects: effects1, traits: traits1, impls: impls1, fns: fns1 }
+  {
+    prog: { ...prog, typeAliases: aliases1, enums: enums1, effects: effects1, traits: traits1, impls: impls1, fns: fns1 },
+    origPubFnNames: fnMangle.origPub
+  }
 }
 
 // --- WIT & Explicit Import Elaboration + DAG Module Loader ---
@@ -1564,7 +1578,24 @@ fn checkWorldSoundnessOnRoot(
   })
 }
 
-fn visitDepsLoop(
+pub type alias CachedStdModule = {
+  loaded: LoadedModule,
+  tprog: TProgram,
+  iface: ModuleInterface
+}
+
+pub type alias StdInferCache = {
+  mods: Map<String, CachedStdModule>,
+  modCount: Int,
+  nextId: Int
+}
+
+pub fn emptyStdInferCache() -> StdInferCache / {} {
+  { mods: Map.empty(), modCount: 0, nextId: 0 }
+}
+
+fn visitDepsLoopCached(
+  stdCache: StdInferCache,
   stdRoot: String,
   canon: String,
   imps: Array<String>,
@@ -1576,16 +1607,33 @@ fn visitDepsLoop(
   if i >= imps.len() {
     { loaded: curLoaded, deps: resolvedDeps }
   } else if isWitSpec(imps[i]) {
-    visitDepsLoop(stdRoot, canon, imps, i + 1, visiting, curLoaded, resolvedDeps)
+    visitDepsLoopCached(stdCache, stdRoot, canon, imps, i + 1, visiting, curLoaded, resolvedDeps)
   } else {
     let depPath = resolveExistingImportPathWithStd(stdRoot, canon, imps[i])
-    let nextLoaded = visitModule(stdRoot, depPath, visiting.push(canon), curLoaded)
+    let nextLoaded = visitModuleCached(stdCache, stdRoot, depPath, visiting.push(canon), curLoaded)
     let nextDeps = resolvedDeps.pushUnique(depPath)
-    visitDepsLoop(stdRoot, canon, imps, i + 1, visiting, nextLoaded, nextDeps)
+    visitDepsLoopCached(stdCache, stdRoot, canon, imps, i + 1, visiting, nextLoaded, nextDeps)
   }
 }
 
-fn visitModule(
+fn visitKnownCanonDepsLoop(
+  stdCache: StdInferCache,
+  stdRoot: String,
+  canonPaths: Array<String>,
+  i: Int,
+  visiting: Array<String>,
+  curLoaded: Array<LoadedModule>
+) -> Array<LoadedModule> {
+  if i >= canonPaths.len() {
+    curLoaded
+  } else {
+    let nextLoaded = visitModuleCached(stdCache, stdRoot, canonPaths[i], visiting, curLoaded)
+    visitKnownCanonDepsLoop(stdCache, stdRoot, canonPaths, i + 1, visiting, nextLoaded)
+  }
+}
+
+fn visitModuleCached(
+  stdCache: StdInferCache,
   stdRoot: String,
   reqPath: String,
   visiting: Array<String>,
@@ -1598,26 +1646,36 @@ fn visitModule(
   } else if loaded.any(fn(m) => m.canonPath == canon) {
     loaded
   } else {
-    let src = fsReadOrFail(canon)
-    let ast = parseProgramAt(reqPath, src)
-    let usesWit = ast.worldOpt.isSome() || ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
-    let implicitSpecs = implicitSpecsForModule(stdRoot, canon, usesWit)
-    let preSub = visitDepsLoop(stdRoot, canon, implicitSpecs, 0, visiting, loaded, [])
-    let sub = visitDepsLoop(stdRoot, canon, ast.imports, 0, visiting, preSub.loaded, [])
-    let entry = {
-      canonPath: canon,
-      displayPath: reqPath,
-      src: src,
-      directImports: sub.deps,
-      preludeDeps: preSub.deps,
-      ast: ast
+    match stdCache.mods.get(canon) {
+      Some(cm) => {
+        let nextVis = visiting.push(canon)
+        let afterPre = visitKnownCanonDepsLoop(stdCache, stdRoot, cm.loaded.preludeDeps, 0, nextVis, loaded)
+        let afterDir = visitKnownCanonDepsLoop(stdCache, stdRoot, cm.loaded.directImports, 0, nextVis, afterPre)
+        afterDir.push(cm.loaded)
+      },
+      None => {
+        let src = fsReadOrFail(canon)
+        let ast = parseProgramAt(reqPath, src)
+        let usesWit = ast.worldOpt.isSome() || ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
+        let implicitSpecs = implicitSpecsForModule(stdRoot, canon, usesWit)
+        let preSub = visitDepsLoopCached(stdCache, stdRoot, canon, implicitSpecs, 0, visiting, loaded, [])
+        let sub = visitDepsLoopCached(stdCache, stdRoot, canon, ast.imports, 0, visiting, preSub.loaded, [])
+        let entry = {
+          canonPath: canon,
+          displayPath: reqPath,
+          src: src,
+          directImports: sub.deps,
+          preludeDeps: preSub.deps,
+          ast: ast
+        }
+        sub.loaded.push(entry)
+      }
     }
-    sub.loaded.push(entry)
   }
 }
 
 pub fn loadModuleDAGWithStd(stdRoot: String, entryPath: String) -> Array<LoadedModule> {
-  visitModule(stdRoot, entryPath, [], [])
+  visitModuleCached(emptyStdInferCache(), stdRoot, entryPath, [], [])
 }
 
 pub fn loadModuleDAG(entryPath: String) -> Array<LoadedModule> {
@@ -1635,19 +1693,35 @@ pub type alias FullLoadResult = {
   witReg: WitRegistry
 }
 
-fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: Bool, bestEffortRoot: Bool) -> FullLoadResult / { Fs, Diag } {
-  let mods = loadModuleDAGWithStd(stdRoot, entryPath)
+fn loadAndAnalyzeFullOptsWithCache(
+  stdCache: StdInferCache,
+  stdRoot: String,
+  entryPaths: Array<String>,
+  multiMode: Bool,
+  mangleLeafPubs: Bool,
+  recordRootSpans: Bool,
+  bestEffortRoot: Bool
+) -> { full: FullLoadResult, stdOutCache: StdInferCache } / { Fs, Diag } {
+  let mods = entryPaths.fold([], fn(acc, ep) => visitModuleCached(stdCache, stdRoot, ep, [], acc))
   let total = mods.len()
   if total == 0 {
     fail("module error: empty module graph")
   } else {
+    let primaryEntry = entryPaths[entryPaths.len() - 1]
+    let entryCanonSet = entryPaths.fold(Map.empty(), fn(s, ep) => s.set(normalizePath(ep), true))
+    let importedSet = mods.fold(Map.empty(), fn(s, m) => {
+        let s1 = m.directImports.fold(s, fn(a, d) => a.set(d, true))
+        m.preludeDeps.fold(s1, fn(a, d) => a.set(d, true))
+    })
     let anyWit = mods.any(fn(m) => m.ast.worldOpt.isSome() || m.ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec)))
     runSt(fn() => {
         let regRef = refNew(if anyWit { loadWasiWitRegistry(stdRoot) } else { emptyWitRegistry() })
         let elabMapRef: Ref<Map<String, ElaboratedWitIface>> = refNew(Map.empty())
         let elabOrderRef: Ref<Array<ElaboratedWitIface>> = refNew([])
-        let nextIdRef = refNew(0)
+        let nextIdRef = refNew(stdCache.nextId)
+        let modIdxBase = stdCache.modCount
 
+        let mut outCachedStdMods = stdCache.mods
         let mut ifaceMap: Map<String, ModuleInterface> = Map.empty()
         let mut allEnums: Array<TEnumInfo> = []
         let mut allEffects: Array<TEffectInfo> = []
@@ -1656,7 +1730,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
         let mut allFns: Array<TFnDecl> = []
         let mut rootProg = { enums: [], effects: [], traits: [], impls: [], fns: [] }
         let mut rootIface = {
-          modPath: entryPath,
+          modPath: primaryEntry,
           pubAliases: [],
           pubEnums: [],
           pubEffects: [],
@@ -1670,156 +1744,224 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
         let mut rootSpans: Array<{ span: Span, ty: Ty }> = []
         let mut resolvedWorldOpt: Opt<WitResolvedWorld> = None
 
-        let optCanon = resolveExistingImportPathWithStd(stdRoot, entryPath, "std/control/option")
-        let resCanon = resolveExistingImportPathWithStd(stdRoot, entryPath, "std/control/result")
+        let optCanon = resolveExistingImportPathWithStd(stdRoot, primaryEntry, "std/control/option")
+        let resCanon = resolveExistingImportPathWithStd(stdRoot, primaryEntry, "std/control/result")
 
         mods.eachIdx(fn(idx, m) => {
-            let isRoot = idx + 1 == total
-            if !isRoot && m.ast.worldOpt.isSome() {
+            let isSingleRoot = !multiMode && idx + 1 == total
+            let isAllowedWorldRoot = if multiMode { entryCanonSet.has(m.canonPath) } else { isSingleRoot }
+            let isMultiLeaf = multiMode && mangleLeafPubs && !importedSet.has(m.canonPath)
+
+            if !isAllowedWorldRoot && m.ast.worldOpt.isSome() {
               match m.ast.worldOpt {
                 Some(wd) => fail(formatDiagnostic(m.displayPath, m.src, wd.span, "imported module cannot declare 'world'; only component root files may declare 'world'")),
                 None => ()
               }
             } else { () }
 
-            checkDuplicateImportLocals(m.displayPath, m.src, m.ast.importDecls)
+            let hitStdCacheOpt = if !isSingleRoot && !isMultiLeaf {
+              stdCache.mods.get(m.canonPath)
+            } else {
+              None
+            }
 
-            let mut baseWitDeps: Array<ModuleInterface> = []
-            match ifaceMap.get(optCanon) { Some(oi) => { baseWitDeps = baseWitDeps.push(oi) }, None => () }
-            match ifaceMap.get(resCanon) { Some(ri) => { baseWitDeps = baseWitDeps.push(ri) }, None => () }
+            match hitStdCacheOpt {
+              Some(cm) => {
+                ifaceMap = ifaceMap.set(m.canonPath, cm.iface)
+                cm.tprog.enums.each(fn(en) => {
+                    if !allEnums.any(fn(ex) => ex.name == en.name) { allEnums = allEnums.push(en) } else { () }
+                })
+                cm.tprog.effects.each(fn(ef) => {
+                    if !allEffects.any(fn(ex) => ex.name == ef.name) { allEffects = allEffects.push(ef) } else { () }
+                })
+                cm.tprog.traits.each(fn(tr) => {
+                    if !allTraits.any(fn(ex) => ex.name == tr.name) { allTraits = allTraits.push(tr) } else { () }
+                })
+                cm.tprog.impls.each(fn(imp) => {
+                    if !allImpls.any(fn(ex) => ex.traitName == imp.traitName && ex.headKey == imp.headKey) { allImpls = allImpls.push(imp) } else { () }
+                })
+                allFns = allFns.concat(cm.tprog.fns.map(fn(f) => { ...f, isPub: false }))
+              },
+              None => {
+                checkDuplicateImportLocals(m.displayPath, m.src, m.ast.importDecls)
 
-            // 1. Seed primitive prelude inherent methods (non-lexical!)
-            let mut directIfaces: Array<ModuleInterface> = []
-            m.preludeDeps.each(fn(pDep) => {
-                match ifaceMap.get(pDep) {
-                  Some(pIfc) => { directIfaces = directIfaces.push(projectPreludeInterface(pIfc)) },
-                  None => ()
-                }
-            })
+                let mut baseWitDeps: Array<ModuleInterface> = []
+                match ifaceMap.get(optCanon) { Some(oi) => { baseWitDeps = baseWitDeps.push(oi) }, None => () }
+                match ifaceMap.get(resCanon) { Some(ri) => { baseWitDeps = baseWitDeps.push(ri) }, None => () }
 
-            // 2. Project explicit Rowa & WIT imports in source order!
-            let mut pubReexportIfaces: Array<ModuleInterface> = []
-            m.ast.importDecls.each(fn(impDecl) => {
-                if isWitSpec(impDecl.fromSpec) {
-                  let witProj = projectWitImportDecl(
-                    stdRoot,
-                    m.canonPath,
-                    m.displayPath,
-                    m.src,
-                    regRef,
-                    baseWitDeps,
-                    elabMapRef,
-                    elabOrderRef,
-                    nextIdRef,
-                    impDecl
-                  )
-                  directIfaces = directIfaces.push(witProj)
-                  if impDecl.isPub {
-                    pubReexportIfaces = pubReexportIfaces.push(witProj)
-                  } else { () }
-                } else {
-                  let depCanon = resolveExistingImportPathWithStd(stdRoot, m.canonPath, impDecl.fromSpec)
-                  match ifaceMap.get(depCanon) {
-                    Some(depIfc) => {
-                      let proj = projectExplicitRowaImport(m.displayPath, m.src, depIfc, impDecl)
-                      directIfaces = directIfaces.push(proj)
+                // 1. Seed primitive prelude inherent methods (non-lexical!)
+                let mut directIfaces: Array<ModuleInterface> = []
+                m.preludeDeps.each(fn(pDep) => {
+                    match ifaceMap.get(pDep) {
+                      Some(pIfc) => { directIfaces = directIfaces.push(projectPreludeInterface(pIfc)) },
+                      None => ()
+                    }
+                })
+
+                // 2. Project explicit Rowa & WIT imports in source order!
+                let mut pubReexportIfaces: Array<ModuleInterface> = []
+                m.ast.importDecls.each(fn(impDecl) => {
+                    if isWitSpec(impDecl.fromSpec) {
+                      let witProj = projectWitImportDecl(
+                        stdRoot,
+                        m.canonPath,
+                        m.displayPath,
+                        m.src,
+                        regRef,
+                        baseWitDeps,
+                        elabMapRef,
+                        elabOrderRef,
+                        nextIdRef,
+                        impDecl
+                      )
+                      directIfaces = directIfaces.push(witProj)
                       if impDecl.isPub {
-                        pubReexportIfaces = pubReexportIfaces.push(proj)
+                        pubReexportIfaces = pubReexportIfaces.push(witProj)
                       } else { () }
-                    },
-                    None => ()
-                  }
-                }
-            })
+                    } else {
+                      let depCanon = resolveExistingImportPathWithStd(stdRoot, m.canonPath, impDecl.fromSpec)
+                      match ifaceMap.get(depCanon) {
+                        Some(depIfc) => {
+                          let proj = projectExplicitRowaImport(m.displayPath, m.src, depIfc, impDecl)
+                          directIfaces = directIfaces.push(proj)
+                          if impDecl.isPub {
+                            pubReexportIfaces = pubReexportIfaces.push(proj)
+                          } else { () }
+                        },
+                        None => ()
+                      }
+                    }
+                })
 
-            // 3. If root has `world "..."`, resolve the world now and elaborate all its imported/exported interfaces!
-            let _ = if isRoot {
-              match m.ast.worldOpt {
-                None => (),
-                Some(wDecl) => {
-                  let wRes = resolveWorldDecl(stdRoot, m.canonPath, m.displayPath, m.src, regRef, wDecl)
-                  wRes.imports.each(fn(impIfc) => {
-                      let _ = ensureElaboratedWitIface(refGet(regRef), baseWitDeps, elabMapRef, elabOrderRef, nextIdRef, impIfc)
+                // 3. If module declares `world "..."`, resolve and elaborate all imported/exported interfaces!
+                let curWorldOpt = if isAllowedWorldRoot {
+                  match m.ast.worldOpt {
+                    None => None,
+                    Some(wDecl) => {
+                      let wRes = resolveWorldDecl(stdRoot, m.canonPath, m.displayPath, m.src, regRef, wDecl)
+                      wRes.imports.each(fn(impIfc) => {
+                          let _ = ensureElaboratedWitIface(refGet(regRef), baseWitDeps, elabMapRef, elabOrderRef, nextIdRef, impIfc)
+                      })
+                      wRes.exports.each(fn(expIfc) => {
+                          let _ = ensureElaboratedWitIface(refGet(regRef), baseWitDeps, elabMapRef, elabOrderRef, nextIdRef, expIfc)
+                      })
+                      if isSingleRoot {
+                        resolvedWorldOpt = Some(wRes)
+                      } else { () }
+                      Some(wRes)
+                    }
+                  }
+                } else {
+                  None
+                }
+
+                let keepPubFns = match curWorldOpt {
+                  Some(wRes) => wRes.exportFuncs.map(fn(ef) => ef.rowaName),
+                  None => []
+                }
+                let effModIdx = modIdxBase + idx
+                let inStdMod = isStdModulePath(stdRoot, m.canonPath)
+                let mangled = mangleModuleSymbolsEx(
+                  effModIdx,
+                  isSingleRoot,
+                  isMultiLeaf,
+                  keepPubFns,
+                  allEnums,
+                  allEffects,
+                  allFns,
+                  m.ast
+                )
+                let res = if isSingleRoot && bestEffortRoot {
+                  inferModuleBestEffortSpans(m.displayPath, m.src, directIfaces, mangled.prog, refGet(nextIdRef), inStdMod)
+                } else {
+                  inferModuleWithSpans(m.displayPath, m.src, directIfaces, mangled.prog, refGet(nextIdRef), isSingleRoot && recordRootSpans, inStdMod)
+                }
+                refSet(nextIdRef, res.nextId)
+                let restoredLocalPubFns = res.iface.pubFns.map(fn(fnKv) => {
+                    { ...fnKv, name: mangled.origPubFnNames.getOr(fnKv.name, fnKv.name) }
+                })
+                let mut mergedPubFns = restoredLocalPubFns
+                let mut mergedCtors = res.iface.unqualCtors
+                let mut mergedPubAliases = res.iface.pubAliases
+                let mut mergedPubEffects = res.iface.pubEffects
+                pubReexportIfaces.each(fn(reIfc) => {
+                    reIfc.pubFns.each(fn(fnKv) => {
+                        if !mergedPubFns.any(fn(ex) => ex.name == fnKv.name) {
+                          mergedPubFns = mergedPubFns.push(fnKv)
+                        } else { () }
+                    })
+                    reIfc.unqualCtors.each(fn(uc) => {
+                        if !mergedCtors.any(fn(ex) => ex.ctor == uc.ctor && ex.enumName == uc.enumName) {
+                          mergedCtors = mergedCtors.push(uc)
+                        } else { () }
+                    })
+                    reIfc.pubAliases.each(fn(al) => {
+                        if !mergedPubAliases.any(fn(ex) => ex.name == al.name) {
+                          mergedPubAliases = mergedPubAliases.push({ ...al, isPub: true })
+                        } else { () }
+                    })
+                    reIfc.pubEffects.each(fn(ef) => {
+                        if !mergedPubEffects.any(fn(ex) => ex.localName == ef.localName) {
+                          mergedPubEffects = mergedPubEffects.push({ ...ef, isPub: true })
+                        } else { () }
+                    })
+                })
+                let mergedIface = {
+                  ...res.iface,
+                  pubAliases: mergedPubAliases,
+                  pubEffects: mergedPubEffects,
+                  pubFns: mergedPubFns,
+                  unqualCtors: mergedCtors
+                }
+                ifaceMap = ifaceMap.set(m.canonPath, mergedIface)
+
+                let pureCacheableStd = inStdMod && !m.canonPath.contains("/wasi/") && m.ast.worldOpt.isNone() && !m.ast.importDecls.any(fn(id) => isWitSpec(id.fromSpec))
+                if pureCacheableStd && !outCachedStdMods.has(m.canonPath) {
+                  outCachedStdMods = outCachedStdMods.set(m.canonPath, {
+                      loaded: m,
+                      tprog: res.tprog,
+                      iface: mergedIface
                   })
-                  wRes.exports.each(fn(expIfc) => {
-                      let _ = ensureElaboratedWitIface(refGet(regRef), baseWitDeps, elabMapRef, elabOrderRef, nextIdRef, expIfc)
+                } else { () }
+
+                res.tprog.enums.each(fn(en) => {
+                    if !allEnums.any(fn(ex) => ex.name == en.name) { allEnums = allEnums.push(en) } else { () }
+                })
+                res.tprog.effects.each(fn(ef) => {
+                    if !allEffects.any(fn(ex) => ex.name == ef.name) { allEffects = allEffects.push(ef) } else { () }
+                })
+                res.tprog.traits.each(fn(tr) => {
+                    if !allTraits.any(fn(ex) => ex.name == tr.name) { allTraits = allTraits.push(tr) } else { () }
+                })
+                res.tprog.impls.each(fn(imp) => {
+                    if !allImpls.any(fn(ex) => ex.traitName == imp.traitName && ex.headKey == imp.headKey) { allImpls = allImpls.push(imp) } else { () }
+                })
+
+                if !bestEffortRoot {
+                  match (m.ast.worldOpt, curWorldOpt) {
+                    (Some(wDecl), Some(wRes)) => checkWorldSoundnessOnRoot(m.displayPath, m.src, wDecl, wRes, res.tprog),
+                    _ => ()
+                  }
+                } else { () }
+
+                if isSingleRoot {
+                  rootProg = res.tprog
+                  rootIface = mergedIface
+                  rootDepIfaces = directIfaces
+                  rootSpans = res.spanTypes
+                  allFns = allFns.concat(res.tprog.fns)
+                } else {
+                  let nonRootFns = res.tprog.fns.map(fn(f) => {
+                      let nm1 = if isMultiLeaf && (f.name.startsWith("__wit_exp$") || keepPubFns.contains(f.name)) {
+                        `__m${effModIdx}_${f.name}`
+                      } else {
+                        f.name
+                      }
+                      { ...f, isPub: false, name: nm1 }
                   })
-                  resolvedWorldOpt = Some(wRes)
+                  allFns = allFns.concat(nonRootFns)
                 }
               }
-            } else { () }
-
-            let inStdMod = isStdModulePath(stdRoot, m.canonPath)
-            let preppedAst = mangleModuleSymbols(idx, isRoot, allEnums, allEffects, allFns, m.ast)
-            let res = if isRoot && bestEffortRoot {
-              inferModuleBestEffortSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), inStdMod)
-            } else {
-              inferModuleWithSpans(m.displayPath, m.src, directIfaces, preppedAst, refGet(nextIdRef), isRoot && recordRootSpans, inStdMod)
-            }
-            refSet(nextIdRef, res.nextId)
-            let mut mergedPubFns = res.iface.pubFns
-            let mut mergedCtors = res.iface.unqualCtors
-            let mut mergedPubAliases = res.iface.pubAliases
-            let mut mergedPubEffects = res.iface.pubEffects
-            pubReexportIfaces.each(fn(reIfc) => {
-                reIfc.pubFns.each(fn(fnKv) => {
-                    if !mergedPubFns.any(fn(ex) => ex.name == fnKv.name) {
-                      mergedPubFns = mergedPubFns.push(fnKv)
-                    } else { () }
-                })
-                reIfc.unqualCtors.each(fn(uc) => {
-                    if !mergedCtors.any(fn(ex) => ex.ctor == uc.ctor && ex.enumName == uc.enumName) {
-                      mergedCtors = mergedCtors.push(uc)
-                    } else { () }
-                })
-                reIfc.pubAliases.each(fn(al) => {
-                    if !mergedPubAliases.any(fn(ex) => ex.name == al.name) {
-                      mergedPubAliases = mergedPubAliases.push({ ...al, isPub: true })
-                    } else { () }
-                })
-                reIfc.pubEffects.each(fn(ef) => {
-                    if !mergedPubEffects.any(fn(ex) => ex.localName == ef.localName) {
-                      mergedPubEffects = mergedPubEffects.push({ ...ef, isPub: true })
-                    } else { () }
-                })
-            })
-            let mergedIface = {
-              ...res.iface,
-              pubAliases: mergedPubAliases,
-              pubEffects: mergedPubEffects,
-              pubFns: mergedPubFns,
-              unqualCtors: mergedCtors
-            }
-            ifaceMap = ifaceMap.set(m.canonPath, mergedIface)
-
-            res.tprog.enums.each(fn(en) => {
-                if !allEnums.any(fn(ex) => ex.name == en.name) { allEnums = allEnums.push(en) } else { () }
-            })
-            res.tprog.effects.each(fn(ef) => {
-                if !allEffects.any(fn(ex) => ex.name == ef.name) { allEffects = allEffects.push(ef) } else { () }
-            })
-            res.tprog.traits.each(fn(tr) => {
-                if !allTraits.any(fn(ex) => ex.name == tr.name) { allTraits = allTraits.push(tr) } else { () }
-            })
-            res.tprog.impls.each(fn(imp) => {
-                if !allImpls.any(fn(ex) => ex.traitName == imp.traitName && ex.headKey == imp.headKey) { allImpls = allImpls.push(imp) } else { () }
-            })
-
-            if isRoot {
-              rootProg = res.tprog
-              rootIface = mergedIface
-              rootDepIfaces = directIfaces
-              rootSpans = res.spanTypes
-              allFns = allFns.concat(res.tprog.fns)
-              if !bestEffortRoot {
-                match (m.ast.worldOpt, resolvedWorldOpt) {
-                  (Some(wDecl), Some(wRes)) => checkWorldSoundnessOnRoot(m.displayPath, m.src, wDecl, wRes, rootProg),
-                  _ => ()
-                }
-              } else { () }
-            } else {
-              let nonRootFns = res.tprog.fns.map(fn(f) => { ...f, isPub: false })
-              allFns = allFns.concat(nonRootFns)
             }
         })
 
@@ -1841,22 +1983,58 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
         })
 
         {
-          mods: mods,
-          linked: {
-            enums: allEnums,
-            effects: allEffects,
-            traits: allTraits,
-            impls: allImpls,
-            fns: witFns.concat(allFns)
+          full: {
+            mods: mods,
+            linked: {
+              enums: allEnums,
+              effects: allEffects,
+              traits: allTraits,
+              impls: allImpls,
+              fns: witFns.concat(allFns)
+            },
+            root: rootProg,
+            rootIface: rootIface,
+            depIfaces: rootDepIfaces,
+            rootSpans: rootSpans,
+            worldOpt: resolvedWorldOpt,
+            witReg: refGet(regRef)
           },
-          root: rootProg,
-          rootIface: rootIface,
-          depIfaces: rootDepIfaces,
-          rootSpans: rootSpans,
-          worldOpt: resolvedWorldOpt,
-          witReg: refGet(regRef)
+          stdOutCache: {
+            mods: outCachedStdMods,
+            modCount: modIdxBase + total,
+            nextId: refGet(nextIdRef)
+          }
         }
     })
+  }
+}
+
+fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: Bool, bestEffortRoot: Bool) -> FullLoadResult / { Fs, Diag } {
+  loadAndAnalyzeFullOptsWithCache(emptyStdInferCache(), stdRoot, [entryPath], false, false, recordRootSpans, bestEffortRoot).full
+}
+
+pub fn buildStdInferCacheWithStd(stdRoot: String, pureStdEntries: Array<String>) -> StdInferCache / { Fs, Diag } {
+  if pureStdEntries.len() == 0 {
+    emptyStdInferCache()
+  } else {
+    loadAndAnalyzeFullOptsWithCache(emptyStdInferCache(), stdRoot, pureStdEntries, true, false, false, false).stdOutCache
+  }
+}
+
+pub fn loadAndInferEntryWithStdCache(
+  stdCache: StdInferCache,
+  stdRoot: String,
+  entryPath: String
+) -> { linked: TProgram, root: TProgram, worldOpt: Opt<WitResolvedWorld>, witReg: WitRegistry } / { Fs, Diag } {
+  let r = loadAndAnalyzeFullOptsWithCache(stdCache, stdRoot, [entryPath], false, false, false, false).full
+  { linked: r.linked, root: r.root, worldOpt: r.worldOpt, witReg: r.witReg }
+}
+
+pub fn loadAndInferMultiWithStd(stdRoot: String, entryPaths: Array<String>) -> TProgram / { Fs, Diag } {
+  if entryPaths.len() == 1 {
+    loadAndInferEntryWithStd(stdRoot, entryPaths[0]).linked
+  } else {
+    loadAndAnalyzeFullOptsWithCache(emptyStdInferCache(), stdRoot, entryPaths, true, true, false, false).full.linked
   }
 }
 
@@ -2053,6 +2231,16 @@ pub fn preloadFilesForEntry(
         }
       }
   })
+}
+
+pub fn preloadFilesForEntries(
+  stdRoot: String,
+  entryPaths: Array<String>,
+  overlays: Array<{ path: String, src: String }>,
+  readFn: (String) -> Result<String, String>,
+  initCache: Map<String, Result<String, String>>
+) -> Map<String, Result<String, String>> {
+  entryPaths.fold(initCache, fn(c, ep) => preloadFilesForEntry(stdRoot, ep, overlays, readFn, c))
 }
 
 pub fn preloadVirtualHarnessDeps(

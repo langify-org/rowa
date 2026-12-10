@@ -1,9 +1,9 @@
 import {
-  Opt(..), Step(..), loop, refGet, refSet, Map,
+  Opt(..), Step(..), loop, refGet, refSet, ByteSeq, Map,
   State, withState, runState,
   Reader, withReader, localReader
 } from "std"
-import { Json(..), JsonEntry } from "std/encoding/json"
+import { Json } from "std/encoding/json"
 import { demangleIdent, fail, Span, Diag } from "../diag.rowa"
 import {
   Ty(..), Row(..),
@@ -1062,327 +1062,349 @@ pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
   insertScopedMasksCore(stripSlackRowVarsCore(eraseWitResModesCore(rawCore)))
 }
 
-// --- Deterministic Core IR JSON Serializer (`rowac dump-core` -> Lean 4 Certifier & Evaluator) ---
+// --- Direct `ByteSeq` Streaming Core IR JSON Serializer (`rowac dump-core` -> Lean 4 Certifier & Evaluator) ---
+//
+// Streams `CoreProgram` directly into a coalescing `ByteSeq` rope without constructing an
+// intermediate multi-million-node `Json` (`JObj` / `JArr`) heap AST.
 
-fn jkv(k: String, v: Json) -> JsonEntry {
-  { key: k, val: v }
+fn jb(s: String) -> ByteSeq / {} {
+  ByteSeq.fromStr(s)
 }
 
-fn rowToJson(r: Row) -> Json {
+fn jStrSeq(s: String) -> ByteSeq / {} {
+  ByteSeq.fromStr(Json.escapeStr(s))
+}
+
+fn jIntSeq(n: Int) -> ByteSeq / {} {
+  ByteSeq.fromStr(`${n}`)
+}
+
+fn jBoolSeq(b: Bool) -> ByteSeq / {} {
+  if b { ByteSeq.fromStr("true") } else { ByteSeq.fromStr("false") }
+}
+
+fn jArrSeq<a>(xs: Array<a>, f: (a) -> ByteSeq / {}) -> ByteSeq / {} {
+  let n = xs.len()
+  if n == 0 {
+    ByteSeq.fromStr("[]")
+  } else {
+    let comma = ByteSeq.fromStr(",")
+    let body = loop({ i: 1, acc: f(xs[0]) }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else {
+          Next({ i: st.i + 1, acc: st.acc ++ comma ++ f(xs[st.i]) })
+        }
+    })
+    ByteSeq.fromStr("[") ++ body ++ ByteSeq.fromStr("]")
+  }
+}
+
+fn jIntArrSeq(xs: Array<Int>) -> ByteSeq / {} {
+  jArrSeq(xs, jIntSeq)
+}
+
+fn jConstraintArrSeq(cs: Array<TraitConstraint>) -> ByteSeq / {} {
+  jArrSeq(cs, fn(c: TraitConstraint) => {
+      jb("{\"trait\":") ++ jStrSeq(c.traitName) ++ jb(",\"tyVar\":") ++ jIntSeq(c.tyVar) ++ jb("}")
+  })
+}
+
+fn rowToJsonSeq(r: Row) -> ByteSeq / {} {
   match r {
-    REmpty => JObj([jkv("tag", JStr("empty"))]),
-    RVar(rv) => JObj([jkv("tag", JStr("var")), jkv("id", JInt(rv))]),
-    RExtend(lbl, ty, tl) => JObj([
-        jkv("tag", JStr("extend")),
-        jkv("label", JStr(lbl)),
-        jkv("ty", tyToJson(ty)),
-        jkv("tail", rowToJson(tl))
-    ])
+    REmpty => jb("{\"tag\":\"empty\"}"),
+    RVar(rv) => jb("{\"tag\":\"var\",\"id\":") ++ jIntSeq(rv) ++ jb("}"),
+    RExtend(lbl, ty, tl) => {
+      jb("{\"tag\":\"extend\",\"label\":") ++ jStrSeq(lbl) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(ty) ++
+      jb(",\"tail\":") ++ rowToJsonSeq(tl) ++ jb("}")
+    }
   }
 }
 
-fn tyToJson(t: Ty) -> Json {
+fn tyToJsonSeq(t: Ty) -> ByteSeq / {} {
   match t {
-    TInt => JObj([jkv("tag", JStr("int"))]),
-    TInt64 => JObj([jkv("tag", JStr("int64"))]),
-    TFloat => JObj([jkv("tag", JStr("float"))]),
-    TBool => JObj([jkv("tag", JStr("bool"))]),
-    TStr => JObj([jkv("tag", JStr("str"))]),
-    TBytes => JObj([jkv("tag", JStr("bytes"))]),
-    TUnit => JObj([jkv("tag", JStr("unit"))]),
-    TRegion(id) => JObj([jkv("tag", JStr("region")), jkv("id", JInt(id))]),
-    TVar(id) => JObj([jkv("tag", JStr("var")), jkv("id", JInt(id))]),
-    TArray(el) => JObj([jkv("tag", JStr("array")), jkv("elem", tyToJson(el))]),
-    TRef(h, inn) => JObj([jkv("tag", JStr("ref")), jkv("region", tyToJson(h)), jkv("inner", tyToJson(inn))]),
-    TEnum(nm, args) => JObj([jkv("tag", JStr("enum")), jkv("name", JStr(nm)), jkv("args", JArr(args.map(tyToJson)))]),
-    TArrow(ps, ret, eff) => JObj([
-        jkv("tag", JStr("arrow")),
-        jkv("params", JArr(ps.map(tyToJson))),
-        jkv("ret", tyToJson(ret)),
-        jkv("eff", rowToJson(eff))
-    ]),
-    TRecord(r) => JObj([jkv("tag", JStr("record")), jkv("row", rowToJson(r))]),
-    TVariant(r) => JObj([jkv("tag", JStr("variant")), jkv("row", rowToJson(r))])
+    TInt => jb("{\"tag\":\"int\"}"),
+    TInt64 => jb("{\"tag\":\"int64\"}"),
+    TFloat => jb("{\"tag\":\"float\"}"),
+    TBool => jb("{\"tag\":\"bool\"}"),
+    TStr => jb("{\"tag\":\"str\"}"),
+    TBytes => jb("{\"tag\":\"bytes\"}"),
+    TUnit => jb("{\"tag\":\"unit\"}"),
+    TRegion(id) => jb("{\"tag\":\"region\",\"id\":") ++ jIntSeq(id) ++ jb("}"),
+    TVar(id) => jb("{\"tag\":\"var\",\"id\":") ++ jIntSeq(id) ++ jb("}"),
+    TArray(el) => jb("{\"tag\":\"array\",\"elem\":") ++ tyToJsonSeq(el) ++ jb("}"),
+    TRef(h, inn) => jb("{\"tag\":\"ref\",\"region\":") ++ tyToJsonSeq(h) ++ jb(",\"inner\":") ++ tyToJsonSeq(inn) ++ jb("}"),
+    TEnum(nm, args) => jb("{\"tag\":\"enum\",\"name\":") ++ jStrSeq(nm) ++ jb(",\"args\":") ++ jArrSeq(args, tyToJsonSeq) ++ jb("}"),
+    TArrow(ps, ret, eff) => {
+      jb("{\"tag\":\"arrow\",\"params\":") ++ jArrSeq(ps, tyToJsonSeq) ++
+      jb(",\"ret\":") ++ tyToJsonSeq(ret) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(eff) ++ jb("}")
+    },
+    TRecord(r) => jb("{\"tag\":\"record\",\"row\":") ++ rowToJsonSeq(r) ++ jb("}"),
+    TVariant(r) => jb("{\"tag\":\"variant\",\"row\":") ++ rowToJsonSeq(r) ++ jb("}")
   }
 }
 
-fn litToJson(lit: CoreLit) -> Json {
+fn litToJsonSeq(lit: CoreLit) -> ByteSeq / {} {
   match lit {
-    CLInt(n) => JObj([jkv("tag", JStr("int")), jkv("val", JInt(n))]),
-    CLInt64(s) => JObj([jkv("tag", JStr("int64")), jkv("val", JStr(s))]),
-    CLFloat(s) => JObj([jkv("tag", JStr("float")), jkv("val", JStr(s))]),
-    CLBool(b) => JObj([jkv("tag", JStr("bool")), jkv("val", JBool(b))]),
-    CLStr(s) => JObj([jkv("tag", JStr("str")), jkv("val", JStr(s))]),
-    CLUnit => JObj([jkv("tag", JStr("unit"))])
+    CLInt(n) => jb("{\"tag\":\"int\",\"val\":") ++ jIntSeq(n) ++ jb("}"),
+    CLInt64(s) => jb("{\"tag\":\"int64\",\"val\":") ++ jStrSeq(s) ++ jb("}"),
+    CLFloat(s) => jb("{\"tag\":\"float\",\"val\":") ++ jStrSeq(s) ++ jb("}"),
+    CLBool(b) => jb("{\"tag\":\"bool\",\"val\":") ++ jBoolSeq(b) ++ jb("}"),
+    CLStr(s) => jb("{\"tag\":\"str\",\"val\":") ++ jStrSeq(s) ++ jb("}"),
+    CLUnit => jb("{\"tag\":\"unit\"}")
   }
 }
 
-fn patToJson(pat: CorePat) -> Json {
+fn patToJsonSeq(pat: CorePat) -> ByteSeq / {} {
   match pat {
-    CPWild(t) => JObj([jkv("tag", JStr("wild")), jkv("ty", tyToJson(t))]),
-    CPVar(x, t) => JObj([jkv("tag", JStr("var")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
-    CPLit(lit) => JObj([jkv("tag", JStr("lit")), jkv("lit", litToJson(lit))]),
-    CPRecord(rt, fs) => JObj([
-        jkv("tag", JStr("record")),
-        jkv("ty", tyToJson(rt)),
-        jkv("fields", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("pat", patToJson(f.pat)), jkv("fieldTy", tyToJson(f.fieldTy))]))))
-    ]),
-    CPVariant(vt, tag, sub, pt) => JObj([
-        jkv("tag", JStr("variant")),
-        jkv("ty", tyToJson(vt)),
-        jkv("ctor", JStr(tag)),
-        jkv("pat", patToJson(sub)),
-        jkv("payloadTy", tyToJson(pt))
-    ]),
-    CPEnum(et, en, cn, subs) => JObj([
-        jkv("tag", JStr("enum")),
-        jkv("ty", tyToJson(et)),
-        jkv("enum", JStr(en)),
-        jkv("ctor", JStr(cn)),
-        jkv("args", JArr(subs.map(fn(s) => JObj([jkv("pat", patToJson(s.pat)), jkv("fieldTy", tyToJson(s.fieldTy))]))))
-    ]),
-    CPOr(p1, p2, t) => JObj([
-        jkv("tag", JStr("or")),
-        jkv("left", patToJson(p1)),
-        jkv("right", patToJson(p2)),
-        jkv("ty", tyToJson(t))
-    ])
+    CPWild(t) => jb("{\"tag\":\"wild\",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}"),
+    CPVar(x, t) => jb("{\"tag\":\"var\",\"name\":") ++ jStrSeq(x) ++ jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}"),
+    CPLit(lit) => jb("{\"tag\":\"lit\",\"lit\":") ++ litToJsonSeq(lit) ++ jb("}"),
+    CPRecord(rt, fs) => {
+      let fieldsSeq = jArrSeq(fs, fn(f) => {
+          jb("{\"label\":") ++ jStrSeq(f.label) ++ jb(",\"pat\":") ++ patToJsonSeq(f.pat) ++ jb(",\"fieldTy\":") ++ tyToJsonSeq(f.fieldTy) ++ jb("}")
+      })
+      jb("{\"tag\":\"record\",\"ty\":") ++ tyToJsonSeq(rt) ++ jb(",\"fields\":") ++ fieldsSeq ++ jb("}")
+    },
+    CPVariant(vt, tag, sub, pt) => {
+      jb("{\"tag\":\"variant\",\"ty\":") ++ tyToJsonSeq(vt) ++
+      jb(",\"ctor\":") ++ jStrSeq(tag) ++
+      jb(",\"pat\":") ++ patToJsonSeq(sub) ++
+      jb(",\"payloadTy\":") ++ tyToJsonSeq(pt) ++ jb("}")
+    },
+    CPEnum(et, en, cn, subs) => {
+      let subsSeq = jArrSeq(subs, fn(s) => {
+          jb("{\"pat\":") ++ patToJsonSeq(s.pat) ++ jb(",\"fieldTy\":") ++ tyToJsonSeq(s.fieldTy) ++ jb("}")
+      })
+      jb("{\"tag\":\"enum\",\"ty\":") ++ tyToJsonSeq(et) ++
+      jb(",\"enum\":") ++ jStrSeq(en) ++
+      jb(",\"ctor\":") ++ jStrSeq(cn) ++
+      jb(",\"args\":") ++ subsSeq ++ jb("}")
+    },
+    CPOr(p1, p2, t) => {
+      jb("{\"tag\":\"or\",\"left\":") ++ patToJsonSeq(p1) ++
+      jb(",\"right\":") ++ patToJsonSeq(p2) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    }
   }
 }
 
-fn exprToJson(e: CoreExpr) -> Json {
+fn paramsToJsonSeq(ps: Array<{ name: String, ty: Ty }>) -> ByteSeq / {} {
+  jArrSeq(ps, fn(p) => jb("{\"name\":") ++ jStrSeq(p.name) ++ jb(",\"ty\":") ++ tyToJsonSeq(p.ty) ++ jb("}"))
+}
+
+fn exprToJsonSeq(e: CoreExpr) -> ByteSeq / {} {
   match e {
-    CLit(lit) => JObj([jkv("tag", JStr("lit")), jkv("lit", litToJson(lit))]),
-    CVar(x, t) => JObj([jkv("tag", JStr("var")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
-    CTopFn(f, ts, rs, t) => JObj([
-        jkv("tag", JStr("topFn")),
-        jkv("name", JStr(f)),
-        jkv("tyArgs", JArr(ts.map(tyToJson))),
-        jkv("rowArgs", JArr(rs.map(rowToJson))),
-        jkv("ty", tyToJson(t))
-    ]),
+    CLit(lit) => jb("{\"tag\":\"lit\",\"lit\":") ++ litToJsonSeq(lit) ++ jb("}"),
+    CVar(x, t) => jb("{\"tag\":\"var\",\"name\":") ++ jStrSeq(x) ++ jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}"),
+    CTopFn(f, ts, rs, t) => {
+      jb("{\"tag\":\"topFn\",\"name\":") ++ jStrSeq(f) ++
+      jb(",\"tyArgs\":") ++ jArrSeq(ts, tyToJsonSeq) ++
+      jb(",\"rowArgs\":") ++ jArrSeq(rs, rowToJsonSeq) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
     CPrim(op, args, t) => {
-      let elemEntries = match op {
-        PArrLit(et) => [jkv("elemTy", tyToJson(et))],
-        _ => []
+      let elemTail = match op {
+        PArrLit(et) => jb(",\"elemTy\":") ++ tyToJsonSeq(et),
+        _ => ByteSeq.empty()
       }
-      JObj([
-          jkv("tag", JStr("prim")),
-          jkv("op", JStr(primOpName(op))),
-          jkv("args", JArr(args.map(exprToJson))),
-          jkv("ty", tyToJson(t))
-        ].concat(elemEntries))
+      jb("{\"tag\":\"prim\",\"op\":") ++ jStrSeq(primOpName(op)) ++
+      jb(",\"args\":") ++ jArrSeq(args, exprToJsonSeq) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ elemTail ++ jb("}")
     },
     CLet(_, _, _, _, _) | CLetMut(_, _, _, _, _) => {
-      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+      let unrolled = loop({ cur: e, pref: ByteSeq.empty(), sufs: [] }, fn(st) => {
           match st.cur {
             CLet(x, v, vt, b, t) => {
-              Next({
-                  cur: b,
-                  frames: st.frames.push({ tag: "let", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
-              })
+              let openPart =
+              jb("{\"tag\":\"let\",\"name\":") ++ jStrSeq(x) ++
+              jb(",\"val\":") ++ exprToJsonSeq(v) ++
+              jb(",\"valTy\":") ++ tyToJsonSeq(vt) ++
+              jb(",\"body\":")
+              let closePart = jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+              Next({ cur: b, pref: st.pref ++ openPart, sufs: st.sufs.push(closePart) })
             },
             CLetMut(x, v, vt, b, t) => {
-              Next({
-                  cur: b,
-                  frames: st.frames.push({ tag: "letMut", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
-              })
+              let openPart =
+              jb("{\"tag\":\"letMut\",\"name\":") ++ jStrSeq(x) ++
+              jb(",\"val\":") ++ exprToJsonSeq(v) ++
+              jb(",\"valTy\":") ++ tyToJsonSeq(vt) ++
+              jb(",\"body\":")
+              let closePart = jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+              Next({ cur: b, pref: st.pref ++ openPart, sufs: st.sufs.push(closePart) })
             },
-            _ => Done({ tail: st.cur, frames: st.frames })
+            _ => Done(st)
           }
       })
-      let tailJ = exprToJson(unrolled.tail)
-      unrolled.frames.reverse().fold(tailJ, fn(accJ, fr) => {
-          JObj([
-              jkv("tag", JStr(fr.tag)),
-              jkv("name", JStr(fr.name)),
-              jkv("val", fr.valJ),
-              jkv("valTy", fr.vtJ),
-              jkv("body", accJ),
-              jkv("ty", fr.tJ)
-          ])
-      })
+      let mid = unrolled.pref ++ exprToJsonSeq(unrolled.cur)
+      unrolled.sufs.reverse().fold(mid, fn(acc, s) => acc ++ s)
     },
-    CMutGet(x, t) => JObj([jkv("tag", JStr("mutGet")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
-    CMutSet(x, r, vt) => JObj([jkv("tag", JStr("mutSet")), jkv("name", JStr(x)), jkv("val", exprToJson(r)), jkv("valTy", tyToJson(vt))]),
-    CIf(c, tb, eb, t) => JObj([
-        jkv("tag", JStr("if")),
-        jkv("cond", exprToJson(c)),
-        jkv("then", exprToJson(tb)),
-        jkv("else", exprToJson(eb)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CLam(ps, b, eff, t) => JObj([
-        jkv("tag", JStr("lam")),
-        jkv("params", JArr(ps.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
-        jkv("body", exprToJson(b)),
-        jkv("eff", rowToJson(eff)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CApp(f, args, eff, t) => JObj([
-        jkv("tag", JStr("app")),
-        jkv("fn", exprToJson(f)),
-        jkv("args", JArr(args.map(exprToJson))),
-        jkv("eff", rowToJson(eff)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CRecLit(fs, t) => JObj([
-        jkv("tag", JStr("recLit")),
-        jkv("fields", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("expr", exprToJson(f.expr))])))),
-        jkv("ty", tyToJson(t))
-    ]),
-    CRecUpdate(base, fs, t) => JObj([
-        jkv("tag", JStr("recUpdate")),
-        jkv("base", exprToJson(base)),
-        jkv("updates", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("expr", exprToJson(f.expr))])))),
-        jkv("ty", tyToJson(t))
-    ]),
-    CField(tg, lbl, t) => JObj([
-        jkv("tag", JStr("field")),
-        jkv("target", exprToJson(tg)),
-        jkv("label", JStr(lbl)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CVariant(c, p, t) => JObj([
-        jkv("tag", JStr("variant")),
-        jkv("ctor", JStr(c)),
-        jkv("payload", exprToJson(p)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CEnum(en, c, args, t) => JObj([
-        jkv("tag", JStr("enum")),
-        jkv("enum", JStr(en)),
-        jkv("ctor", JStr(c)),
-        jkv("args", JArr(args.map(exprToJson))),
-        jkv("ty", tyToJson(t))
-    ]),
-    CMatch(scr, arms, t) => JObj([
-        jkv("tag", JStr("match")),
-        jkv("scrutinee", exprToJson(scr)),
-        jkv("arms", JArr(arms.map(fn(a) => {
-                let gJson = match a.guard { Some(g) => exprToJson(g), None => JNull }
-                JObj([jkv("pat", patToJson(a.pat)), jkv("guard", gJson), jkv("body", exprToJson(a.body))])
-        }))),
-        jkv("ty", tyToJson(t))
-    ]),
-    CTraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => JObj([
-        jkv("tag", JStr("traitCall")),
-        jkv("trait", JStr(tr)),
-        jkv("method", JStr(mn)),
-        jkv("selfTy", tyToJson(stTy)),
-        jkv("extraTys", JArr(exTys.map(tyToJson))),
-        jkv("rowArgs", JArr(rArgs.map(rowToJson))),
-        jkv("args", JArr(args.map(exprToJson))),
-        jkv("eff", rowToJson(ef)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CPerform(ef, op, args, t) => JObj([
-        jkv("tag", JStr("perform")),
-        jkv("eff", JStr(ef)),
-        jkv("op", JStr(op)),
-        jkv("args", JArr(args.map(exprToJson))),
-        jkv("ty", tyToJson(t))
-    ]),
-    CHandle(efs, body, cs, outEff, t) => JObj([
-        jkv("tag", JStr("handle")),
-        jkv("handled", JArr(efs.map(fn(s) => JStr(s)))),
-        jkv("body", exprToJson(body)),
-        jkv("clauses", JArr(cs.map(fn(cl) => {
-                match cl {
-                  CClause(en, on, tvs, rvs, ps, ort, cb) => JObj([
-                      jkv("eff", JStr(en)),
-                      jkv("op", JStr(on)),
-                      jkv("tyVars", JArr(tvs.map(fn(v) => JInt(v)))),
-                      jkv("rowVars", JArr(rvs.map(fn(v) => JInt(v)))),
-                      jkv("params", JArr(ps.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
-                      jkv("opRet", tyToJson(ort)),
-                      jkv("body", exprToJson(cb))
-                  ])
-                }
-        }))),
-        jkv("outerEff", rowToJson(outEff)),
-        jkv("ty", tyToJson(t))
-    ]),
-    CResume(arg, t) => JObj([jkv("tag", JStr("resume")), jkv("arg", exprToJson(arg)), jkv("ty", tyToJson(t))]),
-    CMask(ef, body, t) => JObj([
-        jkv("tag", JStr("mask")),
-        jkv("eff", JStr(ef)),
-        jkv("body", exprToJson(body)),
-        jkv("ty", tyToJson(t))
-    ])
+    CMutGet(x, t) => jb("{\"tag\":\"mutGet\",\"name\":") ++ jStrSeq(x) ++ jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}"),
+    CMutSet(x, r, vt) => {
+      jb("{\"tag\":\"mutSet\",\"name\":") ++ jStrSeq(x) ++
+      jb(",\"val\":") ++ exprToJsonSeq(r) ++
+      jb(",\"valTy\":") ++ tyToJsonSeq(vt) ++ jb("}")
+    },
+    CIf(c, tb, eb, t) => {
+      jb("{\"tag\":\"if\",\"cond\":") ++ exprToJsonSeq(c) ++
+      jb(",\"then\":") ++ exprToJsonSeq(tb) ++
+      jb(",\"else\":") ++ exprToJsonSeq(eb) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CLam(ps, b, eff, t) => {
+      jb("{\"tag\":\"lam\",\"params\":") ++ paramsToJsonSeq(ps) ++
+      jb(",\"body\":") ++ exprToJsonSeq(b) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(eff) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CApp(f, args, eff, t) => {
+      jb("{\"tag\":\"app\",\"fn\":") ++ exprToJsonSeq(f) ++
+      jb(",\"args\":") ++ jArrSeq(args, exprToJsonSeq) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(eff) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CRecLit(fs, t) => {
+      let fsSeq = jArrSeq(fs, fn(f) => jb("{\"label\":") ++ jStrSeq(f.label) ++ jb(",\"expr\":") ++ exprToJsonSeq(f.expr) ++ jb("}"))
+      jb("{\"tag\":\"recLit\",\"fields\":") ++ fsSeq ++ jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CRecUpdate(base, fs, t) => {
+      let upsSeq = jArrSeq(fs, fn(f) => jb("{\"label\":") ++ jStrSeq(f.label) ++ jb(",\"expr\":") ++ exprToJsonSeq(f.expr) ++ jb("}"))
+      jb("{\"tag\":\"recUpdate\",\"base\":") ++ exprToJsonSeq(base) ++
+      jb(",\"updates\":") ++ upsSeq ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CField(tg, lbl, t) => {
+      jb("{\"tag\":\"field\",\"target\":") ++ exprToJsonSeq(tg) ++
+      jb(",\"label\":") ++ jStrSeq(lbl) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CVariant(c, p, t) => {
+      jb("{\"tag\":\"variant\",\"ctor\":") ++ jStrSeq(c) ++
+      jb(",\"payload\":") ++ exprToJsonSeq(p) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CEnum(en, c, args, t) => {
+      jb("{\"tag\":\"enum\",\"enum\":") ++ jStrSeq(en) ++
+      jb(",\"ctor\":") ++ jStrSeq(c) ++
+      jb(",\"args\":") ++ jArrSeq(args, exprToJsonSeq) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CMatch(scr, arms, t) => {
+      let armsSeq = jArrSeq(arms, fn(a) => {
+          let gSeq = match a.guard {
+            Some(g) => exprToJsonSeq(g),
+            None => jb("null")
+          }
+          jb("{\"pat\":") ++ patToJsonSeq(a.pat) ++ jb(",\"guard\":") ++ gSeq ++ jb(",\"body\":") ++ exprToJsonSeq(a.body) ++ jb("}")
+      })
+      jb("{\"tag\":\"match\",\"scrutinee\":") ++ exprToJsonSeq(scr) ++
+      jb(",\"arms\":") ++ armsSeq ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CTraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => {
+      jb("{\"tag\":\"traitCall\",\"trait\":") ++ jStrSeq(tr) ++
+      jb(",\"method\":") ++ jStrSeq(mn) ++
+      jb(",\"selfTy\":") ++ tyToJsonSeq(stTy) ++
+      jb(",\"extraTys\":") ++ jArrSeq(exTys, tyToJsonSeq) ++
+      jb(",\"rowArgs\":") ++ jArrSeq(rArgs, rowToJsonSeq) ++
+      jb(",\"args\":") ++ jArrSeq(args, exprToJsonSeq) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(ef) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CPerform(ef, op, args, t) => {
+      jb("{\"tag\":\"perform\",\"eff\":") ++ jStrSeq(ef) ++
+      jb(",\"op\":") ++ jStrSeq(op) ++
+      jb(",\"args\":") ++ jArrSeq(args, exprToJsonSeq) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CHandle(efs, body, cs, outEff, t) => {
+      let csSeq = jArrSeq(cs, fn(cl) => {
+          match cl {
+            CClause(en, on, tvs, rvs, ps, ort, cb) => {
+              jb("{\"eff\":") ++ jStrSeq(en) ++
+              jb(",\"op\":") ++ jStrSeq(on) ++
+              jb(",\"tyVars\":") ++ jIntArrSeq(tvs) ++
+              jb(",\"rowVars\":") ++ jIntArrSeq(rvs) ++
+              jb(",\"params\":") ++ paramsToJsonSeq(ps) ++
+              jb(",\"opRet\":") ++ tyToJsonSeq(ort) ++
+              jb(",\"body\":") ++ exprToJsonSeq(cb) ++ jb("}")
+            }
+          }
+      })
+      jb("{\"tag\":\"handle\",\"handled\":") ++ jArrSeq(efs, jStrSeq) ++
+      jb(",\"body\":") ++ exprToJsonSeq(body) ++
+      jb(",\"clauses\":") ++ csSeq ++
+      jb(",\"outerEff\":") ++ rowToJsonSeq(outEff) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    },
+    CResume(arg, t) => jb("{\"tag\":\"resume\",\"arg\":") ++ exprToJsonSeq(arg) ++ jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}"),
+    CMask(ef, body, t) => {
+      jb("{\"tag\":\"mask\",\"eff\":") ++ jStrSeq(ef) ++
+      jb(",\"body\":") ++ exprToJsonSeq(body) ++
+      jb(",\"ty\":") ++ tyToJsonSeq(t) ++ jb("}")
+    }
   }
 }
 
-pub fn coreProgramToJson(cprog: CoreProgram) -> Json {
-  let enumsJson = cprog.enums.map(fn(en: TEnumInfo) => JObj([
-        jkv("name", JStr(en.name)),
-        jkv("tyVars", JArr(en.tyVars.map(fn(v) => JInt(v)))),
-        jkv("ctors", JArr(en.ctors.map(fn(c) => JObj([
-                  jkv("name", JStr(c.name)),
-                  jkv("fields", JArr(c.fields.map(tyToJson)))
-        ]))))
-  ]))
-  let effsJson = cprog.effects.map(fn(ef: TEffectInfo) => JObj([
-        jkv("name", JStr(ef.name)),
-        jkv("tyParams", JArr(ef.tyParams.map(fn(v) => JInt(v)))),
-        jkv("ops", JArr(ef.ops.map(fn(op: TEffectOpInfo) => JObj([
-                  jkv("name", JStr(op.name)),
-                  jkv("tyVars", JArr(op.tyVars.map(fn(v) => JInt(v)))),
-                  jkv("rowVars", JArr(op.rowVars.map(fn(v) => JInt(v)))),
-                  jkv("params", JArr(op.paramTys.map(tyToJson))),
-                  jkv("ret", tyToJson(op.retTy))
-        ]))))
-  ]))
-  let traitsJson = cprog.traits.map(fn(tr: TTraitInfo) => JObj([
-        jkv("name", JStr(tr.name)),
-        jkv("paramVar", JInt(tr.paramVar)),
-        jkv("methods", JArr(tr.methods.map(fn(m: TTraitMethodInfo) => JObj([
-                  jkv("name", JStr(m.name)),
-                  jkv("selfTyVar", JInt(m.selfTyVar)),
-                  jkv("extraTyVars", JArr(m.extraTyVars.map(fn(v) => JInt(v)))),
-                  jkv("extraBounds", JArr(m.extraBounds.map(fn(c: TraitConstraint) => JObj([
-                            jkv("trait", JStr(c.traitName)),
-                            jkv("tyVar", JInt(c.tyVar))
-                  ])))),
-                  jkv("rowVars", JArr(m.rowVars.map(fn(v) => JInt(v)))),
-                  jkv("params", JArr(m.paramTys.map(tyToJson))),
-                  jkv("ret", tyToJson(m.retTy)),
-                  jkv("eff", rowToJson(m.effRow))
-        ]))))
-  ]))
-  let implsJson = cprog.impls.map(fn(imp: TImplInfo) => JObj([
-        jkv("trait", JStr(imp.traitName)),
-        jkv("headKey", JStr(imp.headKey)),
-        jkv("tyVars", JArr(imp.tyVars.map(fn(v) => JInt(v)))),
-        jkv("constraints", JArr(imp.constraints.map(fn(c: TraitConstraint) => JObj([
-                  jkv("trait", JStr(c.traitName)),
-                  jkv("tyVar", JInt(c.tyVar))
-        ])))),
-        jkv("targetTy", tyToJson(imp.targetTy)),
-        jkv("methods", JArr(imp.methods.map(fn(mm: TImplMethodMap) => JObj([
-                  jkv("method", JStr(mm.methodName)),
-                  jkv("implFn", JStr(mm.implFnName))
-        ]))))
-  ]))
-  let fnsJson = cprog.fns.map(fn(f: CoreFnDecl) => JObj([
-        jkv("isPub", JBool(f.isPub)),
-        jkv("name", JStr(f.name)),
-        jkv("tyVars", JArr(f.tyVars.map(fn(v) => JInt(v)))),
-        jkv("rowVars", JArr(f.rowVars.map(fn(v) => JInt(v)))),
-        jkv("constraints", JArr(f.constraints.map(fn(c: TraitConstraint) => JObj([
-                  jkv("trait", JStr(c.traitName)),
-                  jkv("tyVar", JInt(c.tyVar))
-        ])))),
-        jkv("params", JArr(f.params.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
-        jkv("ret", tyToJson(f.retTy)),
-        jkv("eff", rowToJson(f.effRow)),
-        jkv("body", exprToJson(f.body))
-  ]))
-  JObj([
-      jkv("enums", JArr(enumsJson)),
-      jkv("effects", JArr(effsJson)),
-      jkv("traits", JArr(traitsJson)),
-      jkv("impls", JArr(implsJson)),
-      jkv("fns", JArr(fnsJson))
-  ])
+pub fn coreProgramToJsonStr(cprog: CoreProgram) -> String / {} {
+  let enumsSeq = jArrSeq(cprog.enums, fn(en: TEnumInfo) => {
+      let ctorsSeq = jArrSeq(en.ctors, fn(c) => {
+          jb("{\"name\":") ++ jStrSeq(c.name) ++ jb(",\"fields\":") ++ jArrSeq(c.fields, tyToJsonSeq) ++ jb("}")
+      })
+      jb("{\"name\":") ++ jStrSeq(en.name) ++ jb(",\"tyVars\":") ++ jIntArrSeq(en.tyVars) ++ jb(",\"ctors\":") ++ ctorsSeq ++ jb("}")
+  })
+  let effsSeq = jArrSeq(cprog.effects, fn(ef: TEffectInfo) => {
+      let opsSeq = jArrSeq(ef.ops, fn(op: TEffectOpInfo) => {
+          jb("{\"name\":") ++ jStrSeq(op.name) ++
+          jb(",\"tyVars\":") ++ jIntArrSeq(op.tyVars) ++
+          jb(",\"rowVars\":") ++ jIntArrSeq(op.rowVars) ++
+          jb(",\"params\":") ++ jArrSeq(op.paramTys, tyToJsonSeq) ++
+          jb(",\"ret\":") ++ tyToJsonSeq(op.retTy) ++ jb("}")
+      })
+      jb("{\"name\":") ++ jStrSeq(ef.name) ++ jb(",\"tyParams\":") ++ jIntArrSeq(ef.tyParams) ++ jb(",\"ops\":") ++ opsSeq ++ jb("}")
+  })
+  let traitsSeq = jArrSeq(cprog.traits, fn(tr: TTraitInfo) => {
+      let msSeq = jArrSeq(tr.methods, fn(m: TTraitMethodInfo) => {
+          jb("{\"name\":") ++ jStrSeq(m.name) ++
+          jb(",\"selfTyVar\":") ++ jIntSeq(m.selfTyVar) ++
+          jb(",\"extraTyVars\":") ++ jIntArrSeq(m.extraTyVars) ++
+          jb(",\"extraBounds\":") ++ jConstraintArrSeq(m.extraBounds) ++
+          jb(",\"rowVars\":") ++ jIntArrSeq(m.rowVars) ++
+          jb(",\"params\":") ++ jArrSeq(m.paramTys, tyToJsonSeq) ++
+          jb(",\"ret\":") ++ tyToJsonSeq(m.retTy) ++
+          jb(",\"eff\":") ++ rowToJsonSeq(m.effRow) ++ jb("}")
+      })
+      jb("{\"name\":") ++ jStrSeq(tr.name) ++ jb(",\"paramVar\":") ++ jIntSeq(tr.paramVar) ++ jb(",\"methods\":") ++ msSeq ++ jb("}")
+  })
+  let implsSeq = jArrSeq(cprog.impls, fn(imp: TImplInfo) => {
+      let msSeq = jArrSeq(imp.methods, fn(mm: TImplMethodMap) => {
+          jb("{\"method\":") ++ jStrSeq(mm.methodName) ++ jb(",\"implFn\":") ++ jStrSeq(mm.implFnName) ++ jb("}")
+      })
+      jb("{\"trait\":") ++ jStrSeq(imp.traitName) ++
+      jb(",\"headKey\":") ++ jStrSeq(imp.headKey) ++
+      jb(",\"tyVars\":") ++ jIntArrSeq(imp.tyVars) ++
+      jb(",\"constraints\":") ++ jConstraintArrSeq(imp.constraints) ++
+      jb(",\"targetTy\":") ++ tyToJsonSeq(imp.targetTy) ++
+      jb(",\"methods\":") ++ msSeq ++ jb("}")
+  })
+  let fnsSeq = jArrSeq(cprog.fns, fn(f: CoreFnDecl) => {
+      jb("{\"isPub\":") ++ jBoolSeq(f.isPub) ++
+      jb(",\"name\":") ++ jStrSeq(f.name) ++
+      jb(",\"tyVars\":") ++ jIntArrSeq(f.tyVars) ++
+      jb(",\"rowVars\":") ++ jIntArrSeq(f.rowVars) ++
+      jb(",\"constraints\":") ++ jConstraintArrSeq(f.constraints) ++
+      jb(",\"params\":") ++ paramsToJsonSeq(f.params) ++
+      jb(",\"ret\":") ++ tyToJsonSeq(f.retTy) ++
+      jb(",\"eff\":") ++ rowToJsonSeq(f.effRow) ++
+      jb(",\"body\":") ++ exprToJsonSeq(f.body) ++ jb("}")
+  })
+  (
+    jb("{\"enums\":") ++ enumsSeq ++
+    jb(",\"effects\":") ++ effsSeq ++
+    jb(",\"traits\":") ++ traitsSeq ++
+    jb(",\"impls\":") ++ implsSeq ++
+    jb(",\"fns\":") ++ fnsSeq ++ jb("}")
+  ).toStr()
 }

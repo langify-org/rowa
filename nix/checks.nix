@@ -288,11 +288,21 @@ let
     }
   ];
 
-  # Every remaining repository `.rowa` entrypoint not already dumped in `cf*` above, certified with `C(gap) = 0`.
-  extraCertifyEntries = [
+  # Partition remaining repository `.rowa` entrypoints into 2 disjoint shared-DAG dumps
+  # (`compilerSdkCertifyEntries` sharing `rowac`/`rowa`/`std` once, and `userCertifyEntries`
+  # sharing `std` once in parallel), certified with `C(gap) = 0`.
+  compilerSdkCertifyEntries = [
     "packages/rowac/main.rowa"
     "packages/rowa/main.rowa"
     "bootstrap/seed.rowa"
+    "tests/compiler/arch.rowa"
+    "tests/compiler/typing.rowa"
+    "tests/compiler/effects.rowa"
+    "tests/compiler/linearity.rowa"
+    "tests/compiler/modules_and_runner.rowa"
+    "tests/compiler/fmt.rowa"
+  ];
+  userCertifyEntries = [
     "examples/effect_patterns.rowa"
     "examples/http_service/server.rowa"
     "examples/http_service/middleware.rowa"
@@ -309,12 +319,6 @@ let
     "tests/unit/traits_and_methods.rowa"
     "tests/unit/wasi_mock.rowa"
     "tests/unit/wit_frontend.rowa"
-    "tests/compiler/arch.rowa"
-    "tests/compiler/typing.rowa"
-    "tests/compiler/effects.rowa"
-    "tests/compiler/linearity.rowa"
-    "tests/compiler/modules_and_runner.rowa"
-    "tests/compiler/fmt.rowa"
     "tests/e2e/lsp_stdio.rowa"
     "tests/e2e/wasi_mock_consumer.rowa"
     "tests/e2e/wasi_mock_provider.rowa"
@@ -328,34 +332,18 @@ let
     src = readmeExampleSrc;
     entry = "readme_example.rowa";
   };
-  dumpExtraCmd =
-    i: entry:
-    "${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${sources.stdOnlySrc} --env ROWA_PATH=${rowaLib.mkRowaPath workspaceDeps} ${stage2Tc.compilerCwasm} dump-core ${lib.escapeShellArg entry} -o \"$out/${toString i}.core.json\" >/dev/null";
-
-  # Partition into 3 memory-bounded parallel shards so 32-core machines do not OOM
-  # spawning 8 simultaneous 135 MB compiler-SDK dumps/certifications at once.
-  mkExtraCertifyShard =
-    shardIdx: entries:
-    let
-      jsons = pkgs.runCommand "rowa-repo-core-jsons-${toString shardIdx}" { } ''
-        mkdir -p "$out"
-        cd ${sources.certifyRepoSrc}
-        ${lib.concatStringsSep "\n" (lib.imap0 dumpExtraCmd entries)}
-      '';
-    in
-    pkgs.runCommand "rowa-check-certify-shard-${toString shardIdx}" { } ''
-      ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} ${jsons}/*.core.json > "$out"
-    '';
-
-  extraShard0 = lib.filter (e: e != null) (
-    lib.imap0 (i: e: if lib.mod i 3 == 0 then e else null) extraCertifyEntries
-  );
-  extraShard1 = lib.filter (e: e != null) (
-    lib.imap0 (i: e: if lib.mod i 3 == 1 then e else null) extraCertifyEntries
-  );
-  extraShard2 = lib.filter (e: e != null) (
-    lib.imap0 (i: e: if lib.mod i 3 == 2 then e else null) extraCertifyEntries
-  );
+  compilerSdkUnifiedCoreJson = stage2Tc.dumpCore {
+    name = "rowa-compiler-sdk-unified";
+    src = sources.certifyRepoSrc;
+    entries = compilerSdkCertifyEntries;
+    deps = workspaceDeps;
+  };
+  userUnifiedCoreJson = stage2Tc.dumpCore {
+    name = "rowa-user-unified";
+    src = sources.certifyRepoSrc;
+    entries = userCertifyEntries;
+    deps = workspaceDeps;
+  };
 
   # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
   certifyMaxGap = 0;
@@ -374,11 +362,20 @@ let
       ${readmeExampleCoreJson} > "$out"
   '';
 
+  compilerSdkCertifyShard = pkgs.runCommand "rowa-check-certify-compiler-sdk" { } ''
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${compilerSdkUnifiedCoreJson} > "$out"
+  '';
+
+  userCertifyShard = pkgs.runCommand "rowa-check-certify-user" { } ''
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${userUnifiedCoreJson} > "$out"
+  '';
+
   allCertifyChecks = [
     baseCertifyShard
-    (mkExtraCertifyShard 0 extraShard0)
-    (mkExtraCertifyShard 1 extraShard1)
-    (mkExtraCertifyShard 2 extraShard2)
+    compilerSdkCertifyShard
+    userCertifyShard
   ];
 
   # 8. `wasi`: Live WASI 0.3 CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition.

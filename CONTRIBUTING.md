@@ -72,7 +72,7 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 
 - `rowac check packages/rowac/main.rowa`: Type- and effect-check the pure compiler
 - `rowac check packages/rowa/main.rowa`: Type- and effect-check the runner CLI
-- `rowac dump-core <entry.rowa> [-o <out.json>]`: Emit canonical deterministic Core IR JSON
+- `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: Emit canonical deterministic Core IR JSON (deduplicating the shared module DAG across multiple entrypoints)
 - `rowa test tests/unit`: Run language and standard library unit tests (or pass `tests/unit/<file>.rowa`)
 - `rowa test tests/compiler`: Run repository architecture (`arch.rowa`), negative soundness, `ROWA_PATH`, capability, and formatter checks
 - `rowac fmt`: Format all `.rowa` files idempotently across the repository

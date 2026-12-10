@@ -172,9 +172,35 @@ pub impl<a> Stream<a> {
   }
 }
 
+fn rawStreamWriteBytesChunk(tx: StreamWriter<Int>, chunk: Bytes) -> Int {
+  __cm_stream_write_bytes(tx, chunk)
+}
+
+fn streamWriteBytesAllLoop(tx: StreamWriter<Int>, data: Bytes, total: Int, off: Int) -> Int {
+  if off >= total {
+    off
+  } else {
+    let maxChunk = 4194304
+    let rem = total - off
+    let chunkLen = if rem > maxChunk { maxChunk } else { rem }
+    let chunk = if off == 0 && chunkLen == total { data } else { data.slice(off, off + chunkLen) }
+    let w = rawStreamWriteBytesChunk(tx, chunk)
+    if w <= 0 {
+      off
+    } else {
+      streamWriteBytesAllLoop(tx, data, total, off + w)
+    }
+  }
+}
+
 pub impl StreamWriter<Int> {
   pub fn writeBytes(self: StreamWriter<Int>, data: Bytes) -> Int {
-    __cm_stream_write_bytes(self, data)
+    let n = data.len()
+    if n == 0 {
+      0
+    } else {
+      streamWriteBytesAllLoop(self, data, n, 0)
+    }
   }
 }
 

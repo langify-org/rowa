@@ -22,12 +22,13 @@ import {
   witDepsDirForStd,
   resolveStdRoot,
   preloadFilesForEntry,
+  preloadFilesForEntries,
   preloadVirtualHarnessDeps,
   defaultWasmOutPath,
   discoverProjectTargets,
   stripGlobalPathFlags,
   pureCheckWithCache,
-  pureDumpCoreWithCache,
+  pureDumpCoreMultiWithCache,
   pureBuildWithCache,
   pureComposeComponents,
   pureCompileCombinedTestSuite,
@@ -51,7 +52,7 @@ fn printUsage() -> Unit {
         "Usage:",
         "  rowac check        <file.rowa> [--path <dir>...]",
         "  rowac build        <file.rowa> [-o <out.wasm>] [--path <dir>...]",
-        "  rowac dump-core    <entry.rowa> [-o <out.json>] [--path <dir>...]",
+        "  rowac dump-core    <entry.rowa> [...more.rowa] [-o <out.json>] [--path <dir>...]",
         "  rowac compose      <upstream.wasm> <downstream.wasm> [...more.wasm] [-o <out.wasm>] [--wit <file.wit>]",
         "  rowac compile-test -o <out.wasm> [--filter <substr>] [files_or_dirs...]",
         "  rowac fmt          [--check] [files_or_dirs...]",
@@ -240,27 +241,28 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
         }
       }
     } else if cmd == "dump-core" {
-      if args.len() < 2 {
+      let mut inPaths: Array<String> = []
+      let mut outPathOpt: Opt<String> = None
+      let mut j = 1
+      repeat(fn() => {
+          if j >= args.len() {
+            Done(())
+          } else if args[j] == "-o" && j + 1 < args.len() {
+            outPathOpt = Some(args[j + 1])
+            j = j + 2
+            Next(())
+          } else {
+            inPaths = inPaths.push(args[j])
+            j = j + 1
+            Next(())
+          }
+      })
+      if inPaths.len() == 0 {
         printUsage()
         Err(())
       } else {
-        let inPath = args[1]
-        let mut outPathOpt: Opt<String> = None
-        let mut j = 2
-        repeat(fn() => {
-            if j >= args.len() {
-              Done(())
-            } else if args[j] == "-o" && j + 1 < args.len() {
-              outPathOpt = Some(args[j + 1])
-              j = j + 2
-              Next(())
-            } else {
-              j = j + 1
-              Next(())
-            }
-        })
-        let cache = preloadFilesForEntry(stdRoot, inPath, [], readFile, Map.empty())
-        match pureDumpCoreWithCache(stdRoot, inPath, cache) {
+        let cache = preloadFilesForEntries(stdRoot, inPaths, [], readFile, Map.empty())
+        match pureDumpCoreMultiWithCache(stdRoot, inPaths, cache) {
           Err(err) => {
             eprintln(`✗ ${err}`)
             Err(())
