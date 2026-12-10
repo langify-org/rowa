@@ -6,7 +6,7 @@ import {
   getArgs, getEnvVar, println, eprintln,
   openStdin, closeStdin, writeStdoutBytes,
   readBytes, readFile, writeBytes,
-  isDirectory, collectFilesWithExt
+  isDirectory, readDir, collectFilesWithExt
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import { Span, Diag } from "./diag.rowa"
@@ -26,7 +26,7 @@ import {
 import { WitResolvedWorld, WitRegistry } from "./wit/idl.rowa"
 import { composeComponentBytes } from "./codegen/compose.rowa"
 import {
-  normalizePath, resolveImportCandidatesWithStd, implicitSpecsForModule, isWitSpec, resolveWitFilePath, witDepsDirForStd,
+  normalizePath, resolveImportCandidatesWithStd, resolveWitCandidatesWithStd, implicitSpecsForModule, isWitSpec, witDepsDirForStd,
   loadWasiWitRegistry, ensureWitFileInRegistry, loadAndInferEntryWithStd,
   LoadedModule, FullLoadResult, LspAnalysis, Fs
 } from "./wit/loader.rowa"
@@ -119,10 +119,11 @@ fn preloadFilesForEntry(
                   if isWitSpec(spec) {
                     let base = stripWitFragment(spec)
                     if base.endsWith(".wit") {
-                      let wp = resolveWitFilePath(curPath, base)
-                      if !cache.has(wp) {
-                        cache = cache.set(wp, readFile(wp))
-                      } else { () }
+                      resolveWitCandidatesWithStd(stdRoot, curPath, base).each(fn(wp) => {
+                          if !cache.has(wp) {
+                            cache = cache.set(wp, readFile(wp))
+                          } else { () }
+                      })
                     } else { () }
                   } else { () }
               })
@@ -130,10 +131,11 @@ fn preloadFilesForEntry(
                 Some(wd) => {
                   let base = stripWitFragment(wd.spec)
                   if base.endsWith(".wit") {
-                    let wp = resolveWitFilePath(curPath, base)
-                    if !cache.has(wp) {
-                      cache = cache.set(wp, readFile(wp))
-                    } else { () }
+                    resolveWitCandidatesWithStd(stdRoot, curPath, base).each(fn(wp) => {
+                        if !cache.has(wp) {
+                          cache = cache.set(wp, readFile(wp))
+                        } else { () }
+                    })
                   } else { () }
                 },
                 None => ()
@@ -673,19 +675,56 @@ fn defaultWasmOutPath(inPath: String) -> String {
   }
 }
 
+fn isSkippedBuildOrOutputDir(nm: String) -> Bool / {} {
+  (!nm.isEmpty() && nm.byteAt(0) == 46) ||
+  nm == "build" ||
+  nm == "dist" ||
+  nm == "target" ||
+  nm == "node_modules" ||
+  nm == "result" ||
+  nm.startsWith("result-")
+}
+
+fn discoverProjectTargets(rootDir: String) -> Array<String> {
+  match readDir(rootDir) {
+    Err(_) => [rootDir],
+    Ok(entries) => {
+      let sorted = entries.sortBy(fn(a, b) => a.name < b.name)
+      let found = sorted.fold([], fn(acc, ent) => {
+          let nm = ent.name
+          if isSkippedBuildOrOutputDir(nm) {
+            acc
+          } else {
+            let p = if rootDir == "." { nm } else { `${rootDir}/${nm}` }
+            if ent.isDir || nm.endsWith(".rowa") {
+              acc.push(p)
+            } else {
+              acc
+            }
+          }
+      })
+      found
+    }
+  }
+}
+
 fn printUsage() -> Unit {
   eprintln(String.join([
-        "rowac — Self-Hosted Pure WASI 0.3 WebAssembly Component Compiler",
+        "rowac — Pure WASI 0.3 WebAssembly Component Compiler & Language Server",
         "",
         "Usage:",
-        "  rowac check     <file.rowa>",
-        "  rowac build     <file.rowa> [-o out.wasm]",
-        "  rowac dump-core <entry.rowa> [-o <out.json>]",
-        "  rowac compose   <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
-        "  rowac fmt       [--check] [files_or_dirs...]",
-        "  rowac run       <file.rowa> [fnName | args...]",
-        "  rowac test      [files_or_dirs...] [--filter substr]",
-        "  rowac lsp       [--stdio]"
+        "  rowac check        <file.rowa> [--path <dir>...]",
+        "  rowac build        <file.rowa> [-o out.wasm] [--path <dir>...]",
+        "  rowac dump-core    <entry.rowa> [-o <out.json>] [--path <dir>...]",
+        "  rowac compose      <upstream.wasm> <downstream.wasm> [...more.wasm] [-o out.wasm] [--wit file.wit]",
+        "  rowac compile-run  <file.rowa> -o <out.wasm> [--fn <name>] [--path <dir>...]",
+        "  rowac compile-test -o <out.wasm> [--filter <substr>] [files_or_dirs...]",
+        "  rowac fmt          [--check] [files_or_dirs...]",
+        "  rowac lsp          [--stdio]",
+        "",
+        "Environment:",
+        "  ROWA_PATH     Colon-separated search directories for bare package imports (assembled by Nix)",
+        "  ROWA_STD_DIR  Explicit standard library directory (defaults to 'std' or '<dir>/std' on ROWA_PATH)"
       ], "\n"))
 }
 
@@ -733,19 +772,31 @@ fn pureComposeComponents(
 pub impl Run {
   fn run() -> Result<Unit, Unit> {
     let rawArgs = getArgs()
-    let envStd = match getEnvVar("ROWA_STD_DIR") {
-      Some(s) => if s.len() > 0 { s } else { "std" },
-      None => "std"
+    let envStdOpt = match getEnvVar("ROWA_STD_DIR") {
+      Some(s) => {
+        let t = s.trim()
+        if !t.isEmpty() { Some(t) } else { None }
+      },
+      None => None
+    }
+    let envPkgDirs = match getEnvVar("ROWA_PATH") {
+      Some(s) => s.split(":").map(fn(p) => p.trim()).filter(fn(p) => !p.isEmpty()),
+      None => []
     }
 
-    let mut stdRoot = envStd
+    let mut explicitStdOpt = envStdOpt
+    let mut cliPkgDirs: Array<String> = []
     let mut args: Array<String> = []
     let mut i = 1
     repeat(fn() => {
         if i >= rawArgs.len() {
           Done(())
         } else if rawArgs[i] == "--std" && i + 1 < rawArgs.len() {
-          stdRoot = rawArgs[i + 1]
+          explicitStdOpt = Some(rawArgs[i + 1])
+          i = i + 2
+          Next(())
+        } else if rawArgs[i] == "--path" && i + 1 < rawArgs.len() {
+          cliPkgDirs = cliPkgDirs.push(rawArgs[i + 1])
           i = i + 2
           Next(())
         } else {
@@ -754,6 +805,17 @@ pub impl Run {
           Next(())
         }
     })
+    let allPkgDirs = cliPkgDirs.concat(envPkgDirs)
+    let primaryStd = match explicitStdOpt {
+      Some(s) => s,
+      None => {
+        match allPkgDirs.find(fn(d) => isDirectory(`${d}/std`) == Ok(true)) {
+          Some(d) => `${d}/std`,
+          None => "std"
+        }
+      }
+    }
+    let stdRoot = String.join([primaryStd].concat(allPkgDirs), ":")
 
     if args.len() == 0 {
       printUsage()
@@ -773,13 +835,7 @@ pub impl Run {
             }
         })
         if rawTargets.len() == 0 {
-          ["src", "std", "bootstrap", "examples", "tests"].each(fn(d) => {
-              match isDirectory(d) {
-                Ok(true) => { rawTargets = rawTargets.push(d) },
-                _ => ()
-              }
-          })
-          if rawTargets.len() == 0 { rawTargets = ["."] } else { () }
+          rawTargets = discoverProjectTargets(".")
         } else { () }
         match collectFilesWithExt(rawTargets, ".rowa") {
           Err(e) => {
@@ -1094,7 +1150,7 @@ pub impl Run {
           if rawTargets.len() == 0 {
             rawTargets = match isDirectory("tests") {
               Ok(true) => ["tests"],
-              _ => ["."]
+              _ => discoverProjectTargets(".")
             }
           } else { () }
           match collectFilesWithExt(rawTargets, ".rowa") {

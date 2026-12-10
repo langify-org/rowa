@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, max, refGet, refSet, ByteSeq(..), Map } from "std"
+import { Opt(..), Step(..), loop, max, refGet, refSet, ByteSeq, Map } from "std"
 import { fail, Span } from "../diag.rowa"
 import { ppTy, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import { PrimOp(..), CoreExpr(..), CoreClause(..), CoreFnDecl, CoreProgram, closeTy, tyKey } from "../core/ir.rowa"
@@ -22,10 +22,10 @@ pub fn emitZeroForFlatScalar(fs: FlatScalar) -> ByteSeq {
 
 pub fn coerceFlatScalar(fromFs: FlatScalar, toFs: FlatScalar) -> ByteSeq {
   match (fromFs, toFs) {
-    (FSI32, FSI32) => BEmpty,
-    (FSI64, FSI64) => BEmpty,
-    (FSF32, FSF32) => BEmpty,
-    (FSF64, FSF64) => BEmpty,
+    (FSI32, FSI32) => ByteSeq.empty(),
+    (FSI64, FSI64) => ByteSeq.empty(),
+    (FSF32, FSF32) => ByteSeq.empty(),
+    (FSF64, FSF64) => ByteSeq.empty(),
     (FSF32, FSI32) => insI32ReinterpretF32(),
     (FSI32, FSF32) => insF32ReinterpretI32(),
     (FSI32, FSI64) => insI64ExtendI32U(),
@@ -34,7 +34,7 @@ pub fn coerceFlatScalar(fromFs: FlatScalar, toFs: FlatScalar) -> ByteSeq {
     (FSI64, FSF32) => insI32WrapI64().concat(insF32ReinterpretI32()),
     (FSF64, FSI64) => insI64ReinterpretF64(),
     (FSI64, FSF64) => insF64ReinterpretI64(),
-    _ => BEmpty
+    _ => ByteSeq.empty()
   }
 }
 
@@ -283,7 +283,7 @@ pub fn emitCanonStoreAt(
                 let fVal = ByteSeq.concatAll([insLocalGet(vLoc), insRefCastNonNull(c.subIdx), insStructGet(c.subIdx, 1)])
                 emitCanonStoreAt(cg, fnSt, rt, pCt, c.rowaFieldTy, addrLocal, staticOff + vInfo.payOff, fVal)
               },
-              None => BEmpty
+              None => ByteSeq.empty()
             }
             let branchBody = storeTag.concat(storePay)
             let nextAcc = if st.ci == lastIdx {
@@ -384,7 +384,7 @@ pub fn emitCanonLoadAt(
         TRecord(r) => getRecordLayout(cg, r),
         other => fail(`codegen internal error: CRecord load expected TRecord, got ${ppTy(other)}`)
       }
-      let loaded = loop({ i: 0, fieldLocs: [], preCode: BEmpty }, fn(st) => {
+      let loaded = loop({ i: 0, fieldLocs: [], preCode: ByteSeq.empty() }, fn(st) => {
           if st.i >= fs.len() {
             Done(st)
           } else {
@@ -397,7 +397,7 @@ pub fn emitCanonLoadAt(
             Next({ i: st.i + 1, fieldLocs: nextLocs, preCode: nextPre })
           }
       })
-      let pushOrdered = loop({ k: 0, code: BEmpty }, fn(st) => {
+      let pushOrdered = loop({ k: 0, code: ByteSeq.empty() }, fn(st) => {
           if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
@@ -418,7 +418,7 @@ pub fn emitCanonLoadAt(
       }
       let bitsLoc = allocTempLocal(fnSt, VTI32)
       let loadBits = if sz == 0 { insI32Const(0) } else { emitLoadDisc(addrLocal, staticOff, sz) }
-      let pushFields = loop({ k: 0, code: BEmpty }, fn(st) => {
+      let pushFields = loop({ k: 0, code: ByteSeq.empty() }, fn(st) => {
           if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
@@ -773,7 +773,7 @@ pub fn emitCanonLiftFromFlatSlots(
         TRecord(r) => getRecordLayout(cg, r),
         other => fail(`codegen internal error: CRecord flat lift expected TRecord, got ${ppTy(other)}`)
       }
-      let lifted = loop({ i: 0, curSlot: slotBase, fieldLocs: [], preCode: BEmpty }, fn(st) => {
+      let lifted = loop({ i: 0, curSlot: slotBase, fieldLocs: [], preCode: ByteSeq.empty() }, fn(st) => {
           if st.i >= fs.len() {
             Done(st)
           } else {
@@ -791,7 +791,7 @@ pub fn emitCanonLiftFromFlatSlots(
             })
           }
       })
-      let pushOrdered = loop({ k: 0, code: BEmpty }, fn(st) => {
+      let pushOrdered = loop({ k: 0, code: ByteSeq.empty() }, fn(st) => {
           if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
@@ -812,7 +812,7 @@ pub fn emitCanonLiftFromFlatSlots(
       }
       let bitsLoc = allocTempLocal(fnSt, VTI32)
       let loadBits = if sz == 0 { insI32Const(0) } else { getSlot(0, FSI32) }
-      let pushFields = loop({ k: 0, code: BEmpty }, fn(st) => {
+      let pushFields = loop({ k: 0, code: ByteSeq.empty() }, fn(st) => {
           if st.k >= rLay.fields.len() {
             Done(st.code)
           } else {
@@ -1281,7 +1281,7 @@ pub fn getBridgeStreamToHost(cg: CGState, rt: CompRtInfo, elCanonOpt: Opt<CanonT
             0,
             ByteSeq.concatAll([insLocalGet(headLocP), insStructGet(snIdx, 2), unboxFromAnyRef(cg, elemRowaTy)])
           ),
-          None => BEmpty
+          None => ByteSeq.empty()
         }
         let pumpLoop = ByteSeq.concatAll([
             insLocalGet(0), insStructGet(sqIdx, 0), insLocalTee(headLocP), insRefIsNull(),
@@ -1430,7 +1430,7 @@ pub fn getBridgeFutToHost(cg: CGState, rt: CompRtInfo, elCanonOpt: Opt<CanonTy>,
       let al = match elCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
       let storeVal = match elCanonOpt {
         Some(eCt) => emitCanonStoreAt(cg, fnStSV, rt, eCt, elemRowaTy, valPtrLoc, 0, insLocalGet(1).concat(unboxFromAnyRef(cg, elemRowaTy))),
-        None => BEmpty
+        None => ByteSeq.empty()
       }
       putCompiledFnSt(
         cg,

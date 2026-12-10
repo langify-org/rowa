@@ -3,7 +3,6 @@
   pkgs,
   sources,
   rowaLib,
-  rowacSeed,
 }:
 let
   stdDir = "${sources.compilerSrc}/std";
@@ -12,6 +11,13 @@ let
     compilerWasm = ../bootstrap/rowac.wasm;
     inherit stdDir;
   };
+  seedJudgeWasm = seedTc.build {
+    name = "seed-judge";
+    src = sources.judgeSrc;
+    entry = "bootstrap/seed.rowa";
+  };
+  seedJudgeCwasm = rowaLib.compileCwasm "seed-judge" seedJudgeWasm;
+
   stage1 = seedTc.build {
     name = "rowac-stage1";
     src = sources.compilerSrc;
@@ -57,8 +63,9 @@ let
     in
     pkgs.writeShellApplication {
       name = "rowa-promote";
+      runtimeInputs = [ pkgs.wasmtime ];
       text = ''
-        exec ${rowacSeed}/bin/rowac run bootstrap/seed.rowa promote "$PWD/bootstrap" "${verifiedStages}"
+        exec wasmtime run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} -S "cwd=$PWD" --dir=. --dir=/ "${seedJudgeCwasm}" promote "$PWD/bootstrap" "${verifiedStages}"
       '';
     };
 
@@ -73,6 +80,7 @@ let
 in
 {
   inherit
+    seedJudgeWasm
     stage1
     stage2
     stage3

@@ -1,5 +1,5 @@
-# nix/rowac.nix — Thin Wasmtime host supervisor for `rowac.wasm`
-# All directory traversal, formatting, and multi-file test suite aggregation live in Pure Rowa (`src/cli.rowa`).
+# nix/rowac.nix — Pure Wasmtime host wrapper for `rowac.wasm` (Compiler, Linker, Formatter & LSP)
+# Executes zero user Wasm binaries and holds zero host HTTP/socket authority; execution lives in `nix/rowa.nix`.
 {
   pkgs,
   lib,
@@ -22,6 +22,7 @@ pkgs.writeShellApplication {
   text = ''
     ACTIVE_WASM="''${ROWAC_WASM:-}"
     ACTIVE_STD="''${ROWA_STD_DIR:-}"
+    ACTIVE_PATH="''${ROWA_PATH:-}"
     ${lib.optionalString allowWorktreeOverride ''
       if [[ -z "$ACTIVE_WASM" && -f "$PWD/bootstrap/rowac.wasm" && -f "$PWD/std/mod.rowa" ]]; then
         ACTIVE_WASM="$PWD/bootstrap/rowac.wasm"
@@ -35,40 +36,23 @@ pkgs.writeShellApplication {
       shift 2
     fi
 
-    WT_FLAGS=(-C cache=n -S p3=y -W "${rowaLib.wasmOpt}" -S "cwd=$PWD" --dir=. --dir=/ --env "ROWA_STD_DIR=$ACTIVE_STD")
-    run_compiler() {
-      if [[ -z "$ACTIVE_WASM" || "$ACTIVE_WASM" -ef "${defaultWasm}" ]]; then
-        wasmtime run --allow-precompiled "''${WT_FLAGS[@]}" "${defaultCwasm}" "$@"
-      else
-        wasmtime run -C parallel-compilation=y "''${WT_FLAGS[@]}" "$ACTIVE_WASM" "$@"
-      fi
-    }
-
     CMD="''${1:-}"
     case "$CMD" in
-      run)
-        shift
-        IN_PATH="''${1:?missing .rowa file}"
-        shift
-        TMP_WASM="$(mktemp "''${TMPDIR:-/tmp}/rowac-run-XXXXXX.wasm")"
-        trap 'rm -f "$TMP_WASM"' EXIT
-        if [[ $# -eq 1 && "''${1:0:1}" != "-" ]]; then
-          run_compiler compile-run "$IN_PATH" -o "$TMP_WASM" --fn "$1"
-        else
-          run_compiler compile-run "$IN_PATH" -o "$TMP_WASM"
-        fi
-        wasmtime run -C parallel-compilation=y -S http=y -S inherit-env=y "''${WT_FLAGS[@]}" "$TMP_WASM" "$@"
-        ;;
-      test)
-        shift
-        TMP_WASM="$(mktemp "''${TMPDIR:-/tmp}/rowac-test-XXXXXX.wasm")"
-        trap 'rm -f "$TMP_WASM"' EXIT
-        run_compiler compile-test -o "$TMP_WASM" "$@"
-        wasmtime run -C parallel-compilation=y -S inherit-env=y "''${WT_FLAGS[@]}" "$TMP_WASM"
-        ;;
-      *)
-        run_compiler "$@"
+      run|test|serve)
+        echo "✗ 'rowac' is the pure compiler; use 'rowa $CMD ...' to execute components on Wasmtime" >&2
+        exit 1
         ;;
     esac
+
+    WT_FLAGS=(-C cache=n -S p3=y -W "${rowaLib.wasmOpt}" -S "cwd=$PWD" --dir=. --dir=/ --env "ROWA_STD_DIR=$ACTIVE_STD")
+    if [[ -n "$ACTIVE_PATH" ]]; then
+      WT_FLAGS+=(--env "ROWA_PATH=$ACTIVE_PATH")
+    fi
+
+    if [[ -z "$ACTIVE_WASM" || "$ACTIVE_WASM" -ef "${defaultWasm}" ]]; then
+      exec wasmtime run --allow-precompiled "''${WT_FLAGS[@]}" "${defaultCwasm}" "$@"
+    else
+      exec wasmtime run -C parallel-compilation=y "''${WT_FLAGS[@]}" "$ACTIVE_WASM" "$@"
+    fi
   '';
 }

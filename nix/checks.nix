@@ -498,6 +498,101 @@ let
     }
   );
 
+  httpServerApp = stage2Tc.buildHttpService {
+    name = "rowa-http-server";
+    wasm = httpServerWasm;
+    addr = "127.0.0.1:18080";
+  };
+  httpComposedApp = stage2Tc.buildHttpService {
+    name = "rowa-http-composed";
+    wasm = httpComposedWasm;
+    addr = "127.0.0.1:18081";
+  };
+
+  # End-to-end downstream Flake consumer & external `ROWA_PATH` x `linkFarm` verification
+  extPkgSrc = pkgs.runCommand "rowa-ext-pkg-src" { } ''
+    mkdir -p "$out/src"
+    cat > "$out/src/mod.rowa" <<'EOF'
+    pub fn banner(topic: String) -> String / {} {
+      `[ext:''${topic}]`
+    }
+    EOF
+    cat > "$out/src/extra.rowa" <<'EOF'
+    pub fn mulTag(n: Int) -> Int / {} {
+      n * 3
+    }
+    EOF
+    cat > "$out/src/ping.wit" <<'EOF'
+    package demo:ext@0.1.0;
+    interface ping {
+      echo-num: func(x: s32) -> s32;
+    }
+    EOF
+  '';
+  downstreamConsumerSrc = pkgs.runCommand "rowa-downstream-consumer-src" { } ''
+    mkdir -p "$out/src"
+    cat > "$out/src/main.rowa" <<'EOF'
+    world "wasi:cli/command@0.3.0"
+
+    import { Result(..) } from "std"
+    import { println, readFile } from "std/wasi"
+    import { Run } from "wasi:cli@0.3.0"
+    import { banner } from "ext-lib"
+    import { mulTag } from "ext-lib/extra"
+    import { Ping } from "ext-lib/ping.wit"
+
+    fn callVirtualPing() -> Int / {} {
+      handle {
+        Ping.echoNum(14)
+      } with {
+        Ping.echoNum(x) => resume(x)
+      }
+    }
+
+    pub impl Run {
+      fn run() -> Result<Unit, Unit> {
+        let hostDenied = readFile("/etc/hosts").isErr()
+        let n = mulTag(callVirtualPing())
+        println(`''${banner("ok")}:''${n}:sandbox=''${hostDenied}`)
+        Ok(())
+      }
+    }
+    EOF
+  '';
+  downstreamCliApp = stage2Tc.buildCliApp {
+    name = "downstream-cli";
+    src = downstreamConsumerSrc;
+    entry = "src/main.rowa";
+    deps = {
+      ext-lib = extPkgSrc;
+    };
+  };
+  tplDefaultApp = stage2Tc.buildCliApp {
+    name = "tpl-default-app";
+    src = sources.templatesDefaultSrc;
+    entry = "src/main.rowa";
+  };
+  tplDefaultTests = stage2Tc.runComponent {
+    name = "tpl-default-tests";
+    wasm = stage2Tc.buildTestSuite {
+      name = "tpl-default-suite";
+      src = sources.templatesDefaultSrc;
+    };
+  };
+  tplHttpApp = stage2Tc.buildHttpService {
+    name = "tpl-http-service";
+    src = sources.templatesHttpSrc;
+    entry = "src/server.rowa";
+    addr = "127.0.0.1:18089";
+  };
+  tplHttpTests = stage2Tc.runComponent {
+    name = "tpl-http-tests";
+    wasm = stage2Tc.buildTestSuite {
+      name = "tpl-http-suite";
+      src = sources.templatesHttpSrc;
+    };
+  };
+
   lspStdioWasm = stage2Tc.build {
     name = "lsp-stdio";
     src = sources.lspSrc;
@@ -582,13 +677,6 @@ in
 
   fmt = stage2Tc.checkFmt {
     src = sources.fmtSrc;
-    targets = [
-      "src"
-      "std"
-      "bootstrap"
-      "examples"
-      "tests"
-    ];
   };
 
   unit = stage2Tc.runComponent {
@@ -618,12 +706,27 @@ in
   };
 
   http = pkgs.runCommand "rowa-check-http" { } ''
-    ${wasmtimeBin} serve -S p3=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18080 ${httpServerWasm} >/dev/null 2>&1 &
-    ${wasmtimeBin} serve -S p3=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18081 ${httpComposedWasm} >/dev/null 2>&1 &
+    ${lib.getExe httpServerApp} >/dev/null 2>&1 &
+    ${lib.getExe httpComposedApp} >/dev/null 2>&1 &
     ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} direct 127.0.0.1:18080
     ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} composed 127.0.0.1:18081
     touch "$out"
   '';
+
+  downstream =
+    pkgs.runCommand "rowa-check-downstream"
+      {
+        deps = [
+          tplDefaultTests
+          tplHttpTests
+          tplHttpApp
+        ];
+      }
+      ''
+        test "$(${lib.getExe downstreamCliApp})" = "[ext:ok]:42:sandbox=true"
+        test "$(${lib.getExe tplDefaultApp} Flake)" = "Hello, Flake!"
+        touch "$out"
+      '';
 
   lsp = stage2Tc.runComponent {
     name = "rowa-check-lsp";

@@ -84,17 +84,34 @@ fn parentDir(p: String) -> String {
   }
 }
 
-pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String {
-  let root = if stdRoot.len() > 0 { stdRoot } else { "std" }
+pub fn parseRowaSearchSpec(spec: String) -> { stdDir: String, pkgDirs: Array<String> } / {} {
+  let parts = spec.split(":").map(fn(s) => s.trim()).filter(fn(s) => !s.isEmpty())
+  if parts.len() == 0 {
+    { stdDir: "std", pkgDirs: [] }
+  } else {
+    { stdDir: parts[0], pkgDirs: parts.drop(1) }
+  }
+}
+
+fn isRelativeOrAbsSpec(impStr: String) -> Bool / {} {
+  impStr.startsWith("./") || impStr.startsWith("../") || impStr.startsWith("/")
+}
+
+pub fn resolveImportCandidatesWithStd(stdRoot: String, fromFile: String, impStr: String) -> Array<String> {
+  let sp = parseRowaSearchSpec(stdRoot)
+  let root = sp.stdDir
   if impStr == "std" {
-    normalizePath(`${root}/mod.rowa`)
+    [normalizePath(`${root}/mod.rowa`)]
   } else if impStr.startsWith("std/") && impStr.len() > 4 {
     let rel = impStr.slice(4, impStr.len())
-    let withExt = if hasExtension(rel) { rel } else { `${rel}.rowa` }
-    normalizePath(`${root}/${withExt}`)
-  } else {
+    if hasExtension(rel) {
+      [normalizePath(`${root}/${rel}`)]
+    } else {
+      [normalizePath(`${root}/${rel}.rowa`), normalizePath(`${root}/${rel}/mod.rowa`)]
+    }
+  } else if isRelativeOrAbsSpec(impStr) {
     let withExt = if hasExtension(impStr) { impStr } else { `${impStr}.rowa` }
-    if withExt.len() > 0 && withExt.byteAt(0) == 47 {
+    let p0 = if withExt.startsWith("/") {
       normalizePath(withExt)
     } else {
       let dir = parentDir(fromFile)
@@ -104,31 +121,37 @@ pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: Strin
         _ => normalizePath(`${dir}/${withExt}`)
       }
     }
+    if hasExtension(impStr) {
+      [p0]
+    } else if p0.endsWith(".rowa") && p0.len() > 5 {
+      let dirBase = p0.slice(0, p0.len() - 5)
+      [p0, normalizePath(`${dirBase}/mod.rowa`)]
+    } else {
+      [p0]
+    }
+  } else if sp.pkgDirs.isEmpty() {
+    [normalizePath(`__unresolved_package__/${impStr} (configure ROWA_PATH or prefix relative imports with './')`)]
+  } else {
+    sp.pkgDirs.fold([], fn(acc, pkgDir) => {
+        if hasExtension(impStr) {
+          acc.push(normalizePath(`${pkgDir}/${impStr}`))
+        } else {
+          acc.push(normalizePath(`${pkgDir}/${impStr}.rowa`)).push(normalizePath(`${pkgDir}/${impStr}/mod.rowa`))
+        }
+    })
   }
 }
 
-pub fn resolveImportCandidatesWithStd(stdRoot: String, fromFile: String, impStr: String) -> Array<String> {
-  let p0 = resolveImportPathWithStd(stdRoot, fromFile, impStr)
-  if impStr == "std" || hasExtension(impStr) {
-    [p0]
-  } else if p0.endsWith(".rowa") && p0.len() > 5 {
-    let dirBase = p0.slice(0, p0.len() - 5)
-    [p0, normalizePath(`${dirBase}/mod.rowa`)]
-  } else {
-    [p0]
-  }
+pub fn resolveImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String {
+  let cands = resolveImportCandidatesWithStd(stdRoot, fromFile, impStr)
+  cands[0]
 }
 
 pub fn resolveExistingImportPathWithStd(stdRoot: String, fromFile: String, impStr: String) -> String / { Fs } {
   let cands = resolveImportCandidatesWithStd(stdRoot, fromFile, impStr)
-  if cands.len() <= 1 {
-    cands[0]
-  } else if Fs.tryReadFile(cands[0]).isOk() {
-    cands[0]
-  } else if Fs.tryReadFile(cands[1]).isOk() {
-    cands[1]
-  } else {
-    cands[0]
+  match cands.find(fn(c) => Fs.tryReadFile(c).isOk()) {
+    Some(hit) => hit,
+    None => cands[0]
   }
 }
 
@@ -548,8 +571,29 @@ pub fn resolveWitFilePath(fromFile: String, rawWitPath: String) -> String {
   }
 }
 
+pub fn resolveWitCandidatesWithStd(stdRoot: String, fromFile: String, rawWitPath: String) -> Array<String> {
+  if isRelativeOrAbsSpec(rawWitPath) {
+    [resolveWitFilePath(fromFile, rawWitPath)]
+  } else {
+    let sp = parseRowaSearchSpec(stdRoot)
+    if sp.pkgDirs.isEmpty() {
+      [resolveWitFilePath(fromFile, rawWitPath)]
+    } else {
+      sp.pkgDirs.map(fn(pkgDir) => normalizePath(`${pkgDir}/${rawWitPath}`))
+    }
+  }
+}
+
+pub fn resolveExistingWitPathWithStd(stdRoot: String, fromFile: String, rawWitPath: String) -> String / { Fs } {
+  let cands = resolveWitCandidatesWithStd(stdRoot, fromFile, rawWitPath)
+  match cands.find(fn(c) => Fs.tryReadFile(c).isOk()) {
+    Some(hit) => hit,
+    None => cands[0]
+  }
+}
+
 pub fn witDepsDirForStd(stdRoot: String) -> String {
-  let normStd = normalizePath(if stdRoot.len() > 0 { stdRoot } else { "std" })
+  let normStd = normalizePath(parseRowaSearchSpec(stdRoot).stdDir)
   normalizePath(normStd ++ "/wasi/wit")
 }
 
@@ -557,7 +601,7 @@ pub fn resolveImportTargetPathForLsp(stdRoot: String, fromFile: String, spec: St
   if isWitSpec(spec) {
     let sp = splitHashSpec(spec)
     if sp.base.endsWith(".wit") {
-      resolveWitFilePath(fromFile, sp.base)
+      resolveWitCandidatesWithStd(stdRoot, fromFile, sp.base)[0]
     } else if sp.base.startsWith("wasi:") {
       let afterColon = sp.base.slice(5, sp.base.len())
       let slashIdx = afterColon.indexOf("/")
@@ -574,12 +618,12 @@ pub fn resolveImportTargetPathForLsp(stdRoot: String, fromFile: String, spec: St
 }
 
 fn isStdModulePath(stdRoot: String, canonPath: String) -> Bool {
-  let normStd = normalizePath(if stdRoot.len() > 0 { stdRoot } else { "std" })
+  let normStd = normalizePath(parseRowaSearchSpec(stdRoot).stdDir)
   canonPath.startsWith(normStd ++ "/") || canonPath.startsWith("std/")
 }
 
 fn stdRelModulePath(stdRoot: String, canonPath: String) -> String {
-  let normStd = normalizePath(if stdRoot.len() > 0 { stdRoot } else { "std" })
+  let normStd = normalizePath(parseRowaSearchSpec(stdRoot).stdDir)
   let pfx = normStd ++ "/"
   if canonPath.startsWith(pfx) {
     canonPath.slice(pfx.len(), canonPath.len())
@@ -1220,6 +1264,7 @@ fn projectWitInterfaceImport(
 }
 
 fn projectWitImportDecl(
+  stdRoot: String,
   modCanon: String,
   modDisplay: String,
   modSrc: String,
@@ -1235,7 +1280,7 @@ fn projectWitImportDecl(
   }
   let sp = splitHashSpec(impDecl.fromSpec)
   if sp.base.endsWith(".wit") {
-    let witPath = resolveWitFilePath(modCanon, sp.base)
+    let witPath = resolveExistingWitPathWithStd(stdRoot, modCanon, sp.base)
     let loaded = ensureWitFileInRegistry(refGet(regRef), witPath)
     refSet(regRef, loaded.reg)
     match sp.fragOpt {
@@ -1347,6 +1392,7 @@ fn projectWitImportDecl(
 }
 
 fn resolveWorldDecl(
+  stdRoot: String,
   modCanon: String,
   modDisplay: String,
   modSrc: String,
@@ -1355,7 +1401,7 @@ fn resolveWorldDecl(
 ) -> WitResolvedWorld {
   let sp = splitHashSpec(wDecl.spec)
   if sp.base.endsWith(".wit") {
-    let witPath = resolveWitFilePath(modCanon, sp.base)
+    let witPath = resolveExistingWitPathWithStd(stdRoot, modCanon, sp.base)
     let loaded = ensureWitFileInRegistry(refGet(regRef), witPath)
     refSet(regRef, loaded.reg)
     let allWorlds = loaded.pkgs.fold([], fn(acc, pkg) => acc.concat(pkg.worlds))
@@ -1603,6 +1649,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
             m.ast.importDecls.each(fn(impDecl) => {
                 if isWitSpec(impDecl.fromSpec) {
                   let witProj = projectWitImportDecl(
+                    stdRoot,
                     m.canonPath,
                     m.displayPath,
                     m.src,
@@ -1637,7 +1684,7 @@ fn loadAndAnalyzeFullOpts(stdRoot: String, entryPath: String, recordRootSpans: B
               match m.ast.worldOpt {
                 None => (),
                 Some(wDecl) => {
-                  let wRes = resolveWorldDecl(m.canonPath, m.displayPath, m.src, regRef, wDecl)
+                  let wRes = resolveWorldDecl(stdRoot, m.canonPath, m.displayPath, m.src, regRef, wDecl)
                   wRes.imports.each(fn(impIfc) => {
                       let _ = ensureElaboratedWitIface(refGet(regRef), baseWitDeps, elabMapRef, elabOrderRef, nextIdRef, impIfc)
                   })

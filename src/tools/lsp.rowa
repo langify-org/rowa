@@ -5,7 +5,7 @@ import { isIdentStart, isIdentCont, EffItemExpr, ParamAnn, TyParamBound, EffectO
 import { parseProgramAt } from "../frontend/parser.rowa"
 import { occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature, ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..) } from "../infer/types.rowa"
 import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
-import { normalizePath, isWitSpec, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "../wit/loader.rowa"
+import { normalizePath, isWitSpec, resolveImportCandidatesWithStd, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "../wit/loader.rowa"
 
 // src/tools/lsp.rowa — Self-Hosted Language Server Protocol (LSP 3.17) Engine in Pure Rowa
 //
@@ -682,12 +682,14 @@ fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: I
       // 1. Clicking on `"..."` in `import` or `world` jumps straight to the resolved `.rowa` or `.wit` file!
       match extractImportOnLine(rootSrc, line1, col1) {
         Some(impStr) => {
-          let depCanon0 = resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
-          let depCanon = if docSourceOrFs(docs, depCanon0).isSome() || isWitSpec(impStr) || !depCanon0.endsWith(".rowa") || depCanon0.len() <= 5 {
-            depCanon0
+          let depCanon = if isWitSpec(impStr) {
+            resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
           } else {
-            let modCand = normalizePath(depCanon0.slice(0, depCanon0.len() - 5) ++ "/mod.rowa")
-            if docSourceOrFs(docs, modCand).isSome() { modCand } else { depCanon0 }
+            let cands = resolveImportCandidatesWithStd(stdRoot, targetPath, impStr)
+            match cands.find(fn(c) => docSourceOrFs(docs, c).isSome()) {
+              Some(hit) => hit,
+              None => resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
+            }
           }
           jobj([
               ("uri", JStr(pathToUri(depCanon))),

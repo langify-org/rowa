@@ -1,4 +1,4 @@
-import { Opt(..), Step(..), loop, repeat, range, runSt, refNew, refGet, refSet, ByteSeq(..), Map } from "std"
+import { Opt(..), Step(..), loop, repeat, range, runSt, refNew, refGet, refSet, ByteSeq, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
 import { flattenRow, ppTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
@@ -148,7 +148,7 @@ fn emitLambdaClosure(
     })
     unpackCapturedEvStack(lamFnSt, typedEnvLocal, closSubIdx, 1 + captures.len(), capEv.slots, capEv.vts, unpacked)
   } else {
-    BEmpty
+    ByteSeq.empty()
   }
 
   let bodyCode = emitExprAt(cg, lamFnSt, true, body)
@@ -215,7 +215,7 @@ fn emitHandlerClauseBody(cg: CGState, fnSt: FnCG, e: LowExpr) -> ByteSeq {
   match e {
     LResume(arg, _) => {
       let argCode = emitExpr(cg, fnSt, arg)
-      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, lowExprTy(arg)) } else { BEmpty }
+      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, lowExprTy(arg)) } else { ByteSeq.empty() }
       argCode.concat(boxCode)
     },
     LLet(x, val, valTy, body, _) => {
@@ -258,7 +258,7 @@ fn emitHandlerClauseReturning(cg: CGState, fnSt: FnCG, e: LowExpr) -> ByteSeq {
   match e {
     LResume(arg, _) => {
       let argCode = emitExpr(cg, fnSt, arg)
-      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, lowExprTy(arg)) } else { BEmpty }
+      let boxCode = if tgt.isPolyRet { boxToAnyRef(cg, lowExprTy(arg)) } else { ByteSeq.empty() }
       ByteSeq.concatAll([argCode, boxCode, insRet()])
     },
     LLet(x, val, valTy, body, _) => {
@@ -394,7 +394,7 @@ fn emitPatTest(
   failDepth: Int
 ) -> ByteSeq {
   match pat {
-    CPWild(_) => BEmpty,
+    CPWild(_) => ByteSeq.empty(),
     CPVar(name, _) => {
       let dstLocal = armVarLocals.getOr(name, 0)
       insLocalGet(valLocal).concat(insLocalSet(dstLocal))
@@ -411,7 +411,7 @@ fn emitPatTest(
     CPLit(CLBool(b)) => {
       ByteSeq.concatAll([insLocalGet(valLocal), insI32Const(if b { 1 } else { 0 }), insI32Ne(), insBrIf(failDepth)])
     },
-    CPLit(CLUnit) => BEmpty,
+    CPLit(CLUnit) => ByteSeq.empty(),
     CPLit(CLStr(s)) => {
       ByteSeq.concatAll([
           insLocalGet(valLocal),
@@ -427,7 +427,7 @@ fn emitPatTest(
         other => fail("codegen error: record pattern on non-record " ++ ppTy(other))
       }
       let recLay = getRecordLayout(cg, r)
-      emitRecordPatFieldsLoop(cg, fnSt, armVarLocals, valLocal, recLay, patFields, failDepth, 0, BEmpty)
+      emitRecordPatFieldsLoop(cg, fnSt, armVarLocals, valLocal, recLay, patFields, failDepth, 0, ByteSeq.empty())
     },
     CPVariant(varTy, ctor, subPat, payloadTy) => {
       let r = match varTy {
@@ -491,7 +491,7 @@ fn emitPatTest(
               insRefCastNull(subIdx),
               insLocalSet(castLocal)
           ])
-          let subCode = emitEnumSubPatsLoop(cg, fnSt, armVarLocals, castLocal, subIdx, subPats, failDepth, 0, BEmpty)
+          let subCode = emitEnumSubPatsLoop(cg, fnSt, armVarLocals, castLocal, subIdx, subPats, failDepth, 0, ByteSeq.empty())
           ByteSeq.concatAll([tagCheck, castCode, subCode])
         }
       }
@@ -537,13 +537,13 @@ fn emitMatchArmsBlocksLoop(
     refSet(fnSt.blockDepth, d0 + 2)
     let guardCode = match arm.guard {
       Some(ge) => ByteSeq.concatAll([emitExpr(cg, fnSt, ge), insI32Eqz(), insBrIf(0)]),
-      None => BEmpty
+      None => ByteSeq.empty()
     }
     let bCode = emitArmByMode(cg, fnSt, armMode, arm.body)
     refSet(fnSt.blockDepth, d0)
     refSet(fnSt.localMap, saved)
     refSet(fnSt.cellMap, savedCells)
-    let exitIns = if hasResVal { insBr(1) } else { BEmpty }
+    let exitIns = if hasResVal { insBr(1) } else { ByteSeq.empty() }
     let armBlk = insBlock(BTEmpty, ByteSeq.concatAll([testCode, guardCode, bCode, exitIns]))
     emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, i + 1, acc.concat(armBlk))
   }
@@ -568,8 +568,8 @@ fn emitMatchGen(
     Some(_) => true,
     None => false
   }
-  let bodyBlocks = emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, 0, BEmpty)
-  let tailUnreach = if hasResVal { BEmpty } else { insUnreachable() }
+  let bodyBlocks = emitMatchArmsBlocksLoop(cg, fnSt, scrLocal, hasResVal, armMode, arms, 0, ByteSeq.empty())
+  let tailUnreach = if hasResVal { ByteSeq.empty() } else { insUnreachable() }
   ByteSeq.concatAll([setupCode, insBlock(bt, bodyBlocks), tailUnreach])
 }
 
@@ -588,7 +588,7 @@ fn emitPerformArgsLoop(
   } else {
     let argExpr = args[i]
     let aCode = emitExpr(cg, fnSt, argExpr)
-    let boxCode = if isPolyPs[i] { boxToAnyRef(cg, lowExprTy(argExpr)) } else { BEmpty }
+    let boxCode = if isPolyPs[i] { boxToAnyRef(cg, lowExprTy(argExpr)) } else { ByteSeq.empty() }
     emitPerformArgsLoop(cg, fnSt, args, isPolyPs, i + 1, acc.concat(aCode.concat(boxCode)))
   }
 }
@@ -705,7 +705,7 @@ fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr)
             OpLe => insI64LeS(),
             OpGt => insI64GtS(),
             OpGe => insI64GeS(),
-            _ => BEmpty
+            _ => ByteSeq.empty()
           }
         },
         TFloat => {
@@ -718,7 +718,7 @@ fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr)
             OpLe => insF64Le(),
             OpGt => insF64Gt(),
             OpGe => insF64Ge(),
-            _ => BEmpty
+            _ => ByteSeq.empty()
           }
         },
         _ => {
@@ -738,7 +738,7 @@ fn emitBinOpCode(cg: CGState, fnSt: FnCG, op: BinOp, lhs: LowExpr, rhs: LowExpr)
             OpLe => insI32LeS(),
             OpGt => insI32GtS(),
             OpGe => insI32GeS(),
-            _ => BEmpty
+            _ => ByteSeq.empty()
           }
         }
       }
@@ -773,7 +773,7 @@ fn emitRawArrCopyFromView(
   let srcOffLoc = allocTempLocal(fnSt, VTI32)
   let cntLoc = allocTempLocal(fnSt, VTI32)
   let dstBoundCheck = match dstBoundLocOpt {
-    None => BEmpty,
+    None => ByteSeq.empty(),
     Some(boundLoc) => ByteSeq.concatAll([
         insLocalGet(cntLoc), insLocalGet(boundLoc), insI32GtU(),
         insLocalGet(dstOffLoc), insLocalGet(boundLoc), insLocalGet(cntLoc), insI32Sub(), insI32GtU(),
@@ -925,7 +925,7 @@ fn emitFusedAppendTail(
   e: LowExpr
 ) -> ByteSeq {
   match e {
-    LVar(_, _) => BEmpty,
+    LVar(_, _) => ByteSeq.empty(),
     LLet(y, rhs, yTy, rest, _) => {
       let rhsCode = if !lowContainsLocal(bufVar, rhs) {
         emitExpr(cg, fnSt, rhs)
@@ -1215,7 +1215,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             PArrLit(elemTy) => {
               let lay = getArrayLayout(cg, elemTy)
               let k = args.len()
-              let pushElems = args.fold(BEmpty, fn(acc, el) => acc.concat(emitExpr(cg, fnSt, el)))
+              let pushElems = args.fold(ByteSeq.empty(), fn(acc, el) => acc.concat(emitExpr(cg, fnSt, el)))
               ByteSeq.concatAll([
                   insI32Const(k),
                   insI32Const(k),
@@ -1521,7 +1521,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
         Some(dir) => {
           let mono = ensureMonoFn(cg, dir.fnName, dir.tyArgs, dir.rowArgs)
           let evCode = emitPushEvArgs(fnSt, mono.effNames)
-          let argsCode = args.fold(BEmpty, fn(acc, a) => acc.concat(emitExpr(cg, fnSt, a)))
+          let argsCode = args.fold(ByteSeq.empty(), fn(acc, a) => acc.concat(emitExpr(cg, fnSt, a)))
           let callIns = if inTail { insReturnCall(mono.funcIdx) } else { insCall(mono.funcIdx) }
           ByteSeq.concatAll([evCode, argsCode, callIns])
         },
@@ -1538,7 +1538,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
           let fnLocal = allocTempLocal(fnSt, VTRefNull(closLay.closBaseIdx))
           let fnCode = emitExpr(cg, fnSt, fnExpr)
           let evCode = emitPushEvArgs(fnSt, effNames)
-          let argsCode = args.fold(BEmpty, fn(acc, a) => acc.concat(emitExpr(cg, fnSt, a)))
+          let argsCode = args.fold(ByteSeq.empty(), fn(acc, a) => acc.concat(emitExpr(cg, fnSt, a)))
           let callRefIns = if inTail { insReturnCallRef(closLay.codeSigIdx) } else { insCallRef(closLay.codeSigIdx) }
           ByteSeq.concatAll([
               fnCode,
@@ -1559,14 +1559,14 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
         other => fail("codegen error: expected record type, got " ++ ppTy(other))
       }
       let recLay = getRecordLayout(cg, r)
-      let initAcc: { code: ByteSeq, fLocals: Map<String, Int> } = { code: BEmpty, fLocals: Map.empty() }
+      let initAcc: { code: ByteSeq, fLocals: Map<String, Int> } = { code: ByteSeq.empty(), fLocals: Map.empty() }
       let evaled = fields.fold(initAcc, fn(acc, f) => {
           let vt = toValType(cg, lowExprTy(f.expr))
           let fl = allocTempLocal(fnSt, vt)
           let step = emitExpr(cg, fnSt, f.expr).concat(insLocalSet(fl))
           { code: acc.code.concat(step), fLocals: acc.fLocals.set(f.label, fl) }
       })
-      let pushCode = recLay.fields.fold(BEmpty, fn(acc, sf) => {
+      let pushCode = recLay.fields.fold(ByteSeq.empty(), fn(acc, sf) => {
           let fl = evaled.fLocals.getOr(sf.label, 0)
           acc.concat(insLocalGet(fl))
       })
@@ -1593,7 +1593,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
           let step = emitExpr(cg, fnSt, u.expr).concat(insLocalSet(fl))
           { code: acc.code.concat(step), uLocals: acc.uLocals.set(u.label, fl) }
       })
-      let pushCode = tgtLay.fields.fold(BEmpty, fn(acc, tf) => {
+      let pushCode = tgtLay.fields.fold(ByteSeq.empty(), fn(acc, tf) => {
           match evaled.uLocals.get(tf.label) {
             Some(fl) => acc.concat(insLocalGet(fl)),
             None => {
@@ -1682,7 +1682,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
             insStructGet(opLay.closLayout.closBaseIdx, 0),
             callIns
         ])
-        let unboxTail = if opLay.isPolyRet { unboxFromAnyRef(cg, resTy) } else { BEmpty }
+        let unboxTail = if opLay.isPolyRet { unboxFromAnyRef(cg, resTy) } else { ByteSeq.empty() }
         ByteSeq.concatAll([withArgs, callTail, unboxTail])
       }
     },
@@ -1702,9 +1702,9 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       let parentEvs = refGet(fnSt.evMap)
       let _ = outerEff
 
-      let builtEv = handledEffs.fold({ setupCode: BEmpty, evBinds: parentEvs }, fn(acc, effName) => {
+      let builtEv = handledEffs.fold({ setupCode: ByteSeq.empty(), evBinds: parentEvs }, fn(acc, effName) => {
           let evLay = getEvStructLayout(cg, effName)
-          let pushOpsCode = evLay.ops.fold(BEmpty, fn(opsAcc, opLay) => {
+          let pushOpsCode = evLay.ops.fold(ByteSeq.empty(), fn(opsAcc, opLay) => {
               let clMatch = match clauses.find(fn(cl) => match cl { LClause(en, on, _, _, _) => en == effName && on == opLay.opName }) {
                 Some(cl) => cl,
                 None => fail("codegen internal error: missing clause")
@@ -1745,7 +1745,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
                     })
                     unpackCapturedEvStack(hFnSt, typedEnv, closSubIdx, 1 + capLocals.len(), capEv.slots, capEv.vts, u1)
                   } else {
-                    BEmpty
+                    ByteSeq.empty()
                   }
 
                   let unpackAll = bindHandlerParamsLoop(cg, hFnSt, cParams, opLay.isPolyParams, 0, unpackCaps)
@@ -1798,7 +1798,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
     LTailLoop(loopId, loopParams, loopBody, resTy) => {
       let resVt = toValType(cg, resTy)
       let resLoc = allocTempLocal(fnSt, resVt)
-      let initAcc: { code: ByteSeq, locs: Array<Int> } = { code: BEmpty, locs: [] }
+      let initAcc: { code: ByteSeq, locs: Array<Int> } = { code: ByteSeq.empty(), locs: [] }
       let builtInit = loopParams.fold(initAcc, fn(acc, lp) => {
           let pLoc = allocTempLocal(fnSt, toValType(cg, lp.ty))
           {
@@ -1840,11 +1840,11 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       }
       let m = jumpArgs.len()
       let assignCode = if m == 0 {
-        BEmpty
+        ByteSeq.empty()
       } else if m == 1 {
         emitExpr(cg, fnSt, jumpArgs[0]).concat(insLocalSet(tgt.paramLocs[0]))
       } else {
-        let initTmp: { i: Int, code: ByteSeq, tmps: Array<Int> } = { i: 0, code: BEmpty, tmps: [] }
+        let initTmp: { i: Int, code: ByteSeq, tmps: Array<Int> } = { i: 0, code: ByteSeq.empty(), tmps: [] }
         let pre = loop(initTmp, fn(st) => {
             if st.i >= m - 1 {
               Done(st)
@@ -2023,10 +2023,10 @@ pub fn compileProgramToWasm(cprog: CoreProgram) -> Bytes {
             let expSigIdx = internFuncSig(cg, paramVts, [retVt])
             let expFuncIdx = allocFuncIdx(cg)
             let fnStExp = newDummyFnSt(paramVts.len())
-            let pushEvs = mono.effNames.fold(BEmpty, fn(acc, en) => {
+            let pushEvs = mono.effNames.fold(ByteSeq.empty(), fn(acc, en) => {
                 acc.concat(insStructNew(getEvStructLayout(cg, en).structTypeIdx))
             })
-            let mut pushArgs = BEmpty
+            let mut pushArgs = ByteSeq.empty()
             range(0, paramVts.len(), fn(pi) => {
                 pushArgs = pushArgs.concat(insLocalGet(pi))
             })

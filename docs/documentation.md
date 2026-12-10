@@ -36,6 +36,6 @@ Maintains no standalone prose specification (`SPEC`); executable code and mechan
 
 Assigns each Markdown file a single non-overlapping responsibility.
 
-- `README`: Entry summary, usage commands, and full repository directory map
+- `README`: Language summary, model, usage commands, and Flake integration (user-facing entrypoint)
 - `PHILOSOPHY` and `docs/`: Boundary between invariant core principles and evolving design areas
-- `AGENTS`: Development approach and verification commands
+- `CONTRIBUTING` (`AGENTS.md` symlink): Full repository directory map, development approach, and verification/promotion workflow (shared contributor & agent source of truth)

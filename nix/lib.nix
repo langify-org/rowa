@@ -1,4 +1,4 @@
-# nix/lib.nix — Nix-native build combinators for Rowa modules and WASI 0.3 components ("Nix as Cargo")
+# nix/lib.nix — Nix-native build and packaging combinators for Rowa ("Nix as Cargo")
 {
   pkgs,
   lib,
@@ -16,6 +16,33 @@ let
       ${wasmtimeBin} compile -C parallel-compilation=y -S p3=y ${wasmFlags} ${wasm} -o "$out"
     '';
 
+  # Assemble a single self-contained directory of named Rowa packages for `ROWA_PATH`.
+  # Copies (rather than absolute `/nix/store` symlinks, which WASI `cap-std` `openAt` rejects) and
+  # automatically mounts `<dep>/src` when a package uses the standard `src/mod.rowa` repository layout.
+  mkRowaPath =
+    deps:
+    pkgs.runCommand "rowa-path" { } (
+      ''
+        mkdir -p "$out"
+      ''
+      + lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (
+          name: dep:
+          let
+            d = lib.escapeShellArg (toString dep);
+            n = lib.escapeShellArg name;
+          in
+          ''
+            if [ ! -e ${d}/mod.rowa ] && [ -e ${d}/src/mod.rowa ]; then
+              cp -rL ${d}/src "$out"/${n}
+            else
+              cp -rL ${d} "$out"/${n}
+            fi
+          ''
+        ) deps
+      )
+    );
+
   mkToolchain =
     {
       compilerWasm,
@@ -23,12 +50,21 @@ let
     }:
     let
       compilerCwasm = compileCwasm "rowac" compilerWasm;
-      runCompiler =
-        argsStr:
-        "${wasmtimeBin} run --allow-precompiled -S p3=y ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${stdDir} ${compilerCwasm} ${argsStr}";
+      depEnvFlag =
+        deps:
+        lib.optionalString (deps != { }) "--env ROWA_PATH=${mkRowaPath deps}";
+      runCompilerWithDeps =
+        deps: argsStr:
+        "${wasmtimeBin} run --allow-precompiled -S p3=y ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${stdDir} ${depEnvFlag deps} ${compilerCwasm} ${argsStr}";
+      runCompiler = runCompilerWithDeps { };
     in
     rec {
-      inherit compilerWasm compilerCwasm stdDir;
+      inherit
+        compilerWasm
+        compilerCwasm
+        stdDir
+        mkRowaPath
+        ;
 
       # Compile a `.rowa` entrypoint (Core Wasm 3.0 module or WASI 0.3 Component) and validate with `wasm-tools`.
       build =
@@ -36,10 +72,11 @@ let
           name,
           src,
           entry,
+          deps ? { },
         }:
         pkgs.runCommand "${name}.wasm" { } ''
           cd ${src}
-          ${runCompiler "build ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
+          ${runCompilerWithDeps deps "build ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
           ${wasmToolsBin} validate --features all "$out"
         '';
 
@@ -49,10 +86,11 @@ let
           name,
           src,
           entry,
+          deps ? { },
         }:
         pkgs.runCommand "${name}.core.json" { } ''
           cd ${src}
-          ${runCompiler "dump-core ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
+          ${runCompilerWithDeps deps "dump-core ${lib.escapeShellArg entry} -o \"$out\""} >/dev/null
         '';
 
       # Link an ordered chain of WASI 0.3 components (`upstream -> ... -> downstream`) in Pure Rowa.
@@ -78,6 +116,7 @@ let
           src,
           targets ? [ "tests" ],
           filter ? "",
+          deps ? { },
         }:
         let
           filterArg = lib.optionalString (filter != "") "--filter ${lib.escapeShellArg filter}";
@@ -85,7 +124,7 @@ let
         in
         pkgs.runCommand "${name}.wasm" { } ''
           cd ${src}
-          ${runCompiler "compile-test -o \"$out\" ${filterArg} ${targetArgs}"}
+          ${runCompilerWithDeps deps "compile-test -o \"$out\" ${filterArg} ${targetArgs}"}
           ${wasmToolsBin} validate --features all "$out"
         '';
 
@@ -96,15 +135,187 @@ let
           src,
           entry,
           fn ? null,
+          deps ? { },
         }:
         let
           fnArg = lib.optionalString (fn != null) "--fn ${lib.escapeShellArg fn}";
         in
         pkgs.runCommand "${name}.wasm" { } ''
           cd ${src}
-          ${runCompiler "compile-run ${lib.escapeShellArg entry} -o \"$out\" ${fnArg}"}
+          ${runCompilerWithDeps deps "compile-run ${lib.escapeShellArg entry} -o \"$out\" ${fnArg}"}
           ${wasmToolsBin} validate --features all "$out"
         '';
+
+      # Package a WASI 0.3 CLI component (`wasi:cli/command@0.3.0`) as a precompiled `.cwasm` executable
+      # derivation (`$out/bin/${name}`) with explicit least-privilege WASI capabilities (default-deny).
+      buildCliApp =
+        {
+          name,
+          src ? null,
+          entry ? null,
+          wasm ? null,
+          deps ? { },
+          dirs ? [ ],
+          env ? { },
+          inheritCwd ? false,
+          inheritEnv ? false,
+          http ? false,
+          network ? false,
+          extraWasmtimeFlags ? [ ],
+        }:
+        let
+          compWasm =
+            if wasm != null then
+              wasm
+            else
+              build {
+                inherit
+                  name
+                  src
+                  entry
+                  deps
+                  ;
+              };
+          cwasm = compileCwasm name compWasm;
+          staticFlags =
+            [
+              "--allow-precompiled"
+              "-C"
+              "cache=n"
+              "-S"
+              "p3=y"
+              "-W"
+              wasmOpt
+            ]
+            ++ lib.optionals http [
+              "-S"
+              "http=y"
+            ]
+            ++ lib.optionals network [
+              "-S"
+              "inherit-network=y"
+              "-S"
+              "allow-ip-name-lookup=y"
+            ]
+            ++ lib.optionals inheritEnv [
+              "-S"
+              "inherit-env=y"
+            ]
+            ++ lib.concatMap (d: [
+              "--dir"
+              (toString d)
+            ]) dirs
+            ++ lib.concatLists (
+              lib.mapAttrsToList (k: v: [
+                "--env"
+                "${k}=${toString v}"
+              ]) env
+            )
+            ++ extraWasmtimeFlags;
+        in
+        pkgs.writeShellApplication {
+          inherit name;
+          runtimeInputs = [ pkgs.wasmtime ];
+          text = ''
+            FLAGS=(${lib.escapeShellArgs staticFlags})
+            ${lib.optionalString inheritCwd ''FLAGS+=(-S "cwd=$PWD" --dir=.)''}
+            exec wasmtime run "''${FLAGS[@]}" "${cwasm}" "$@"
+          '';
+        };
+
+      # Package a WASI 0.3 HTTP service component (`wasi:http/service@0.3.0` or composed middleware chain)
+      # as a precompiled `.cwasm` server executable (`$out/bin/${name}`) suitable for `nix run` or systemd.
+      buildHttpService =
+        {
+          name,
+          src ? null,
+          entry ? null,
+          wasm ? null,
+          deps ? { },
+          addr ? "127.0.0.1:8080",
+          dirs ? [ ],
+          env ? { },
+          cli ? true,
+          inheritEnv ? false,
+          httpClient ? false,
+          network ? false,
+          extraWasmtimeFlags ? [ ],
+        }:
+        let
+          compWasm =
+            if wasm != null then
+              wasm
+            else
+              build {
+                inherit
+                  name
+                  src
+                  entry
+                  deps
+                  ;
+              };
+          cwasm = compileCwasm name compWasm;
+          staticFlags =
+            [
+              "--allow-precompiled"
+              "-C"
+              "cache=n"
+              "-S"
+              "p3=y"
+              "-W"
+              wasmOpt
+            ]
+            ++ lib.optionals cli [
+              "-S"
+              "cli=y"
+            ]
+            ++ lib.optionals httpClient [
+              "-S"
+              "http=y"
+            ]
+            ++ lib.optionals network [
+              "-S"
+              "inherit-network=y"
+              "-S"
+              "allow-ip-name-lookup=y"
+            ]
+            ++ lib.optionals inheritEnv [
+              "-S"
+              "inherit-env=y"
+            ]
+            ++ lib.concatMap (d: [
+              "--dir"
+              (toString d)
+            ]) dirs
+            ++ lib.concatLists (
+              lib.mapAttrsToList (k: v: [
+                "--env"
+                "${k}=${toString v}"
+              ]) env
+            )
+            ++ extraWasmtimeFlags;
+        in
+        pkgs.writeShellApplication {
+          inherit name;
+          runtimeInputs = [ pkgs.wasmtime ];
+          text = ''
+            LISTEN_ADDR="''${ROWA_LISTEN_ADDR:-${addr}}"
+            EXTRA_ARGS=()
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --addr)
+                  LISTEN_ADDR="''${2:?missing address after --addr}"
+                  shift 2
+                  ;;
+                *)
+                  EXTRA_ARGS+=("$1")
+                  shift
+                  ;;
+              esac
+            done
+            exec wasmtime serve ${lib.escapeShellArgs staticFlags} --addr "$LISTEN_ADDR" "''${EXTRA_ARGS[@]}" "${cwasm}"
+          '';
+        };
 
       # Check formatting across `targets` inside `src`.
       checkFmt =
@@ -148,7 +359,7 @@ let
               "cp -r ${src} work && chmod -R u+w work && cd work"
             else
               "cd ${src}";
-           redirect = if captureStdout then "> \"$out\"" else "";
+          redirect = if captureStdout then "> \"$out\"" else "";
           touchCmd = lib.optionalString (!captureStdout) "touch \"$out\"";
           invoc = "${wasmtimeBin} run --allow-precompiled -S p3=y ${httpFlag} ${netFlag} ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ ${envFlags} ${cwasm} ${lib.escapeShellArgs args} ${redirect}";
         in
@@ -182,6 +393,7 @@ in
     wasmFlags
     coreFlags
     compileCwasm
+    mkRowaPath
     mkToolchain
     ;
 }

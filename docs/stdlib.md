@@ -36,7 +36,26 @@ Admits only bit-frozen foundational algorithms and thin 1:1 bindings to vendored
 Organizes `std/` as an acyclic hierarchy where adding standard modules imposes zero cost on programs that do not import them.
 
 - Enforces the strict unidirectional DAG `trait -> prim / control -> collections -> encoding / crypto -> wasi` with zero upward back-references.
-- Re-exports only universal primitives, control combinators, and core collections from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
+- Re-exports only universal primitives, control combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
+- Resolves bare package specifiers (`"std"` as well as external packages `"pkg"` / `"pkg/sub"`) uniformly against the colon-separated `ROWA_PATH` filesystem search directories (`<dir>/<spec>.rowa` or `<dir>/<spec>/mod.rowa`, assembled declaratively by Nix `linkFarm`) without custom manifest or lockfile formats.
+
+## Public Module Entrypoints
+
+| Import Path | Exported Boundary |
+|---|---|
+| `"std"` | Core traits (`Eq`, `Ord`, `Display`, `Debug`), ASCII classification, control & scoped state (`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`), opaque persistent collections (`ByteSeq`, `Deque`, `Map`, `Set`), structured concurrency (`asyncScope`, `parMap`, `race`, etc.) |
+| `"std/encoding/hex"` | RFC 4648 Base16 encoding and decoding (`hexEncode`, `hexEncodeUpper`, `hexDecode`) |
+| `"std/encoding/base64"` | RFC 4648 standard and URL-safe Base64 encoding and canonical-checked decoding |
+| `"std/encoding/json"` | RFC 8259 strict JSON AST (`Json`, `JsonEntry`), parser, and serializer |
+| `"std/crypto/subtle"` | Secret-branch-free constant-length byte comparison (`ctEq`) |
+| `"std/crypto/sha256"` | FIPS 180-4 SHA-256 (`sha256`, `sha256Hex`) |
+| `"std/crypto/hmac"` | RFC 2104 HMAC-SHA256 (`hmacSha256`, `verifyHmacSha256`) |
+| `"std/crypto/hkdf"` | RFC 5869 HKDF-SHA256 (`hkdfExtractSha256`, `hkdfExpandSha256`, `hkdfSha256`) |
+| `"std/crypto/chacha20poly1305"` | RFC 8439 ChaCha20-Poly1305 and XChaCha20-Poly1305 AEAD |
+| `"std/wasi"` | Core WASI 0.3 host capabilities (`cli`, `clocks`, `random`, `fs`, `async`) |
+| `"std/wasi/http"` | WASI 0.3 HTTP client, server, and streaming body helpers |
+| `"std/wasi/sockets"` | WASI 0.3 IPv4/IPv6 addressing, DNS resolution, and TCP/UDP helpers |
+| `"std/wasi/mock"` / `"std/wasi/mock_sockets"` | Zero-authority pure effect handlers and fault-injection harnesses for WASI 0.3 |
 
 ## Evolving Surface
 

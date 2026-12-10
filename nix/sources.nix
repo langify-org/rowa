@@ -46,8 +46,13 @@ in
     ../std
     bootstrapRowaOnly
     ../examples
+    ../templates
     ../tests
   ];
+
+  templatesDefaultSrc = "${sourceOf [ ../templates/default ]}/templates/default";
+
+  templatesHttpSrc = "${sourceOf [ ../templates/http-service ]}/templates/http-service";
 
   unitSrc = sourceOf [
     ../std

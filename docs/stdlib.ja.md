@@ -36,7 +36,26 @@
 `std/` 内部を非巡回の層に分割し、標準ライブラリの充実が未使用コードのコストにならない構造を保つ。
 
 - `trait -> prim / control -> collections -> encoding / crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。
-- `"std"` 入口は普遍的な基本型・制御・コレクションのみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
+- `"std"` 入口は普遍的な基本型・制御・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
+- 相対パス以外のベア指定子（`"std"` や外部パッケージ `"pkg"` / `"pkg/sub"`）は独自マニフェストを持たず、環境変数 `ROWA_PATH`（`:` 区切り検索ディレクトリ列、Nix ビルド系が `linkFarm` で宣言的に構成）上の `<dir>/<spec>.rowa` または `<dir>/<spec>/mod.rowa` として一様に解決する。
+
+## 公開モジュール一覧
+
+| import パス | 提供する公開境界 |
+|---|---|
+| `"std"` | 基本トレイト（`Eq`, `Ord`, `Display`, `Debug`）、文字判定、制御・局所状態（`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`）、不透明コレクション（`ByteSeq`, `Deque`, `Map`, `Set`）、構造化並行コンビネータ（`asyncScope`, `parMap`, `race` 等） |
+| `"std/encoding/hex"` | RFC 4648 Base16 符号化・復号（`hexEncode`, `hexEncodeUpper`, `hexDecode`） |
+| `"std/encoding/base64"` | RFC 4648 標準 / URL-safe Base64 符号化と正規パディング検査付き復号 |
+| `"std/encoding/json"` | RFC 8259 厳格 JSON AST（`Json`, `JsonEntry`）・解析・直列化 |
+| `"std/crypto/subtle"` | 長さ以外の秘密依存分岐を持たないバイト列比較（`ctEq`） |
+| `"std/crypto/sha256"` | FIPS 180-4 SHA-256（`sha256`, `sha256Hex`） |
+| `"std/crypto/hmac"` | RFC 2104 HMAC-SHA256（`hmacSha256`, `verifyHmacSha256`） |
+| `"std/crypto/hkdf"` | RFC 5869 HKDF-SHA256（`hkdfExtractSha256`, `hkdfExpandSha256`, `hkdfSha256`） |
+| `"std/crypto/chacha20poly1305"` | RFC 8439 ChaCha20-Poly1305 および XChaCha20-Poly1305 AEAD |
+| `"std/wasi"` | WASI 0.3 基本ホスト境界（`cli`, `clocks`, `random`, `fs`, `async`）の一括入口 |
+| `"std/wasi/http"` | WASI 0.3 HTTP クライアント・サーバ・ストリーミングボディ補助 |
+| `"std/wasi/sockets"` | WASI 0.3 IPv4/IPv6 アドレス・DNS 解決・TCP/UDP ストリーム補助 |
+| `"std/wasi/mock"` / `"std/wasi/mock_sockets"` | ホスト権限ゼロで WASI 0.3 エフェクトを純粋解釈する決定論的仮想化・故障注入ハンドラ |
 
 ## 進化させる表層
 

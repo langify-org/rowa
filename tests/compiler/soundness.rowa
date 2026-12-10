@@ -670,6 +670,36 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     "import { Map } from \"std\"\npub fn bad() -> Int {\n  let m = Map.empty().set(1.0, \"a\")\n  m.size()\n}\n",
     ["type 'Float' does not implement trait 'Ord'"])
 
+  // 4zq. Opaque `ByteSeq` sealing in `"std"` and bare package resolution via `ROWA_PATH`
+  expectCheckErr(base, "4zq-1", "bad_byteseq_ctors.rowa",
+    "import { ByteSeq(..) } from \"std\"\npub fn bad() -> Int { 0 }\n",
+    ["ByteSeq"])
+  expectCheckErr(base, "4zq-2", "bad_unconfigured_bare_pkg.rowa",
+    "import { nope } from \"ghost_pkg\"\npub fn bad() -> Int { nope() }\n",
+    ["ROWA_PATH"])
+
+  let extFiles = withOverlay(base, [
+      ("/vdeps/ext_greet/mod.rowa", "pub fn hello(who: String) -> String / {} { `hi:${who}` }\n"),
+      ("/vdeps/ext_greet/math.rowa", "pub fn twice(n: Int) -> Int / {} { n * 2 }\n"),
+      ("/vdeps/ext_greet/api.wit", "package demo:vpkg@0.1.0;\ninterface ask {\n  val: func() -> s32;\n}\n"),
+      ("consumer.rowa", "import { hello } from \"ext_greet\"\nimport { twice } from \"ext_greet/math\"\nimport { Ask } from \"ext_greet/api.wit\"\npub fn run() -> String / {} {\n  let v = handle { Ask.val() } with { Ask.val() => resume(21) }\n  `${hello(\"rowa\")}=${twice(v)}`\n}\n")
+  ])
+  let extRes = handle {
+    handle {
+      let _ = loadAndInferEntryWithStd("std:/vdeps", "consumer.rowa")
+      Ok(())
+    } with {
+      Fs.tryReadFile(p) => resume(lookupVirtual(extFiles, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+  match extRes {
+    Ok(_) => (),
+    Err(e) => Fail.fail(`4zq-3: expected virtual ROWA_PATH package + WIT check to succeed, got:\n${e}`)
+  }
+
   // Post-formatter full typecheck with `std`
   let messy = "import {Eq,Opt} from \"std\"\ntype alias Pair = { x: Int, y: Int }\ntype Tag [ A | B(Int) ]\neffect LocalAsk { fn ask() -> Int }\npub fn fmtSample<a:Eq>(xs:Array<Opt<a>>,n:Int)->Int / {} { let {x,..}={x:n>>>1,y:2}; let _ = #ok(Tag.A); if (n<0) { -1 } else { let m = handle { handle { mask<LocalAsk>{LocalAsk.ask()} } with { LocalAsk.ask()=>resume(1) } } with { LocalAsk.ask()=>resume(0) }; x + xs.len() + m } }\n"
   let formatted = formatRowaSource("messy_fmt.rowa", messy).orFail()
@@ -678,7 +708,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
     Err(e) => Fail.fail(`post-format typecheck failed:\n${e}`)
   }
 
-  println("✓ All 77 negative soundness, module encapsulation, rigid contract, demangling & post-fmt checks passed in memory!")
+  println("✓ All 80 negative soundness, module encapsulation, ROWA_PATH, rigid contract, demangling & post-fmt checks passed in memory!")
 }
 
 pub impl Run {
