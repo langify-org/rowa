@@ -1,0 +1,254 @@
+import { Opt(..), Result(..), Step(..), loop, repeat, Map } from "std"
+import { BinOp } from "./frontend/syntax.rowa"
+import {
+  formatTFnSignature,
+  formatTEnumSignature,
+  formatTEffectSignature,
+  TraitConstraint,
+  ForbidSpawnArg,
+  Scheme,
+  TPat,
+  TExpr,
+  THandlerClause,
+  TEnumInfo,
+  TEffectOpInfo,
+  TEffectInfo,
+  TFnDecl,
+  TTraitMethodInfo,
+  TTraitInfo,
+  TImplMethodMap,
+  TImplInfo,
+  TInherentInfo,
+  TProgram,
+  Ty,
+  Row
+} from "./infer/types.rowa"
+import { ensureWitFileInRegistry } from "./wit/loader.rowa"
+import { lowerToCore, coreProgramToJson } from "./core/lower.rowa"
+import { isExportablePubFn, compileProgramToWasm } from "./codegen/emit.rowa"
+import { compileComponentToWasm } from "./codegen/world.rowa"
+
+pub import { Span, Diag } from "./diag.rowa"
+pub import {
+  Fs,
+  normalizePath,
+  witDepsDirForStd,
+  isSkippedBuildOrOutputDir,
+  resolveStdRoot,
+  cacheLookupRead,
+  preloadFilesForEntry,
+  preloadVirtualHarnessDeps,
+  loadWasiWitRegistry,
+  loadAndInferEntryWithStd
+} from "./wit/loader.rowa"
+pub import {
+  CompImportSummary,
+  CompBinarySummary,
+  scanComponentBinary,
+  composeComponentBytes
+} from "./codegen/compose.rowa"
+pub import { formatRowaSource } from "./tools/fmt.rowa"
+pub import {
+  OpenDoc,
+  LspState,
+  lspInitialState,
+  lspStepDirect,
+  lspStep,
+  extractLspTargetPathOpt,
+  parseContentLengthHeader,
+  readLspFrameFromStream,
+  encodeLspFrameBytes,
+  pureLspStepWithCache
+} from "./tools/lsp.rowa"
+pub import {
+  pureCompileCombinedTestSuite,
+  pureCompileRunWithCache
+} from "./tools/harness.rowa"
+
+// packages/rowac/mod.rowa — Pure Rowa Compiler, Component Linker, Formatter & LSP SDK
+//
+// Zero `std/wasi` imports and zero `HostExec` authority: every entrypoint operates purely over
+// in-memory caches (`/ {}`) or algebraic effects (`/ { Fs, Diag }`), shared identically by the
+// `rowac` CLI, the `rowa` runner, and in-memory compiler verification suites.
+
+pub fn defaultWasmOutPath(inPath: String) -> String / {} {
+  if inPath.endsWith(".rowa") {
+    inPath.slice(0, inPath.len() - 5) ++ ".wasm"
+  } else {
+    inPath ++ ".wasm"
+  }
+}
+
+pub fn discoverProjectTargets(
+  rootDir: String,
+  readDirFn: (String) -> Result<Array<{ name: String, isDir: Bool }>, String>
+) -> Array<String> {
+  match readDirFn(rootDir) {
+    Err(_) => [rootDir],
+    Ok(entries) => {
+      let sorted = entries.sortBy(fn(a, b) => a.name < b.name)
+      sorted.fold([], fn(acc, ent) => {
+          let nm = ent.name
+          if isSkippedBuildOrOutputDir(nm) {
+            acc
+          } else {
+            let p = if rootDir == "." { nm } else { `${rootDir}/${nm}` }
+            if ent.isDir || nm.endsWith(".rowa") {
+              acc.push(p)
+            } else {
+              acc
+            }
+          }
+      })
+    }
+  }
+}
+
+pub fn stripGlobalPathFlags(
+  envStdOpt: Opt<String>,
+  inArgs: Array<String>,
+  startIdx: Int
+) -> { explicitStdOpt: Opt<String>, cliPkgDirs: Array<String>, args: Array<String> } / {} {
+  let mut explicitStdOpt = envStdOpt
+  let mut cliPkgDirs: Array<String> = []
+  let mut args: Array<String> = []
+  let mut i = startIdx
+  repeat(fn() => {
+      if i >= inArgs.len() {
+        Done(())
+      } else if inArgs[i] == "--std" && i + 1 < inArgs.len() {
+        explicitStdOpt = Some(inArgs[i + 1])
+        i = i + 2
+        Next(())
+      } else if inArgs[i] == "--path" && i + 1 < inArgs.len() {
+        cliPkgDirs = cliPkgDirs.push(inArgs[i + 1])
+        i = i + 2
+        Next(())
+      } else {
+        args = args.push(inArgs[i])
+        i = i + 1
+        Next(())
+      }
+  })
+  { explicitStdOpt: explicitStdOpt, cliPkgDirs: cliPkgDirs, args: args }
+}
+
+fn formatRootDecls(root: TProgram) -> String / {} {
+  let visibleEnums = root.enums.filter(fn(en) => en.ctors.len() == 0 || !en.ctors[0].name.startsWith("__"))
+  let enumLines = visibleEnums.map(formatTEnumSignature)
+  let visibleEffs = root.effects.filter(fn(ef) => ef.name != "Async")
+  let effLines = visibleEffs.map(formatTEffectSignature)
+  let visibleFns = root.fns.filter(fn(f) => !f.name.startsWith("__impl$") && !f.name.startsWith("__inh$") && !f.name.startsWith("__wit_exp$"))
+  let fnLines = visibleFns.map(formatTFnSignature)
+  String.join(enumLines.concat(effLines.concat(fnLines)), "\n")
+}
+
+pub fn pureCheckWithCache(
+  stdRoot: String,
+  inPath: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<String, String> / {} {
+  handle {
+    handle {
+      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      Ok(formatRootDecls(res.root))
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureDumpCoreWithCache(
+  stdRoot: String,
+  inPath: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<String, String> / {} {
+  handle {
+    handle {
+      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let cprog = lowerToCore(res.linked)
+      let jsonStr = `${coreProgramToJson(cprog)}`
+      Ok(jsonStr)
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureBuildWithCache(
+  stdRoot: String,
+  inPath: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<{ bytes: Bytes, exports: String }, String> / {} {
+  handle {
+    handle {
+      let res = loadAndInferEntryWithStd(stdRoot, inPath)
+      let cprog = lowerToCore(res.linked)
+      let built = match res.worldOpt {
+        Some(world) => {
+          let compBytes = compileComponentToWasm(res.witReg, world, cprog)
+          let expNames = world.exports.map(fn(ifc) => ifc.canonId)
+          { bytes: compBytes, exports: `component(${world.canonId}: ${String.join(expNames, ", ")})` }
+        },
+        None => {
+          let coreBytes = compileProgramToWasm(cprog)
+          let pubNames = cprog.fns.filter(isExportablePubFn).map(fn(f) => f.name)
+          { bytes: coreBytes, exports: String.join(pubNames, ", ") }
+        }
+      }
+      Ok(built)
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureComposeComponents(
+  stdRoot: String,
+  extraWitFiles: Array<String>,
+  witCache: Map<String, Result<String, String>>,
+  compItems: Array<{ label: String, bytes: Bytes }>
+) -> Result<{ bytes: Bytes, wired: Array<String>, exports: Array<String> }, String> / {} {
+  handle {
+    let mut reg = loadWasiWitRegistry(stdRoot)
+    extraWitFiles.each(fn(wf) => {
+        reg = ensureWitFileInRegistry(reg, wf).reg
+    })
+    let n = compItems.len()
+    let mut curBytes = compItems[n - 1].bytes
+    let mut curLabel = compItems[n - 1].label
+    let mut allWired: Array<String> = []
+    let mut finalExports: Array<String> = []
+    loop(n - 2, fn(idx) => {
+        if idx < 0 {
+          Done(())
+        } else {
+          let up = compItems[idx]
+          let r = composeComponentBytes(reg, up.label, up.bytes, curLabel, curBytes)
+          curBytes = r.bytes
+          curLabel = `${up.label}+${curLabel}`
+          r.wired.each(fn(w) => {
+              if !allWired.contains(w) {
+                allWired = allWired.push(w)
+              } else { () }
+          })
+          finalExports = r.exports
+          Next(idx - 1)
+        }
+    })
+    Ok({ bytes: curBytes, wired: allWired, exports: finalExports })
+  } with {
+    Fs.tryReadFile(p) => resume(cacheLookupRead(witCache, p)),
+    Fs.tryWriteBytes(_, _) => resume(Ok(())),
+    Diag.raise(msg) => Err(msg)
+  }
+}

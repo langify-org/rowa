@@ -1,0 +1,843 @@
+import { Opt(..), Step(..), loop, Map } from "std"
+import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
+import {
+  Ty(..), Row(..),
+  TraitConstraint, ForbidSpawnArg, Scheme,
+  TPat(..), TExpr(..), THandlerClause(..),
+  flattenRow, collectVarsTy,
+  containsTResume, isStrictlyTailResumptiveClause, collectTPatNames
+} from "./types.rowa"
+
+// packages/rowac/infer/spawn_check.rowa — Two-Layer Effect Flow & Static 1-Shot `spawn` Fiber-Linearity Checker
+//
+// Specification Invariants (mechanized in `proof/Preservation.lean`: `control_effect_never_crosses_spawn`; `proof/Syntax.lean`: `SpawnSafe`):
+// 1. Two-Layer Effect Semantics:
+//    - Layer 1 (HM `effRow: Row` on `TArrow`) is a May-Accept upper bound containing ambient open-row slack
+//      (e.g., `parMap([1, 2], fn(x) => x + 1)` inside an outer `Amb` handler unifies `Amb` into `fn`'s slack tail).
+//    - Layer 2 (`CallableSummary` + `Scheme.{ spawnEffs, spawnParamIdxs, forbidSpawnArgs }`) computes the
+//      exact Actually-Performs lower bound & higher-order call flow, avoiding false positives on pure lambdas
+//      while catching cross-module combinators (`tryResult(fn() => parMap(..., fn(_) => Fail.fail(...)))`).
+// 2. Fiber Continuation Split & Second-Order Delegation:
+//    - `s.spawn(thunk)` splits the child fiber's one-shot completion continuation `k_task_done` from `k_parent`.
+//    - Only strictly 1-shot tail-resumptive handlers (`isStrictlyTailResumptiveClause`) may intercept an effect
+//      across `spawn`. 0-shot aborting (`Fail`), non-tail wrapping, and multi-shot (`Amb`) handlers must be
+//      discharged inside the spawned task.
+//    - If a 1-shot handler intercepts an effect across `spawn`, its clause runs on the child fiber's continuation,
+//      so `directEffectsOfBody(clause)` are propagated to prevent second-order multi-shot/abort smuggling.
+
+pub type alias CallableSummary = {
+  effs: Array<String>,
+  paramIdxs: Array<Int>
+}
+
+pub type alias SpawnSoundnessRes = {
+  effs: Array<String>,
+  paramIdxs: Array<Int>,
+  forbidArgs: Array<ForbidSpawnArg>,
+  errOpt: Opt<String>
+}
+
+fn emptyCallableSummary() -> CallableSummary {
+  { effs: [], paramIdxs: [] }
+}
+
+fn mergeUniqueStrs(a: Array<String>, b: Array<String>) -> Array<String> {
+  b.fold(a, fn(acc, x) => acc.pushUnique(x))
+}
+
+fn mergeUniqueInts(a: Array<Int>, b: Array<Int>) -> Array<Int> {
+  b.fold(a, fn(acc, x) => acc.pushUnique(x))
+}
+
+fn mergeCallableSummary(a: CallableSummary, b: CallableSummary) -> CallableSummary {
+  { effs: mergeUniqueStrs(a.effs, b.effs), paramIdxs: mergeUniqueInts(a.paramIdxs, b.paramIdxs) }
+}
+
+fn mergeForbidArgs(a: Array<ForbidSpawnArg>, b: Array<ForbidSpawnArg>) -> Array<ForbidSpawnArg> {
+  b.fold(a, fn(acc, it) => {
+      if it.effs.len() == 0 {
+        acc
+      } else {
+        let idx = acc.findIdx(fn(ex) => ex.paramIdx == it.paramIdx)
+        if idx >= 0 {
+          let ex = acc[idx]
+          acc.set(idx, { paramIdx: ex.paramIdx, effs: mergeUniqueStrs(ex.effs, it.effs) })
+        } else {
+          acc.push(it)
+        }
+      }
+  })
+}
+
+fn emptySpawnRes() -> SpawnSoundnessRes {
+  { effs: [], paramIdxs: [], forbidArgs: [], errOpt: None }
+}
+
+fn pickFirstOptStr(a: Opt<String>, b: Opt<String>) -> Opt<String> {
+  match a {
+    Some(_) => a,
+    None => b
+  }
+}
+
+fn mergeSpawnRes(a: SpawnSoundnessRes, b: SpawnSoundnessRes) -> SpawnSoundnessRes {
+  {
+    effs: mergeUniqueStrs(a.effs, b.effs),
+    paramIdxs: mergeUniqueInts(a.paramIdxs, b.paramIdxs),
+    forbidArgs: mergeForbidArgs(a.forbidArgs, b.forbidArgs),
+    errOpt: pickFirstOptStr(a.errOpt, b.errOpt)
+  }
+}
+
+pub fn spawnSchemeMetaEq(a: Scheme, b: Scheme) -> Bool {
+  a.spawnEffs.len() == b.spawnEffs.len() &&
+  a.spawnParamIdxs.len() == b.spawnParamIdxs.len() &&
+  a.forbidSpawnArgs.len() == b.forbidSpawnArgs.len() &&
+  a.forbidSpawnArgs.all(fn(fa) => {
+      match b.forbidSpawnArgs.find(fn(fb) => fb.paramIdx == fa.paramIdx) {
+        Some(fb) => fa.effs.len() == fb.effs.len(),
+        None => false
+      }
+  })
+}
+
+fn isIntrinsicFiberSafeEff(lbl: String) -> Bool {
+  lbl == "Async" || lbl == "AsyncScope" || lbl == "St" || lbl.startsWith("Local(")
+}
+
+fn concreteRowEffs(r: Row) -> Array<String> {
+  flattenRow(r).items.fold([], fn(acc, it) => {
+      if isIntrinsicFiberSafeEff(it.label) { acc } else { acc.pushUnique(it.label) }
+  })
+}
+
+fn concreteArrowEffs(ty: Ty) -> Array<String> {
+  match ty {
+    TArrow(_, _, eff) => concreteRowEffs(eff),
+    _ => []
+  }
+}
+
+fn dischargedEffsOnSchemeArg(sch: Scheme, argIdx: Int) -> Array<String> {
+  match sch.ty {
+    TArrow(ps, _, retEff) => {
+      if argIdx < ps.len() {
+        let paramEffs = concreteArrowEffs(ps[argIdx])
+        let outEffs = concreteRowEffs(retEff)
+        paramEffs.filter(fn(en) => !outEffs.contains(en))
+      } else {
+        []
+      }
+    },
+    _ => []
+  }
+}
+
+fn dropShadowedLocals(localMap: Map<String, CallableSummary>, names: Array<String>) -> Map<String, CallableSummary> {
+  names.fold(localMap, fn(m, nm) => m.remove(nm))
+}
+
+fn matchingParamIdxsByRowVars(paramRowVars: Array<Array<Int>>, ty: Ty) -> Array<Int> {
+  let rvs = collectVarsTy(ty, { tvs: [], rvs: [] }).rvs
+  if rvs.len() == 0 {
+    []
+  } else {
+    let mut out: Array<Int> = []
+    paramRowVars.eachIdx(fn(i, prvs) => {
+        if prvs.any(fn(prv) => rvs.contains(prv)) {
+          out = out.pushUnique(i)
+        }
+    })
+    out
+  }
+}
+
+fn collectMutAssignedCallables(
+  canonSchemes: Map<String, Scheme>,
+  fnParams: Array<String>,
+  paramRowVars: Array<Array<Int>>,
+  localMap: Map<String, CallableSummary>,
+  varName: String,
+  e: TExpr,
+  acc: CallableSummary
+) -> CallableSummary {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => acc,
+    TEMutAssign(x, rhs, _) => {
+      let a1 = if x == varName {
+        mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, rhs))
+      } else {
+        acc
+      }
+      collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, rhs, a1)
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) => {
+      collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, acc)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, l, acc)
+      collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, r, a1)
+    },
+    TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, v, acc)
+      if x == varName {
+        a1
+      } else {
+        let vSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
+        collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap.set(x, vSum), varName, b, a1)
+      }
+    },
+    TEIf(c, tb, eb, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, c, acc)
+      let a2 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, tb, a1)
+      collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, eb, a2)
+    },
+    TELam(ps, b, _, _) => {
+      let pNames = ps.map(fn(p) => p.name)
+      if pNames.contains(varName) {
+        acc
+      } else {
+        collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, dropShadowedLocals(localMap, pNames), varName, b, acc)
+      }
+    },
+    TEApp(f, args, _, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, f, acc)
+      args.fold(a1, fn(a, x) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, a))
+    },
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => {
+      args.fold(acc, fn(a, x) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, a))
+    },
+    TERecLit(fs, _) => {
+      fs.fold(acc, fn(a, f) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, f.expr, a))
+    },
+    TERecUpdate(b, fs, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, b, acc)
+      fs.fold(a1, fn(a, f) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, f.expr, a))
+    },
+    TEMatch(s, arms, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, s, acc)
+      arms.fold(a1, fn(a, arm) => {
+          let pNames = collectTPatNames(arm.pat, [])
+          if pNames.contains(varName) {
+            a
+          } else {
+            let lm1 = dropShadowedLocals(localMap, pNames)
+            let a2 = match arm.guard {
+              Some(g) => collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, lm1, varName, g, a),
+              None => a
+            }
+            collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, lm1, varName, arm.body, a2)
+          }
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, b, acc)
+      cs.fold(a1, fn(a, cl) => {
+          match cl {
+            THClause(_, _, _, _, ps, _, cb) => {
+              let pNames = ps.map(fn(p) => p.name)
+              if pNames.contains(varName) {
+                a
+              } else {
+                collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, dropShadowedLocals(localMap, pNames), varName, cb, a)
+              }
+            }
+          }
+      })
+    }
+  }
+}
+
+fn callableEffectsOfExpr(
+  canonSchemes: Map<String, Scheme>,
+  fnParams: Array<String>,
+  paramRowVars: Array<Array<Int>>,
+  localMap: Map<String, CallableSummary>,
+  e: TExpr
+) -> CallableSummary {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TEUnaryNeg(_) | TEUnaryNot(_) | TEBinOp(_, _, _, _) | TEMutAssign(_, _, _) => emptyCallableSummary(),
+    TELam(ps, body, _, _) => {
+      let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
+      directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, body)
+    },
+    TETopFnRef(fnName, _, _, fnTy) => {
+      match canonSchemes.get(fnName) {
+        Some(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
+        None => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
+      }
+    },
+    TESccFnRef(fnName, fnTy) => {
+      match canonSchemes.get(fnName) {
+        Some(sch) => { effs: concreteArrowEffs(sch.ty), paramIdxs: [] },
+        None => { effs: concreteArrowEffs(fnTy), paramIdxs: [] }
+      }
+    },
+    TELocalVar(x, ty) | TEMutVarGet(x, ty) => {
+      match localMap.get(x) {
+        Some(sum) => sum,
+        None => {
+          let idx = fnParams.findIdx(fn(p) => p == x)
+          if idx >= 0 {
+            { effs: concreteArrowEffs(ty), paramIdxs: [idx] }
+          } else {
+            { effs: concreteArrowEffs(ty), paramIdxs: matchingParamIdxsByRowVars(paramRowVars, ty) }
+          }
+        }
+      }
+    },
+    TELetIn(x, v, _, b, _) => {
+      let vSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
+      callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap.set(x, vSum), b)
+    },
+    TELetMut(x, v, _, b, _) => {
+      let vSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, v)
+      let allSum = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, x, b, vSum)
+      callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap.set(x, allSum), b)
+    },
+    TEIf(_, tb, eb, _) => {
+      mergeCallableSummary(
+        callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, tb),
+        callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, eb)
+      )
+    },
+    TEArrLit(es, _, _) | TEEnumCtor(_, _, es, _) | TEBuiltin(_, es, _) |
+    TETraitCall(_, _, _, _, _, es, _, _) | TEPerform(_, _, es, _) => {
+      es.fold(emptyCallableSummary(), fn(acc, x) => mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, x)))
+    },
+    TEArrIndex(tg, _, _) | TEField(tg, _, _) | TETag(_, tg, _) | TEResume(tg, _) => {
+      callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, tg)
+    },
+    TERecLit(fs, _) => {
+      fs.fold(emptyCallableSummary(), fn(acc, f) => mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, f.expr)))
+    },
+    TERecUpdate(b, fs, _) => {
+      let bSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, b)
+      fs.fold(bSum, fn(acc, f) => mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, f.expr)))
+    },
+    TEApp(f, args, _, _) => {
+      let fSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, f)
+      args.fold(fSum, fn(acc, x) => mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, x)))
+    },
+    TEMatch(_, arms, _) => {
+      arms.fold(emptyCallableSummary(), fn(acc, arm) => {
+          let lm1 = dropShadowedLocals(localMap, collectTPatNames(arm.pat, []))
+          mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, lm1, arm.body))
+      })
+    },
+    TEMask(maskedEff, b, _) => {
+      let bSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, b)
+      { effs: maskShiftEffList(maskedEff, bSum.effs), paramIdxs: bSum.paramIdxs }
+    },
+    TEHandle(handledEffs, b, cs, _, _) => {
+      let bSum = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, b)
+      let unb = handleUnbindEffList(handledEffs, bSum.effs)
+      let kept = { effs: unb.bubbled, paramIdxs: bSum.paramIdxs }
+      cs.fold(kept, fn(acc, cl) => {
+          match cl {
+            THClause(_, _, _, _, ps, _, cb) => {
+              let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
+              mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, lm1, cb))
+            }
+          }
+      })
+    }
+  }
+}
+
+fn directEffectsOfBody(
+  canonSchemes: Map<String, Scheme>,
+  fnParams: Array<String>,
+  paramRowVars: Array<Array<Int>>,
+  localMap: Map<String, CallableSummary>,
+  e: TExpr
+) -> CallableSummary {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) |
+    TELam(_, _, _, _) => emptyCallableSummary(),
+    TEPerform(en, _, args, _) => {
+      let base = if isIntrinsicFiberSafeEff(en) { emptyCallableSummary() } else { { effs: [en], paramIdxs: [] } }
+      args.fold(base, fn(acc, a) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a)))
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) => {
+      directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, x)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
+      mergeCallableSummary(
+        directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, l),
+        directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, r)
+      )
+    },
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: e, lm: localMap, acc: emptyCallableSummary() }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, _, b, _) => {
+              let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              Next({ cur: b, lm: st.lm.set(x, vCall), acc: mergeCallableSummary(st.acc, vDir) })
+            },
+            TELetMut(x, v, _, b, _) => {
+              let vDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, st.lm, x, b, vCall)
+              Next({ cur: b, lm: st.lm.set(x, allCall), acc: mergeCallableSummary(st.acc, vDir) })
+            },
+            other => Done(mergeCallableSummary(st.acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, st.lm, other)))
+          }
+      })
+    },
+    TEIf(c, tb, eb, _) => {
+      mergeCallableSummary(
+        directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, c),
+        mergeCallableSummary(
+          directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, tb),
+          directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, eb)
+        )
+      )
+    },
+    TEBuiltin(bName, args, _) => {
+      let sub = args.fold(emptyCallableSummary(), fn(acc, a) => {
+          mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a))
+      })
+      if (bName == "__rt_run_st" ||
+        bName == "__rt_run_st_array" ||
+        bName == "__rt_run_st_i8_array" ||
+        bName == "__rt_async_scope" ||
+        bName == "__rt_fiber_spawn_bg") && args.len() == 1 {
+        mergeCallableSummary(sub, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[0]))
+      } else if bName == "__rt_task_spawn" && args.len() == 2 {
+        mergeCallableSummary(sub, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[1]))
+      } else {
+        sub
+      }
+    },
+    TEApp(fnExpr, args, _, _) => {
+      let fDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, fnExpr)
+      let fCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, fnExpr)
+      let targetSchOpt = match fnExpr {
+        TETopFnRef(fnNm, _, _, _) => canonSchemes.get(fnNm),
+        TESccFnRef(fnNm, _) => canonSchemes.get(fnNm),
+        _ => None
+      }
+      args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(mergeCallableSummary(fDir, fCall), fn(acc, it) => {
+          let aDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, it.a)
+          let aCall0 = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, it.a)
+          let discharged = match targetSchOpt {
+            Some(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
+            None => []
+          }
+          let aCall = {
+            effs: aCall0.effs.filter(fn(en) => !discharged.contains(en)),
+            paramIdxs: aCall0.paramIdxs
+          }
+          mergeCallableSummary(acc, mergeCallableSummary(aDir, aCall))
+      })
+    },
+    TETraitCall(_, _, _, _, _, args, callEff, _) => {
+      let base = { effs: concreteRowEffs(callEff), paramIdxs: [] }
+      args.fold(base, fn(acc, a) => {
+          mergeCallableSummary(
+            acc,
+            mergeCallableSummary(
+              directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a),
+              callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, a)
+            )
+          )
+      })
+    },
+    TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) => {
+      args.fold(emptyCallableSummary(), fn(acc, a) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a)))
+    },
+    TERecLit(fs, _) => {
+      fs.fold(emptyCallableSummary(), fn(acc, f) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, f.expr)))
+    },
+    TERecUpdate(b, fs, _) => {
+      let bDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, b)
+      fs.fold(bDir, fn(acc, f) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, f.expr)))
+    },
+    TEMatch(s, arms, _) => {
+      let sDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, s)
+      arms.fold(sDir, fn(acc, arm) => {
+          let lm1 = dropShadowedLocals(localMap, collectTPatNames(arm.pat, []))
+          let gDir = match arm.guard {
+            Some(g) => directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, g),
+            None => emptyCallableSummary()
+          }
+          mergeCallableSummary(acc, mergeCallableSummary(gDir, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, arm.body)))
+      })
+    },
+    TEMask(maskedEff, body, _) => {
+      let bDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, body)
+      { effs: maskShiftEffList(maskedEff, bDir.effs), paramIdxs: bDir.paramIdxs }
+    },
+    TEHandle(handledEffs, body, cs, _, _) => {
+      let bDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, body)
+      let unb = handleUnbindEffList(handledEffs, bDir.effs)
+      let kept = { effs: unb.bubbled, paramIdxs: bDir.paramIdxs }
+      cs.fold(kept, fn(acc, cl) => {
+          match cl {
+            THClause(_, _, _, _, ps, _, cb) => {
+              let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
+              mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, cb))
+            }
+          }
+      })
+    }
+  }
+}
+
+fn displayEffNameForDiag(en: String) -> String {
+  let parts = en.split("$")
+  let n = parts.len()
+  if n > 1 { parts[n - 1] } else { en }
+}
+
+fn parseDepthTaggedEff(tok: String) -> { name: String, depth: Int } {
+  let parts = tok.split("#")
+  if parts.len() == 2 {
+    { name: parts[0], depth: Int.parseDecimal(parts[1]) }
+  } else {
+    { name: tok, depth: 0 }
+  }
+}
+
+fn formatDepthTaggedEff(name: String, depth: Int) -> String {
+  if depth <= 0 { name } else { `${name}#${depth}` }
+}
+
+fn maskShiftEffList(maskedEff: String, effs: Array<String>) -> Array<String> {
+  effs.fold([], fn(acc, tok) => {
+      let p = parseDepthTaggedEff(tok)
+      let nextTok = if p.name == maskedEff { formatDepthTaggedEff(p.name, p.depth + 1) } else { tok }
+      acc.pushUnique(nextTok)
+  })
+}
+
+fn handleUnbindEffList(
+  handledEffs: Array<String>,
+  effs: Array<String>
+) -> { caughtAtZero: Array<String>, bubbled: Array<String> } {
+  effs.fold({ caughtAtZero: [], bubbled: [] }, fn(acc, tok) => {
+      let p = parseDepthTaggedEff(tok)
+      if handledEffs.contains(p.name) {
+        if p.depth == 0 {
+          { caughtAtZero: acc.caughtAtZero.pushUnique(p.name), bubbled: acc.bubbled }
+        } else {
+          { caughtAtZero: acc.caughtAtZero, bubbled: acc.bubbled.pushUnique(formatDepthTaggedEff(p.name, p.depth - 1)) }
+        }
+      } else {
+        { caughtAtZero: acc.caughtAtZero, bubbled: acc.bubbled.pushUnique(tok) }
+      }
+  })
+}
+
+fn stripDepthTags(effs: Array<String>) -> Array<String> {
+  effs.fold([], fn(acc, tok) => acc.pushUnique(parseDepthTaggedEff(tok).name))
+}
+
+fn pushFrameStack(
+  stacks: Map<String, Array<Bool>>,
+  handledEffs: Array<String>,
+  nonTailHere: Array<String>
+) -> Map<String, Array<Bool>> {
+  handledEffs.fold(stacks, fn(m, en) => {
+      let prev = m.getOr(en, [])
+      m.set(en, [nonTailHere.contains(en)].concat(prev))
+  })
+}
+
+fn popFrameStack(stacks: Map<String, Array<Bool>>, maskedEff: String) -> Map<String, Array<Bool>> {
+  match stacks.get(maskedEff) {
+    Some(frames) => {
+      let rest = frames.drop(1)
+      if rest.len() == 0 { stacks.remove(maskedEff) } else { stacks.set(maskedEff, rest) }
+    },
+    None => stacks
+  }
+}
+
+fn activeNonTailNamesOfStacks(stacks: Map<String, Array<Bool>>) -> Array<String> {
+  stacks.entries().fold([], fn(acc, kv) => {
+      if kv.v.len() > 0 && kv.v[0] { acc.pushUnique(kv.k) } else { acc }
+  })
+}
+
+fn checkCrossedAgainstStacks(crossedEffs: Array<String>, stacks: Map<String, Array<Bool>>) -> Opt<String> {
+  let hitOpt = crossedEffs.fold(None, fn(found, tok) => {
+      match found {
+        Some(_) => found,
+        None => {
+          let p = parseDepthTaggedEff(tok)
+          let frames = stacks.getOr(p.name, [])
+          if p.depth < frames.len() && frames[p.depth] {
+            Some(p.name)
+          } else {
+            None
+          }
+        }
+      }
+  })
+  match hitOpt {
+    Some(en) => {
+      let disp = displayEffNameForDiag(en)
+      Some(`effect error: non-tail-resumptive or multi-shot handler for '${disp}' cannot intercept operations across 'spawn' fiber boundary (handle '${disp}' inside the spawned task instead)`)
+    },
+    None => None
+  }
+}
+
+fn analyzeSpawnExprWithStacks(
+  canonSchemes: Map<String, Scheme>,
+  fnParams: Array<String>,
+  paramRowVars: Array<Array<Int>>,
+  localMap: Map<String, CallableSummary>,
+  stacks: Map<String, Array<Bool>>,
+  e: TExpr
+) -> SpawnSoundnessRes {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) => emptySpawnRes(),
+    TETopFnRef(fnName, _, _, _) | TESccFnRef(fnName, _) => {
+      match canonSchemes.get(fnName) {
+        Some(sch) => {
+          effs: sch.spawnEffs,
+          paramIdxs: [],
+          forbidArgs: [],
+          errOpt: checkCrossedAgainstStacks(sch.spawnEffs, stacks)
+        },
+        None => emptySpawnRes()
+      }
+    },
+    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEMutAssign(_, x, _) | TEResume(x, _) => {
+      analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, x)
+    },
+    TEMask(maskedEff, body, _) => {
+      let sub = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, popFrameStack(stacks, maskedEff), body)
+      { ...sub, effs: maskShiftEffList(maskedEff, sub.effs) }
+    },
+    TELam(ps, body, _, _) => {
+      let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
+      analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, lm1, stacks, body)
+    },
+    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
+      mergeSpawnRes(
+        analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, l),
+        analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, r)
+      )
+    },
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: e, lm: localMap, acc: emptySpawnRes() }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, _, b, _) => {
+              let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              Next({ cur: b, lm: st.lm.set(x, vCall), acc: mergeSpawnRes(st.acc, vRes) })
+            },
+            TELetMut(x, v, _, b, _) => {
+              let vRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, v)
+              let vCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, st.lm, v)
+              let allCall = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, st.lm, x, b, vCall)
+              Next({ cur: b, lm: st.lm.set(x, allCall), acc: mergeSpawnRes(st.acc, vRes) })
+            },
+            other => Done(mergeSpawnRes(st.acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, st.lm, stacks, other)))
+          }
+      })
+    },
+    TEIf(c, tb, eb, _) => {
+      mergeSpawnRes(
+        analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, c),
+        mergeSpawnRes(
+          analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, tb),
+          analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, eb)
+        )
+      )
+    },
+    TEBuiltin(bName, args, _) => {
+      let sub = args.fold(emptySpawnRes(), fn(acc, a) => {
+          mergeSpawnRes(acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, a))
+      })
+      if bName == "__rt_task_spawn" && args.len() == 2 {
+        let thCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[1])
+        mergeSpawnRes(sub, {
+            effs: thCall.effs,
+            paramIdxs: thCall.paramIdxs,
+            forbidArgs: [],
+            errOpt: checkCrossedAgainstStacks(thCall.effs, stacks)
+        })
+      } else if bName == "__rt_fiber_spawn_bg" && args.len() == 1 {
+        let thCall = callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[0])
+        mergeSpawnRes(sub, {
+            effs: thCall.effs,
+            paramIdxs: thCall.paramIdxs,
+            forbidArgs: [],
+            errOpt: checkCrossedAgainstStacks(thCall.effs, stacks)
+        })
+      } else {
+        sub
+      }
+    },
+    TEApp(fnExpr, args, _, _) => {
+      let fRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, fnExpr)
+      let targetSchOpt = match fnExpr {
+        TETopFnRef(fnNm, _, _, _) => canonSchemes.get(fnNm),
+        TESccFnRef(fnNm, _) => canonSchemes.get(fnNm),
+        _ => None
+      }
+      let activeNonTailTop = activeNonTailNamesOfStacks(stacks)
+      let paramForbidHere = match fnExpr {
+        TELocalVar(pNm, _) => {
+          if !localMap.has(pNm) && activeNonTailTop.len() > 0 {
+            let pIdx = fnParams.findIdx(fn(p) => p == pNm)
+            if pIdx >= 0 {
+              [{ paramIdx: pIdx, effs: activeNonTailTop }]
+            } else {
+              []
+            }
+          } else {
+            []
+          }
+        },
+        _ => []
+      }
+      let argsFold = args.mapIdx(fn(idx, a) => { idx: idx, a: a }).fold(fRes, fn(acc, it) => {
+          let extraNonTail = match targetSchOpt {
+            Some(sch) => {
+              sch.forbidSpawnArgs.fold([], fn(ea, fa) => {
+                  if fa.paramIdx == it.idx { mergeUniqueStrs(ea, fa.effs) } else { ea }
+              })
+            },
+            None => []
+          }
+          let discharged = match targetSchOpt {
+            Some(sch) => dischargedEffsOnSchemeArg(sch, it.idx),
+            None => []
+          }
+          let argStacks = pushFrameStack(stacks, mergeUniqueStrs(discharged, extraNonTail), extraNonTail)
+          let aRes0 = analyzeSpawnExprWithStacks(
+            canonSchemes,
+            fnParams,
+            paramRowVars,
+            localMap,
+            argStacks,
+            it.a
+          )
+          let unb = handleUnbindEffList(mergeUniqueStrs(discharged, extraNonTail), aRes0.effs)
+          let aRes = {
+            ...aRes0,
+            effs: unb.bubbled
+          }
+          mergeSpawnRes(acc, aRes)
+      })
+      let spawnedViaParams = match targetSchOpt {
+        Some(sch) => {
+          sch.spawnParamIdxs.fold(emptyCallableSummary(), fn(acc, pIdx) => {
+              if pIdx < args.len() {
+                mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, args[pIdx]))
+              } else {
+                acc
+              }
+          })
+        },
+        None => emptyCallableSummary()
+      }
+      mergeSpawnRes(argsFold, {
+          effs: spawnedViaParams.effs,
+          paramIdxs: spawnedViaParams.paramIdxs,
+          forbidArgs: paramForbidHere,
+          errOpt: checkCrossedAgainstStacks(spawnedViaParams.effs, stacks)
+      })
+    },
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) |
+    TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) => {
+      args.fold(emptySpawnRes(), fn(acc, a) => {
+          mergeSpawnRes(acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, a))
+      })
+    },
+    TERecLit(fs, _) => {
+      fs.fold(emptySpawnRes(), fn(acc, f) => {
+          mergeSpawnRes(acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, f.expr))
+      })
+    },
+    TERecUpdate(b, fs, _) => {
+      let bRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, b)
+      fs.fold(bRes, fn(acc, f) => {
+          mergeSpawnRes(acc, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, f.expr))
+      })
+    },
+    TEMatch(s, arms, _) => {
+      let sRes = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, s)
+      arms.fold(sRes, fn(acc, arm) => {
+          let lm1 = dropShadowedLocals(localMap, collectTPatNames(arm.pat, []))
+          let gRes = match arm.guard {
+            Some(g) => analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, lm1, stacks, g),
+            None => emptySpawnRes()
+          }
+          mergeSpawnRes(acc, mergeSpawnRes(gRes, analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, lm1, stacks, arm.body)))
+      })
+    },
+    TEHandle(handledEffs, body, clauses, _, _) => {
+      let nonTailHere = clauses.fold([], fn(acc, cl) => {
+          match cl {
+            THClause(en, _, _, _, _, _, cb) => {
+              if isStrictlyTailResumptiveClause(cb) { acc } else { acc.pushUnique(en) }
+            }
+          }
+      })
+      let bodyStacks = pushFrameStack(stacks, handledEffs, nonTailHere)
+      let bodyRes0 = analyzeSpawnExprWithStacks(
+        canonSchemes,
+        fnParams,
+        paramRowVars,
+        localMap,
+        bodyStacks,
+        body
+      )
+      let unb = handleUnbindEffList(handledEffs, bodyRes0.effs)
+      let bodyRes = {
+        ...bodyRes0,
+        effs: unb.bubbled
+      }
+      clauses.fold(bodyRes, fn(acc, cl) => {
+          match cl {
+            THClause(en, _, _, _, ps, _, cb) => {
+              let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
+              let clSpawn = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, lm1, stacks, cb)
+              // If `en` crossed a `spawn` boundary in `body`, this tail-resumptive clause executes on the spawned
+              // fiber's continuation, so any effect performed by `cb` also crosses that `spawn` boundary!
+              let delegated = if unb.caughtAtZero.contains(en) {
+                let cbDir = directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, cb)
+                {
+                  effs: cbDir.effs,
+                  paramIdxs: cbDir.paramIdxs,
+                  forbidArgs: [],
+                  errOpt: checkCrossedAgainstStacks(cbDir.effs, stacks)
+                }
+              } else {
+                emptySpawnRes()
+              }
+              mergeSpawnRes(acc, mergeSpawnRes(clSpawn, delegated))
+            }
+          }
+      })
+    }
+  }
+}
+
+pub fn analyzeSpawnSoundnessExpr(
+  canonSchemes: Map<String, Scheme>,
+  fnParams: Array<String>,
+  paramRowVars: Array<Array<Int>>,
+  localMap: Map<String, CallableSummary>,
+  activeNonTail: Array<String>,
+  e: TExpr
+) -> SpawnSoundnessRes {
+  let initStacks = pushFrameStack(Map.empty(), activeNonTail, activeNonTail)
+  let raw = analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, initStacks, e)
+  { ...raw, effs: stripDepthTags(raw.effs) }
+}

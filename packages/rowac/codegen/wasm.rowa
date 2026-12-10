@@ -1,0 +1,796 @@
+import { Opt(..), Step(..), loop, repeat, range, ByteSeq } from "std"
+
+// packages/rowac/codegen/wasm.rowa — Pure Core WebAssembly 3.0 (WasmGC + Exception Handling + Tail Calls) Binary Encoder!
+
+fn ulebLoop(cur: Int, acc: ByteSeq) -> ByteSeq {
+  let b = cur & 127
+  let q = cur >>> 7
+  if q == 0 {
+    acc.concat(ByteSeq.one(b))
+  } else {
+    ulebLoop(q, acc.concat(ByteSeq.one(b | 128)))
+  }
+}
+
+pub fn uleb128(n: Int) -> ByteSeq {
+  ulebLoop(n, ByteSeq.empty())
+}
+
+fn slebLoop(cur: Int, acc: ByteSeq) -> ByteSeq {
+  let r = cur & 127
+  let q = (cur - r) / 128
+  let signBit = r >= 64
+  if (q == 0 && !signBit) || (q == -1 && signBit) {
+    acc.concat(ByteSeq.one(r))
+  } else {
+    slebLoop(q, acc.concat(ByteSeq.one(r | 128)))
+  }
+}
+
+pub fn sleb128(v: Int) -> ByteSeq {
+  slebLoop(v, ByteSeq.empty())
+}
+
+pub fn encodeName(s: String) -> ByteSeq {
+  uleb128(s.len()).concat(ByteSeq.fromStr(s))
+}
+
+pub fn encodeVec(xs: Array<a>, enc) -> ByteSeq {
+  xs.fold(uleb128(xs.len()), fn(acc, x) => acc.concat(enc(x)))
+}
+
+pub fn encodeSection(secId: Int, payload: ByteSeq) -> ByteSeq {
+  ByteSeq.one(secId).concat(uleb128(payload.size()).concat(payload))
+}
+
+// --- WasmGC Value, Storage & Composite Types ---
+
+pub type ValType [
+  VTI32 |
+  VTI64 |
+  VTF32 |
+  VTF64 |
+  VTAnyRef |
+  VTI31Ref |
+  VTRefNull(Int) |
+  VTRefNonNull(Int)
+]
+
+pub fn encodeValType(vt: ValType) -> ByteSeq {
+  match vt {
+    VTI32 => ByteSeq.one(127),
+    VTI64 => ByteSeq.one(126),
+    VTF32 => ByteSeq.one(125),
+    VTF64 => ByteSeq.one(124),
+    VTAnyRef => ByteSeq.one(110),
+    VTI31Ref => ByteSeq.one(108),
+    VTRefNull(idx) => ByteSeq.one(99).concat(sleb128(idx)),
+    VTRefNonNull(idx) => ByteSeq.one(100).concat(sleb128(idx))
+  }
+}
+
+pub type StorageType [
+  STVal(ValType) |
+  STPackedI8
+]
+
+pub fn encodeStorageType(st: StorageType) -> ByteSeq {
+  match st {
+    STVal(vt) => encodeValType(vt),
+    STPackedI8 => ByteSeq.one(120)
+  }
+}
+
+pub type BlockType [
+  BTEmpty |
+  BTVal(ValType)
+]
+
+pub fn encodeBlockType(bt: BlockType) -> ByteSeq {
+  match bt {
+    BTEmpty => ByteSeq.one(64),
+    BTVal(vt) => encodeValType(vt)
+  }
+}
+
+pub type alias FieldType = { vt: ValType, isMut: Bool }
+
+pub fn encodeStorageField(st: StorageType, isMut: Bool) -> ByteSeq {
+  encodeStorageType(st).concat(ByteSeq.one(if isMut { 1 } else { 0 }))
+}
+
+pub fn encodeFieldType(f: FieldType) -> ByteSeq {
+  encodeValType(f.vt).concat(ByteSeq.one(if f.isMut { 1 } else { 0 }))
+}
+
+pub type SubTypeDef [
+  STFunc(Array<ValType>, Array<ValType>) |
+  STArrayStorage(StorageType, Bool) |
+  STStructFinal(Array<FieldType>) |
+  STStructOpen(Array<Int>, Array<FieldType>) |
+  STStructSubFinal(Array<Int>, Array<FieldType>)
+]
+
+pub fn encodeSubTypeDef(sd: SubTypeDef) -> ByteSeq {
+  match sd {
+    STFunc(params, results) => {
+      ByteSeq.one(96).concat(encodeVec(params, encodeValType).concat(encodeVec(results, encodeValType)))
+    },
+    STArrayStorage(st, isMut) => {
+      ByteSeq.one(94).concat(encodeStorageField(st, isMut))
+    },
+    STStructFinal(fields) => {
+      ByteSeq.one(95).concat(encodeVec(fields, encodeFieldType))
+    },
+    STStructOpen(supers, fields) => {
+      ByteSeq.concatAll([ByteSeq.one(80), encodeVec(supers, uleb128), ByteSeq.one(95), encodeVec(fields, encodeFieldType)])
+    },
+    STStructSubFinal(supers, fields) => {
+      ByteSeq.concatAll([ByteSeq.one(79), encodeVec(supers, uleb128), ByteSeq.one(95), encodeVec(fields, encodeFieldType)])
+    }
+  }
+}
+
+pub type TypeGroup [
+  TGSingle(SubTypeDef) |
+  TGRecGroup(Array<SubTypeDef>)
+]
+
+pub fn encodeTypeGroup(tg: TypeGroup) -> ByteSeq {
+  match tg {
+    TGSingle(sd) => encodeSubTypeDef(sd),
+    TGRecGroup(sds) => ByteSeq.one(78).concat(encodeVec(sds, encodeSubTypeDef))
+  }
+}
+
+// --- Module Entries ---
+
+pub type alias ImportEntry = {
+  modName: String,
+  itemName: String,
+  funcTypeIdx: Int
+}
+
+pub fn encodeImport(imp: ImportEntry) -> ByteSeq {
+  ByteSeq.concatAll([encodeName(imp.modName), encodeName(imp.itemName), ByteSeq.one(0), uleb128(imp.funcTypeIdx)])
+}
+
+pub type alias ExportEntry = {
+  name: String,
+  funcIdx: Int
+}
+
+pub fn encodeExport(ex: ExportEntry) -> ByteSeq {
+  ByteSeq.concatAll([encodeName(ex.name), ByteSeq.one(0), uleb128(ex.funcIdx)])
+}
+
+pub type alias FuncBody = {
+  typeIdx: Int,
+  locals: Array<ValType>,
+  code: ByteSeq
+}
+
+pub fn encodeFuncBody(fb: FuncBody) -> ByteSeq {
+  let localDecls = encodeVec(fb.locals, fn(vt) => uleb128(1).concat(encodeValType(vt)))
+  let raw = localDecls.concat(fb.code.concat(ByteSeq.one(11)))
+  uleb128(raw.size()).concat(raw)
+}
+
+pub fn encodePassiveData(seg: String) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.one(1), uleb128(seg.len()), ByteSeq.fromStr(seg)])
+}
+
+pub type alias GlobalEntry = {
+  vt: ValType,
+  isMut: Bool,
+  initCode: ByteSeq
+}
+
+pub fn encodeGlobal(g: GlobalEntry) -> ByteSeq {
+  ByteSeq.concatAll([
+      encodeValType(g.vt),
+      ByteSeq.one(if g.isMut { 1 } else { 0 }),
+      g.initCode,
+      ByteSeq.one(11)
+  ])
+}
+
+pub type alias WasmModule = {
+  typeGroups: Array<TypeGroup>,
+  imports: Array<ImportEntry>,
+  tags: Array<Int>,
+  exports: Array<ExportEntry>,
+  declaredFuncs: Array<Int>,
+  funcs: Array<FuncBody>,
+  dataSegments: Array<String>
+}
+
+pub fn encodeModuleWithMemAndGlobals(
+  m: WasmModule,
+  memImpOpt: Opt<{ modName: String, itemName: String, minPages: Int }>,
+  globals: Array<GlobalEntry>
+) -> Bytes {
+  let header = ByteSeq.many([0, 97, 115, 109, 1, 0, 0, 0])
+  let s1 = if m.typeGroups.len() > 0 { encodeSection(1, encodeVec(m.typeGroups, encodeTypeGroup)) } else { ByteSeq.empty() }
+  let impCount = m.imports.len() + (match memImpOpt { Some(_) => 1, None => 0 })
+  let s2 = if impCount > 0 {
+    let fnImps = m.imports.fold(ByteSeq.empty(), fn(acc, it) => acc.concat(encodeImport(it)))
+    let memImp = match memImpOpt {
+      Some(mi) => ByteSeq.concatAll([encodeName(mi.modName), encodeName(mi.itemName), ByteSeq.one(2), ByteSeq.one(0), uleb128(mi.minPages)]),
+      None => ByteSeq.empty()
+    }
+    encodeSection(2, ByteSeq.concatAll([uleb128(impCount), fnImps, memImp]))
+  } else { ByteSeq.empty() }
+  let s3 = if m.funcs.len() > 0 { encodeSection(3, encodeVec(m.funcs, fn(f) => uleb128(f.typeIdx))) } else { ByteSeq.empty() }
+  let s13 = if m.tags.len() > 0 {
+    encodeSection(13, encodeVec(m.tags, fn(tid) => ByteSeq.one(0).concat(uleb128(tid))))
+  } else { ByteSeq.empty() }
+  let s6 = if globals.len() > 0 {
+    encodeSection(6, encodeVec(globals, encodeGlobal))
+  } else { ByteSeq.empty() }
+  let s7 = if m.exports.len() > 0 { encodeSection(7, encodeVec(m.exports, encodeExport)) } else { ByteSeq.empty() }
+  let s9 = if m.declaredFuncs.len() > 0 {
+    let seg = ByteSeq.many([3, 0]).concat(encodeVec(m.declaredFuncs, uleb128))
+    encodeSection(9, uleb128(1).concat(seg))
+  } else { ByteSeq.empty() }
+  let s12 = if m.dataSegments.len() > 0 {
+    encodeSection(12, uleb128(m.dataSegments.len()))
+  } else { ByteSeq.empty() }
+  let s10 = if m.funcs.len() > 0 { encodeSection(10, encodeVec(m.funcs, encodeFuncBody)) } else { ByteSeq.empty() }
+  let s11 = if m.dataSegments.len() > 0 { encodeSection(11, encodeVec(m.dataSegments, encodePassiveData)) } else { ByteSeq.empty() }
+
+  ByteSeq.concatAll([header, s1, s2, s3, s13, s6, s7, s9, s12, s10, s11]).toBytes()
+}
+
+pub fn encodeModule(m: WasmModule) -> Bytes {
+  encodeModuleWithMemAndGlobals(m, None, [])
+}
+
+// --- Instruction Helpers ---
+
+pub fn insUnreachable() -> ByteSeq { ByteSeq.one(0) }
+pub fn insDrop() -> ByteSeq { ByteSeq.one(26) }
+pub fn insRet() -> ByteSeq { ByteSeq.one(15) }
+
+pub fn insI32Const(n: Int) -> ByteSeq { ByteSeq.one(65).concat(sleb128(n)) }
+pub fn insI32Eqz() -> ByteSeq { ByteSeq.one(69) }
+pub fn insI32Eq() -> ByteSeq { ByteSeq.one(70) }
+pub fn insI32Ne() -> ByteSeq { ByteSeq.one(71) }
+pub fn insI32LtS() -> ByteSeq { ByteSeq.one(72) }
+pub fn insI32GtS() -> ByteSeq { ByteSeq.one(74) }
+pub fn insI32LeS() -> ByteSeq { ByteSeq.one(76) }
+pub fn insI32GeS() -> ByteSeq { ByteSeq.one(78) }
+pub fn insI32Add() -> ByteSeq { ByteSeq.one(106) }
+pub fn insI32Sub() -> ByteSeq { ByteSeq.one(107) }
+pub fn insI32Mul() -> ByteSeq { ByteSeq.one(108) }
+pub fn insI32DivS() -> ByteSeq { ByteSeq.one(109) }
+pub fn insI32RemS() -> ByteSeq { ByteSeq.one(111) }
+pub fn insI32And() -> ByteSeq { ByteSeq.one(113) }
+pub fn insI32Or() -> ByteSeq { ByteSeq.one(114) }
+pub fn insI32Xor() -> ByteSeq { ByteSeq.one(115) }
+pub fn insI32Shl() -> ByteSeq { ByteSeq.one(116) }
+pub fn insI32ShrS() -> ByteSeq { ByteSeq.one(117) }
+pub fn insI32ShrU() -> ByteSeq { ByteSeq.one(118) }
+
+// --- 64-bit `i64` & IEEE-754 `f64` Constant Encoders and Instructions ---
+
+pub fn sleb128Limbs64(w0Init: Int, w1Init: Int, w2Init: Int, w3Init: Int) -> ByteSeq {
+  let mut w0 = w0Init
+  let mut w1 = w1Init
+  let mut w2 = w2Init
+  let mut w3 = w3Init
+  let mut acc = ByteSeq.empty()
+  repeat(fn() => {
+      let b = w0 & 127
+      let signFill = if (w3 & 32768) != 0 { 65024 } else { 0 }
+      let nw0 = (w0 >>> 7) | ((w1 & 127) << 9)
+      let nw1 = (w1 >>> 7) | ((w2 & 127) << 9)
+      let nw2 = (w2 >>> 7) | ((w3 & 127) << 9)
+      let nw3 = (w3 >>> 7) | signFill
+      let signBit = (b & 64) != 0
+      if (nw0 == 0 && nw1 == 0 && nw2 == 0 && nw3 == 0 && !signBit) ||
+      (nw0 == 65535 && nw1 == 65535 && nw2 == 65535 && nw3 == 65535 && signBit) {
+        Done(acc.concat(ByteSeq.one(b)))
+      } else {
+        acc = acc.concat(ByteSeq.one(b | 128))
+        w0 = nw0
+        w1 = nw1
+        w2 = nw2
+        w3 = nw3
+        Next(())
+      }
+  })
+}
+
+pub fn insI64ConstSmall(n: Int) -> ByteSeq {
+  ByteSeq.one(66).concat(sleb128(n))
+}
+
+pub fn insI64ConstDec(decStr: String) -> ByteSeq {
+  let mut w0 = 0
+  let mut w1 = 0
+  let mut w2 = 0
+  let mut w3 = 0
+  range(0, decStr.len(), fn(i) => {
+      let d = decStr.byteAt(i) - 48
+      let t0 = w0 * 10 + d
+      w0 = t0 & 65535
+      let c0 = t0 >>> 16
+      let t1 = w1 * 10 + c0
+      w1 = t1 & 65535
+      let c1 = t1 >>> 16
+      let t2 = w2 * 10 + c1
+      w2 = t2 & 65535
+      let c2 = t2 >>> 16
+      let t3 = w3 * 10 + c2
+      w3 = t3 & 65535
+  })
+  ByteSeq.one(66).concat(sleb128Limbs64(w0, w1, w2, w3))
+}
+
+fn encodeF64BytesDec(s: String) -> Array<Int> {
+  let n = s.len()
+  let mut i = 0
+  let mut w0 = 0
+  let mut w1 = 0
+  let mut w2 = 0
+  let mut w3 = 0
+  let mut sigDigits = 0
+  let mut exp10 = 0
+  let mut seenDot = false
+  repeat(fn() => {
+      if i >= n {
+        Done(())
+      } else {
+        let b = s.byteAt(i)
+        if b == 46 {
+          seenDot = true
+          i = i + 1
+        } else if b == 101 || b == 69 {
+          i = i + 1
+          let mut eNeg = false
+          if i < n && (s.byteAt(i) == 45 || s.byteAt(i) == 43) {
+            eNeg = s.byteAt(i) == 45
+            i = i + 1
+          }
+          let mut ev = 0
+          if i < n {
+            range(i, n, fn(ei) => {
+                ev = ev * 10 + (s.byteAt(ei) - 48)
+            })
+            i = n
+          }
+          exp10 = exp10 + (if eNeg { 0 - ev } else { ev })
+        } else {
+          let d = b - 48
+          if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 && d == 0 {
+            if seenDot { exp10 = exp10 - 1 }
+          } else if sigDigits < 19 {
+            let t0 = w0 * 10 + d
+            w0 = t0 & 65535
+            let c0 = t0 >>> 16
+            let t1 = w1 * 10 + c0
+            w1 = t1 & 65535
+            let c1 = t1 >>> 16
+            let t2 = w2 * 10 + c1
+            w2 = t2 & 65535
+            let c2 = t2 >>> 16
+            let t3 = w3 * 10 + c2
+            w3 = t3 & 65535
+            sigDigits = sigDigits + 1
+            if seenDot { exp10 = exp10 - 1 }
+          } else {
+            if !seenDot { exp10 = exp10 + 1 }
+          }
+          i = i + 1
+        }
+        Next(())
+      }
+  })
+
+  if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 {
+    [0, 0, 0, 0, 0, 0, 0, 0]
+  } else if exp10 > 310 {
+    [0, 0, 0, 0, 0, 0, 240, 127]
+  } else if exp10 < -350 {
+    [0, 0, 0, 0, 0, 0, 0, 0]
+  } else {
+    let mut u = [0, 0, 0, 0, w0, w1, w2, w3]
+    let mut e2 = -64
+
+    repeat(fn() => {
+        if ((u[7] >>> 15) & 1) != 0 {
+          Done(())
+        } else {
+          let mut c = 0
+          range(0, 8, fn(k) => {
+              let nxt = (u[k] << 1) | c
+              u = u.set(k, nxt & 65535)
+              c = (nxt >>> 16) & 1
+          })
+          e2 = e2 - 1
+          Next(())
+        }
+    })
+
+    repeat(fn() => {
+        if exp10 <= 0 {
+          Done(())
+        } else {
+          repeat(fn() => {
+              if (u[7] >>> 13) == 0 {
+                Done(())
+              } else {
+                let sticky = u[0] & 1
+                let mut c = 0
+                loop(7, fn(k) => {
+                    if k < 0 {
+                      Done(())
+                    } else {
+                      let cur = u[k]
+                      u = u.set(k, ((cur >>> 1) | (c << 15)) & 65535)
+                      c = cur & 1
+                      Next(k - 1)
+                    }
+                })
+                u = u.set(0, u[0] | sticky)
+                e2 = e2 + 1
+                Next(())
+              }
+          })
+          let mut c = 0
+          range(0, 8, fn(k) => {
+              let prod = u[k] * 5 + c
+              u = u.set(k, prod & 65535)
+              c = prod >>> 16
+          })
+          e2 = e2 + 1
+          repeat(fn() => {
+              if ((u[7] >>> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c2 = 0
+                range(0, 8, fn(k2) => {
+                    let nxt = (u[k2] << 1) | c2
+                    u = u.set(k2, nxt & 65535)
+                    c2 = (nxt >>> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          exp10 = exp10 - 1
+          Next(())
+        }
+    })
+
+    repeat(fn() => {
+        if exp10 >= 0 {
+          Done(())
+        } else {
+          repeat(fn() => {
+              if ((u[7] >>> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c = 0
+                range(0, 8, fn(k) => {
+                    let nxt = (u[k] << 1) | c
+                    u = u.set(k, nxt & 65535)
+                    c = (nxt >>> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          let mut rem = 0
+          loop(7, fn(k) => {
+              if k < 0 {
+                Done(())
+              } else {
+                let cur = (rem << 16) | u[k]
+                u = u.set(k, cur / 5)
+                rem = cur % 5
+                Next(k - 1)
+              }
+          })
+          if rem != 0 {
+            u = u.set(0, u[0] | 1)
+          }
+          e2 = e2 - 1
+          repeat(fn() => {
+              if ((u[7] >>> 15) & 1) != 0 {
+                Done(())
+              } else {
+                let mut c2 = 0
+                range(0, 8, fn(k2) => {
+                    let nxt = (u[k2] << 1) | c2
+                    u = u.set(k2, nxt & 65535)
+                    c2 = (nxt >>> 16) & 1
+                })
+                e2 = e2 - 1
+                Next(())
+              }
+          })
+          exp10 = exp10 + 1
+          Next(())
+        }
+    })
+
+    let unbiasedExp = e2 + 127
+    if unbiasedExp > 1023 {
+      [0, 0, 0, 0, 0, 0, 240, 127]
+    } else {
+      let mut shiftRight = 75
+      let mut biasedExp = unbiasedExp + 1023
+      if biasedExp <= 0 {
+        shiftRight = shiftRight + (1 - biasedExp)
+        biasedExp = 0
+      }
+      if shiftRight > 130 {
+        [0, 0, 0, 0, 0, 0, 0, 0]
+      } else {
+        let mut roundBit = 0
+        let mut stickyBit = 0
+        range(0, shiftRight, fn(_) => {
+            stickyBit = stickyBit | roundBit
+            roundBit = u[0] & 1
+            let mut c = 0
+            loop(7, fn(k) => {
+                if k < 0 {
+                  Done(())
+                } else {
+                  let cur = u[k]
+                  u = u.set(k, ((cur >>> 1) | (c << 15)) & 65535)
+                  c = cur & 1
+                  Next(k - 1)
+                }
+            })
+        })
+        if roundBit == 1 && (stickyBit == 1 || (u[0] & 1) == 1) {
+          let mut c = 1
+          range(0, 4, fn(k) => {
+              let s2 = u[k] + c
+              u = u.set(k, s2 & 65535)
+              c = s2 >>> 16
+          })
+          if (u[3] >>> 5) != 0 {
+            let mut cc = 0
+            loop(3, fn(k2) => {
+                if k2 < 0 {
+                  Done(())
+                } else {
+                  let cur = u[k2]
+                  u = u.set(k2, ((cur >>> 1) | (cc << 15)) & 65535)
+                  cc = cur & 1
+                  Next(k2 - 1)
+                }
+            })
+            biasedExp = biasedExp + 1
+          } else if biasedExp == 0 && (u[3] >>> 4) != 0 {
+            biasedExp = 1
+          }
+        }
+        if biasedExp >= 2047 {
+          [0, 0, 0, 0, 0, 0, 240, 127]
+        } else {
+          let fracHi = u[3] & 15
+          let w3Final = fracHi | (biasedExp << 4)
+          [
+            u[0] & 255, (u[0] >>> 8) & 255,
+            u[1] & 255, (u[1] >>> 8) & 255,
+            u[2] & 255, (u[2] >>> 8) & 255,
+            w3Final & 255, (w3Final >>> 8) & 255
+          ]
+        }
+      }
+    }
+  }
+}
+
+pub fn insF64ConstDec(decStr: String) -> ByteSeq {
+  ByteSeq.one(68).concat(ByteSeq.many(encodeF64BytesDec(decStr)))
+}
+
+pub fn insI64Eqz() -> ByteSeq { ByteSeq.one(80) }
+pub fn insI64Eq() -> ByteSeq { ByteSeq.one(81) }
+pub fn insI64Ne() -> ByteSeq { ByteSeq.one(82) }
+pub fn insI64LtS() -> ByteSeq { ByteSeq.one(83) }
+pub fn insI64GtS() -> ByteSeq { ByteSeq.one(85) }
+pub fn insI64LeS() -> ByteSeq { ByteSeq.one(87) }
+pub fn insI64GeS() -> ByteSeq { ByteSeq.one(89) }
+pub fn insI64Add() -> ByteSeq { ByteSeq.one(124) }
+pub fn insI64Sub() -> ByteSeq { ByteSeq.one(125) }
+pub fn insI64Mul() -> ByteSeq { ByteSeq.one(126) }
+pub fn insI64DivS() -> ByteSeq { ByteSeq.one(127) }
+pub fn insI64DivU() -> ByteSeq { ByteSeq.one(128) }
+pub fn insI64RemS() -> ByteSeq { ByteSeq.one(129) }
+pub fn insI64RemU() -> ByteSeq { ByteSeq.one(130) }
+pub fn insI64And() -> ByteSeq { ByteSeq.one(131) }
+pub fn insI64Or() -> ByteSeq { ByteSeq.one(132) }
+pub fn insI64Xor() -> ByteSeq { ByteSeq.one(133) }
+pub fn insI64Shl() -> ByteSeq { ByteSeq.one(134) }
+pub fn insI64ShrS() -> ByteSeq { ByteSeq.one(135) }
+pub fn insI64ShrU() -> ByteSeq { ByteSeq.one(136) }
+
+pub fn insF64Eq() -> ByteSeq { ByteSeq.one(97) }
+pub fn insF64Ne() -> ByteSeq { ByteSeq.one(98) }
+pub fn insF64Lt() -> ByteSeq { ByteSeq.one(99) }
+pub fn insF64Gt() -> ByteSeq { ByteSeq.one(100) }
+pub fn insF64Le() -> ByteSeq { ByteSeq.one(101) }
+pub fn insF64Ge() -> ByteSeq { ByteSeq.one(102) }
+pub fn insF64Abs() -> ByteSeq { ByteSeq.one(153) }
+pub fn insF64Neg() -> ByteSeq { ByteSeq.one(154) }
+pub fn insF64Ceil() -> ByteSeq { ByteSeq.one(155) }
+pub fn insF64Floor() -> ByteSeq { ByteSeq.one(156) }
+pub fn insF64Trunc() -> ByteSeq { ByteSeq.one(157) }
+pub fn insF64Sqrt() -> ByteSeq { ByteSeq.one(159) }
+pub fn insF64Add() -> ByteSeq { ByteSeq.one(160) }
+pub fn insF64Sub() -> ByteSeq { ByteSeq.one(161) }
+pub fn insF64Mul() -> ByteSeq { ByteSeq.one(162) }
+pub fn insF64Div() -> ByteSeq { ByteSeq.one(163) }
+
+pub fn insI32WrapI64() -> ByteSeq { ByteSeq.one(167) }
+pub fn insI32TruncSatF64S() -> ByteSeq { ByteSeq.many([252, 2]) }
+pub fn insI64ExtendI32S() -> ByteSeq { ByteSeq.one(172) }
+pub fn insI64TruncSatF64S() -> ByteSeq { ByteSeq.many([252, 6]) }
+pub fn insF64ConvertI32S() -> ByteSeq { ByteSeq.one(183) }
+pub fn insF64ConvertI64S() -> ByteSeq { ByteSeq.one(185) }
+pub fn insI64ReinterpretF64() -> ByteSeq { ByteSeq.one(189) }
+pub fn insF64ReinterpretI64() -> ByteSeq { ByteSeq.one(191) }
+
+pub fn insLocalGet(idx: Int) -> ByteSeq { ByteSeq.one(32).concat(uleb128(idx)) }
+pub fn insLocalSet(idx: Int) -> ByteSeq { ByteSeq.one(33).concat(uleb128(idx)) }
+pub fn insLocalTee(idx: Int) -> ByteSeq { ByteSeq.one(34).concat(uleb128(idx)) }
+
+pub fn insCall(funcIdx: Int) -> ByteSeq { ByteSeq.one(16).concat(uleb128(funcIdx)) }
+pub fn insReturnCall(funcIdx: Int) -> ByteSeq { ByteSeq.one(18).concat(uleb128(funcIdx)) }
+pub fn insCallRef(typeIdx: Int) -> ByteSeq { ByteSeq.one(20).concat(uleb128(typeIdx)) }
+pub fn insReturnCallRef(typeIdx: Int) -> ByteSeq { ByteSeq.one(21).concat(uleb128(typeIdx)) }
+pub fn insRefFunc(funcIdx: Int) -> ByteSeq { ByteSeq.one(210).concat(uleb128(funcIdx)) }
+
+pub fn insStructNew(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 0]).concat(uleb128(typeIdx)) }
+pub fn insStructGet(typeIdx: Int, fieldIdx: Int) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.many([251, 2]), uleb128(typeIdx), uleb128(fieldIdx)])
+}
+pub fn insStructSet(typeIdx: Int, fieldIdx: Int) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.many([251, 5]), uleb128(typeIdx), uleb128(fieldIdx)])
+}
+pub fn insArrayNewDefault(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 7]).concat(uleb128(typeIdx)) }
+pub fn insArrayNewFixed(typeIdx: Int, count: Int) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.many([251, 8]), uleb128(typeIdx), uleb128(count)])
+}
+pub fn insArrayNewData(typeIdx: Int, dataIdx: Int) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.many([251, 9]), uleb128(typeIdx), uleb128(dataIdx)])
+}
+pub fn insArrayGet(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 11]).concat(uleb128(typeIdx)) }
+pub fn insArrayGetU(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 13]).concat(uleb128(typeIdx)) }
+pub fn insArraySet(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 14]).concat(uleb128(typeIdx)) }
+pub fn insArrayLen() -> ByteSeq { ByteSeq.many([251, 15]) }
+pub fn insArrayCopy(dstTypeIdx: Int, srcTypeIdx: Int) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.many([251, 17]), uleb128(dstTypeIdx), uleb128(srcTypeIdx)])
+}
+pub fn insRefCastNonNull(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 22]).concat(sleb128(typeIdx)) }
+pub fn insRefCastNull(typeIdx: Int) -> ByteSeq { ByteSeq.many([251, 23]).concat(sleb128(typeIdx)) }
+pub fn insRefI31() -> ByteSeq { ByteSeq.many([251, 28]) }
+pub fn insRefCastI31() -> ByteSeq { ByteSeq.many([251, 22, 108]) }
+pub fn insI31GetS() -> ByteSeq { ByteSeq.many([251, 29]) }
+
+pub fn insIfElse(bt: BlockType, thenCode: ByteSeq, elseOpt: Opt<ByteSeq>) -> ByteSeq {
+  let head = ByteSeq.concatAll([ByteSeq.one(4), encodeBlockType(bt), thenCode])
+  match elseOpt {
+    Some(ec) => ByteSeq.concatAll([head, ByteSeq.one(5), ec, ByteSeq.one(11)]),
+    None => head.concat(ByteSeq.one(11))
+  }
+}
+
+pub fn insBlock(bt: BlockType, body: ByteSeq) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.one(2), encodeBlockType(bt), body, ByteSeq.one(11)])
+}
+
+pub fn insLoop(bt: BlockType, body: ByteSeq) -> ByteSeq {
+  ByteSeq.concatAll([ByteSeq.one(3), encodeBlockType(bt), body, ByteSeq.one(11)])
+}
+
+pub fn insBr(depth: Int) -> ByteSeq { ByteSeq.one(12).concat(uleb128(depth)) }
+pub fn insBrIf(depth: Int) -> ByteSeq { ByteSeq.one(13).concat(uleb128(depth)) }
+pub fn insThrowTag(tagIdx: Int) -> ByteSeq { ByteSeq.one(8).concat(uleb128(tagIdx)) }
+
+pub fn insCatchTagBlock(vt: ValType, tagIdx: Int, body: ByteSeq) -> ByteSeq {
+  let tryTbl = ByteSeq.concatAll([
+      ByteSeq.one(31),
+      encodeBlockType(BTVal(vt)),
+      uleb128(1),
+      ByteSeq.one(0),
+      uleb128(tagIdx),
+      uleb128(0),
+      body,
+      ByteSeq.one(11)
+  ])
+  insBlock(BTVal(vt), tryTbl)
+}
+
+// --- Linear Memory, Global & Canonical ABI Scalar Instructions ---
+
+pub fn insGlobalGet(idx: Int) -> ByteSeq { ByteSeq.one(35).concat(uleb128(idx)) }
+pub fn insGlobalSet(idx: Int) -> ByteSeq { ByteSeq.one(36).concat(uleb128(idx)) }
+
+pub fn insRefNullAny() -> ByteSeq { ByteSeq.many([208, 110]) }
+pub fn insRefNullType(typeIdx: Int) -> ByteSeq { ByteSeq.one(208).concat(sleb128(typeIdx)) }
+pub fn insRefIsNull() -> ByteSeq { ByteSeq.one(209) }
+
+pub fn insI32LtU() -> ByteSeq { ByteSeq.one(73) }
+pub fn insI32GtU() -> ByteSeq { ByteSeq.one(75) }
+pub fn insI32LeU() -> ByteSeq { ByteSeq.one(77) }
+pub fn insI32GeU() -> ByteSeq { ByteSeq.one(79) }
+pub fn insI32DivU() -> ByteSeq { ByteSeq.one(110) }
+pub fn insI32RemU() -> ByteSeq { ByteSeq.one(112) }
+
+pub fn insI64ExtendI32U() -> ByteSeq { ByteSeq.one(173) }
+pub fn insF32DemoteF64() -> ByteSeq { ByteSeq.one(182) }
+pub fn insF64PromoteF32() -> ByteSeq { ByteSeq.one(187) }
+pub fn insI32ReinterpretF32() -> ByteSeq { ByteSeq.one(188) }
+pub fn insF32ReinterpretI32() -> ByteSeq { ByteSeq.one(190) }
+
+pub fn insMemSize() -> ByteSeq { ByteSeq.many([63, 0]) }
+pub fn insMemGrow() -> ByteSeq { ByteSeq.many([64, 0]) }
+
+pub fn insI32Load(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([40, 2]), uleb128(offset)]) }
+pub fn insI64Load(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([41, 3]), uleb128(offset)]) }
+pub fn insF32Load(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([42, 2]), uleb128(offset)]) }
+pub fn insF64Load(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([43, 3]), uleb128(offset)]) }
+pub fn insI32Load8S(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([44, 0]), uleb128(offset)]) }
+pub fn insI32Load8U(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([45, 0]), uleb128(offset)]) }
+pub fn insI32Load16S(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([46, 1]), uleb128(offset)]) }
+pub fn insI32Load16U(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([47, 1]), uleb128(offset)]) }
+
+pub fn insI32Store(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([54, 2]), uleb128(offset)]) }
+pub fn insI64Store(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([55, 3]), uleb128(offset)]) }
+pub fn insF32Store(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([56, 2]), uleb128(offset)]) }
+pub fn insF64Store(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([57, 3]), uleb128(offset)]) }
+pub fn insI32Store8(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([58, 0]), uleb128(offset)]) }
+pub fn insI32Store16(offset: Int) -> ByteSeq { ByteSeq.concatAll([ByteSeq.many([59, 1]), uleb128(offset)]) }
+
+pub fn encodeCoreMemHelperModule(minPages: Int) -> Bytes {
+  // Core Module 0: exports `memory` and bump-allocating `cabi_realloc(old, old_sz, align, new_sz) -> ptr`
+  // Params: 0=old, 1=old_sz, 2=align, 3=new_sz; Locals: 4=ptr, 5=next, 6=pages_needed
+  let header = ByteSeq.many([0, 97, 115, 109, 1, 0, 0, 0])
+  let s1 = encodeSection(1, encodeVec([TGSingle(STFunc([VTI32, VTI32, VTI32, VTI32], [VTI32]))], encodeTypeGroup))
+  let s3 = encodeSection(3, encodeVec([0], uleb128))
+  let s5 = encodeSection(5, ByteSeq.concatAll([uleb128(1), ByteSeq.one(0), uleb128(minPages)]))
+  let s6 = encodeSection(6, encodeVec([{ vt: VTI32, isMut: true, initCode: insI32Const(65536) }], encodeGlobal))
+  let s7 = encodeSection(7, ByteSeq.concatAll([
+        uleb128(2),
+        encodeName("memory"), ByteSeq.one(2), uleb128(0),
+        encodeName("cabi_realloc"), ByteSeq.one(0), uleb128(0)
+  ]))
+  let reallocCode = ByteSeq.concatAll([
+      // ptr = (bump + (align - 1)) & ~ (align - 1)
+      insGlobalGet(0),
+      insLocalGet(2), insI32Const(1), insI32Sub(),
+      insI32Add(),
+      insLocalGet(2), insI32Const(1), insI32Sub(), insI32Const(-1), insI32Xor(),
+      insI32And(),
+      insLocalSet(4),
+      // next = ptr + new_sz
+      insLocalGet(4), insLocalGet(3), insI32Add(), insLocalSet(5),
+      // if next >u (memory.size << 16): grow
+      insLocalGet(5),
+      insMemSize(), insI32Const(16), insI32Shl(),
+      insI32GtU(),
+      insIfElse(BTEmpty, ByteSeq.concatAll([
+            insLocalGet(5),
+            insMemSize(), insI32Const(16), insI32Shl(),
+            insI32Sub(),
+            insI32Const(16), insI32ShrU(),
+            insI32Const(1), insI32Add(),
+            insLocalSet(6),
+            insLocalGet(6), insMemGrow(), insI32Const(-1), insI32Eq(),
+            insIfElse(BTEmpty, insUnreachable(), None)
+        ]), None),
+      // bump = next; return ptr
+      insLocalGet(5), insGlobalSet(0),
+      insLocalGet(4)
+  ])
+  let s10 = encodeSection(10, encodeVec([{ typeIdx: 0, locals: [VTI32, VTI32, VTI32], code: reallocCode }], encodeFuncBody))
+  ByteSeq.concatAll([header, s1, s3, s5, s6, s7, s10]).toBytes()
+}

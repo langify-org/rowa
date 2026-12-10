@@ -1,0 +1,1457 @@
+import { Opt(..), tryResult, Result(..), Step(..), loop, repeat, range, findRange, isDigit, isUpper } from "std"
+import { Json(..) } from "std/encoding/json"
+import { getSourceLine, Span, Diag } from "../diag.rowa"
+import { isIdentStart, isIdentCont, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr, Pattern, Expr, HandlerClause } from "../frontend/syntax.rowa"
+import { parseProgramAt } from "../frontend/parser.rowa"
+import { occursRowVarInTy, formatTFnSignature, formatTEnumSignature, formatTEffectSignature, ppEffRow, ppTy, flattenRow, tyHeadKeyOpt, collectVarsTy, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..) } from "../infer/types.rowa"
+import { WitTy, WitFuncKind, WitFunc, WitResource, WitTypeDefKind, WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
+import { normalizePath, isWitSpec, resolveImportCandidatesWithStd, resolveImportTargetPathForLsp, loadModuleDAGWithStd, analyzeEntryForLsp, analyzeEntryBestEffortForLsp, cacheLookupRead, LoadedModule, FullLoadResult, LspAnalysis, Fs } from "../wit/loader.rowa"
+
+// packages/rowac/tools/lsp.rowa — Self-Hosted Language Server Protocol (LSP 3.17) Engine & JSON-RPC Framing in Pure Rowa
+//
+// Algebraic-Effect IDE Architecture (zero separate IDE parser/typechecker):
+// - Unsaved editor buffers override disk files purely in memory by handling `Fs.tryReadFile`.
+// - Type-driven `textDocument/completion` (`expr.`, `Effect.`, bare identifiers) patches trailing `.` tokens in
+//   memory and handles `Diag.raise` via `inferModuleBestEffortSpans`, harvesting `zonk`ed expression types
+//   accumulated in `st.spanTypes` right up to the failure point so dot-completion works on broken buffers.
+
+pub type alias OpenDoc = {
+  path: String,
+  uri: String,
+  src: String
+}
+
+pub type alias LspState = {
+  docs: Array<OpenDoc>,
+  shutdown: Bool
+}
+
+fn jobj(pairs: Array<(String, Json)>) -> Json {
+  JObj(pairs.map(fn((k, v)) => { key: k, val: v }))
+}
+
+fn hexVal(b: Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+pub fn uriToPath(uri: String) -> String {
+  let raw = if uri.startsWith("file://") { uri.slice(7, uri.len()) } else { uri }
+  let n = raw.len()
+  let mut i = 0
+  let mut out = ""
+  repeat(fn() => {
+      if i >= n {
+        Done(())
+      } else {
+        let b = raw.byteAt(i)
+        if b == 37 && i + 2 < n {
+          let hi = hexVal(raw.byteAt(i + 1))
+          let lo = hexVal(raw.byteAt(i + 2))
+          if hi >= 0 && lo >= 0 {
+            out = out ++ String.fromByte(hi * 16 + lo)
+            i = i + 3
+          } else {
+            out = out ++ String.fromByte(b)
+            i = i + 1
+          }
+        } else {
+          out = out ++ String.fromByte(b)
+          i = i + 1
+        }
+        Next(())
+      }
+  })
+  normalizePath(out)
+}
+
+pub fn pathToUri(p: String) -> String {
+  let canon = normalizePath(p)
+  let mut out = "file://"
+  range(0, canon.len(), fn(i) => {
+      let b = canon.byteAt(i)
+      if b == 32 {
+        out = out ++ "%20"
+      } else {
+        out = out ++ String.fromByte(b)
+      }
+  })
+  out
+}
+
+fn decodeState(stateJson: String) -> LspState {
+  if stateJson.trim().isEmpty() {
+    { docs: [], shutdown: false }
+  } else {
+    let parsed = tryResult(fn() => {
+        let j = Json.parse(stateJson).orFail()
+        let shutdown = match j.get("shutdown") {
+          Some(b) => b.asBool().unwrapOr(false),
+          None => false
+        }
+        let docs = match j.get("docs") {
+          Some(arrJ) => {
+            let xs = arrJ.arr()
+            let mut acc = []
+            xs.each(fn(it) => {
+                let p = it.field("path").str()
+                let u = it.field("uri").str()
+                let s = it.field("src").str()
+                acc = acc.push({ path: p, uri: u, src: s })
+            })
+            acc
+          },
+          None => []
+        }
+        { docs: docs, shutdown: shutdown }
+    })
+    parsed.unwrapOr({ docs: [], shutdown: false })
+  }
+}
+
+fn encodeState(st: LspState) -> Json {
+  let docsJson = st.docs.map(fn(d) => {
+      jobj([
+          ("path", JStr(d.path)),
+          ("uri", JStr(d.uri)),
+          ("src", JStr(d.src))
+      ])
+  })
+  jobj([
+      ("docs", JArr(docsJson)),
+      ("shutdown", JBool(st.shutdown))
+  ])
+}
+
+fn findOpenDoc(docs: Array<OpenDoc>, canonPath: String) -> Opt<OpenDoc> {
+  docs.find(fn(d) => d.path == canonPath)
+}
+
+fn upsertOpenDoc(docs: Array<OpenDoc>, uri: String, src: String) -> Array<OpenDoc> {
+  let p = uriToPath(uri)
+  let entry = { path: p, uri: uri, src: src }
+  let idx = docs.findIdx(fn(d) => d.path == p)
+  if idx >= 0 {
+    docs.set(idx, entry)
+  } else {
+    docs.push(entry)
+  }
+}
+
+fn removeOpenDoc(docs: Array<OpenDoc>, uri: String) -> Array<OpenDoc> {
+  let p = uriToPath(uri)
+  docs.filter(fn(d) => d.path != p)
+}
+
+fn docSourceOrFs(docs: Array<OpenDoc>, canonPath: String) -> Opt<String> {
+  match findOpenDoc(docs, canonPath) {
+    Some(d) => Some(d.src),
+    None => {
+      match Fs.tryReadFile(canonPath) {
+        Ok(s) => Some(s),
+        Err(_) => None
+      }
+    }
+  }
+}
+
+// Algebraic `Fs` overlay handler: seamlessly serves unsaved open editor buffers to the compiler!
+fn analyzeWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPath: String) -> Result<LspAnalysis, String> {
+  handle {
+    handle {
+      Ok(analyzeEntryForLsp(stdRoot, targetPath))
+    } with {
+      Fs.tryReadFile(p) => {
+        let canon = normalizePath(p)
+        match findOpenDoc(docs, canon) {
+          Some(d) => resume(Ok(d.src)),
+          None => resume(Fs.tryReadFile(canon))
+        }
+      },
+      Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+fn analyzeBestEffortWithOverlay(stdRoot: String, docs: Array<OpenDoc>, targetPath: String) -> Result<LspAnalysis, String> / { Fs } {
+  handle {
+    handle {
+      Ok(analyzeEntryBestEffortForLsp(stdRoot, targetPath))
+    } with {
+      Fs.tryReadFile(p) => {
+        let canon = normalizePath(p)
+        match findOpenDoc(docs, canon) {
+          Some(d) => resume(Ok(d.src)),
+          None => resume(Fs.tryReadFile(canon))
+        }
+      },
+      Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+fn lspPos(line0: Int, char0: Int) -> Json {
+  jobj([
+      ("line", JInt(if line0 < 0 { 0 } else { line0 })),
+      ("character", JInt(if char0 < 0 { 0 } else { char0 }))
+  ])
+}
+
+fn lspRange(startLine0: Int, startChar0: Int, endLine0: Int, endChar0: Int) -> Json {
+  jobj([
+      ("start", lspPos(startLine0, startChar0)),
+      ("end", lspPos(endLine0, endChar0))
+  ])
+}
+
+fn spanToLspRange(sp: Span) -> Json {
+  if sp.line <= 0 {
+    lspRange(0, 0, 0, 1)
+  } else {
+    let l0 = sp.line - 1
+    let c0 = if sp.col > 0 { sp.col - 1 } else { 0 }
+    let ec0 = if sp.endCol > sp.col { sp.endCol - 1 } else { c0 + 1 }
+    lspRange(l0, c0, l0, ec0)
+  }
+}
+
+fn isAllDigits(s: String) -> Bool {
+  !s.isEmpty() && findRange(0, s.len(), fn(i) => !isDigit(s.byteAt(i))).isNone()
+}
+
+fn countCaretsInSnippet(lines: Array<String>) -> Int {
+  if lines.len() < 3 {
+    1
+  } else {
+    let caretLine = lines[2]
+    let cnt = loop({ i: caretLine.len() - 1, c: 0 }, fn(st) => {
+        if st.i < 0 {
+          Done(st.c)
+        } else if caretLine.byteAt(st.i) == 94 {
+          Next({ i: st.i - 1, c: st.c + 1 })
+        } else if st.c > 0 {
+          Done(st.c)
+        } else {
+          Next({ i: st.i - 1, c: 0 })
+        }
+    })
+    if cnt > 0 { cnt } else { 1 }
+  }
+}
+
+// Parse `<file>:<line>:<col>: <message>\n  ...\n  ... | ^^^^` into structured LSP Diagnostic JSON
+fn parseDiagnosticToLsp(targetPath: String, rawDiag: String) -> Json {
+  let lines = rawDiag.split("\n")
+  let header = if lines.len() > 0 { lines[0] } else { rawDiag }
+  let caretLen = countCaretsInSnippet(lines)
+
+  // Match `:line:col: ` in `header`
+  let colonSepIdx = header.indexOf(": ")
+  let mut parsedOpt: Opt<(String, Int, Int, String)> = None
+  if colonSepIdx > 0 {
+    let locPart = header.slice(0, colonSepIdx)
+    let msgPart = header.slice(colonSepIdx + 2, header.len())
+    let segs = locPart.split(":")
+    let k = segs.len()
+    if k >= 3 && isAllDigits(segs[k - 2]) && isAllDigits(segs[k - 1]) {
+      let fPath = String.join(segs.take(k - 2), ":")
+      let ln1 = Int.parseDecimal(segs[k - 2])
+      let col1 = Int.parseDecimal(segs[k - 1])
+      parsedOpt = Some((fPath, ln1, col1, msgPart))
+    } else { () }
+  } else { () }
+
+  let (rng, cleanMsg) = match parsedOpt {
+    Some((diagFile, ln1, col1, msgPart)) => {
+      if diagFile.isEmpty() || normalizePath(diagFile) == targetPath {
+        let l0 = if ln1 > 0 { ln1 - 1 } else { 0 }
+        let c0 = if col1 > 0 { col1 - 1 } else { 0 }
+        (lspRange(l0, c0, l0, c0 + caretLen), msgPart)
+      } else {
+        (lspRange(0, 0, 0, 1), `in imported '${diagFile}' (${ln1}:${col1}): ${msgPart}`)
+      }
+    },
+    None => {
+      let fallbackMsg = if colonSepIdx > 0 && header.slice(0, colonSepIdx) == targetPath {
+        header.slice(colonSepIdx + 2, header.len())
+      } else {
+        header
+      }
+      (lspRange(0, 0, 0, 1), fallbackMsg)
+    }
+  }
+
+  jobj([
+      ("range", rng),
+      ("severity", JInt(1)),
+      ("source", JStr("rowac")),
+      ("message", JStr(cleanMsg))
+  ])
+}
+
+fn buildPublishDiagnostics(stdRoot: String, docs: Array<OpenDoc>, uri: String) -> Json {
+  let targetPath = uriToPath(uri)
+  let diags = match analyzeWithOverlay(stdRoot, docs, targetPath) {
+    Ok(_) => [],
+    Err(rawDiag) => [parseDiagnosticToLsp(targetPath, rawDiag)]
+  }
+  jobj([
+      ("jsonrpc", JStr("2.0")),
+      ("method", JStr("textDocument/publishDiagnostics")),
+      ("params", jobj([
+            ("uri", JStr(uri)),
+            ("diagnostics", JArr(diags))
+      ]))
+  ])
+}
+
+// --- Identifier & Import Extraction at Cursor ---
+
+type alias CursorWord = {
+  word: String,
+  qualOpt: Opt<String>,
+  startCol1: Int,
+  endCol1: Int
+}
+
+fn extractWordAt(src: String, line1: Int, col1: Int) -> Opt<CursorWord> {
+  let lineText = getSourceLine(src, line1)
+  let n = lineText.len()
+  if n == 0 {
+    None
+  } else {
+    let idx0 = col1 - 1
+    let probe = if idx0 >= 0 && idx0 < n && isIdentCont(lineText.byteAt(idx0)) {
+      idx0
+    } else if idx0 - 1 >= 0 && idx0 - 1 < n && isIdentCont(lineText.byteAt(idx0 - 1)) {
+      idx0 - 1
+    } else {
+      -1
+    }
+    if probe < 0 {
+      None
+    } else {
+      let s = loop(probe, fn(p) => {
+          if p > 0 && isIdentCont(lineText.byteAt(p - 1)) { Next(p - 1) } else { Done(p) }
+      })
+      if !isIdentStart(lineText.byteAt(s)) {
+        None
+      } else {
+        let e = loop(probe + 1, fn(p) => {
+            if p < n && isIdentCont(lineText.byteAt(p)) { Next(p + 1) } else { Done(p) }
+        })
+        let w = lineText.slice(s, e)
+        let qualOpt = if s >= 2 && lineText.byteAt(s - 1) == 46 && isIdentCont(lineText.byteAt(s - 2)) {
+          let qs = loop(s - 2, fn(p) => {
+              if p > 0 && isIdentCont(lineText.byteAt(p - 1)) { Next(p - 1) } else { Done(p) }
+          })
+          if isUpper(lineText.byteAt(qs)) {
+            Some(lineText.slice(qs, s - 1))
+          } else {
+            None
+          }
+        } else {
+          None
+        }
+        Some({ word: w, qualOpt: qualOpt, startCol1: s + 1, endCol1: e + 1 })
+      }
+    }
+  }
+}
+
+fn extractImportOnLine(src: String, line1: Int, col1: Int) -> Opt<String> {
+  let rawLine = getSourceLine(src, line1)
+  let trimmed = rawLine.trim()
+  if trimmed.startsWith("import ") || trimmed.startsWith("world ") {
+    let q1 = rawLine.indexOf("\"")
+    if q1 >= 0 {
+      let rest = rawLine.slice(q1 + 1, rawLine.len())
+      let q2 = rest.indexOf("\"")
+      // Trigger file jump when cursor is on `"..."` or on `world "..."`
+      if q2 >= 0 && (trimmed.startsWith("world ") || col1 >= q1 + 1) {
+        Some(rest.slice(0, q2))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+// --- Pretty-Printing Signatures for Hover ---
+
+fn formatSchemeSignature(name: String, sc: Scheme) -> String {
+  let cParts = sc.constraints.map(fn(c) => `t${c.tyVar}: ${c.traitName}`)
+  let cPfx = if cParts.len() > 0 { `<${String.join(cParts, ", ")}>` } else { "" }
+  match sc.ty {
+    TArrow(ps, ret, eff) => {
+      let displayEff = match eff {
+        RVar(rv) => {
+          let used = ps.any(fn(pt) => occursRowVarInTy(rv, pt)) || occursRowVarInTy(rv, ret)
+          if used { eff } else { REmpty }
+        },
+        other => other
+      }
+      let effSuffix = match displayEff {
+        REmpty => " / {}",
+        r => ppEffRow(r)
+      }
+      `pub fn ${name}${cPfx}(${String.join(ps.map(ppTy), ", ")}) -> ${ppTy(ret)}${effSuffix}`
+    },
+    other => `pub fn ${name}${cPfx}: ${ppTy(other)}`
+  }
+}
+
+fn formatTraitSignature(tr: TTraitInfo) -> String {
+  let pfx = if tr.isPub { "pub " } else { "" }
+  let ms = tr.methods.map(fn(m) => {
+      let effSuf = match m.effRow {
+        REmpty => "",
+        r => ppEffRow(r)
+      }
+      `  fn ${m.name}(${String.join(m.paramTys.map(ppTy), ", ")}) -> ${ppTy(m.retTy)}${effSuf}`
+  })
+  `${pfx}trait ${tr.name}<t${tr.paramVar}> {\n${String.join(ms, "\n")}\n}`
+}
+
+fn findNarrowestSpanAt(spans: Array<{ span: Span, ty: Ty }>, line1: Int, col1: Int) -> Opt<{ span: Span, ty: Ty }> {
+  let mut best: Opt<{ span: Span, ty: Ty }> = None
+  let mut bestWidth = 1000000
+  spans.each(fn(it) => {
+      let sp = it.span
+      if sp.line == line1 && sp.col <= col1 && col1 <= sp.endCol {
+        let w = sp.endCol - sp.col
+        if w <= bestWidth {
+          best = Some(it)
+          bestWidth = w
+        } else { () }
+      } else { () }
+  })
+  best
+}
+
+fn lookupDeclHover(analysis: LspAnalysis, cw: CursorWord) -> Opt<String> {
+  let allEnums = analysis.root.enums.concat(analysis.rootIface.pubEnums)
+  let allEffects = analysis.root.effects.concat(analysis.rootIface.pubEffects)
+  let allTraits = analysis.rootIface.pubTraits
+
+  match cw.qualOpt {
+    Some(qName) => {
+      match allEffects.find(fn(ef) => ef.localName == qName || ef.name == qName) {
+        Some(ef) => {
+          match ef.ops.find(fn(o) => o.name == cw.word) {
+            Some(op) => {
+              let tps = if ef.tyParams.len() > 0 {
+                "<" ++ String.join(ef.tyParams.map(fn(v) => `t${v}`), ", ") ++ ">"
+              } else { "" }
+              Some("effect " ++ ef.localName ++ tps ++ "\nfn " ++ ef.localName ++ "." ++ op.name ++ "(" ++ String.join(op.paramTys.map(ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy))
+            },
+            None => Some(formatTEffectSignature(ef))
+          }
+        },
+        None => {
+          match allTraits.find(fn(tr) => tr.name == qName) {
+            Some(tr) => Some(formatTraitSignature(tr)),
+            None => None
+          }
+        }
+      }
+    },
+    None => {
+      let visFns = analysis.root.fns.filter(fn(f) => !f.name.startsWith("__impl$") && !f.name.startsWith("__inh$"))
+      match visFns.find(fn(f) => f.name == cw.word) {
+        Some(f) => Some(formatTFnSignature(f)),
+        None => {
+          let impFnOpt = analysis.depIfaces.fold(None, fn(acc, ifc) => {
+              if acc.isSome() {
+                acc
+              } else {
+                match ifc.pubFns.find(fn(pf) => pf.name == cw.word) {
+                  Some(pf) => Some(formatSchemeSignature(pf.name, pf.scheme)),
+                  None => None
+                }
+              }
+          })
+          if impFnOpt.isSome() {
+            impFnOpt
+          } else {
+            match allEnums.find(fn(en) => en.name == cw.word || en.ctors.any(fn(c) => c.name == cw.word)) {
+              Some(en) => Some(formatTEnumSignature(en)),
+              None => {
+                match allEffects.find(fn(ef) => ef.localName == cw.word || ef.name == cw.word) {
+                  Some(ef) => Some(formatTEffectSignature(ef)),
+                  None => {
+                    match allTraits.find(fn(tr) => tr.name == cw.word) {
+                      Some(tr) => Some(formatTraitSignature(tr)),
+                      None => None
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn handleHover(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: Int, char0: Int) -> Json {
+  let targetPath = uriToPath(uri)
+  let line1 = line0 + 1
+  let col1 = char0 + 1
+  match analyzeWithOverlay(stdRoot, docs, targetPath) {
+    Err(_) => JNull,
+    Ok(analysis) => {
+      let nMods = analysis.mods.len()
+      let rootSrc = if nMods > 0 { analysis.mods[nMods - 1].src } else { "" }
+      let cwOpt = extractWordAt(rootSrc, line1, col1)
+      let spanHit = findNarrowestSpanAt(analysis.rootSpans, line1, col1)
+      let declSigOpt = match cwOpt {
+        Some(cw) => lookupDeclHover(analysis, cw),
+        None => None
+      }
+
+      match (declSigOpt, spanHit) {
+        (Some(sig), Some(sh)) => {
+          let instStr = ppTy(sh.ty)
+          let md = if sig.contains(instStr) {
+            "```rowa\n" ++ sig ++ "\n```"
+          } else {
+            "```rowa\n" ++ sig ++ "\n```\nInstantiated type: `" ++ instStr ++ "`"
+          }
+          let rng = match cwOpt {
+            Some(cw) => lspRange(line0, cw.startCol1 - 1, line0, cw.endCol1 - 1),
+            None => spanToLspRange(sh.span)
+          }
+          jobj([
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", rng)
+          ])
+        },
+        (Some(sig), None) => {
+          let md = "```rowa\n" ++ sig ++ "\n```"
+          let rng = match cwOpt {
+            Some(cw) => lspRange(line0, cw.startCol1 - 1, line0, cw.endCol1 - 1),
+            None => lspRange(line0, char0, line0, char0 + 1)
+          }
+          jobj([
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", rng)
+          ])
+        },
+        (None, Some(sh)) => {
+          let label = match cwOpt {
+            Some(cw) => cw.word ++ ": " ++ ppTy(sh.ty),
+            None => ppTy(sh.ty)
+          }
+          let md = "```rowa\n" ++ label ++ "\n```"
+          jobj([
+              ("contents", jobj([("kind", JStr("markdown")), ("value", JStr(md))])),
+              ("range", spanToLspRange(sh.span))
+          ])
+        },
+        (None, None) => JNull
+      }
+    }
+  }
+}
+
+// --- Cross-Module & Local Go-to-Definition ---
+
+fn findIdentColOnLine(src: String, line1: Int, ident: String) -> Span {
+  let lt = getSourceLine(src, line1)
+  let n = lt.len()
+  let wLen = ident.len()
+  let hitOpt = findRange(0, n - wLen + 1, fn(i) => {
+      if lt.slice(i, i + wLen) == ident {
+        let leftOk = i == 0 || !isIdentCont(lt.byteAt(i - 1))
+        let rightOk = i + wLen == n || !isIdentCont(lt.byteAt(i + wLen))
+        leftOk && rightOk
+      } else {
+        false
+      }
+  })
+  match hitOpt {
+    Some(idx) => { line: line1, col: idx + 1, endCol: idx + 1 + wLen },
+    None => { line: line1, col: 1, endCol: 1 + wLen }
+  }
+}
+
+fn findDeclInModule(m: LoadedModule, requirePub: Bool, cw: CursorWord) -> Opt<(String, Span)> {
+  let prog = m.ast
+  let targetWord = match cw.qualOpt {
+    Some(q) => q,
+    None => cw.word
+  }
+
+  let effHit = prog.effects.find(fn(ef) => (!requirePub || ef.isPub) && ef.name == targetWord)
+  match effHit {
+    Some(ef) => Some((m.canonPath, findIdentColOnLine(m.src, ef.span.line, ef.name))),
+    None => {
+      let traitHit = prog.traits.find(fn(td) => (!requirePub || td.isPub) && td.name == targetWord)
+      match traitHit {
+        Some(td) => Some((m.canonPath, findIdentColOnLine(m.src, td.span.line, td.name))),
+        None => {
+          let enumHit = prog.enums.find(fn(ed) => {
+              (!requirePub || ed.isPub) && (ed.name == cw.word || ed.name == targetWord || ed.ctors.any(fn(c) => c.name == cw.word))
+          })
+          match enumHit {
+            Some(ed) => Some((m.canonPath, findIdentColOnLine(m.src, ed.span.line, ed.name))),
+            None => {
+              let aliasHit = prog.typeAliases.find(fn(ta) => (!requirePub || ta.isPub) && ta.name == cw.word)
+              match aliasHit {
+                Some(ta) => Some((m.canonPath, findIdentColOnLine(m.src, ta.span.line, ta.name))),
+                None => {
+                  let fnHit = prog.fns.find(fn(fd) => (!requirePub || fd.isPub) && fd.name == cw.word)
+                  match fnHit {
+                    Some(fd) => Some((m.canonPath, findIdentColOnLine(m.src, fd.span.line, fd.name))),
+                    None => None
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn findLocalBindingInFn(m: LoadedModule, cursorLine1: Int, ident: String) -> Opt<(String, Span)> {
+  // Pick the last top-level `fn` starting at or before `cursorLine1`
+  let mut encFn: Opt<FnDecl> = None
+  m.ast.fns.each(fn(fd) => {
+      if fd.span.line <= cursorLine1 {
+        match encFn {
+          None => { encFn = Some(fd) },
+          Some(prev) => if fd.span.line >= prev.span.line { encFn = Some(fd) } else { () }
+        }
+      } else { () }
+  })
+  match encFn {
+    None => None,
+    Some(fd) => {
+      if fd.params.any(fn(p) => p.name == ident) {
+        Some((m.canonPath, findIdentColOnLine(m.src, fd.span.line, ident)))
+      } else {
+        let mut foundLine = -1
+        range(fd.span.line, cursorLine1 + 1, fn(ln) => {
+            let lt = getSourceLine(m.src, ln).trim()
+            if lt.startsWith(`let ${ident} `)
+            || lt.startsWith(`let ${ident}:`)
+            || lt.startsWith(`let ${ident}=`)
+            || lt.startsWith(`let mut ${ident} `)
+            || lt.startsWith(`let mut ${ident}:`)
+            || lt.startsWith(`let mut ${ident}=`) {
+              foundLine = ln
+            } else { () }
+        })
+        if foundLine > 0 {
+          Some((m.canonPath, findIdentColOnLine(m.src, foundLine, ident)))
+        } else {
+          None
+        }
+      }
+    }
+  }
+}
+
+fn handleDefinition(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: Int, char0: Int) -> Json {
+  let targetPath = uriToPath(uri)
+  let line1 = line0 + 1
+  let col1 = char0 + 1
+
+  match docSourceOrFs(docs, targetPath) {
+    None => JNull,
+    Some(rootSrc) => {
+      // 1. Clicking on `"..."` in `import` or `world` jumps straight to the resolved `.rowa` or `.wit` file!
+      match extractImportOnLine(rootSrc, line1, col1) {
+        Some(impStr) => {
+          let depCanon = if isWitSpec(impStr) {
+            resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
+          } else {
+            let cands = resolveImportCandidatesWithStd(stdRoot, targetPath, impStr)
+            match cands.find(fn(c) => docSourceOrFs(docs, c).isSome()) {
+              Some(hit) => hit,
+              None => resolveImportTargetPathForLsp(stdRoot, targetPath, impStr)
+            }
+          }
+          jobj([
+              ("uri", JStr(pathToUri(depCanon))),
+              ("range", lspRange(0, 0, 0, 0))
+          ])
+        },
+        None => {
+          match extractWordAt(rootSrc, line1, col1) {
+            None => JNull,
+            Some(cw) => {
+              let modsOpt = handle {
+                handle {
+                  Some(loadModuleDAGWithStd(stdRoot, targetPath))
+                } with {
+                  Fs.tryReadFile(p) => {
+                    let canon = normalizePath(p)
+                    match findOpenDoc(docs, canon) {
+                      Some(d) => resume(Ok(d.src)),
+                      None => resume(Fs.tryReadFile(canon))
+                    }
+                  },
+                  Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
+                }
+              } with {
+                Diag.raise(_) => None
+              }
+
+              let mods = match modsOpt {
+                Some(ms) => ms,
+                None => {
+                  // Fallback: single-file parse if an imported dependency failed to load
+                  let singleOpt = handle {
+                    Some(parseProgramAt(targetPath, rootSrc))
+                  } with {
+                    Diag.raise(_) => None
+                  }
+                  match singleOpt {
+                    Some(ast) => [{ canonPath: targetPath, displayPath: targetPath, src: rootSrc, directImports: [], preludeDeps: [], ast: ast }],
+                    None => []
+                  }
+                }
+              }
+
+              let n = mods.len()
+              if n == 0 {
+                JNull
+              } else {
+                let rootMod = mods[n - 1]
+                // Priority: local binding in enclosing fn -> root top-level decl -> imported `pub` decls
+                let localHit = if cw.qualOpt.isNone() { findLocalBindingInFn(rootMod, line1, cw.word) } else { None }
+                let hitOpt = if localHit.isSome() {
+                  localHit
+                } else {
+                  let rootHit = findDeclInModule(rootMod, false, cw)
+                  if rootHit.isSome() {
+                    rootHit
+                  } else {
+                    loop(n - 2, fn(i) => {
+                        if i < 0 {
+                          Done(None)
+                        } else {
+                          let hit = findDeclInModule(mods[i], true, cw)
+                          if hit.isSome() { Done(hit) } else { Next(i - 1) }
+                        }
+                    })
+                  }
+                }
+
+                match hitOpt {
+                  Some((defPath, defSpan)) => {
+                    jobj([
+                        ("uri", JStr(pathToUri(defPath))),
+                        ("range", spanToLspRange(defSpan))
+                    ])
+                  },
+                  None => JNull
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// --- Document Symbols (`textDocument/documentSymbol`) ---
+
+fn mkDocSymbol(name: String, kind: Int, sp: Span, children: Array<Json>) -> Json {
+  let rng = spanToLspRange(sp)
+  jobj([
+      ("name", JStr(name)),
+      ("kind", JInt(kind)),
+      ("range", rng),
+      ("selectionRange", rng),
+      ("children", JArr(children))
+  ])
+}
+
+fn handleDocumentSymbols(docs: Array<OpenDoc>, uri: String) -> Json {
+  let targetPath = uriToPath(uri)
+  match docSourceOrFs(docs, targetPath) {
+    None => JArr([]),
+    Some(src) => {
+      let astOpt = handle {
+        Some(parseProgramAt(targetPath, src))
+      } with {
+        Diag.raise(_) => None
+      }
+      match astOpt {
+        None => JArr([]),
+        Some(prog) => {
+          let mut syms: Array<Json> = []
+          prog.typeAliases.each(fn(ta) => {
+              syms = syms.push(mkDocSymbol(ta.name, 23, findIdentColOnLine(src, ta.span.line, ta.name), []))
+          })
+          prog.enums.each(fn(ed) => {
+              let sp = findIdentColOnLine(src, ed.span.line, ed.name)
+              let kids = ed.ctors.map(fn(c) => mkDocSymbol(c.name, 22, sp, []))
+              syms = syms.push(mkDocSymbol(ed.name, 10, sp, kids))
+          })
+          prog.effects.each(fn(ef) => {
+              let sp = findIdentColOnLine(src, ef.span.line, ef.name)
+              let kids = ef.ops.map(fn(o) => mkDocSymbol(o.name, 6, sp, []))
+              syms = syms.push(mkDocSymbol(ef.name, 11, sp, kids))
+          })
+          prog.traits.each(fn(td) => {
+              let sp = findIdentColOnLine(src, td.span.line, td.name)
+              let kids = td.methods.map(fn(m) => mkDocSymbol(m.name, 6, sp, []))
+              syms = syms.push(mkDocSymbol(td.name, 11, sp, kids))
+          })
+          prog.fns.each(fn(fd) => {
+              syms = syms.push(mkDocSymbol(fd.name, 12, findIdentColOnLine(src, fd.span.line, fd.name), []))
+          })
+          JArr(syms)
+        }
+      }
+    }
+  }
+}
+
+// --- Type-Driven LSP Code Completion (`textDocument/completion`) ---
+
+fn mkCompletionItem(label: String, kind: Int, detail: String) -> Json / {} {
+  jobj([
+      ("label", JStr(label)),
+      ("kind", JInt(kind)),
+      ("detail", JStr(detail))
+  ])
+}
+
+fn patchLineSlice(src: String, line0: Int, startCol0: Int, endCol0: Int, replacement: String) -> String / {} {
+  let lines = src.split("\n")
+  if line0 < 0 || line0 >= lines.len() {
+    src
+  } else {
+    let ln = lines[line0]
+    let s0 = if startCol0 < 0 { 0 } else if startCol0 > ln.len() { ln.len() } else { startCol0 }
+    let e0 = if endCol0 < s0 { s0 } else if endCol0 > ln.len() { ln.len() } else { endCol0 }
+    let patched = ln.slice(0, s0) ++ replacement ++ ln.slice(e0, ln.len())
+    String.join(lines.set(line0, patched), "\n")
+  }
+}
+
+fn formatDotMethodDetail(fnTy: Ty) -> String / {} {
+  match fnTy {
+    TArrow(ps, ret, _) => {
+      let args = if ps.len() > 0 { ps.drop(1) } else { [] }
+      "fn(" ++ String.join(args.map(ppTy), ", ") ++ ") -> " ++ ppTy(ret)
+    },
+    other => ppTy(other)
+  }
+}
+
+fn pushCompletionUnique(
+  items: Array<Json>,
+  seen: Array<String>,
+  prefix: String,
+  label: String,
+  kind: Int,
+  detail: String
+) -> { items: Array<Json>, seen: Array<String> } / {} {
+  if !label.startsWith(prefix) || seen.contains(label) || label.startsWith("__") {
+    { items: items, seen: seen }
+  } else {
+    {
+      items: items.push(mkCompletionItem(label, kind, detail)),
+      seen: seen.push(label)
+    }
+  }
+}
+
+fn collectAllEffects(a: LspAnalysis) -> Array<TEffectInfo> / {} {
+  let base = a.root.effects.concat(a.rootIface.pubEffects)
+  a.depIfaces.fold(base, fn(acc, ifc) => acc.concat(ifc.pubEffects))
+}
+
+fn collectAllEnums(a: LspAnalysis) -> Array<TEnumInfo> / {} {
+  let base = a.root.enums.concat(a.rootIface.pubEnums)
+  a.depIfaces.fold(base, fn(acc, ifc) => acc.concat(ifc.pubEnums))
+}
+
+fn collectAllTraits(a: LspAnalysis) -> Array<TTraitInfo> / {} {
+  a.depIfaces.fold(a.rootIface.pubTraits, fn(acc, ifc) => acc.concat(ifc.pubTraits))
+}
+
+fn collectAllImpls(a: LspAnalysis) -> Array<TImplInfo> / {} {
+  let base = a.root.impls.concat(a.rootIface.pubImpls)
+  a.depIfaces.fold(base, fn(acc, ifc) => acc.concat(ifc.pubImpls))
+}
+
+fn collectAllInherents(a: LspAnalysis) -> Array<TInherentInfo> / {} {
+  a.depIfaces.fold(a.rootIface.pubInherents, fn(acc, ifc) => acc.concat(ifc.pubInherents))
+}
+
+fn collectLocalNamesBeforeLine(src: String, line1: Int) -> Array<String> / {} {
+  let mut names: Array<String> = []
+  let astOpt = handle {
+    Some(parseProgramAt("<lsp>", src))
+  } with {
+    Diag.raise(_) => None
+  }
+  let _ = match astOpt {
+    Some(prog) => {
+      prog.fns.each(fn(fd) => {
+          if fd.span.line <= line1 {
+            fd.params.each(fn(p) => { names = names.pushUnique(p.name) })
+          } else { () }
+      })
+    },
+    None => ()
+  }
+  range(1, line1 + 1, fn(ln) => {
+      let lt = getSourceLine(src, ln).trim()
+      let afterLet = if lt.startsWith("let mut ") {
+        lt.slice(8, lt.len()).trim()
+      } else if lt.startsWith("let ") {
+        lt.slice(4, lt.len()).trim()
+      } else {
+        ""
+      }
+      if afterLet.len() > 0 && isIdentStart(afterLet.byteAt(0)) {
+        let j = loop(1, fn(p) => {
+            if p < afterLet.len() && isIdentCont(afterLet.byteAt(p)) { Next(p + 1) } else { Done(p) }
+        })
+        names = names.pushUnique(afterLet.slice(0, j))
+      } else { () }
+  })
+  names
+}
+
+fn handleCompletion(stdRoot: String, docs: Array<OpenDoc>, uri: String, line0: Int, char0: Int) -> Json / { Fs } {
+  let targetPath = uriToPath(uri)
+  let line1 = line0 + 1
+  match docSourceOrFs(docs, targetPath) {
+    None => JArr([]),
+    Some(rawSrc) => {
+      let lineText = getSourceLine(rawSrc, line1)
+      let colEnd = if char0 < 0 { 0 } else if char0 > lineText.len() { lineText.len() } else { char0 }
+      let identStart = loop(colEnd, fn(p) => {
+          if p > 0 && isIdentCont(lineText.byteAt(p - 1)) { Next(p - 1) } else { Done(p) }
+      })
+      let prefix = lineText.slice(identStart, colEnd)
+      let hasDot = identStart > 0 && lineText.byteAt(identStart - 1) == 46
+
+      if hasDot {
+        let dotIdx = identStart - 1
+        let recvEnd = loop(dotIdx, fn(p) => {
+            if p > 0 && lineText.byteAt(p - 1) == 32 { Next(p - 1) } else { Done(p) }
+        })
+        let recvStart = loop(recvEnd, fn(p) => {
+            if p > 0 && isIdentCont(lineText.byteAt(p - 1)) { Next(p - 1) } else { Done(p) }
+        })
+        let qualWord = lineText.slice(recvStart, recvEnd)
+        let isUpperQual = qualWord.len() > 0 && isUpper(qualWord.byteAt(0))
+
+        let patchedSrc = if isUpperQual {
+          let width = colEnd - recvStart
+          let repl = if width >= 2 { "()" ++ String.repeatByte(32, width - 2) } else { "()" }
+          patchLineSlice(rawSrc, line0, recvStart, colEnd, repl)
+        } else {
+          patchLineSlice(rawSrc, line0, dotIdx, colEnd, String.repeatByte(32, colEnd - dotIdx))
+        }
+        let patchedDocs = upsertOpenDoc(docs, uri, patchedSrc)
+
+        match analyzeBestEffortWithOverlay(stdRoot, patchedDocs, targetPath) {
+          Err(_) => JArr([]),
+          Ok(analysis) => {
+            let mut stAcc = { items: [], seen: [] }
+            let allEffects = collectAllEffects(analysis)
+            let allEnums = collectAllEnums(analysis)
+            let allTraits = collectAllTraits(analysis)
+
+            if isUpperQual {
+              allEffects.each(fn(ef) => {
+                  if ef.localName == qualWord || ef.name == qualWord {
+                    ef.ops.each(fn(op) => {
+                        let det = "fn(" ++ String.join(op.paramTys.map(ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, op.name, 3, det)
+                    })
+                  } else { () }
+              })
+              allEnums.each(fn(en) => {
+                  if en.name == qualWord {
+                    en.ctors.each(fn(c) => {
+                        let det = if c.fields.len() == 0 {
+                          en.name
+                        } else {
+                          "(" ++ String.join(c.fields.map(ppTy), ", ") ++ ") -> " ++ en.name
+                        }
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, c.name, 20, det)
+                    })
+                  } else { () }
+              })
+              allTraits.each(fn(tr) => {
+                  if tr.name == qualWord {
+                    tr.methods.each(fn(m) => {
+                        let det = "fn(" ++ String.join(m.paramTys.map(ppTy), ", ") ++ ") -> " ++ ppTy(m.retTy)
+                        stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, det)
+                    })
+                  } else { () }
+              })
+              let allInhsUpper = collectAllInherents(analysis)
+              allInhsUpper.each(fn(inh) => {
+                  if inh.headKey == qualWord && !inh.hasSelf {
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, inh.methodName, 3, ppTy(inh.scheme.ty))
+                  } else { () }
+              })
+              JArr(stAcc.items)
+            } else {
+              let probeCol1 = if recvEnd > 0 { recvEnd } else { 1 }
+              match findNarrowestSpanAt(analysis.rootSpans, line1, probeCol1) {
+                None => JArr([]),
+                Some(hit) => {
+                  match hit.ty {
+                    TRecord(row) => {
+                      let flat = flattenRow(row)
+                      flat.items.each(fn(it) => {
+                          let isTupField = it.label.startsWith("_") && isAllDigits(it.label.slice(1, it.label.len()))
+                          let disp = if isTupField { it.label.slice(1, it.label.len()) } else { it.label }
+                          if disp.startsWith(prefix) && !stAcc.seen.contains(disp) {
+                            stAcc = {
+                              items: stAcc.items.push(mkCompletionItem(disp, 5, ppTy(it.ty))),
+                              seen: stAcc.seen.push(disp)
+                            }
+                          } else { () }
+                      })
+                    },
+                    _ => ()
+                  }
+                  let witResOwnOpt = match hit.ty {
+                    TEnum(rNm, rArgs) => {
+                      if rNm.contains("#") && rArgs.len() == 1 {
+                        Some(match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+                      } else {
+                        None
+                      }
+                    },
+                    _ => None
+                  }
+                  if witResOwnOpt == Some(true) {
+                    let resDisp = ppTy(hit.ty)
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, "use", 2, `((Borrow<${resDisp}>) -> a) -> a`)
+                  } else { () }
+                  match tyHeadKeyOpt(hit.ty) {
+                    None => (),
+                    Some(hk) => {
+                      let allInhs = collectAllInherents(analysis)
+                      allInhs.each(fn(inh) => {
+                          let hideDropOnBorrow = witResOwnOpt == Some(false) && inh.methodName == "drop"
+                          if inh.headKey == hk && inh.hasSelf && !hideDropOnBorrow {
+                            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, inh.methodName, 2, formatDotMethodDetail(inh.scheme.ty))
+                          } else { () }
+                      })
+                      let localInhPfx = "__inh$" ++ hk ++ "$"
+                      analysis.root.fns.each(fn(f) => {
+                          if f.name.startsWith(localInhPfx) {
+                            let mNm = f.name.slice(localInhPfx.len(), f.name.len())
+                            let fTy = TArrow(f.params.map(fn(p) => p.ty), f.retTy, f.effRow)
+                            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, mNm, 2, formatDotMethodDetail(fTy))
+                          } else { () }
+                      })
+                      let allImpls = collectAllImpls(analysis)
+                      allImpls.each(fn(imp) => {
+                          if imp.headKey == hk {
+                            match allTraits.find(fn(tr) => tr.name == imp.traitName) {
+                              Some(tr) => {
+                                tr.methods.each(fn(m) => {
+                                    let mTy = TArrow(m.paramTys, m.retTy, m.effRow)
+                                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, m.name, 2, formatDotMethodDetail(mTy))
+                                })
+                              },
+                              None => ()
+                            }
+                          } else { () }
+                      })
+                    }
+                  }
+                  JArr(stAcc.items)
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Bare identifier completion: repair partial identifier with `()` if needed so dependencies & root analyze cleanly!
+        let baseAnalysisOpt = match analyzeBestEffortWithOverlay(stdRoot, docs, targetPath) {
+          Ok(a) => Some(a),
+          Err(_) => {
+            if colEnd > identStart {
+              let width = colEnd - identStart
+              let repl = if width >= 2 { "()" ++ String.repeatByte(32, width - 2) } else { "()" }
+              let patched = patchLineSlice(rawSrc, line0, identStart, colEnd, repl)
+              match analyzeBestEffortWithOverlay(stdRoot, upsertOpenDoc(docs, uri, patched), targetPath) {
+                Ok(a2) => Some(a2),
+                Err(_) => None
+              }
+            } else {
+              None
+            }
+          }
+        }
+        let mut stAcc = { items: [], seen: [] }
+        let locals = collectLocalNamesBeforeLine(rawSrc, line1)
+        locals.each(fn(nm) => {
+            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, nm, 6, "local")
+        })
+        match baseAnalysisOpt {
+          Some(analysis) => {
+            analysis.root.fns.each(fn(f) => {
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, f.name, 3, formatTFnSignature(f))
+            })
+            analysis.depIfaces.each(fn(ifc) => {
+                ifc.pubFns.each(fn(pf) => {
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, pf.name, 3, formatSchemeSignature(pf.name, pf.scheme))
+                })
+                ifc.unqualCtors.each(fn(uc) => {
+                    stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, uc.ctor, 20, uc.enumName)
+                })
+            })
+            collectAllEffects(analysis).each(fn(ef) => {
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, ef.localName, 11, "effect " ++ ef.name)
+            })
+            collectAllTraits(analysis).each(fn(tr) => {
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, tr.name, 8, "trait " ++ tr.name)
+            })
+            collectAllEnums(analysis).each(fn(en) => {
+                stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, en.name, 13, "type " ++ en.name)
+            })
+          },
+          None => ()
+        }
+        let keywords = ["fn", "pub", "let", "mut", "match", "handle", "with", "resume", "mask", "effect", "alias", "type", "trait", "impl", "import", "world", "if", "else", "true", "false"]
+        keywords.each(fn(kw) => {
+            stAcc = pushCompletionUnique(stAcc.items, stAcc.seen, prefix, kw, 14, "keyword")
+        })
+        JArr(stAcc.items)
+      }
+    }
+  }
+}
+
+// --- JSON-RPC 2.0 Dispatcher ---
+
+fn jsonRpcResult(reqId: Json, result: Json) -> Json {
+  jobj([
+      ("jsonrpc", JStr("2.0")),
+      ("id", reqId),
+      ("result", result)
+  ])
+}
+
+fn jsonRpcError(reqId: Json, code: Int, message: String) -> Json {
+  jobj([
+      ("jsonrpc", JStr("2.0")),
+      ("id", reqId),
+      ("error", jobj([
+            ("code", JInt(code)),
+            ("message", JStr(message))
+      ]))
+  ])
+}
+
+pub fn lspInitialState() -> LspState {
+  { docs: [], shutdown: false }
+}
+
+pub fn lspStepDirect(stdRoot: String, st: LspState, msgJson: String) -> { state: LspState, out: Array<Json>, exit: Bool } {
+  let stepRes = tryResult(fn() => {
+      let req = Json.parse(msgJson).orFail()
+      let method = req.field("method").str()
+      let idOpt = req.get("id")
+      let params = req.get("params").unwrapOr(jobj([]))
+
+      if method == "initialize" {
+        let initRes = jobj([
+            ("capabilities", jobj([
+                  ("textDocumentSync", jobj([
+                        ("openClose", JBool(true)),
+                        ("change", JInt(1)),
+                        ("save", jobj([("includeText", JBool(false))]))
+                  ])),
+                  ("hoverProvider", JBool(true)),
+                  ("definitionProvider", JBool(true)),
+                  ("documentSymbolProvider", JBool(true)),
+                  ("completionProvider", jobj([
+                        ("triggerCharacters", JArr([JStr(".")]))
+                  ]))
+            ])),
+            ("serverInfo", jobj([
+                  ("name", JStr("rowa-lsp")),
+                  ("version", JStr("0.2.0"))
+            ]))
+        ])
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), initRes)], false)
+      } else if method == "initialized" || method == "$/cancelRequest" || method == "$/setTrace" {
+        (st, [], false)
+      } else if method == "shutdown" {
+        let nextSt = { ...st, shutdown: true }
+        (nextSt, [jsonRpcResult(idOpt.unwrapOr(JNull), JNull)], false)
+      } else if method == "exit" {
+        (st, [], true)
+      } else if method == "textDocument/didOpen" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let text = td.field("text").str()
+        let nextDocs = upsertOpenDoc(st.docs, uri, text)
+        let nextSt = { ...st, docs: nextDocs }
+        let diagNotif = buildPublishDiagnostics(stdRoot, nextDocs, uri)
+        (nextSt, [diagNotif], false)
+      } else if method == "textDocument/didChange" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let changes = params.field("contentChanges").arr()
+        if changes.len() > 0 {
+          let latestText = changes[changes.len() - 1].field("text").str()
+          let nextDocs = upsertOpenDoc(st.docs, uri, latestText)
+          let nextSt = { ...st, docs: nextDocs }
+          let diagNotif = buildPublishDiagnostics(stdRoot, nextDocs, uri)
+          (nextSt, [diagNotif], false)
+        } else {
+          (st, [], false)
+        }
+      } else if method == "textDocument/didSave" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let diagNotif = buildPublishDiagnostics(stdRoot, st.docs, uri)
+        (st, [diagNotif], false)
+      } else if method == "textDocument/didClose" {
+        let td = params.field("textDocument")
+        let uri = td.field("uri").str()
+        let nextDocs = removeOpenDoc(st.docs, uri)
+        let nextSt = { ...st, docs: nextDocs }
+        let clearNotif = jobj([
+            ("jsonrpc", JStr("2.0")),
+            ("method", JStr("textDocument/publishDiagnostics")),
+            ("params", jobj([
+                  ("uri", JStr(uri)),
+                  ("diagnostics", JArr([]))
+            ]))
+        ])
+        (nextSt, [clearNotif], false)
+      } else if method == "textDocument/hover" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let hoverRes = handleHover(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), hoverRes)], false)
+      } else if method == "textDocument/definition" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let defRes = handleDefinition(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), defRes)], false)
+      } else if method == "textDocument/documentSymbol" {
+        let uri = params.field("textDocument").field("uri").str()
+        let symRes = handleDocumentSymbols(st.docs, uri)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), symRes)], false)
+      } else if method == "textDocument/completion" {
+        let uri = params.field("textDocument").field("uri").str()
+        let pos = params.field("position")
+        let line0 = pos.field("line").int()
+        let char0 = pos.field("character").int()
+        let compRes = handleCompletion(stdRoot, st.docs, uri, line0, char0)
+        (st, [jsonRpcResult(idOpt.unwrapOr(JNull), compRes)], false)
+      } else {
+        match idOpt {
+          Some(reqId) => (st, [jsonRpcError(reqId, -32601, "Method not found: " ++ method)], false),
+          None => (st, [], false)
+        }
+      }
+  })
+
+  let (finalSt, outMsgs, shouldExit) = match stepRes {
+    Ok(triple) => triple,
+    Err(errMsg) => (st, [jsonRpcError(JNull, -32700, errMsg)], false)
+  }
+  { state: finalSt, out: outMsgs, exit: shouldExit }
+}
+
+pub fn lspStep(stdRoot: String, stateJson: String, msgJson: String) -> String {
+  let st = decodeState(stateJson)
+  let r = lspStepDirect(stdRoot, st, msgJson)
+  jobj([
+      ("state", encodeState(r.state)),
+      ("out", JArr(r.out)),
+      ("exit", JBool(r.exit))
+  ]).stringify()
+}
+
+// --- JSON-RPC Content-Length Framing & Pure Cached Step Driver ---
+
+pub fn extractLspTargetPathOpt(
+  msgJson: String
+) -> Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }> / {} {
+  let r: Result<Opt<{ path: String, isSave: Bool, openTextOpt: Opt<{ uri: String, text: String }> }>, String> = tryResult(fn() => {
+      let req = Json.parse(msgJson).orFail()
+      let method = req.field("method").str()
+      let params = req.get("params")
+      match params {
+        None => None,
+        Some(pr) => {
+          match pr.get("textDocument") {
+            None => None,
+            Some(td) => {
+              let uri = td.field("uri").str()
+              if uri.len() == 0 {
+                None
+              } else {
+                let p = if uri.startsWith("file://") { normalizePath(uri.slice(7, uri.len())) } else { normalizePath(uri) }
+                let openText = if method == "textDocument/didOpen" {
+                  Some({ uri: uri, text: td.field("text").str() })
+                } else if method == "textDocument/didChange" {
+                  let cs = pr.field("contentChanges").arr()
+                  if cs.len() > 0 { Some({ uri: uri, text: cs[cs.len() - 1].field("text").str() }) } else { None }
+                } else {
+                  None
+                }
+                Some({ path: p, isSave: method == "textDocument/didSave", openTextOpt: openText })
+              }
+            }
+          }
+        }
+      }
+  })
+  match r {
+    Ok(opt) => opt,
+    Err(_) => None
+  }
+}
+
+fn findCrlfCrlf(s: String) -> Int / {} {
+  findRange(0, s.len() - 3, fn(i) => {
+      s.byteAt(i) == 13 && s.byteAt(i + 1) == 10 && s.byteAt(i + 2) == 13 && s.byteAt(i + 3) == 10
+  }).unwrapOr(-1)
+}
+
+pub fn parseContentLengthHeader(hdr: String) -> Opt<Int> / {} {
+  let n = hdr.len()
+  let mut lineStart = 0
+  let mut i = 0
+  let mut found: Opt<Int> = None
+  repeat(fn() => {
+      if i > n {
+        Done(())
+      } else {
+        let isEnd = i == n || (i + 1 < n && hdr.byteAt(i) == 13 && hdr.byteAt(i + 1) == 10)
+        if isEnd {
+          let line = hdr.slice(lineStart, i)
+          if line.startsWith("Content-Length:") || line.startsWith("content-length:") {
+            let p = loop(15, fn(cur) => {
+                if cur < line.len() && (line.byteAt(cur) == 32 || line.byteAt(cur) == 9) {
+                  Next(cur + 1)
+                } else {
+                  Done(cur)
+                }
+            })
+            if p < line.len() {
+              found = Some(Int.parseDecimal(line.slice(p, line.len())))
+            } else { () }
+          } else { () }
+          i = i + 2
+          lineStart = i
+        } else {
+          i = i + 1
+        }
+        Next(())
+      }
+  })
+  found
+}
+
+pub fn readLspFrameFromStream(rx: Stream<Int>, bufInit: String) -> Opt<(String, String)> {
+  let hdrRead = loop(bufInit, fn(curBuf) => {
+      let sIdx = findCrlfCrlf(curBuf)
+      if sIdx >= 0 {
+        Done({ buf: curBuf, sep: sIdx, eof: false })
+      } else {
+        let chunk = rx.readBytes(16384)
+        if chunk.len() == 0 {
+          Done({ buf: curBuf, sep: -1, eof: true })
+        } else {
+          Next(curBuf ++ chunk.toStr())
+        }
+      }
+  })
+  if hdrRead.eof || hdrRead.sep < 0 {
+    None
+  } else {
+    let hdr = hdrRead.buf.slice(0, hdrRead.sep)
+    match parseContentLengthHeader(hdr) {
+      None => None,
+      Some(bodyLen) => {
+        let bodyStart = hdrRead.sep + 4
+        let needed = bodyStart + bodyLen
+        let fullBuf = loop(hdrRead.buf, fn(curBuf) => {
+            if curBuf.len() >= needed {
+              Done(curBuf)
+            } else {
+              let chunk = rx.readBytes(needed - curBuf.len())
+              if chunk.len() == 0 {
+                Done(curBuf)
+              } else {
+                Next(curBuf ++ chunk.toStr())
+              }
+            }
+        })
+        if fullBuf.len() < needed {
+          None
+        } else {
+          let frame = fullBuf.slice(bodyStart, needed)
+          let rest = fullBuf.slice(needed, fullBuf.len())
+          Some((frame, rest))
+        }
+      }
+    }
+  }
+}
+
+pub fn encodeLspFrameBytes(payload: String) -> Bytes / {} {
+  let bodyBytes = payload.toBytes()
+  let header = `Content-Length: ${bodyBytes.len()}\r\n\r\n`
+  (header ++ payload).toBytes()
+}
+
+pub fn pureLspStepWithCache(
+  stdRoot: String,
+  st: LspState,
+  frame: String,
+  cache: Map<String, Result<String, String>>
+) -> { state: LspState, outFrames: Array<Bytes>, exit: Bool } / {} {
+  let step = handle {
+    lspStepDirect(stdRoot, st, frame)
+  } with {
+    Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+    Fs.tryWriteBytes(_, _) => resume(Ok(()))
+  }
+  {
+    state: step.state,
+    outFrames: step.out.map(fn(msg) => encodeLspFrameBytes(msg.stringify())),
+    exit: step.exit
+  }
+}

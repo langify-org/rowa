@@ -2,7 +2,7 @@
 
 > English: [`stdlib.md`](./stdlib.md) | 基底思想: [`../PHILOSOPHY.ja.md`](../PHILOSOPHY.ja.md) | ツールと実行境界: [`tooling.ja.md`](./tooling.ja.md)
 
-標準ライブラリ `std/` の採択境界（厳格ミニマル原則）、層構造、および不変条件を定義する。
+標準ライブラリ `packages/std/`（`"std"`）の採択境界（厳格ミニマル原則）、層構造、および不変条件を定義する。
 
 ## 不変の核
 
@@ -35,8 +35,8 @@
 
 `std/` 内部を非巡回の層に分割し、標準ライブラリの充実が未使用コードのコストにならない構造を保つ。
 
-- `trait -> prim / control -> collections -> encoding / crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。
-- `"std"` 入口は普遍的な基本型・制御・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
+- `trait -> control -> prim -> collections -> encoding -> crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。
+- `"std"` 入口は普遍的な基本型・制御・並行ファイバ・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
 
 ## 公開モジュール一覧
 
@@ -51,10 +51,10 @@
 | `"std/crypto/hmac"` | RFC 2104 HMAC-SHA256（`hmacSha256`, `verifyHmacSha256`） |
 | `"std/crypto/hkdf"` | RFC 5869 HKDF-SHA256（`hkdfExtractSha256`, `hkdfExpandSha256`, `hkdfSha256`） |
 | `"std/crypto/chacha20poly1305"` | RFC 8439 ChaCha20-Poly1305 および XChaCha20-Poly1305 AEAD |
-| `"std/wasi"` | WASI 0.3 基本ホスト境界（`cli`, `clocks`, `random`, `fs`, `async`）の一括入口 |
+| `"std/wasi"` | WASI 0.3 基本ホスト境界（`cli`, `clocks`, `random`, `fs`）の一括入口 |
 | `"std/wasi/http"` | WASI 0.3 HTTP クライアント・サーバ・ストリーミングボディ補助 |
 | `"std/wasi/sockets"` | WASI 0.3 IPv4/IPv6 アドレス・DNS 解決・TCP/UDP ストリーム補助 |
-| `"std/wasi/mock"` / `"std/wasi/mock_sockets"` | ホスト権限ゼロで WASI 0.3 エフェクトを純粋解釈する決定論的仮想化・故障注入ハンドラ |
+| `"std/wasi/mock"` | ホスト権限ゼロで WASI 0.3 エフェクトを純粋解釈する決定論的仮想化・故障注入ハンドラ（個別サブモジュール `"std/wasi/mock/{clocks_random,cli_fs,http,sockets}"` も公開） |
 
 ## 進化させる表層
 

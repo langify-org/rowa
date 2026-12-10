@@ -25,8 +25,8 @@ Separates WebAssembly Component compilation strictly from host runtime selection
 
 Aligns CLI authority boundaries directly with Rowa's algebraic effect rows and emitted WIT imports.
 
-- Segregates pure compilation and AST tooling (`rowac`: `check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`) from component execution (`rowa`: `run`, `test`, `serve`).
-- Expresses OS process handoff in Pure Rowa as the algebraic effect `HostExec`, discharged solely by `rowa`'s minimal generic `exec` host runtime; `rowac` installs no `HostExec` handler, statically and physically preventing user-code or subprocess execution during compilation and editor LSP sessions.
+- Segregates pure compilation and AST tooling (`packages/rowac`: `check`, `build`, `compose`, `dump-core`, `compile-test`, `fmt`, `lsp`) from component execution (`packages/rowa`: `run`, `test`, `serve`) into distinct, orthogonal binaries.
+- Expresses OS process handoff inside `packages/rowa` as the algebraic effect `HostExec`, discharged solely by `rowa`'s minimal generic `exec` host runtime; `rowac` (and the bootstrap seed `bootstrap/rowac.wasm`) omits `HostExec` completely, statically and physically preventing user-code or subprocess execution during compilation and editor LSP sessions.
 - Derives `rowa`'s Wasmtime capability flags directly from the target `.wasm` binary's residual WIT imports (`scanComponentBinary`): capabilities closed in memory via `handle ... with` or virtualized at link time via `rowac compose` vanish from component imports and receive zero host authority (default-deny, preopening `.` rather than `/` only when `wasi:filesystem/*` remains unhandled).
 
 ## Evolving Surface

@@ -75,17 +75,17 @@ Lean 4 で機械証明される定理、コンパイルごとに Core IR で再�
 
 `Boundary.UntrustedVerifiedPass` に属するパスは、出力された Core IR の式型付け・分岐網羅性・スコーレム非漏洩・局所セル捕捉・Rank-2 リージョン隔離・`spawn` 境界線形性が毎回再検査されるため、これらに関するバグがそのまま受理されることはない。
 
-- **行多相 型・エフェクト推論器**（`rowTypeAndEffectInferencer`: `src/infer/`）: 単一化、トレイト解決、パターン網羅性検査
-- **Core IR 降下とスラック除去**（`coreLoweringAndSlackStripper`: `src/core/lower.rowa`）: トレイト脱糖、暗黙行スラック除去、`CMask` 挿入
+- **行多相 型・エフェクト推論器**（`rowTypeAndEffectInferencer`: `packages/rowac/infer/`）: 単一化、トレイト解決、パターン網羅性検査
+- **Core IR 降下とスラック除去**（`coreLoweringAndSlackStripper`: `packages/rowac/core/lower.rowa`）: トレイト脱糖、暗黙行スラック除去、`CMask` 挿入
 
 ### TCB に残る構成要素
 
 `Boundary.TrustedComponent` に列挙される 5 要素は信頼基底に残り、型証明以外の手段と組み合わせて補完する。
 
 - **表面意図と宣言表**（`surfaceIntentAndDecls`）: 構文解析、`fns`・`enums`・`effects`・`traits` 宣言表の構築、および `PrimOp` 型規則が言語仕様を正しく表すこと
-- **Core JSON ブリッジ**（`coreJsonBridge`）: `src/core/lower.rowa` と `proof/Bridge.lean` 間の 1 対 1 直列化・逆直列化
+- **Core JSON ブリッジ**（`coreJsonBridge`）: `packages/rowac/core/lower.rowa` と `proof/Bridge.lean` 間の 1 対 1 直列化・逆直列化
 - **カーネル構文への降下**（`kernelLowering`）: `proof/Check/Lower/` による `DumpExpr` から `AnnotatedExpr` への翻訳が元の関数を忠実に表すこと
-- **Wasm コード生成バックエンド**（`coreToWasmBackend`）: `src/codegen/` によるインライン特殊化・選択的 CPS・WasmGC / Component ABI 生成（Differential Conformance で継続照合）
+- **Wasm コード生成バックエンド**（`coreToWasmBackend`）: `packages/rowac/codegen/` によるインライン特殊化・選択的 CPS・WasmGC / Component ABI 生成（Differential Conformance で継続照合）
 - **基盤実行エンジン**（`foundationalEngines`）: Lean 4 カーネル（禁止トークンゼロ検査付き）、Wasmtime WASI 0.3 ランタイム、および Nix サンドボックス
 
 ### 証明が主張しない範囲

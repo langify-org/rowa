@@ -20,17 +20,27 @@ let
   ) ../proof;
 in
 {
-  stdOnlySrc = "${sourceOf [ ../std ]}/std";
+  stdOnlySrc = "${sourceOf [ ../packages/std ]}/packages/std";
 
-  stdWitSrc = "${sourceOf [ ../std/wasi/wit ]}/std/wasi/wit";
+  stdWitSrc = "${sourceOf [ ../packages/std/wasi/wit ]}/packages/std/wasi/wit";
+
+  rowacPkgSrc = "${sourceOf [ ../packages/rowac ]}/packages/rowac";
+
+  rowaPkgSrc = "${sourceOf [ ../packages/rowa ]}/packages/rowa";
 
   compilerSrc = sourceOf [
-    ../src
-    ../std
+    ../packages/std
+    ../packages/rowac
+  ];
+
+  rowaCliSrc = sourceOf [
+    ../packages/std
+    ../packages/rowac
+    ../packages/rowa
   ];
 
   judgeSrc = sourceOf [
-    ../std
+    ../packages/std
     ../bootstrap
   ];
 
@@ -47,8 +57,7 @@ in
   ];
 
   fmtSrc = sourceOf [
-    ../src
-    ../std
+    ../packages
     bootstrapRowaOnly
     ../examples
     ../templates
@@ -60,21 +69,20 @@ in
   templatesHttpSrc = "${sourceOf [ ../templates/http-service ]}/templates/http-service";
 
   unitSrc = sourceOf [
-    ../std
+    ../packages/std
     ../examples
     ../tests/unit
   ];
 
   compilerTestSrc = sourceOf [
-    ../src
-    ../std
+    ../packages
     ../examples/webapp/array_lib.rowa
     ../tests/unit/wit_demo.wit
     ../tests/compiler
   ];
 
   wasiSrc = sourceOf [
-    ../std
+    ../packages/std
     ../examples/showcase.rowa
     ../examples/webapp
     ../tests/unit
@@ -87,14 +95,14 @@ in
   ];
 
   httpSrc = sourceOf [
-    ../std
+    ../packages/std
     ../examples/http_service
     ../tests/e2e/http_client.wit
     ../tests/e2e/wasi_p3_http.rowa
   ];
 
   lspSrc = sourceOf [
-    ../std
+    ../packages/std
     ../tests/e2e/lsp_stdio.rowa
   ];
 }

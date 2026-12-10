@@ -1,0 +1,1385 @@
+import {
+  Opt(..), Step(..), loop, refGet, refSet, Map,
+  State, withState, runState,
+  Reader, withReader, localReader
+} from "std"
+import { Json(..), JsonEntry } from "std/encoding/json"
+import { demangleIdent, fail, Span, Diag } from "../diag.rowa"
+import { BinOp(..) } from "../frontend/syntax.rowa"
+import {
+  Ty(..), Row(..),
+  TPat(..), TExpr(..), THandlerClause(..),
+  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TFnDecl, TProgram,
+  texprTy, flattenRow, ppTy, tyHeadKeyOpt,
+  collectVarsTy, substVarsTy, substVarsRow
+} from "../infer/types.rowa"
+import {
+  PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..),
+  CoreFnDecl, CoreProgram,
+  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr,
+  closeTy, closeRow, canonRowFields, isPhantomLocalEff, zipSubstTyMap, zipSubstRowMap
+} from "./ir.rowa"
+
+// packages/rowac/core/lower.rowa — Surface-to-Core Elaboration, Trait & Structural Row Synthesis, Slack Elimination & JSON Export
+//
+// Responsibilities:
+// 1. Desugars `TProgram` into `CoreProgram` (`TEBuiltin(String)` -> `PrimOp`, operators -> `CPrim`).
+// 2. Resolves concrete `TETraitCall`s and synthesizes structural `Eq`/`Ord`/`Debug` derivations
+//    for closed records, tuples, and variants right in `packages/rowac/core/`, keeping `packages/rowac/codegen/` trait-free.
+// 3. Performs Leijen's Row-Polymorphic Slack Elimination (`stripSlackRowVarsCore`) at the Core level.
+// 4. Serializes `CoreProgram` into deterministic JSON (`coreProgramToJson`) for `rowac dump-core` -> Lean 4.
+
+type ElabEnv(Map<String, TImplInfo>)
+
+fn freshCoreVar(prefix: String) -> String / { State<Int> } {
+  let id = State.get()
+  State.set(id + 1)
+  `${prefix}$${id}`
+}
+
+fn matchTargetTyVarsLoop(ps: Array<Ty>, cs: Array<Ty>, i: Int, acc: Map<Int, Ty>) -> Map<Int, Ty> {
+  if i >= ps.len() || i >= cs.len() {
+    acc
+  } else {
+    let acc1 = matchTargetTyVars(ps[i], cs[i], acc)
+    matchTargetTyVarsLoop(ps, cs, i + 1, acc1)
+  }
+}
+
+pub fn matchTargetTyVars(pat: Ty, concrete: Ty, acc: Map<Int, Ty>) -> Map<Int, Ty> {
+  match pat {
+    TVar(id) => acc.set(id, concrete),
+    TArray(pe) => {
+      match concrete {
+        TArray(ce) => matchTargetTyVars(pe, ce, acc),
+        _ => acc
+      }
+    },
+    TRef(ph, pi) => {
+      match concrete {
+        TRef(ch, ci) => matchTargetTyVars(pi, ci, matchTargetTyVars(ph, ch, acc)),
+        _ => acc
+      }
+    },
+    TEnum(_, pas) => {
+      match concrete {
+        TEnum(_, cas) => matchTargetTyVarsLoop(pas, cas, 0, acc),
+        _ => acc
+      }
+    },
+    TArrow(pps, pr, _) => {
+      match concrete {
+        TArrow(cps, cr, _) => matchTargetTyVars(pr, cr, matchTargetTyVarsLoop(pps, cps, 0, acc)),
+        _ => acc
+      }
+    },
+    _ => acc
+  }
+}
+
+fn orderedStructuralRecordFields(row: Row) -> { isTuple: Bool, fields: Array<{ label: String, ty: Ty }> } {
+  let canon = canonRowFields(row)
+  let n = canon.len()
+  let isTup = if n == 0 {
+    false
+  } else {
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(true)
+        } else {
+          let want = `_${i}`
+          if canon.any(fn(f) => f.label == want) { Next(i + 1) } else { Done(false) }
+        }
+    })
+  }
+  if !isTup {
+    { isTuple: false, fields: canon }
+  } else {
+    let ordered = loop({ i: 0, acc: [] }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else {
+          let want = `_${st.i}`
+          let hit = match canon.find(fn(f) => f.label == want) {
+            Some(f) => st.acc.push(f),
+            None => st.acc
+          }
+          Next({ i: st.i + 1, acc: hit })
+        }
+    })
+    { isTuple: true, fields: ordered }
+  }
+}
+
+fn coreStrConcat(a: CoreExpr, b: CoreExpr) -> CoreExpr {
+  CPrim(PBin(OpStrConcat), [a, b], TStr)
+}
+
+fn typeHasFreeTyOrRowVar(t: Ty) -> Bool {
+  let vs = collectVarsTy(t, { tvs: [], rvs: [] })
+  vs.tvs.any(fn(id) => id >= 0) || vs.rvs.len() > 0
+}
+
+fn buildStructuralTraitCoreExpr(
+  trName: String,
+  mName: String,
+  closedSelf: Ty,
+  args: Array<CoreExpr>
+) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  match closedSelf {
+    TRecord(row) => {
+      let info = orderedStructuralRecordFields(row)
+      let fields = info.fields
+      if trName == "Eq" && mName == "eq" && args.len() == 2 {
+        let v0 = freshCoreVar("__sr0")
+        let v1 = freshCoreVar("__sr1")
+        let e0 = CVar(v0, closedSelf)
+        let e1 = CVar(v1, closedSelf)
+        let body = fields.reverse().fold(CLit(CLBool(true)), fn(rest, f) => {
+            let eqF = resolveOrDeferTraitCall("Eq", "eq", f.ty, [], [], [CField(e0, f.label, f.ty), CField(e1, f.label, f.ty)], REmpty, TBool)
+            CIf(eqF, rest, CLit(CLBool(false)), TBool)
+        })
+        CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, body, TBool), TBool)
+      } else if trName == "Ord" && mName == "cmp" && args.len() == 2 {
+        let v0 = freshCoreVar("__sr0")
+        let v1 = freshCoreVar("__sr1")
+        let e0 = CVar(v0, closedSelf)
+        let e1 = CVar(v1, closedSelf)
+        let body = fields.reverse().fold(CLit(CLInt(0)), fn(rest, f) => {
+            let cv = freshCoreVar("__scmp")
+            let cmpF = resolveOrDeferTraitCall("Ord", "cmp", f.ty, [], [], [CField(e0, f.label, f.ty), CField(e1, f.label, f.ty)], REmpty, TInt)
+            CLet(cv, cmpF, TInt, CIf(CPrim(PBin(OpNeq), [CVar(cv, TInt), CLit(CLInt(0))], TBool), CVar(cv, TInt), rest, TInt), TInt)
+        })
+        CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, body, TInt), TInt)
+      } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
+        let v0 = freshCoreVar("__sr0")
+        let e0 = CVar(v0, closedSelf)
+        let body = if fields.len() == 0 {
+          CLit(CLStr("{}"))
+        } else if info.isTuple {
+          let inner = fields.fold({ idx: 0, expr: CLit(CLStr("")) }, fn(st, f) => {
+              let dF = resolveOrDeferTraitCall("Debug", "debug", f.ty, [], [], [CField(e0, f.label, f.ty)], REmpty, TStr)
+              let nextE = if st.idx == 0 { dF } else { coreStrConcat(st.expr, coreStrConcat(CLit(CLStr(", ")), dF)) }
+              { idx: st.idx + 1, expr: nextE }
+          }).expr
+          let closeStr = if fields.len() == 1 { ",)" } else { ")" }
+          coreStrConcat(CLit(CLStr("(")), coreStrConcat(inner, CLit(CLStr(closeStr))))
+        } else {
+          let inner = fields.fold({ idx: 0, expr: CLit(CLStr("")) }, fn(st, f) => {
+              let dF = resolveOrDeferTraitCall("Debug", "debug", f.ty, [], [], [CField(e0, f.label, f.ty)], REmpty, TStr)
+              let part = coreStrConcat(CLit(CLStr(f.label ++ ": ")), dF)
+              let nextE = if st.idx == 0 { part } else { coreStrConcat(st.expr, coreStrConcat(CLit(CLStr(", ")), part)) }
+              { idx: st.idx + 1, expr: nextE }
+          }).expr
+          coreStrConcat(CLit(CLStr("{ ")), coreStrConcat(inner, CLit(CLStr(" }"))))
+        }
+        CLet(v0, args[0], closedSelf, body, TStr)
+      } else {
+        fail(`core elaboration error: unsupported structural record trait '${trName}.${mName}'`)
+      }
+    },
+    TVariant(row) => {
+      let cases = canonRowFields(row)
+      if cases.len() == 0 {
+        let v0 = freshCoreVar("__sv0")
+        if trName == "Eq" && mName == "eq" && args.len() == 2 {
+          let v1 = freshCoreVar("__sv1")
+          CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CLit(CLBool(true)), TBool), TBool)
+        } else if trName == "Ord" && mName == "cmp" && args.len() == 2 {
+          let v1 = freshCoreVar("__sv1")
+          CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CLit(CLInt(0)), TInt), TInt)
+        } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
+          CLet(v0, args[0], closedSelf, CLit(CLStr("[]")), TStr)
+        } else {
+          fail(`core elaboration error: unsupported structural variant trait '${trName}.${mName}'`)
+        }
+      } else if trName == "Eq" && mName == "eq" && args.len() == 2 {
+        let v0 = freshCoreVar("__sv0")
+        let v1 = freshCoreVar("__sv1")
+        let e0 = CVar(v0, closedSelf)
+        let e1 = CVar(v1, closedSelf)
+        let arms = cases.map(fn(c) => {
+            let p0 = freshCoreVar("__svp0")
+            let p1 = freshCoreVar("__svp1")
+            let innerEq = resolveOrDeferTraitCall("Eq", "eq", c.ty, [], [], [CVar(p0, c.ty), CVar(p1, c.ty)], REmpty, TBool)
+            let innerArms = [
+              { pat: CPVariant(closedSelf, c.label, CPVar(p1, c.ty), c.ty), guard: None, body: innerEq },
+              { pat: CPWild(closedSelf), guard: None, body: CLit(CLBool(false)) }
+            ]
+            {
+              pat: CPVariant(closedSelf, c.label, CPVar(p0, c.ty), c.ty),
+              guard: None,
+              body: CMatch(e1, innerArms, TBool)
+            }
+        })
+        CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CMatch(e0, arms, TBool), TBool), TBool)
+      } else if trName == "Ord" && mName == "cmp" && args.len() == 2 {
+        let v0 = freshCoreVar("__sv0")
+        let v1 = freshCoreVar("__sv1")
+        let e0 = CVar(v0, closedSelf)
+        let e1 = CVar(v1, closedSelf)
+        let arms = cases.mapIdx(fn(idx0, c0) => {
+            let p0 = freshCoreVar("__svp0")
+            let innerArms = cases.mapIdx(fn(idx1, c1) => {
+                let p1 = freshCoreVar("__svp1")
+                let body1 = if idx0 < idx1 {
+                  CLit(CLInt(-1))
+                } else if idx0 > idx1 {
+                  CLit(CLInt(1))
+                } else {
+                  resolveOrDeferTraitCall("Ord", "cmp", c0.ty, [], [], [CVar(p0, c0.ty), CVar(p1, c1.ty)], REmpty, TInt)
+                }
+                { pat: CPVariant(closedSelf, c1.label, CPVar(p1, c1.ty), c1.ty), guard: None, body: body1 }
+            })
+            {
+              pat: CPVariant(closedSelf, c0.label, CPVar(p0, c0.ty), c0.ty),
+              guard: None,
+              body: CMatch(e1, innerArms, TInt)
+            }
+        })
+        CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, CMatch(e0, arms, TInt), TInt), TInt)
+      } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
+        let v0 = freshCoreVar("__sv0")
+        let e0 = CVar(v0, closedSelf)
+        let arms = cases.map(fn(c) => {
+            let p0 = freshCoreVar("__svp0")
+            let dispTag = "#" ++ demangleIdent(c.label)
+            let bodyD = match c.ty {
+              TUnit => CLit(CLStr(dispTag)),
+              _ => {
+                let dP = resolveOrDeferTraitCall("Debug", "debug", c.ty, [], [], [CVar(p0, c.ty)], REmpty, TStr)
+                coreStrConcat(CLit(CLStr(dispTag ++ "(")), coreStrConcat(dP, CLit(CLStr(")"))))
+              }
+            }
+            { pat: CPVariant(closedSelf, c.label, CPVar(p0, c.ty), c.ty), guard: None, body: bodyD }
+        })
+        CLet(v0, args[0], closedSelf, CMatch(e0, arms, TStr), TStr)
+      } else {
+        fail(`core elaboration error: unsupported structural variant trait '${trName}.${mName}'`)
+      }
+    },
+    _ => fail(`core elaboration error: trait '${trName}' called on unresolved type ${ppTy(closedSelf)}`)
+  }
+}
+
+fn resolveOrDeferTraitCall(
+  trName: String,
+  mName: String,
+  selfTy: Ty,
+  extraTys: Array<Ty>,
+  rowArgs: Array<Row>,
+  args: Array<CoreExpr>,
+  eff: Row,
+  resTy: Ty
+) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  match selfTy {
+    TVar(_) => CTraitCall(trName, mName, selfTy, extraTys, rowArgs, args, eff, resTy),
+    _ => {
+      match tyHeadKeyOpt(selfTy) {
+        Some(headKey) => {
+          let ElabEnv(implMap) = Reader.ask()
+          let impInfo = match implMap.get(`${trName}\$${headKey}`) {
+            Some(info) => info,
+            None => fail(`core elaboration error: missing impl of trait '${trName}' for type '${headKey}'`)
+          }
+          let implFnName = match impInfo.methods.find(fn(m) => m.methodName == mName) {
+            Some(mm) => mm.implFnName,
+            None => fail(`core elaboration error: missing method '${mName}' in impl '${trName}\$${headKey}'`)
+          }
+          let tm = matchTargetTyVars(impInfo.targetTy, selfTy, Map.empty())
+          let implTyArgs = impInfo.tyVars.map(fn(tv) => tm.getOr(tv, TUnit))
+          let allTyArgs = implTyArgs.concat(extraTys)
+          let arrowTy = TArrow(args.map(coreExprTy), resTy, eff)
+          CApp(CTopFn(implFnName, allTyArgs, rowArgs, arrowTy), args, eff, resTy)
+        },
+        None => {
+          if typeHasFreeTyOrRowVar(selfTy) {
+            CTraitCall(trName, mName, selfTy, extraTys, rowArgs, args, eff, resTy)
+          } else {
+            buildStructuralTraitCoreExpr(trName, mName, selfTy, args)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn resolveClosedTraitCallInEnv(
+  trName: String,
+  mName: String,
+  selfTy: Ty,
+  extraTys: Array<Ty>,
+  rowArgs: Array<Row>,
+  args: Array<CoreExpr>,
+  eff: Row,
+  resTy: Ty
+) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  let closedSelf = closeTy(selfTy)
+  let closedEx = extraTys.map(closeTy)
+  let closedRs = rowArgs.map(closeRow)
+  let closedEff = closeRow(eff)
+  let closedRes = closeTy(resTy)
+  resolveOrDeferTraitCall(trName, mName, closedSelf, closedEx, closedRs, args, closedEff, closedRes)
+}
+
+fn specializeCoreBodyInEnv(
+  tm: Map<Int, Ty>,
+  rm: Map<Int, Row>,
+  expr: CoreExpr
+) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  let mapTy = fn(t: Ty) => closeTy(substVarsTy(tm, rm, t))
+  let mapRow = fn(r: Row) => closeRow(substVarsRow(tm, rm, r))
+  match expr {
+    CTraitCall(trName, mName, selfTy, extraTys, rowArgs, args, eff, resTy) => {
+      let args1 = args.map(fn(a) => specializeCoreBodyInEnv(tm, rm, a))
+      resolveClosedTraitCallInEnv(
+        trName,
+        mName,
+        mapTy(selfTy),
+        extraTys.map(mapTy),
+        rowArgs.map(mapRow),
+        args1,
+        mapRow(eff),
+        mapTy(resTy)
+      )
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(sub) => specializeCoreBodyInEnv(tm, rm, sub),
+        fn(p) => mapTypesCorePat(mapTy, p),
+        mapTy,
+        mapRow,
+        other
+      )
+    }
+  }
+}
+
+pub fn specializeCoreBody(
+  implMap: Map<String, TImplInfo>,
+  counter: Ref<Int>,
+  tm: Map<Int, Ty>,
+  rm: Map<Int, Row>,
+  expr: CoreExpr
+) -> CoreExpr {
+  let (specialized, nextId) = withReader(ElabEnv(implMap), fn() => {
+      runState(refGet(counter), fn() => specializeCoreBodyInEnv(tm, rm, expr))
+  })
+  refSet(counter, nextId)
+  specialized
+}
+
+fn lowerTPat(pat: TPat) -> CorePat {
+  match pat {
+    TPWild(t) => CPWild(t),
+    TPVar(x, t) => CPVar(x, t),
+    TPLitInt(n) => CPLit(CLInt(n)),
+    TPLitBool(b) => CPLit(CLBool(b)),
+    TPLitStr(s) => CPLit(CLStr(s)),
+    TPLitUnit => CPLit(CLUnit),
+    TPRecord(rt, fs) => {
+      CPRecord(rt, fs.map(fn(f) => { label: f.label, pat: lowerTPat(f.pat), fieldTy: f.fieldTy }))
+    },
+    TPVariantTag(vt, tag, sub, pt) => CPVariant(vt, tag, lowerTPat(sub), pt),
+    TPEnumCtor(et, en, cn, subs) => {
+      CPEnum(et, en, cn, subs.map(fn(s) => { pat: lowerTPat(s.pat), fieldTy: s.fieldTy }))
+    },
+    TPOr(p1, p2, t) => CPOr(lowerTPat(p1), lowerTPat(p2), t)
+  }
+}
+
+fn findFailInRow(r: Row) -> Opt<{ effName: String, errTy: Ty }> / {} {
+  let flat = flattenRow(r)
+  match flat.items.find(fn(it) => it.label == "Fail" || it.label.endsWith("$Fail")) {
+    None => None,
+    Some(hit) => {
+      let errTy = match hit.ty {
+        TEnum(an, aArgs) => if an == "$args" && aArgs.len() == 1 { aArgs[0] } else { hit.ty },
+        other => other
+      }
+      Some({ effName: hit.label, errTy: errTy })
+    }
+  }
+}
+
+fn lowerWitResUse(canonResEff: String, cRecv: CoreExpr, cFn: CoreExpr, resTy: Ty) -> CoreExpr / { State<Int> } {
+  let recvTy = coreExprTy(cRecv)
+  let fnEff = match coreExprTy(cFn) {
+    TArrow(_, _, ef) => ef,
+    _ => REmpty
+  }
+  let resVar = freshCoreVar("__use_res")
+  let callExpr = CApp(cFn, [CVar(resVar, recvTy)], fnEff, resTy)
+  let dropExpr = CPerform(canonResEff, "drop", [CVar(resVar, recvTy)], TUnit)
+  match findFailInRow(fnEff) {
+    None => {
+      let valVar = freshCoreVar("__use_val")
+      let dropVar = freshCoreVar("__use_drop")
+      CLet(
+        resVar,
+        cRecv,
+        recvTy,
+        CLet(
+          valVar,
+          callExpr,
+          resTy,
+          CLet(dropVar, dropExpr, TUnit, CVar(valVar, resTy), resTy),
+          resTy
+        ),
+        resTy
+      )
+    },
+    Some(fl) => {
+      let outVarTy = TVariant(RExtend("ok", resTy, RExtend("err", fl.errTy, REmpty)))
+      let outVar = freshCoreVar("__use_out")
+      let errParam = freshCoreVar("__use_err")
+      let okPatVar = freshCoreVar("__use_ok")
+      let errPatVar = freshCoreVar("__use_fe")
+      let d1 = freshCoreVar("__use_d1")
+      let d2 = freshCoreVar("__use_d2")
+      let handled = CHandle(
+        [fl.effName],
+        CVariant("ok", callExpr, outVarTy),
+        [
+          CClause(
+            fl.effName,
+            "fail",
+            [],
+            [],
+            [{ name: errParam, ty: fl.errTy }],
+            outVarTy,
+            CVariant("err", CVar(errParam, fl.errTy), outVarTy)
+          )
+        ],
+        fnEff,
+        outVarTy
+      )
+      let dispatch = CMatch(
+        CVar(outVar, outVarTy),
+        [
+          {
+            pat: CPVariant(outVarTy, "ok", CPVar(okPatVar, resTy), resTy),
+            guard: None,
+            body: CLet(d1, dropExpr, TUnit, CVar(okPatVar, resTy), resTy)
+          },
+          {
+            pat: CPVariant(outVarTy, "err", CPVar(errPatVar, fl.errTy), fl.errTy),
+            guard: None,
+            body: CLet(d2, dropExpr, TUnit, CPerform(fl.effName, "fail", [CVar(errPatVar, fl.errTy)], resTy), resTy)
+          }
+        ],
+        resTy
+      )
+      CLet(resVar, cRecv, recvTy, CLet(outVar, handled, outVarTy, dispatch, resTy), resTy)
+    }
+  }
+}
+
+fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  match expr {
+    TELitInt(n) => CLit(CLInt(n)),
+    TELitInt64(s) => CLit(CLInt64(s)),
+    TELitFloat(s) => CLit(CLFloat(s)),
+    TELitBool(b) => CLit(CLBool(b)),
+    TELitStr(s) => CLit(CLStr(s)),
+    TELitUnit => CLit(CLUnit),
+    TELocalVar(x, t) => CVar(x, t),
+    TESccFnRef(name, _) => fail(`core elaboration internal error: unfinalized sccFnRef '${name}'`),
+    TETopFnRef(f, ts, rs, t) => CTopFn(f, ts, rs, t),
+    TEBuiltin(bName, args, t) => {
+      if bName.startsWith("__wit_res_use$") && args.len() == 2 {
+        let canonResEff = bName.slice(14, bName.len())
+        lowerWitResUse(canonResEff, lowerTExpr(args[0]), lowerTExpr(args[1]), t)
+      } else {
+        CPrim(primOpFromBuiltinName(bName), args.map(lowerTExpr), t)
+      }
+    },
+    TEUnaryNeg(x) => CPrim(PNeg, [lowerTExpr(x)], texprTy(x)),
+    TEUnaryNot(x) => CPrim(PNot, [lowerTExpr(x)], TBool),
+    TEBinOp(op, l, r, t) => CPrim(PBin(op), [lowerTExpr(l), lowerTExpr(r)], t),
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
+          match st.cur {
+            TELetIn(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: false, name: x, val: lowerTExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            TELetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ isMut: true, name: x, val: lowerTExpr(v), valTy: vt, resTy: t })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tail1 = lowerTExpr(unrolled.tail)
+      unrolled.frames.reverse().fold(tail1, fn(acc, fr) => {
+          if fr.isMut {
+            CLetMut(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          } else {
+            CLet(fr.name, fr.val, fr.valTy, acc, fr.resTy)
+          }
+      })
+    },
+    TEMutVarGet(x, t) => CMutGet(x, t),
+    TEMutAssign(x, r, vt) => CMutSet(x, lowerTExpr(r), vt),
+    TEIf(c, tb, eb, t) => CIf(lowerTExpr(c), lowerTExpr(tb), lowerTExpr(eb), t),
+    TELam(ps, b, eff, t) => CLam(ps, lowerTExpr(b), eff, t),
+    TEApp(f, args, eff, t) => CApp(lowerTExpr(f), args.map(lowerTExpr), eff, t),
+    TEArrLit(es, et, t) => CPrim(PArrLit(et), es.map(lowerTExpr), t),
+    TEArrIndex(tg, ix, t) => CPrim(PArrGet, [lowerTExpr(tg), lowerTExpr(ix)], t),
+    TERecLit(fs, t) => CRecLit(fs.map(fn(f) => { label: f.label, expr: lowerTExpr(f.expr) }), t),
+    TERecUpdate(base, fs, t) => CRecUpdate(lowerTExpr(base), fs.map(fn(f) => { label: f.label, expr: lowerTExpr(f.expr) }), t),
+    TEField(tg, lbl, t) => CField(lowerTExpr(tg), lbl, t),
+    TETag(c, p, t) => CVariant(c, lowerTExpr(p), t),
+    TEMatch(scr, arms, t) => {
+      let arms1 = arms.map(fn(arm) => {
+          let g1 = match arm.guard { Some(ge) => Some(lowerTExpr(ge)), None => None }
+          { pat: lowerTPat(arm.pat), guard: g1, body: lowerTExpr(arm.body) }
+      })
+      CMatch(lowerTExpr(scr), arms1, t)
+    },
+    TEEnumCtor(en, c, args, t) => CEnum(en, c, args.map(lowerTExpr), t),
+    TETraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => {
+      resolveOrDeferTraitCall(tr, mn, stTy, exTys, rArgs, args.map(lowerTExpr), ef, t)
+    },
+    TEPerform(ef, op, args, t) => CPerform(ef, op, args.map(lowerTExpr), t),
+    TEHandle(efs, body, cs, outEff, t) => {
+      let cs1 = cs.map(fn(cl) => {
+          match cl {
+            THClause(en, on, tvs, rvs, ps, ort, b) => CClause(en, on, tvs, rvs, ps, ort, lowerTExpr(b))
+          }
+      })
+      CHandle(efs, lowerTExpr(body), cs1, outEff, t)
+    },
+    TEResume(arg, t) => CResume(lowerTExpr(arg), t),
+    TEMask(ef, body, t) => CMask(ef, lowerTExpr(body), t)
+  }
+}
+
+// --- Leijen's Row-Polymorphic Slack Elimination on `CoreProgram` ---
+
+type alias FnSlackInfo = {
+  origTyVars: Array<Int>,
+  origRowVars: Array<Int>,
+  keepMask: Array<Bool>,
+  keptRowVars: Array<Int>,
+  slackRm: Map<Int, Row>,
+  newEffRow: Row
+}
+
+fn rewriteDirectCoreTopFn(
+  infoMap: Map<String, FnSlackInfo>,
+  rm: Map<Int, Row>,
+  f: String,
+  ts: Array<Ty>,
+  rs: Array<Row>,
+  t: Ty
+) -> CoreExpr {
+  let ts1 = ts.map(fn(x) => substVarsTy(Map.empty(), rm, x))
+  let rs1 = rs.map(fn(r) => substVarsRow(Map.empty(), rm, r))
+  let t1 = substVarsTy(Map.empty(), rm, t)
+  match infoMap.get(f) {
+    Some(inf) => {
+      if rs1.len() == inf.keepMask.len() {
+        let mut keptRs: Array<Row> = []
+        rs1.eachIdx(fn(ki, r) => {
+            if inf.keepMask[ki] { keptRs = keptRs.push(r) } else { () }
+        })
+        let t2 = match t1 {
+          TArrow(ps, ret, _) => {
+            let tmCall = zipSubstTyMap(inf.origTyVars, ts1)
+            let rmCall = zipSubstRowMap(inf.keptRowVars, keptRs)
+            TArrow(ps, ret, substVarsRow(tmCall, rmCall, inf.newEffRow))
+          },
+          other => other
+        }
+        CTopFn(f, ts1, keptRs, t2)
+      } else {
+        CTopFn(f, ts1, rs1, t1)
+      }
+    },
+    None => CTopFn(f, ts1, rs1, t1)
+  }
+}
+
+fn etaWrapCoreIfEffChanged(innerRef: CoreExpr, outerArrow: Ty) -> CoreExpr {
+  let innerTy = match innerRef {
+    CTopFn(_, _, _, t) => t,
+    _ => outerArrow
+  }
+  match (innerTy, outerArrow) {
+    (TArrow(ps, ret, innerEff), TArrow(_, _, outerEff)) => {
+      let paramPairs = ps.mapIdx(fn(i, pt) => { name: `__eta${i}`, ty: pt })
+      let argRefs = paramPairs.map(fn(p) => CVar(p.name, p.ty))
+      CLam(paramPairs, CApp(innerRef, argRefs, innerEff, ret), outerEff, outerArrow)
+    },
+    _ => innerRef
+  }
+}
+
+fn substSlackInCoreExpr(infoMap: Map<String, FnSlackInfo>, rm: Map<Int, Row>, expr: CoreExpr) -> CoreExpr {
+  match expr {
+    CTopFn(f, ts, rs, t) => {
+      let outerArrow = substVarsTy(Map.empty(), rm, t)
+      let innerRef = rewriteDirectCoreTopFn(infoMap, rm, f, ts, rs, t)
+      etaWrapCoreIfEffChanged(innerRef, outerArrow)
+    },
+    CApp(f, args, eff, t) => {
+      let f1 = match f {
+        CTopFn(fnNm, ts, rs, ft) => rewriteDirectCoreTopFn(infoMap, rm, fnNm, ts, rs, ft),
+        other => substSlackInCoreExpr(infoMap, rm, other)
+      }
+      let args1 = args.map(fn(a) => substSlackInCoreExpr(infoMap, rm, a))
+      let eff1 = match f1 {
+        CTopFn(_, _, _, TArrow(_, _, exactEff)) => exactEff,
+        _ => substVarsRow(Map.empty(), rm, eff)
+      }
+      CApp(f1, args1, eff1, substVarsTy(Map.empty(), rm, t))
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(x) => substSlackInCoreExpr(infoMap, rm, x),
+        fn(p) => mapTypesCorePat(fn(t) => substVarsTy(Map.empty(), rm, t), p),
+        fn(t) => substVarsTy(Map.empty(), rm, t),
+        fn(r) => substVarsRow(Map.empty(), rm, r),
+        other
+      )
+    }
+  }
+}
+
+pub fn stripSlackRowVarsCore(cprog: CoreProgram) -> CoreProgram {
+  let infoMap = cprog.fns.fold(Map.empty(), fn(m, decl) => {
+      let keepAll = decl.name.startsWith("__impl$")
+      let ioVars = if keepAll {
+        { tvs: [], rvs: decl.rowVars }
+      } else {
+        let vParamsRet = collectVarsTy(TArrow(decl.params.map(fn(p) => p.ty), decl.retTy, REmpty), { tvs: [], rvs: [] })
+        flattenRow(decl.effRow).items.fold(vParamsRet, fn(acc, it) => collectVarsTy(it.ty, acc))
+      }
+      let keepMask = decl.rowVars.map(fn(rv) => keepAll || ioVars.rvs.contains(rv))
+      let keptRvs = decl.rowVars.filter(fn(rv) => keepAll || ioVars.rvs.contains(rv))
+      let slackRm = decl.rowVars.fold(Map.empty(), fn(rmAcc, rv) => {
+          if keepAll || ioVars.rvs.contains(rv) { rmAcc } else { rmAcc.set(rv, REmpty) }
+      })
+      let newEff = substVarsRow(Map.empty(), slackRm, decl.effRow)
+      m.set(decl.name, {
+          origTyVars: decl.tyVars,
+          origRowVars: decl.rowVars,
+          keepMask: keepMask,
+          keptRowVars: keptRvs,
+          slackRm: slackRm,
+          newEffRow: newEff
+      })
+  })
+
+  let newFns = cprog.fns.map(fn(decl) => {
+      match infoMap.get(decl.name) {
+        None => decl,
+        Some(inf) => {
+          {
+            ...decl,
+            rowVars: inf.keptRowVars,
+            effRow: inf.newEffRow,
+            body: substSlackInCoreExpr(infoMap, inf.slackRm, decl.body)
+          }
+        }
+      }
+  })
+  { ...cprog, fns: newFns }
+}
+
+// --- Scoped Row-Polymorphic `CMask` Insertion on `CoreProgram` ---
+
+fn countUserEffInItems(items: Array<{ label: String, ty: Ty }>, target: String) -> Int {
+  items.fold(0, fn(n, it) => if it.label == target { n + 1 } else { n })
+}
+
+fn dropFirstEffFromRow(target: String, r: Row) -> Row {
+  match r {
+    REmpty => REmpty,
+    RVar(rv) => RVar(rv),
+    RExtend(l, t, tl) => {
+      if l == target { tl } else { RExtend(l, t, dropFirstEffFromRow(target, tl)) }
+    }
+  }
+}
+
+fn computeOpenCallMasks(activeEff: Row, calleeEff: Row) -> Array<String> {
+  let flatCal = flattenRow(calleeEff)
+  if flatCal.tail.isNone() {
+    []
+  } else {
+    let flatAct = flattenRow(activeEff)
+    let built = flatAct.items.fold({ masks: [], seen: [] }, fn(st, it) => {
+        let l = it.label
+        if isPhantomLocalEff(l) {
+          st
+        } else {
+          let actCnt = countUserEffInItems(flatAct.items, l)
+          let calCnt = countUserEffInItems(flatCal.items, l)
+          let need = if actCnt > calCnt { actCnt - calCnt } else { 0 }
+          let seenCnt = st.seen.fold(0, fn(n, s) => if s == l { n + 1 } else { n })
+          let nextMasks = if seenCnt < need { st.masks.push(l) } else { st.masks }
+          { masks: nextMasks, seen: st.seen.push(l) }
+        }
+    })
+    built.masks
+  }
+}
+
+fn isTrivialMaskOperand(e: CoreExpr) -> Bool {
+  match e {
+    CLit(_) | CVar(_, _) | CTopFn(_, _, _, _) | CLam(_, _, _, _) => true,
+    _ => false
+  }
+}
+
+fn wrapMaskedCoreCall(
+  masks: Array<String>,
+  preBinds: Array<{ name: String, val: CoreExpr, ty: Ty }>,
+  innerCall: CoreExpr,
+  resTy: Ty
+) -> CoreExpr {
+  let masked = masks.reverse().fold(innerCall, fn(acc, en) => CMask(en, acc, resTy))
+  preBinds.reverse().fold(masked, fn(acc, b) => CLet(b.name, b.val, b.ty, acc, resTy))
+}
+
+fn insertMasksInCoreExpr(expr: CoreExpr) -> CoreExpr / { State<Int>, Reader<Row> } {
+  match expr {
+    CLam(ps, b, eff, t) => {
+      CLam(ps, localReader(fn(_) => eff, fn() => insertMasksInCoreExpr(b)), eff, t)
+    },
+    CHandle(efs, body, cs, outEff, t) => {
+      let innerEff = efs.reverse().fold(outEff, fn(r, en) => RExtend(en, TUnit, r))
+      let body1 = localReader(fn(_) => innerEff, fn() => insertMasksInCoreExpr(body))
+      let cs1 = localReader(fn(_) => outEff, fn() => {
+          cs.map(fn(cl) => {
+              match cl {
+                CClause(en, on, tvs, rvs, ps, ort, cb) => CClause(en, on, tvs, rvs, ps, ort, insertMasksInCoreExpr(cb))
+              }
+          })
+      })
+      CHandle(efs, body1, cs1, outEff, t)
+    },
+    CMask(en, body, t) => {
+      let body1 = localReader(fn(act) => dropFirstEffFromRow(en, act), fn() => insertMasksInCoreExpr(body))
+      CMask(en, body1, t)
+    },
+    CApp(f, args, callEff, resTy) => {
+      let f1 = insertMasksInCoreExpr(f)
+      let args1 = args.map(insertMasksInCoreExpr)
+      let calleeEff = match coreExprTy(f1) {
+        TArrow(_, _, fnEff) => fnEff,
+        _ => callEff
+      }
+      let masks = computeOpenCallMasks(Reader.ask(), calleeEff)
+      if masks.len() == 0 {
+        CApp(f1, args1, callEff, resTy)
+      } else {
+        let initFn = if isTrivialMaskOperand(f1) {
+          { fnInside: f1, binds: [] }
+        } else {
+          let fv = freshCoreVar("__mf")
+          let ft = coreExprTy(f1)
+          { fnInside: CVar(fv, ft), binds: [{ name: fv, val: f1, ty: ft }] }
+        }
+        let prepArgs = args1.fold({ argsInside: [], binds: initFn.binds }, fn(acc, a) => {
+            if isTrivialMaskOperand(a) {
+              { argsInside: acc.argsInside.push(a), binds: acc.binds }
+            } else {
+              let av = freshCoreVar("__ma")
+              let at = coreExprTy(a)
+              {
+                argsInside: acc.argsInside.push(CVar(av, at)),
+                binds: acc.binds.push({ name: av, val: a, ty: at })
+              }
+            }
+        })
+        wrapMaskedCoreCall(masks, prepArgs.binds, CApp(initFn.fnInside, prepArgs.argsInside, callEff, resTy), resTy)
+      }
+    },
+    CTraitCall(tr, mn, stTy, exTys, rArgs, args, callEff, resTy) => {
+      let args1 = args.map(insertMasksInCoreExpr)
+      let masks = computeOpenCallMasks(Reader.ask(), callEff)
+      if masks.len() == 0 {
+        CTraitCall(tr, mn, stTy, exTys, rArgs, args1, callEff, resTy)
+      } else {
+        let prepArgs = args1.fold({ argsInside: [], binds: [] }, fn(acc, a) => {
+            if isTrivialMaskOperand(a) {
+              { argsInside: acc.argsInside.push(a), binds: acc.binds }
+            } else {
+              let av = freshCoreVar("__ma")
+              let at = coreExprTy(a)
+              {
+                argsInside: acc.argsInside.push(CVar(av, at)),
+                binds: acc.binds.push({ name: av, val: a, ty: at })
+              }
+            }
+        })
+        wrapMaskedCoreCall(masks, prepArgs.binds, CTraitCall(tr, mn, stTy, exTys, rArgs, prepArgs.argsInside, callEff, resTy), resTy)
+      }
+    },
+    other => {
+      mapChildrenCoreExpr(
+        insertMasksInCoreExpr,
+        fn(p) => p,
+        fn(t) => t,
+        fn(r) => r,
+        other
+      )
+    }
+  }
+}
+
+pub fn insertScopedMasksCore(cprog: CoreProgram) -> CoreProgram {
+  withState(0, fn() => {
+      let maskedFns = cprog.fns.map(fn(decl) => {
+          { ...decl, body: withReader(decl.effRow, fn() => insertMasksInCoreExpr(decl.body)) }
+      })
+      { ...cprog, fns: maskedFns }
+  })
+}
+
+fn eraseWitResRow(r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(v) => RVar(v),
+    RExtend(lbl, ty, tl) => RExtend(lbl, eraseWitResTy(ty), eraseWitResRow(tl))
+  }
+}
+
+fn eraseWitResTy(t: Ty) -> Ty / {} {
+  match t {
+    TArray(el) => TArray(eraseWitResTy(el)),
+    TRef(h, inner) => TRef(eraseWitResTy(h), eraseWitResTy(inner)),
+    TEnum(nm, args) => {
+      if nm == "__Own" || nm == "__AnyMode" || nm == "__Borrow" {
+        TUnit
+      } else if nm.contains("#") && args.len() == 1 {
+        TEnum(nm, [])
+      } else {
+        TEnum(nm, args.map(eraseWitResTy))
+      }
+    },
+    TArrow(ps, ret, eff) => TArrow(ps.map(eraseWitResTy), eraseWitResTy(ret), eraseWitResRow(eff)),
+    TRecord(r) => TRecord(eraseWitResRow(r)),
+    TVariant(r) => TVariant(eraseWitResRow(r)),
+    other => other
+  }
+}
+
+fn collectCoreExprTyVars(e: CoreExpr, acc0: { tvs: Array<Int>, rvs: Array<Int> }) -> { tvs: Array<Int>, rvs: Array<Int> } / {} {
+  match e {
+    CLit(_) => acc0,
+    CVar(_, t) | CMutGet(_, t) => collectVarsTy(t, acc0),
+    CTopFn(_, ts, rs, t) => {
+      let a1 = ts.fold(collectVarsTy(t, acc0), fn(a, x) => collectVarsTy(x, a))
+      rs.fold(a1, fn(a, r) => collectVarsTy(TRecord(r), a))
+    },
+    CPrim(_, args, t) | CEnum(_, _, args, t) | CPerform(_, _, args, t) => {
+      args.fold(collectVarsTy(t, acc0), fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CLet(_, l, vt, r, t) | CLetMut(_, l, vt, r, t) => {
+      collectCoreExprTyVars(r, collectCoreExprTyVars(l, collectVarsTy(vt, collectVarsTy(t, acc0))))
+    },
+    CMutSet(_, x, t) | CField(x, _, t) | CVariant(_, x, t) | CResume(x, t) | CMask(_, x, t) => {
+      collectCoreExprTyVars(x, collectVarsTy(t, acc0))
+    },
+    CIf(c, tb, eb, t) => {
+      collectCoreExprTyVars(eb, collectCoreExprTyVars(tb, collectCoreExprTyVars(c, collectVarsTy(t, acc0))))
+    },
+    CLam(ps, b, eff, t) => {
+      let a1 = ps.fold(collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)), fn(a, p) => collectVarsTy(p.ty, a))
+      collectCoreExprTyVars(b, a1)
+    },
+    CApp(f, args, eff, t) => {
+      let a1 = collectCoreExprTyVars(f, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)))
+      args.fold(a1, fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CRecLit(fs, t) => fs.fold(collectVarsTy(t, acc0), fn(a, f) => collectCoreExprTyVars(f.expr, a)),
+    CRecUpdate(b, fs, t) => {
+      fs.fold(collectCoreExprTyVars(b, collectVarsTy(t, acc0)), fn(a, f) => collectCoreExprTyVars(f.expr, a))
+    },
+    CMatch(s, arms, t) => {
+      arms.fold(collectCoreExprTyVars(s, collectVarsTy(t, acc0)), fn(a, arm) => {
+          let a1 = match arm.guard { Some(g) => collectCoreExprTyVars(g, a), None => a }
+          collectCoreExprTyVars(arm.body, a1)
+      })
+    },
+    CTraitCall(_, _, stTy, exTys, rArgs, args, eff, t) => {
+      let a1 = exTys.fold(collectVarsTy(stTy, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0))), fn(a, x) => collectVarsTy(x, a))
+      let a2 = rArgs.fold(a1, fn(a, r) => collectVarsTy(TRecord(r), a))
+      args.fold(a2, fn(a, x) => collectCoreExprTyVars(x, a))
+    },
+    CHandle(_, b, cs, eff, t) => {
+      let a1 = collectCoreExprTyVars(b, collectVarsTy(TRecord(eff), collectVarsTy(t, acc0)))
+      cs.fold(a1, fn(a, cl) => {
+          match cl {
+            CClause(_, _, _, _, ps, ort, cb) => {
+              let a2 = ps.fold(collectVarsTy(ort, a), fn(acc, p) => collectVarsTy(p.ty, acc))
+              collectCoreExprTyVars(cb, a2)
+            }
+          }
+      })
+    }
+  }
+}
+
+fn mapEraseWitResCoreExpr(keepMasks: Map<String, Array<Bool>>, expr: CoreExpr) -> CoreExpr / {} {
+  match expr {
+    CTopFn(f, ts, rs, t) => {
+      let ts1 = ts.map(eraseWitResTy)
+      let rs1 = rs.map(eraseWitResRow)
+      let keptTs = match keepMasks.get(f) {
+        Some(km) => {
+          if km.len() == ts1.len() {
+            let mut out: Array<Ty> = []
+            ts1.eachIdx(fn(i, x) => if km[i] { out = out.push(x) } else { () })
+            out
+          } else {
+            ts1
+          }
+        },
+        None => ts1
+      }
+      CTopFn(f, keptTs, rs1, eraseWitResTy(t))
+    },
+    other => {
+      mapChildrenCoreExpr(
+        fn(x) => mapEraseWitResCoreExpr(keepMasks, x),
+        fn(p) => mapTypesCorePat(eraseWitResTy, p),
+        eraseWitResTy,
+        eraseWitResRow,
+        other
+      )
+    }
+  }
+}
+
+fn eraseWitResModesCore(cprog: CoreProgram) -> CoreProgram / {} {
+  let enums1 = cprog.enums.fold([], fn(acc, en) => {
+      if en.name == "__Own" || en.name == "__AnyMode" || en.name == "__Borrow" {
+        acc
+      } else if en.name.contains("#") && en.tyVars.len() == 1 {
+        acc.push({
+            ...en,
+            tyVars: [],
+            ctors: en.ctors.map(fn(c) => { ...c, fields: c.fields.map(eraseWitResTy) })
+        })
+      } else {
+        acc.push({
+            ...en,
+            ctors: en.ctors.map(fn(c) => { ...c, fields: c.fields.map(eraseWitResTy) })
+        })
+      }
+  })
+  let effs1 = cprog.effects.map(fn(ei) => {
+      {
+        ...ei,
+        ops: ei.ops.map(fn(op) => {
+            { ...op, paramTys: op.paramTys.map(eraseWitResTy), retTy: eraseWitResTy(op.retTy) }
+        })
+      }
+  })
+  let impls1 = cprog.impls.map(fn(imp) => { ...imp, targetTy: eraseWitResTy(imp.targetTy) })
+
+  // Pass 1: erase types across all function headers and bodies, then compute phantom `tyVars` masks
+  let preErasedFns = cprog.fns.map(fn(f) => {
+      {
+        ...f,
+        params: f.params.map(fn(p) => { name: p.name, ty: eraseWitResTy(p.ty) }),
+        retTy: eraseWitResTy(f.retTy),
+        effRow: eraseWitResRow(f.effRow),
+        body: mapEraseWitResCoreExpr(Map.empty(), f.body)
+      }
+  })
+  let keepMasks = preErasedFns.fold(Map.empty(), fn(m, f) => {
+      let keepAll = f.name.startsWith("__impl$")
+      let used0 = collectVarsTy(TArrow(f.params.map(fn(p) => p.ty), f.retTy, f.effRow), { tvs: [], rvs: [] })
+      let used1 = f.constraints.fold(used0, fn(a, c) => { tvs: a.tvs.pushUnique(c.tyVar), rvs: a.rvs })
+      let used = collectCoreExprTyVars(f.body, used1)
+      let km = f.tyVars.map(fn(tv) => keepAll || used.tvs.contains(tv))
+      m.set(f.name, km)
+  })
+  let fns1 = preErasedFns.map(fn(f) => {
+      let km = keepMasks.getOr(f.name, f.tyVars.map(fn(_) => true))
+      let mut keptTvs: Array<Int> = []
+      f.tyVars.eachIdx(fn(i, tv) => if km[i] { keptTvs = keptTvs.push(tv) } else { () })
+      let keptCs = f.constraints.filter(fn(c) => keptTvs.contains(c.tyVar))
+      {
+        ...f,
+        tyVars: keptTvs,
+        constraints: keptCs,
+        body: mapEraseWitResCoreExpr(keepMasks, f.body)
+      }
+  })
+  {
+    ...cprog,
+    enums: enums1,
+    effects: effs1,
+    impls: impls1,
+    fns: fns1
+  }
+}
+
+pub fn lowerToCore(tprog: TProgram) -> CoreProgram {
+  let implMap = tprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
+  let rawCore = withReader(ElabEnv(implMap), fn() => {
+      withState(0, fn() => {
+          let cFns: Array<CoreFnDecl> = tprog.fns.map(fn(f: TFnDecl) => {
+              {
+                isPub: f.isPub,
+                name: f.name,
+                tyVars: f.tyVars,
+                rowVars: f.rowVars,
+                constraints: f.constraints,
+                params: f.params,
+                retTy: f.retTy,
+                effRow: f.effRow,
+                body: lowerTExpr(f.body),
+                filePath: f.filePath,
+                src: f.src,
+                span: f.span
+              }
+          })
+          {
+            enums: tprog.enums,
+            effects: tprog.effects,
+            traits: tprog.traits,
+            impls: tprog.impls,
+            fns: cFns
+          }
+      })
+  })
+  insertScopedMasksCore(stripSlackRowVarsCore(eraseWitResModesCore(rawCore)))
+}
+
+// --- Deterministic Core IR JSON Serializer (`rowac dump-core` -> Lean 4 Certifier & Evaluator) ---
+
+fn jkv(k: String, v: Json) -> JsonEntry {
+  { key: k, val: v }
+}
+
+fn rowToJson(r: Row) -> Json {
+  match r {
+    REmpty => JObj([jkv("tag", JStr("empty"))]),
+    RVar(rv) => JObj([jkv("tag", JStr("var")), jkv("id", JInt(rv))]),
+    RExtend(lbl, ty, tl) => JObj([
+        jkv("tag", JStr("extend")),
+        jkv("label", JStr(lbl)),
+        jkv("ty", tyToJson(ty)),
+        jkv("tail", rowToJson(tl))
+    ])
+  }
+}
+
+fn tyToJson(t: Ty) -> Json {
+  match t {
+    TInt => JObj([jkv("tag", JStr("int"))]),
+    TInt64 => JObj([jkv("tag", JStr("int64"))]),
+    TFloat => JObj([jkv("tag", JStr("float"))]),
+    TBool => JObj([jkv("tag", JStr("bool"))]),
+    TStr => JObj([jkv("tag", JStr("str"))]),
+    TBytes => JObj([jkv("tag", JStr("bytes"))]),
+    TUnit => JObj([jkv("tag", JStr("unit"))]),
+    TRegion(id) => JObj([jkv("tag", JStr("region")), jkv("id", JInt(id))]),
+    TVar(id) => JObj([jkv("tag", JStr("var")), jkv("id", JInt(id))]),
+    TArray(el) => JObj([jkv("tag", JStr("array")), jkv("elem", tyToJson(el))]),
+    TRef(h, inn) => JObj([jkv("tag", JStr("ref")), jkv("region", tyToJson(h)), jkv("inner", tyToJson(inn))]),
+    TEnum(nm, args) => JObj([jkv("tag", JStr("enum")), jkv("name", JStr(nm)), jkv("args", JArr(args.map(tyToJson)))]),
+    TArrow(ps, ret, eff) => JObj([
+        jkv("tag", JStr("arrow")),
+        jkv("params", JArr(ps.map(tyToJson))),
+        jkv("ret", tyToJson(ret)),
+        jkv("eff", rowToJson(eff))
+    ]),
+    TRecord(r) => JObj([jkv("tag", JStr("record")), jkv("row", rowToJson(r))]),
+    TVariant(r) => JObj([jkv("tag", JStr("variant")), jkv("row", rowToJson(r))])
+  }
+}
+
+fn litToJson(lit: CoreLit) -> Json {
+  match lit {
+    CLInt(n) => JObj([jkv("tag", JStr("int")), jkv("val", JInt(n))]),
+    CLInt64(s) => JObj([jkv("tag", JStr("int64")), jkv("val", JStr(s))]),
+    CLFloat(s) => JObj([jkv("tag", JStr("float")), jkv("val", JStr(s))]),
+    CLBool(b) => JObj([jkv("tag", JStr("bool")), jkv("val", JBool(b))]),
+    CLStr(s) => JObj([jkv("tag", JStr("str")), jkv("val", JStr(s))]),
+    CLUnit => JObj([jkv("tag", JStr("unit"))])
+  }
+}
+
+fn patToJson(pat: CorePat) -> Json {
+  match pat {
+    CPWild(t) => JObj([jkv("tag", JStr("wild")), jkv("ty", tyToJson(t))]),
+    CPVar(x, t) => JObj([jkv("tag", JStr("var")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
+    CPLit(lit) => JObj([jkv("tag", JStr("lit")), jkv("lit", litToJson(lit))]),
+    CPRecord(rt, fs) => JObj([
+        jkv("tag", JStr("record")),
+        jkv("ty", tyToJson(rt)),
+        jkv("fields", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("pat", patToJson(f.pat)), jkv("fieldTy", tyToJson(f.fieldTy))]))))
+    ]),
+    CPVariant(vt, tag, sub, pt) => JObj([
+        jkv("tag", JStr("variant")),
+        jkv("ty", tyToJson(vt)),
+        jkv("ctor", JStr(tag)),
+        jkv("pat", patToJson(sub)),
+        jkv("payloadTy", tyToJson(pt))
+    ]),
+    CPEnum(et, en, cn, subs) => JObj([
+        jkv("tag", JStr("enum")),
+        jkv("ty", tyToJson(et)),
+        jkv("enum", JStr(en)),
+        jkv("ctor", JStr(cn)),
+        jkv("args", JArr(subs.map(fn(s) => JObj([jkv("pat", patToJson(s.pat)), jkv("fieldTy", tyToJson(s.fieldTy))]))))
+    ]),
+    CPOr(p1, p2, t) => JObj([
+        jkv("tag", JStr("or")),
+        jkv("left", patToJson(p1)),
+        jkv("right", patToJson(p2)),
+        jkv("ty", tyToJson(t))
+    ])
+  }
+}
+
+fn exprToJson(e: CoreExpr) -> Json {
+  match e {
+    CLit(lit) => JObj([jkv("tag", JStr("lit")), jkv("lit", litToJson(lit))]),
+    CVar(x, t) => JObj([jkv("tag", JStr("var")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
+    CTopFn(f, ts, rs, t) => JObj([
+        jkv("tag", JStr("topFn")),
+        jkv("name", JStr(f)),
+        jkv("tyArgs", JArr(ts.map(tyToJson))),
+        jkv("rowArgs", JArr(rs.map(rowToJson))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CPrim(op, args, t) => {
+      let elemEntries = match op {
+        PArrLit(et) => [jkv("elemTy", tyToJson(et))],
+        _ => []
+      }
+      JObj([
+          jkv("tag", JStr("prim")),
+          jkv("op", JStr(primOpName(op))),
+          jkv("args", JArr(args.map(exprToJson))),
+          jkv("ty", tyToJson(t))
+        ].concat(elemEntries))
+    },
+    CLet(_, _, _, _, _) | CLetMut(_, _, _, _, _) => {
+      let unrolled = loop({ cur: e, frames: [] }, fn(st) => {
+          match st.cur {
+            CLet(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ tag: "let", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
+              })
+            },
+            CLetMut(x, v, vt, b, t) => {
+              Next({
+                  cur: b,
+                  frames: st.frames.push({ tag: "letMut", name: x, valJ: exprToJson(v), vtJ: tyToJson(vt), tJ: tyToJson(t) })
+              })
+            },
+            _ => Done({ tail: st.cur, frames: st.frames })
+          }
+      })
+      let tailJ = exprToJson(unrolled.tail)
+      unrolled.frames.reverse().fold(tailJ, fn(accJ, fr) => {
+          JObj([
+              jkv("tag", JStr(fr.tag)),
+              jkv("name", JStr(fr.name)),
+              jkv("val", fr.valJ),
+              jkv("valTy", fr.vtJ),
+              jkv("body", accJ),
+              jkv("ty", fr.tJ)
+          ])
+      })
+    },
+    CMutGet(x, t) => JObj([jkv("tag", JStr("mutGet")), jkv("name", JStr(x)), jkv("ty", tyToJson(t))]),
+    CMutSet(x, r, vt) => JObj([jkv("tag", JStr("mutSet")), jkv("name", JStr(x)), jkv("val", exprToJson(r)), jkv("valTy", tyToJson(vt))]),
+    CIf(c, tb, eb, t) => JObj([
+        jkv("tag", JStr("if")),
+        jkv("cond", exprToJson(c)),
+        jkv("then", exprToJson(tb)),
+        jkv("else", exprToJson(eb)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CLam(ps, b, eff, t) => JObj([
+        jkv("tag", JStr("lam")),
+        jkv("params", JArr(ps.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
+        jkv("body", exprToJson(b)),
+        jkv("eff", rowToJson(eff)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CApp(f, args, eff, t) => JObj([
+        jkv("tag", JStr("app")),
+        jkv("fn", exprToJson(f)),
+        jkv("args", JArr(args.map(exprToJson))),
+        jkv("eff", rowToJson(eff)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CRecLit(fs, t) => JObj([
+        jkv("tag", JStr("recLit")),
+        jkv("fields", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("expr", exprToJson(f.expr))])))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CRecUpdate(base, fs, t) => JObj([
+        jkv("tag", JStr("recUpdate")),
+        jkv("base", exprToJson(base)),
+        jkv("updates", JArr(fs.map(fn(f) => JObj([jkv("label", JStr(f.label)), jkv("expr", exprToJson(f.expr))])))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CField(tg, lbl, t) => JObj([
+        jkv("tag", JStr("field")),
+        jkv("target", exprToJson(tg)),
+        jkv("label", JStr(lbl)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CVariant(c, p, t) => JObj([
+        jkv("tag", JStr("variant")),
+        jkv("ctor", JStr(c)),
+        jkv("payload", exprToJson(p)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CEnum(en, c, args, t) => JObj([
+        jkv("tag", JStr("enum")),
+        jkv("enum", JStr(en)),
+        jkv("ctor", JStr(c)),
+        jkv("args", JArr(args.map(exprToJson))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CMatch(scr, arms, t) => JObj([
+        jkv("tag", JStr("match")),
+        jkv("scrutinee", exprToJson(scr)),
+        jkv("arms", JArr(arms.map(fn(a) => {
+                let gJson = match a.guard { Some(g) => exprToJson(g), None => JNull }
+                JObj([jkv("pat", patToJson(a.pat)), jkv("guard", gJson), jkv("body", exprToJson(a.body))])
+        }))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CTraitCall(tr, mn, stTy, exTys, rArgs, args, ef, t) => JObj([
+        jkv("tag", JStr("traitCall")),
+        jkv("trait", JStr(tr)),
+        jkv("method", JStr(mn)),
+        jkv("selfTy", tyToJson(stTy)),
+        jkv("extraTys", JArr(exTys.map(tyToJson))),
+        jkv("rowArgs", JArr(rArgs.map(rowToJson))),
+        jkv("args", JArr(args.map(exprToJson))),
+        jkv("eff", rowToJson(ef)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CPerform(ef, op, args, t) => JObj([
+        jkv("tag", JStr("perform")),
+        jkv("eff", JStr(ef)),
+        jkv("op", JStr(op)),
+        jkv("args", JArr(args.map(exprToJson))),
+        jkv("ty", tyToJson(t))
+    ]),
+    CHandle(efs, body, cs, outEff, t) => JObj([
+        jkv("tag", JStr("handle")),
+        jkv("handled", JArr(efs.map(fn(s) => JStr(s)))),
+        jkv("body", exprToJson(body)),
+        jkv("clauses", JArr(cs.map(fn(cl) => {
+                match cl {
+                  CClause(en, on, tvs, rvs, ps, ort, cb) => JObj([
+                      jkv("eff", JStr(en)),
+                      jkv("op", JStr(on)),
+                      jkv("tyVars", JArr(tvs.map(fn(v) => JInt(v)))),
+                      jkv("rowVars", JArr(rvs.map(fn(v) => JInt(v)))),
+                      jkv("params", JArr(ps.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
+                      jkv("opRet", tyToJson(ort)),
+                      jkv("body", exprToJson(cb))
+                  ])
+                }
+        }))),
+        jkv("outerEff", rowToJson(outEff)),
+        jkv("ty", tyToJson(t))
+    ]),
+    CResume(arg, t) => JObj([jkv("tag", JStr("resume")), jkv("arg", exprToJson(arg)), jkv("ty", tyToJson(t))]),
+    CMask(ef, body, t) => JObj([
+        jkv("tag", JStr("mask")),
+        jkv("eff", JStr(ef)),
+        jkv("body", exprToJson(body)),
+        jkv("ty", tyToJson(t))
+    ])
+  }
+}
+
+pub fn coreProgramToJson(cprog: CoreProgram) -> Json {
+  let enumsJson = cprog.enums.map(fn(en: TEnumInfo) => JObj([
+        jkv("name", JStr(en.name)),
+        jkv("tyVars", JArr(en.tyVars.map(fn(v) => JInt(v)))),
+        jkv("ctors", JArr(en.ctors.map(fn(c) => JObj([
+                  jkv("name", JStr(c.name)),
+                  jkv("fields", JArr(c.fields.map(tyToJson)))
+        ]))))
+  ]))
+  let effsJson = cprog.effects.map(fn(ef: TEffectInfo) => JObj([
+        jkv("name", JStr(ef.name)),
+        jkv("tyParams", JArr(ef.tyParams.map(fn(v) => JInt(v)))),
+        jkv("ops", JArr(ef.ops.map(fn(op: TEffectOpInfo) => JObj([
+                  jkv("name", JStr(op.name)),
+                  jkv("tyVars", JArr(op.tyVars.map(fn(v) => JInt(v)))),
+                  jkv("rowVars", JArr(op.rowVars.map(fn(v) => JInt(v)))),
+                  jkv("params", JArr(op.paramTys.map(tyToJson))),
+                  jkv("ret", tyToJson(op.retTy))
+        ]))))
+  ]))
+  let traitsJson = cprog.traits.map(fn(tr: TTraitInfo) => JObj([
+        jkv("name", JStr(tr.name)),
+        jkv("paramVar", JInt(tr.paramVar)),
+        jkv("methods", JArr(tr.methods.map(fn(m: TTraitMethodInfo) => JObj([
+                  jkv("name", JStr(m.name)),
+                  jkv("selfTyVar", JInt(m.selfTyVar)),
+                  jkv("extraTyVars", JArr(m.extraTyVars.map(fn(v) => JInt(v)))),
+                  jkv("extraBounds", JArr(m.extraBounds.map(fn(c: TraitConstraint) => JObj([
+                            jkv("trait", JStr(c.traitName)),
+                            jkv("tyVar", JInt(c.tyVar))
+                  ])))),
+                  jkv("rowVars", JArr(m.rowVars.map(fn(v) => JInt(v)))),
+                  jkv("params", JArr(m.paramTys.map(tyToJson))),
+                  jkv("ret", tyToJson(m.retTy)),
+                  jkv("eff", rowToJson(m.effRow))
+        ]))))
+  ]))
+  let implsJson = cprog.impls.map(fn(imp: TImplInfo) => JObj([
+        jkv("trait", JStr(imp.traitName)),
+        jkv("headKey", JStr(imp.headKey)),
+        jkv("tyVars", JArr(imp.tyVars.map(fn(v) => JInt(v)))),
+        jkv("constraints", JArr(imp.constraints.map(fn(c: TraitConstraint) => JObj([
+                  jkv("trait", JStr(c.traitName)),
+                  jkv("tyVar", JInt(c.tyVar))
+        ])))),
+        jkv("targetTy", tyToJson(imp.targetTy)),
+        jkv("methods", JArr(imp.methods.map(fn(mm: TImplMethodMap) => JObj([
+                  jkv("method", JStr(mm.methodName)),
+                  jkv("implFn", JStr(mm.implFnName))
+        ]))))
+  ]))
+  let fnsJson = cprog.fns.map(fn(f: CoreFnDecl) => JObj([
+        jkv("isPub", JBool(f.isPub)),
+        jkv("name", JStr(f.name)),
+        jkv("tyVars", JArr(f.tyVars.map(fn(v) => JInt(v)))),
+        jkv("rowVars", JArr(f.rowVars.map(fn(v) => JInt(v)))),
+        jkv("constraints", JArr(f.constraints.map(fn(c: TraitConstraint) => JObj([
+                  jkv("trait", JStr(c.traitName)),
+                  jkv("tyVar", JInt(c.tyVar))
+        ])))),
+        jkv("params", JArr(f.params.map(fn(p) => JObj([jkv("name", JStr(p.name)), jkv("ty", tyToJson(p.ty))])))),
+        jkv("ret", tyToJson(f.retTy)),
+        jkv("eff", rowToJson(f.effRow)),
+        jkv("body", exprToJson(f.body))
+  ]))
+  JObj([
+      jkv("enums", JArr(enumsJson)),
+      jkv("effects", JArr(effsJson)),
+      jkv("traits", JArr(traitsJson)),
+      jkv("impls", JArr(implsJson)),
+      jkv("fns", JArr(fnsJson))
+  ])
+}

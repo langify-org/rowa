@@ -1,0 +1,695 @@
+import { Opt(..) } from "../../control/option.rowa"
+import { Result(..) } from "../../control/result.rowa"
+import { Step(..), loop, range } from "../../control/loop.rowa"
+import { ByteSeq } from "../../collections/bytes.rowa"
+import { Map } from "../../collections/map.rowa"
+import { spawnBackground } from "../../control/async.rowa"
+import { readAllBytesFromStream } from "../cli.rowa"
+import { Environment, Stdin, Stdout, Stderr, Exit } from "wasi:cli@0.3.0"
+import { ErrorCode as CliError } from "wasi:cli/types@0.3.0"
+import { Preopens } from "wasi:filesystem@0.3.0"
+import {
+  Descriptor,
+  MockDescriptor,
+  DescriptorType,
+  DescriptorStat,
+  DirectoryEntry,
+  MetadataHashValue,
+  ErrorCode as FsError,
+  PathFlags,
+  OpenFlags,
+  DescriptorFlags
+} from "wasi:filesystem/types@0.3.0"
+
+// packages/std/wasi/mock/cli_fs.rowa — Virtual CLI Environment, In-Memory Stdio Streams & Chaos Filesystem
+
+fn normMemPath(raw: String) -> String {
+  let n = raw.len()
+  let segs0: Array<String> = []
+  let segs = loop({ i: 0, start: 0, acc: segs0 }, fn(st) => {
+      if st.i > n {
+        Done(st.acc)
+      } else {
+        let atEnd = st.i == n
+        let isSlash = if atEnd { true } else { raw.byteAt(st.i) == 47 }
+        if !isSlash {
+          Next({ i: st.i + 1, start: st.start, acc: st.acc })
+        } else {
+          let seg = raw.slice(st.start, st.i)
+          let acc1 = if seg.isEmpty() || seg == "." {
+            st.acc
+          } else if seg == ".." {
+            let k = st.acc.len()
+            if k == 0 {
+              st.acc
+            } else {
+              st.acc.take(k - 1)
+            }
+          } else {
+            st.acc.push(seg)
+          }
+          Next({ i: st.i + 1, start: st.i + 1, acc: acc1 })
+        }
+      }
+  })
+  let m = segs.len()
+  if m == 0 {
+    "."
+  } else {
+    String.join(segs, "/")
+  }
+}
+
+fn joinMemPath(baseDir: String, rel: String) -> String {
+  if !rel.isEmpty() && rel.byteAt(0) == 47 {
+    normMemPath(rel)
+  } else if baseDir == "." || baseDir.isEmpty() {
+    normMemPath(rel)
+  } else {
+    normMemPath(baseDir ++ "/" ++ rel)
+  }
+}
+
+fn parentDirectoriesOf(normPath: String) -> Array<String> {
+  let n = normPath.len()
+  let initDirs: Array<String> = ["."]
+  if normPath == "." {
+    initDirs
+  } else {
+    loop({ i: 0, acc: initDirs }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else if normPath.byteAt(st.i) == 47 && st.i > 0 {
+          Next({ i: st.i + 1, acc: st.acc.push(normPath.slice(0, st.i)) })
+        } else {
+          Next({ i: st.i + 1, acc: st.acc })
+        }
+    })
+  }
+}
+
+pub fn withVirtualCli(
+  args: Array<String>,
+  env: Array<(String, String)>,
+  cwdOpt: Opt<String>,
+  prog
+) {
+  handle {
+    Ok(prog())
+  } with {
+    Environment.getArguments() => resume(args),
+    Environment.getEnvironment() => resume(env),
+    Environment.getInitialCwd() => resume(cwdOpt),
+    Exit.exit(status) => {
+      match status {
+        Ok(_) => Err(0),
+        Err(_) => Err(1)
+      }
+    },
+    Exit.exitWithCode(code) => Err(code)
+  }
+}
+
+pub type alias VirtualStdioRun<a> = {
+  result: a,
+  stdout: String,
+  stderr: String
+}
+
+pub fn withVirtualStdio(stdinBytes: Bytes, prog) {
+  let mut outSeq = ByteSeq.empty()
+  let mut errSeq = ByteSeq.empty()
+  let mut stdinConsumed = false
+  let res = handle {
+    prog()
+  } with {
+    Stdin.readViaStream() => {
+      let (rx, tx) = Stream.new()
+      let futRx: Future<Result<Unit, CliError>> = Future.ready(Ok(()))
+      let chunk = if stdinConsumed { Bytes.empty() } else { stdinBytes }
+      stdinConsumed = true
+      spawnBackground(fn() => {
+          if !chunk.isEmpty() {
+            let _ = tx.writeBytes(chunk)
+          } else { () }
+          tx.drop()
+      })
+      resume((rx, futRx))
+    },
+    Stdout.writeViaStream(dataRx) => {
+      let futRx: Future<Result<Unit, CliError>> = Future.spawn(fn() => {
+          let chunkSeq = readAllBytesFromStream(dataRx)
+          dataRx.drop()
+          outSeq = outSeq.concat(chunkSeq)
+          Ok(())
+      })
+      resume(futRx)
+    },
+    Stderr.writeViaStream(dataRx) => {
+      let futRx: Future<Result<Unit, CliError>> = Future.spawn(fn() => {
+          let chunkSeq = readAllBytesFromStream(dataRx)
+          dataRx.drop()
+          errSeq = errSeq.concat(chunkSeq)
+          Ok(())
+      })
+      resume(futRx)
+    }
+  }
+  {
+    result: res,
+    stdout: outSeq.toStr(),
+    stderr: errSeq.toStr()
+  }
+}
+
+type alias MemHandleEntry = {
+  path: String,
+  isDir: Bool,
+  canRead: Bool,
+  canWrite: Bool
+}
+
+pub type alias MemFsRun<a> = {
+  result: a,
+  files: Map<String, Bytes>
+}
+
+fn lookupFsFault(faults: Array<(String, FsError)>, normTarget: String) -> Opt<FsError> {
+  let n = faults.len()
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(None)
+      } else {
+        let rulePath = normMemPath(faults[i].0)
+        if rulePath == normTarget || normTarget.startsWith(rulePath ++ "/") {
+          Done(Some(faults[i].1))
+        } else {
+          Next(i + 1)
+        }
+      }
+  })
+}
+
+fn unboxMockDesc(d: Borrow<Descriptor>) -> Int {
+  match d {
+    MockDescriptor(id) => id
+  }
+}
+
+fn sliceBytesFrom(bs: Bytes, offset: Int) -> Bytes {
+  let total = bs.len()
+  if offset <= 0 {
+    bs
+  } else if offset >= total {
+    Bytes.empty()
+  } else {
+    bs.slice(offset, total)
+  }
+}
+
+fn spliceBytesAt(orig: Bytes, offset: Int, patch: Bytes) -> Bytes {
+  let origLen = orig.len()
+  let patchLen = patch.len()
+  if offset <= 0 && patchLen >= origLen {
+    patch
+  } else {
+    let endPos = if offset + patchLen > origLen { offset + patchLen } else { origLen }
+    Bytes.tabulate(endPos, fn(i) => {
+        if i >= offset && i < offset + patchLen {
+          patch.at(i - offset)
+        } else if i < origLen {
+          orig.at(i)
+        } else {
+          0
+        }
+    })
+  }
+}
+
+fn collectDirectChildren(
+  dirPath: String,
+  files: Map<String, Bytes>,
+  dirs: Map<String, Bool>
+) -> Array<DirectoryEntry> {
+  let pfx = if dirPath == "." { "" } else { dirPath ++ "/" }
+  let pfxLen = pfx.len()
+  let mut seen: Map<String, Bool> = Map.empty()
+  let mut out: Array<DirectoryEntry> = []
+
+  let addChild = fn(candPath: String, isLeafDir: Bool) => {
+    if candPath == "." || candPath == dirPath {
+      ()
+    } else if pfxLen == 0 || candPath.startsWith(pfx) {
+      let rest = candPath.slice(pfxLen, candPath.len())
+      if rest.isEmpty() {
+        ()
+      } else {
+        let slashIdx = rest.indexOf("/")
+        let childName = if slashIdx < 0 { rest } else { rest.slice(0, slashIdx) }
+        let childIsDir = if slashIdx >= 0 { true } else { isLeafDir }
+        match seen.get(childName) {
+          Some(prevDir) => {
+            if !prevDir && childIsDir {
+              seen = seen.set(childName, true)
+            } else { () }
+          },
+          None => {
+            seen = seen.set(childName, childIsDir)
+          }
+        }
+      }
+    } else { () }
+  }
+
+  let dirEntries = dirs.entries()
+  range(0, dirEntries.len(), fn(i) => {
+      addChild(dirEntries[i].k, true)
+  })
+  let fileEntries = files.entries()
+  range(0, fileEntries.len(), fn(i) => {
+      addChild(fileEntries[i].k, false)
+  })
+
+  let childPairs = seen.entries()
+  range(0, childPairs.len(), fn(i) => {
+      let cp = childPairs[i]
+      let dt = if cp.v { DescriptorType.Directory } else { DescriptorType.RegularFile }
+      out = out.push({ type_: dt, name: cp.k })
+  })
+  out
+}
+
+pub fn withMemFs(
+  initialFiles: Array<(String, Bytes)>,
+  faultRules: Array<(String, FsError)>,
+  prog
+) {
+  let mut files: Map<String, Bytes> = Map.empty()
+  let mut dirs: Map<String, Bool> = Map.empty()
+  dirs = dirs.set(".", true)
+
+  range(0, initialFiles.len(), fn(i) => {
+      let np = normMemPath(initialFiles[i].0)
+      files = files.set(np, initialFiles[i].1)
+      let pdirs = parentDirectoriesOf(np)
+      range(0, pdirs.len(), fn(j) => {
+          dirs = dirs.set(pdirs[j], true)
+      })
+  })
+
+  let mut handles: Map<Int, MemHandleEntry> = Map.empty()
+  let mut nextId = 1
+
+  let allocHandle = fn(path: String, isDir: Bool, canRead: Bool, canWrite: Bool) => {
+    let id = nextId
+    nextId = nextId + 1
+    handles = handles.set(id, { path: path, isDir: isDir, canRead: canRead, canWrite: canWrite })
+    MockDescriptor(id)
+  }
+
+  let mkStat = fn(isDir: Bool, sz: Int64) => {
+    let st: DescriptorStat = {
+      type_: if isDir { DescriptorType.Directory } else { DescriptorType.RegularFile },
+      linkCount: 1L,
+      size: sz,
+      dataAccessTimestamp: None,
+      dataModificationTimestamp: None,
+      statusChangeTimestamp: None
+    }
+    st
+  }
+
+  let mkFsFut = fn(resVal: Result<Unit, FsError>) => {
+    let futRx: Future<Result<Unit, FsError>> = Future.ready(resVal)
+    futRx
+  }
+
+  let res = handle {
+    prog()
+  } with {
+    Preopens.getDirectories() => {
+      let dDot = allocHandle(".", true, true, true)
+      let dRoot = allocHandle(".", true, true, true)
+      resume([(dDot, "."), (dRoot, "/")])
+    },
+    Descriptor.drop(d) => {
+      handles = handles.remove(unboxMockDesc(d))
+      resume(())
+    },
+    Descriptor.openAt(baseDesc, _pf, relPath, of, df) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          if !baseEnt.isDir {
+            resume(Err(FsError.NotDirectory))
+          } else {
+            let target = joinMemPath(baseEnt.path, relPath)
+            match lookupFsFault(faultRules, target) {
+              Some(injectedErr) => resume(Err(injectedErr)),
+              None => {
+                let existsDir = dirs.has(target)
+                let existsFile = files.has(target)
+                if existsDir {
+                  if df.write && !of.directory {
+                    resume(Err(FsError.IsDirectory))
+                  } else {
+                    resume(Ok(allocHandle(target, true, true, df.write || df.mutateDirectory)))
+                  }
+                } else if of.directory {
+                  resume(Err(if existsFile { FsError.NotDirectory } else { FsError.NoEntry }))
+                } else if existsFile {
+                  if of.create && of.exclusive {
+                    resume(Err(FsError.Exist))
+                  } else {
+                    if of.truncate && df.write {
+                      files = files.set(target, Bytes.empty())
+                    } else { () }
+                    resume(Ok(allocHandle(target, false, df.read || !df.write, df.write)))
+                  }
+                } else if of.create {
+                  let pdirs = parentDirectoriesOf(target)
+                  range(0, pdirs.len(), fn(j) => {
+                      dirs = dirs.set(pdirs[j], true)
+                  })
+                  files = files.set(target, Bytes.empty())
+                  resume(Ok(allocHandle(target, false, df.read, true)))
+                } else {
+                  resume(Err(FsError.NoEntry))
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.readViaStream(selfDesc, offset) => {
+      let (rx, tx) = Stream.new()
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => {
+          tx.drop()
+          resume((rx, mkFsFut(Err(FsError.BadDescriptor))))
+        },
+        Some(ent) => {
+          match lookupFsFault(faultRules, ent.path) {
+            Some(fe) => {
+              tx.drop()
+              resume((rx, mkFsFut(Err(fe))))
+            },
+            None => {
+              if ent.isDir {
+                tx.drop()
+                resume((rx, mkFsFut(Err(FsError.IsDirectory))))
+              } else {
+                let raw = files.getOr(ent.path, Bytes.empty())
+                let sliced = sliceBytesFrom(raw, offset.toInt())
+                spawnBackground(fn() => {
+                    if !sliced.isEmpty() {
+                      let _ = tx.writeBytes(sliced)
+                    } else { () }
+                    tx.drop()
+                })
+                resume((rx, mkFsFut(Ok(()))))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.writeViaStream(selfDesc, dataRx, offset) => {
+      let descId = unboxMockDesc(selfDesc)
+      let futRx: Future<Result<Unit, FsError>> = Future.spawn(fn() => {
+          let incoming = readAllBytesFromStream(dataRx).toBytes()
+          dataRx.drop()
+          match handles.get(descId) {
+            None => Err(FsError.BadDescriptor),
+            Some(ent) => {
+              match lookupFsFault(faultRules, ent.path) {
+                Some(fe) => Err(fe),
+                None => {
+                  if ent.isDir {
+                    Err(FsError.IsDirectory)
+                  } else if !ent.canWrite {
+                    Err(FsError.ReadOnly)
+                  } else {
+                    let prev = files.getOr(ent.path, Bytes.empty())
+                    files = files.set(ent.path, spliceBytesAt(prev, offset.toInt(), incoming))
+                    Ok(())
+                  }
+                }
+              }
+            }
+          }
+      })
+      resume(futRx)
+    },
+    Descriptor.appendViaStream(selfDesc, dataRx) => {
+      let descId = unboxMockDesc(selfDesc)
+      let futRx: Future<Result<Unit, FsError>> = Future.spawn(fn() => {
+          let incoming = readAllBytesFromStream(dataRx).toBytes()
+          dataRx.drop()
+          match handles.get(descId) {
+            None => Err(FsError.BadDescriptor),
+            Some(ent) => {
+              if ent.isDir {
+                Err(FsError.IsDirectory)
+              } else if !ent.canWrite {
+                Err(FsError.ReadOnly)
+              } else {
+                let prev = files.getOr(ent.path, Bytes.empty())
+                let merged = ByteSeq.fromBytes(prev).concat(ByteSeq.fromBytes(incoming)).toBytes()
+                files = files.set(ent.path, merged)
+                Ok(())
+              }
+            }
+          }
+      })
+      resume(futRx)
+    },
+    Descriptor.advise(_, _, _, _) => resume(Ok(())),
+    Descriptor.syncData(_) => resume(Ok(())),
+    Descriptor.sync(_) => resume(Ok(())),
+    Descriptor.getFlags(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let flags: DescriptorFlags = {
+            read: ent.canRead,
+            write: ent.canWrite,
+            fileIntegritySync: false,
+            dataIntegritySync: false,
+            requestedWriteSync: false,
+            mutateDirectory: ent.isDir && ent.canWrite
+          }
+          resume(Ok(flags))
+        }
+      }
+    },
+    Descriptor.getType(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          resume(Ok(if ent.isDir { DescriptorType.Directory } else { DescriptorType.RegularFile }))
+        }
+      }
+    },
+    Descriptor.setSize(selfDesc, sz) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          if ent.isDir {
+            resume(Err(FsError.IsDirectory))
+          } else {
+            let prev = files.getOr(ent.path, Bytes.empty())
+            let targetLen = sz.toInt()
+            let prevLen = prev.len()
+            let resized = Bytes.tabulate(targetLen, fn(i) => if i < prevLen { prev.at(i) } else { 0 })
+            files = files.set(ent.path, resized)
+            resume(Ok(()))
+          }
+        }
+      }
+    },
+    Descriptor.setTimes(_, _, _) => resume(Ok(())),
+    Descriptor.setTimesAt(_, _, _, _, _) => resume(Ok(())),
+    Descriptor.readDirectory(selfDesc) => {
+      let emptyItems: Array<DirectoryEntry> = []
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => {
+          resume((Stream.fromArray(emptyItems), mkFsFut(Err(FsError.BadDescriptor))))
+        },
+        Some(ent) => {
+          match lookupFsFault(faultRules, ent.path) {
+            Some(fe) => {
+              resume((Stream.fromArray(emptyItems), mkFsFut(Err(fe))))
+            },
+            None => {
+              if !ent.isDir {
+                resume((Stream.fromArray(emptyItems), mkFsFut(Err(FsError.NotDirectory))))
+              } else {
+                let items = collectDirectChildren(ent.path, files, dirs)
+                resume((Stream.fromArray(items), mkFsFut(Ok(()))))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.createDirectoryAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          match lookupFsFault(faultRules, target) {
+            Some(fe) => resume(Err(fe)),
+            None => {
+              if files.has(target) || dirs.has(target) {
+                resume(Err(FsError.Exist))
+              } else {
+                let pdirs = parentDirectoriesOf(target)
+                range(0, pdirs.len(), fn(j) => {
+                    dirs = dirs.set(pdirs[j], true)
+                })
+                dirs = dirs.set(target, true)
+                resume(Ok(()))
+              }
+            }
+          }
+        }
+      }
+    },
+    Descriptor.stat(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let sz = if ent.isDir { 0L } else { files.getOr(ent.path, Bytes.empty()).len().toInt64() }
+          resume(Ok(mkStat(ent.isDir, sz)))
+        }
+      }
+    },
+    Descriptor.statAt(baseDesc, _pf, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) {
+            resume(Ok(mkStat(true, 0L)))
+          } else {
+            match files.get(target) {
+              Some(bs) => resume(Ok(mkStat(false, bs.len().toInt64()))),
+              None => resume(Err(FsError.NoEntry))
+            }
+          }
+        }
+      }
+    },
+    Descriptor.linkAt(baseDesc, _pf, oldRel, newBaseDesc, newRel) => {
+      match (handles.get(unboxMockDesc(baseDesc)), handles.get(unboxMockDesc(newBaseDesc))) {
+        (Some(b1), Some(b2)) => {
+          let oldPath = joinMemPath(b1.path, oldRel)
+          let newPath = joinMemPath(b2.path, newRel)
+          match files.get(oldPath) {
+            None => resume(Err(FsError.NoEntry)),
+            Some(bs) => {
+              if files.has(newPath) || dirs.has(newPath) {
+                resume(Err(FsError.Exist))
+              } else {
+                files = files.set(newPath, bs)
+                resume(Ok(()))
+              }
+            }
+          }
+        },
+        _ => resume(Err(FsError.BadDescriptor))
+      }
+    },
+    Descriptor.readlinkAt(_, _) => resume(Err(FsError.Unsupported)),
+    Descriptor.symlinkAt(_, _, _) => resume(Err(FsError.Unsupported)),
+    Descriptor.removeDirectoryAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if !dirs.has(target) {
+            resume(Err(FsError.NoEntry))
+          } else if !collectDirectChildren(target, files, dirs).isEmpty() {
+            resume(Err(FsError.NotEmpty))
+          } else {
+            dirs = dirs.remove(target)
+            resume(Ok(()))
+          }
+        }
+      }
+    },
+    Descriptor.renameAt(baseDesc, oldRel, newBaseDesc, newRel) => {
+      match (handles.get(unboxMockDesc(baseDesc)), handles.get(unboxMockDesc(newBaseDesc))) {
+        (Some(b1), Some(b2)) => {
+          let oldPath = joinMemPath(b1.path, oldRel)
+          let newPath = joinMemPath(b2.path, newRel)
+          match files.get(oldPath) {
+            Some(bs) => {
+              files = files.remove(oldPath).set(newPath, bs)
+              let pdirs = parentDirectoriesOf(newPath)
+              range(0, pdirs.len(), fn(j) => {
+                  dirs = dirs.set(pdirs[j], true)
+              })
+              resume(Ok(()))
+            },
+            None => resume(Err(FsError.NoEntry))
+          }
+        },
+        _ => resume(Err(FsError.BadDescriptor))
+      }
+    },
+    Descriptor.unlinkFileAt(baseDesc, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) {
+            resume(Err(FsError.IsDirectory))
+          } else if files.has(target) {
+            files = files.remove(target)
+            resume(Ok(()))
+          } else {
+            resume(Err(FsError.NoEntry))
+          }
+        }
+      }
+    },
+    Descriptor.isSameObject(d1, d2) => {
+      match (handles.get(unboxMockDesc(d1)), handles.get(unboxMockDesc(d2))) {
+        (Some(e1), Some(e2)) => resume(e1.path == e2.path && e1.isDir == e2.isDir),
+        _ => resume(false)
+      }
+    },
+    Descriptor.metadataHash(selfDesc) => {
+      match handles.get(unboxMockDesc(selfDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(ent) => {
+          let sz = files.getOr(ent.path, Bytes.empty()).len().toInt64()
+          let hv: MetadataHashValue = { lower: sz, upper: ent.path.len().toInt64() }
+          resume(Ok(hv))
+        }
+      }
+    },
+    Descriptor.metadataHashAt(baseDesc, _pf, relPath) => {
+      match handles.get(unboxMockDesc(baseDesc)) {
+        None => resume(Err(FsError.BadDescriptor)),
+        Some(baseEnt) => {
+          let target = joinMemPath(baseEnt.path, relPath)
+          if dirs.has(target) || files.has(target) {
+            let sz = files.getOr(target, Bytes.empty()).len().toInt64()
+            let hv: MetadataHashValue = { lower: sz, upper: target.len().toInt64() }
+            resume(Ok(hv))
+          } else {
+            resume(Err(FsError.NoEntry))
+          }
+        }
+      }
+    }
+  }
+  {
+    result: res,
+    files: files
+  }
+}

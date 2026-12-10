@@ -1,0 +1,1351 @@
+import { Opt(..) } from "../../control/option.rowa"
+import { Result(..) } from "../../control/result.rowa"
+import { Step(..), loop } from "../../control/loop.rowa"
+import { ByteSeq } from "../../collections/bytes.rowa"
+import { Map } from "../../collections/map.rowa"
+import { spawnBackground } from "../../control/async.rowa"
+import { readAllBytesFromStream } from "../cli.rowa"
+import {
+  ipv4,
+  ipv6,
+  ipv4SocketAddr,
+  ipv6SocketAddr,
+  socketAddrFamily,
+  socketAddrIp,
+  socketAddrPort,
+  socketAddrWithPort,
+  isUnspecifiedIp,
+  socketAddressEq,
+  formatSocketAddress
+} from "../sockets.rowa"
+import {
+  ErrorCode as SockError,
+  IpAddressFamily,
+  IpAddress,
+  IpSocketAddress,
+  TcpSocket,
+  MockTcpSocket,
+  UdpSocket,
+  MockUdpSocket
+} from "wasi:sockets/types@0.3.0"
+import {
+  IpNameLookup,
+  ErrorCode as LookupError
+} from "wasi:sockets/ip-name-lookup@0.3.0"
+
+// packages/std/wasi/mock/sockets.rowa — In-Memory WASI 0.3 (`wasi:sockets@0.3.0`) Virtual Network Switch & Chaos Injector
+//
+// Virtualizes `TcpSocket`, `UdpSocket`, and `IpNameLookup` with zero OS network authority:
+// - Full-duplex in-memory TCP loopback (`bind` / `listen` / `Stream<TcpSocket>` / `connect` / `send` / `receive`)
+// - Outbound virtual TCP & UDP peer responders (`tcpPeers`, `udpPeers`)
+// - In-memory UDP datagram routing, ephemeral port allocation, and `connect`/`disconnect` peer filtering
+// - Deterministic virtual DNS (`IpNameLookup.resolveAddresses`) and per-endpoint `SockError` chaos injection
+
+pub type alias MockSocketsConfig = {
+  dns: Array<(String, Result<Array<IpAddress>, LookupError>)>,
+  tcpPeers: Array<(String, Bytes -> Result<Bytes, SockError>)>,
+  udpPeers: Array<(String, Bytes -> Result<Bytes, SockError>)>,
+  faults: Array<(String, SockError)>
+}
+
+pub type alias MockSocketsRun<a> = {
+  result: a,
+  dnsQueries: Array<String>,
+  tcpConnections: Array<String>,
+  udpDatagrams: Int
+}
+
+type alias MockTcpState = {
+  family: IpAddressFamily,
+  stateTag: Int,
+  localAddr: Opt<IpSocketAddress>,
+  remoteAddr: Opt<IpSocketAddress>,
+  acceptTxOpt: Opt<StreamWriter<TcpSocket>>,
+  inRxOpt: Opt<Stream<Int>>,
+  inFutOpt: Opt<Future<Result<Unit, SockError>>>,
+  outTxOpt: Opt<StreamWriter<Int>>,
+  sendUsed: Bool,
+  recvUsed: Bool,
+  backlogSize: Int64,
+  keepAliveEnabled: Bool,
+  keepAliveIdleNs: Int64,
+  keepAliveIntervalNs: Int64,
+  keepAliveCount: Int,
+  hopLimit: Int,
+  rcvBufSize: Int64,
+  sndBufSize: Int64
+}
+
+type alias MockUdpState = {
+  family: IpAddressFamily,
+  closed: Bool,
+  localAddr: Opt<IpSocketAddress>,
+  remoteAddr: Opt<IpSocketAddress>,
+  inboxRx: Stream<(Bytes, IpSocketAddress)>,
+  inboxTx: StreamWriter<(Bytes, IpSocketAddress)>,
+  hopLimit: Int,
+  rcvBufSize: Int64,
+  sndBufSize: Int64
+}
+
+fn unboxMockTcp(s: Borrow<TcpSocket>) -> Int {
+  match s {
+    MockTcpSocket(id) => id
+  }
+}
+
+fn unboxMockUdp(s: Borrow<UdpSocket>) -> Int {
+  match s {
+    MockUdpSocket(id) => id
+  }
+}
+
+fn familyEq(a: IpAddressFamily, b: IpAddressFamily) -> Bool {
+  match (a, b) {
+    (IpAddressFamily.Ipv4, IpAddressFamily.Ipv4) => true,
+    (IpAddressFamily.Ipv6, IpAddressFamily.Ipv6) => true,
+    _ => false
+  }
+}
+
+fn ephemeralLoopbackAddr(family: IpAddressFamily, port: Int) -> IpSocketAddress {
+  match family {
+    IpAddressFamily.Ipv4 => ipv4SocketAddr(127, 0, 0, 1, port),
+    IpAddressFamily.Ipv6 => ipv6SocketAddr((0, 0, 0, 0, 0, 0, 0, 1), port)
+  }
+}
+
+fn wildcardAddrKey(family: IpAddressFamily, port: Int) -> String {
+  match family {
+    IpAddressFamily.Ipv4 => `0.0.0.0:${port}`,
+    IpAddressFamily.Ipv6 => `[::]:${port}`
+  }
+}
+
+fn lookupSockFault(faults: Array<(String, SockError)>, key: String) -> Opt<SockError> {
+  let n = faults.len()
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(None)
+      } else if faults[i].0 == key {
+        Done(Some(faults[i].1))
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn lookupSockFault2(
+  faults: Array<(String, SockError)>,
+  primaryKey: String,
+  fallbackKey: String
+) -> Opt<SockError> {
+  match lookupSockFault(faults, primaryKey) {
+    Some(err) => Some(err),
+    None => lookupSockFault(faults, fallbackKey)
+  }
+}
+
+fn lookupDnsRule(
+  rules: Array<(String, Result<Array<IpAddress>, LookupError>)>,
+  host: String
+) -> Opt<Result<Array<IpAddress>, LookupError>> {
+  let n = rules.len()
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(None)
+      } else if rules[i].0 == host {
+        Done(Some(rules[i].1))
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn lookupPeerHandler(
+  peers: Array<(String, Bytes -> Result<Bytes, SockError>)>,
+  addrKey: String
+) -> Opt<Bytes -> Result<Bytes, SockError>> {
+  let n = peers.len()
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(None)
+      } else if peers[i].0 == addrKey {
+        Done(Some(peers[i].1))
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn newMockTcpState(family: IpAddressFamily) -> MockTcpState {
+  {
+    family: family,
+    stateTag: 0,
+    localAddr: None,
+    remoteAddr: None,
+    acceptTxOpt: None,
+    inRxOpt: None,
+    inFutOpt: None,
+    outTxOpt: None,
+    sendUsed: false,
+    recvUsed: false,
+    backlogSize: 128L,
+    keepAliveEnabled: false,
+    keepAliveIdleNs: 7200000000000L,
+    keepAliveIntervalNs: 75000000000L,
+    keepAliveCount: 9,
+    hopLimit: 64,
+    rcvBufSize: 65536L,
+    sndBufSize: 65536L
+  }
+}
+
+pub fn emptyMockSocketsConfig() -> MockSocketsConfig / {} {
+  {
+    dns: [],
+    tcpPeers: [],
+    udpPeers: [],
+    faults: []
+  }
+}
+
+pub fn withMockSockets(cfg: MockSocketsConfig, prog) {
+  let mut nextId = 1
+  let mut nextPort = 49152
+  let mut tcpIds: Array<Int> = []
+  let mut udpIds: Array<Int> = []
+  let mut tcpTbl: Map<Int, MockTcpState> = Map.empty()
+  let mut udpTbl: Map<Int, MockUdpState> = Map.empty()
+  let mut dnsQueries: Array<String> = []
+  let mut tcpConnections: Array<String> = []
+  let mut udpDatagrams = 0
+
+  let allocId = fn() => {
+    let id = nextId
+    nextId = nextId + 1
+    id
+  }
+
+  let allocPort = fn() => {
+    let p = nextPort
+    nextPort = nextPort + 1
+    p
+  }
+
+  let tcpAddrInUse = fn(addrKey: String) => {
+    let n = tcpIds.len()
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(false)
+        } else {
+          match tcpTbl.get(tcpIds[i]) {
+            Some(st) => {
+              if st.stateTag == 1 || st.stateTag == 2 {
+                match st.localAddr {
+                  Some(la) => {
+                    if formatSocketAddress(la) == addrKey {
+                      Done(true)
+                    } else {
+                      Next(i + 1)
+                    }
+                  },
+                  None => Next(i + 1)
+                }
+              } else {
+                Next(i + 1)
+              }
+            },
+            None => Next(i + 1)
+          }
+        }
+    })
+  }
+
+  let findListeningTcp = fn(family: IpAddressFamily, remoteAddr: IpSocketAddress) => {
+    let exactKey = formatSocketAddress(remoteAddr)
+    let wildKey = wildcardAddrKey(family, socketAddrPort(remoteAddr))
+    let n = tcpIds.len()
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(None)
+        } else {
+          let candId = tcpIds[i]
+          match tcpTbl.get(candId) {
+            Some(st) => {
+              if st.stateTag == 2 && familyEq(st.family, family) {
+                match st.localAddr {
+                  Some(la) => {
+                    let lk = formatSocketAddress(la)
+                    if lk == exactKey || lk == wildKey {
+                      Done(Some((candId, st)))
+                    } else {
+                      Next(i + 1)
+                    }
+                  },
+                  None => Next(i + 1)
+                }
+              } else {
+                Next(i + 1)
+              }
+            },
+            None => Next(i + 1)
+          }
+        }
+    })
+  }
+
+  let udpAddrInUse = fn(addrKey: String) => {
+    let n = udpIds.len()
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(false)
+        } else {
+          match udpTbl.get(udpIds[i]) {
+            Some(st) => {
+              if !st.closed {
+                match st.localAddr {
+                  Some(la) => {
+                    if formatSocketAddress(la) == addrKey {
+                      Done(true)
+                    } else {
+                      Next(i + 1)
+                    }
+                  },
+                  None => Next(i + 1)
+                }
+              } else {
+                Next(i + 1)
+              }
+            },
+            None => Next(i + 1)
+          }
+        }
+    })
+  }
+
+  let findBoundUdp = fn(family: IpAddressFamily, targetAddr: IpSocketAddress) => {
+    let exactKey = formatSocketAddress(targetAddr)
+    let wildKey = wildcardAddrKey(family, socketAddrPort(targetAddr))
+    let n = udpIds.len()
+    loop(0, fn(i) => {
+        if i >= n {
+          Done(None)
+        } else {
+          match udpTbl.get(udpIds[i]) {
+            Some(st) => {
+              if !st.closed && familyEq(st.family, family) {
+                match st.localAddr {
+                  Some(la) => {
+                    let lk = formatSocketAddress(la)
+                    if lk == exactKey || lk == wildKey {
+                      Done(Some(st))
+                    } else {
+                      Next(i + 1)
+                    }
+                  },
+                  None => Next(i + 1)
+                }
+              } else {
+                Next(i + 1)
+              }
+            },
+            None => Next(i + 1)
+          }
+        }
+    })
+  }
+
+  let res = handle {
+    prog()
+  } with {
+    IpNameLookup.resolveAddresses(name) => {
+      dnsQueries = dnsQueries.push(name)
+      if name.isEmpty() {
+        resume(Err(LookupError.InvalidArgument))
+      } else {
+        match lookupDnsRule(cfg.dns, name) {
+          Some(ruleRes) => resume(ruleRes),
+          None => {
+            if name == "localhost" || name == "127.0.0.1" {
+              resume(Ok([ipv4(127, 0, 0, 1)]))
+            } else if name == "::1" {
+              resume(Ok([ipv6(0, 0, 0, 0, 0, 0, 0, 1)]))
+            } else {
+              resume(Err(LookupError.NameUnresolvable))
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.create(family) => {
+      match lookupSockFault(cfg.faults, "tcp:create") {
+        Some(err) => resume(Err(err)),
+        None => {
+          let id = allocId()
+          tcpIds = tcpIds.push(id)
+          tcpTbl = tcpTbl.set(id, newMockTcpState(family))
+          resume(Ok(MockTcpSocket(id)))
+        }
+      }
+    },
+
+    TcpSocket.bind(sock, localAddress) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.stateTag != 0 {
+            resume(Err(SockError.InvalidState))
+          } else if !familyEq(st.family, socketAddrFamily(localAddress)) {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            let rawKey = formatSocketAddress(localAddress)
+            match lookupSockFault2(cfg.faults, "bind:" ++ rawKey, rawKey) {
+              Some(err) => resume(Err(err)),
+              None => {
+                let p = socketAddrPort(localAddress)
+                let finalAddr = if p == 0 {
+                  socketAddrWithPort(localAddress, allocPort())
+                } else {
+                  localAddress
+                }
+                let finalKey = formatSocketAddress(finalAddr)
+                if p < 0 || p > 65535 {
+                  resume(Err(SockError.InvalidArgument))
+                } else if tcpAddrInUse(finalKey) {
+                  resume(Err(SockError.AddressInUse))
+                } else {
+                  tcpTbl = tcpTbl.set(id, { ...st, stateTag: 1, localAddr: Some(finalAddr) })
+                  resume(Ok(()))
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.listen(sock) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.stateTag != 0 && st.stateTag != 1 {
+            resume(Err(SockError.InvalidState))
+          } else {
+            let boundAddr = match st.localAddr {
+              Some(la) => la,
+              None => ephemeralLoopbackAddr(st.family, allocPort())
+            }
+            let bKey = formatSocketAddress(boundAddr)
+            match lookupSockFault(cfg.faults, "listen:" ++ bKey) {
+              Some(err) => resume(Err(err)),
+              None => {
+                let (acceptRx, acceptTx) = Stream.new()
+                tcpTbl = tcpTbl.set(id, {
+                    ...st,
+                    stateTag: 2,
+                    localAddr: Some(boundAddr),
+                    acceptTxOpt: Some(acceptTx)
+                })
+                resume(Ok(acceptRx))
+              }
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.connect(sock, remoteAddress) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.stateTag != 0 && st.stateTag != 1 {
+            resume(Err(SockError.InvalidState))
+          } else if !familyEq(st.family, socketAddrFamily(remoteAddress)) {
+            tcpTbl = tcpTbl.set(id, { ...st, stateTag: 4 })
+            resume(Err(SockError.InvalidArgument))
+          } else if socketAddrPort(remoteAddress) <= 0 || isUnspecifiedIp(socketAddrIp(remoteAddress)) {
+            tcpTbl = tcpTbl.set(id, { ...st, stateTag: 4 })
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            let remKey = formatSocketAddress(remoteAddress)
+            tcpConnections = tcpConnections.push(remKey)
+            match lookupSockFault2(cfg.faults, "connect:" ++ remKey, remKey) {
+              Some(err) => {
+                tcpTbl = tcpTbl.set(id, { ...st, stateTag: 4 })
+                resume(Err(err))
+              },
+              None => {
+                let clientLocal = match st.localAddr {
+                  Some(la) => la,
+                  None => ephemeralLoopbackAddr(st.family, allocPort())
+                }
+                match findListeningTcp(st.family, remoteAddress) {
+                  Some((_, lst)) => {
+                    let (c2sRx, c2sTx) = Stream.new()
+                    let (s2cRx, s2cTx) = Stream.new()
+                    let okClientFut: Future<Result<Unit, SockError>> = Future.ready(Ok(()))
+                    let okServerFut: Future<Result<Unit, SockError>> = Future.ready(Ok(()))
+                    let accId = allocId()
+                    tcpIds = tcpIds.push(accId)
+                    tcpTbl = tcpTbl.set(accId, {
+                        ...lst,
+                        stateTag: 3,
+                        localAddr: Some(remoteAddress),
+                        remoteAddr: Some(clientLocal),
+                        acceptTxOpt: None,
+                        inRxOpt: Some(c2sRx),
+                        inFutOpt: Some(okServerFut),
+                        outTxOpt: Some(s2cTx),
+                        sendUsed: false,
+                        recvUsed: false
+                    })
+                    tcpTbl = tcpTbl.set(id, {
+                        ...st,
+                        stateTag: 3,
+                        localAddr: Some(clientLocal),
+                        remoteAddr: Some(remoteAddress),
+                        inRxOpt: Some(s2cRx),
+                        inFutOpt: Some(okClientFut),
+                        outTxOpt: Some(c2sTx),
+                        sendUsed: false,
+                        recvUsed: false
+                    })
+                    match lst.acceptTxOpt {
+                      Some(accTx) => { let _ = accTx.writeOne(MockTcpSocket(accId)) },
+                      None => ()
+                    }
+                    resume(Ok(()))
+                  },
+                  None => {
+                    match lookupPeerHandler(cfg.tcpPeers, remKey) {
+                      Some(peerFn) => {
+                        let (c2sRx, c2sTx) = Stream.new()
+                        let (s2cRx, s2cTx) = Stream.new()
+                        let (inFutRx, inFutTx) = Future.new()
+                        spawnBackground(fn() => {
+                            let reqSeq = readAllBytesFromStream(c2sRx)
+                            c2sRx.drop()
+                            match peerFn(reqSeq.toBytes()) {
+                              Ok(respBytes) => {
+                                if !respBytes.isEmpty() {
+                                  let _ = s2cTx.writeBytes(respBytes)
+                                } else { () }
+                                s2cTx.drop()
+                                let _ = inFutTx.write(Ok(()))
+                                inFutTx.drop()
+                              },
+                              Err(peerErr) => {
+                                s2cTx.drop()
+                                let _ = inFutTx.write(Err(peerErr))
+                                inFutTx.drop()
+                              }
+                            }
+                        })
+                        tcpTbl = tcpTbl.set(id, {
+                            ...st,
+                            stateTag: 3,
+                            localAddr: Some(clientLocal),
+                            remoteAddr: Some(remoteAddress),
+                            inRxOpt: Some(s2cRx),
+                            inFutOpt: Some(inFutRx),
+                            outTxOpt: Some(c2sTx),
+                            sendUsed: false,
+                            recvUsed: false
+                        })
+                        resume(Ok(()))
+                      },
+                      None => {
+                        tcpTbl = tcpTbl.set(id, { ...st, stateTag: 4 })
+                        resume(Err(SockError.ConnectionRefused))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.send(sock, dataRx) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => {
+          dataRx.drop()
+          let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(SockError.InvalidState))
+          resume(errFut)
+        },
+        Some(st) => {
+          if st.stateTag != 3 || st.sendUsed {
+            dataRx.drop()
+            let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(SockError.InvalidState))
+            resume(errFut)
+          } else {
+            let remKey = match st.remoteAddr {
+              Some(ra) => formatSocketAddress(ra),
+              None => ""
+            }
+            tcpTbl = tcpTbl.set(id, { ...st, sendUsed: true, outTxOpt: None })
+            match lookupSockFault(cfg.faults, "send:" ++ remKey) {
+              Some(err) => {
+                dataRx.drop()
+                match st.outTxOpt {
+                  Some(tx) => tx.drop(),
+                  None => ()
+                }
+                let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(err))
+                resume(errFut)
+              },
+              None => {
+                match st.outTxOpt {
+                  None => {
+                    dataRx.drop()
+                    let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(SockError.ConnectionBroken))
+                    resume(errFut)
+                  },
+                  Some(outTx) => {
+                    let futRx: Future<Result<Unit, SockError>> = Future.spawn(fn() => {
+                        let ok = loop(true, fn(_) => {
+                            let chunk = dataRx.readBytes(16384)
+                            if chunk.isEmpty() {
+                              Done(true)
+                            } else if outTx.writeBytes(chunk) == chunk.len() {
+                              Next(true)
+                            } else {
+                              Done(false)
+                            }
+                        })
+                        dataRx.drop()
+                        outTx.drop()
+                        if ok { Ok(()) } else { Err(SockError.ConnectionBroken) }
+                    })
+                    resume(futRx)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.receive(sock) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => {
+          let (emptyRx, emptyTx) = Stream.new()
+          emptyTx.drop()
+          let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(SockError.InvalidState))
+          resume((emptyRx, errFut))
+        },
+        Some(st) => {
+          if st.stateTag != 3 || st.recvUsed {
+            let (emptyRx, emptyTx) = Stream.new()
+            emptyTx.drop()
+            let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(SockError.InvalidState))
+            resume((emptyRx, errFut))
+          } else {
+            let remKey = match st.remoteAddr {
+              Some(ra) => formatSocketAddress(ra),
+              None => ""
+            }
+            tcpTbl = tcpTbl.set(id, { ...st, recvUsed: true, inRxOpt: None, inFutOpt: None })
+            match lookupSockFault(cfg.faults, "recv:" ++ remKey) {
+              Some(err) => {
+                match st.inRxOpt {
+                  Some(rx) => rx.drop(),
+                  None => ()
+                }
+                match st.inFutOpt {
+                  Some(ft) => ft.drop(),
+                  None => ()
+                }
+                let (emptyRx, emptyTx) = Stream.new()
+                emptyTx.drop()
+                let errFut: Future<Result<Unit, SockError>> = Future.ready(Err(err))
+                resume((emptyRx, errFut))
+              },
+              None => {
+                let rxOut = match st.inRxOpt {
+                  Some(rx) => rx,
+                  None => {
+                    let (emptyRx, emptyTx) = Stream.new()
+                    emptyTx.drop()
+                    emptyRx
+                  }
+                }
+                let futOut = match st.inFutOpt {
+                  Some(ft) => ft,
+                  None => Future.ready(Ok(()))
+                }
+                resume((rxOut, futOut))
+              }
+            }
+          }
+        }
+      }
+    },
+
+    TcpSocket.getLocalAddress(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.localAddr {
+              Some(la) => resume(Ok(la)),
+              None => resume(Err(SockError.InvalidState))
+            }
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getRemoteAddress(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag != 3 {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.remoteAddr {
+              Some(ra) => resume(Ok(ra)),
+              None => resume(Err(SockError.InvalidState))
+            }
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getIsListening(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => resume(st.stateTag == 2),
+        None => resume(false)
+      }
+    },
+
+    TcpSocket.getAddressFamily(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => resume(st.family),
+        None => resume(IpAddressFamily.Ipv4)
+      }
+    },
+
+    TcpSocket.setListenBacklogSize(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else if st.stateTag == 3 || st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, backlogSize: val })
+            resume(Ok(()))
+          }
+        }
+      }
+    },
+
+    TcpSocket.getKeepAliveEnabled(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.keepAliveEnabled)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setKeepAliveEnabled(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, keepAliveEnabled: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getKeepAliveIdleTime(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.keepAliveIdleNs)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setKeepAliveIdleTime(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, keepAliveIdleNs: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getKeepAliveInterval(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.keepAliveIntervalNs)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setKeepAliveInterval(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, keepAliveIntervalNs: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getKeepAliveCount(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.keepAliveCount)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setKeepAliveCount(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0 {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, keepAliveCount: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getHopLimit(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.hopLimit)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setHopLimit(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0 || val > 255 {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, hopLimit: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getReceiveBufferSize(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.rcvBufSize)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setReceiveBufferSize(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, rcvBufSize: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.getSendBufferSize(sock) => {
+      match tcpTbl.get(unboxMockTcp(sock)) {
+        Some(st) => {
+          if st.stateTag == 4 { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.sndBufSize)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.setSendBufferSize(sock, val) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        Some(st) => {
+          if st.stateTag == 4 {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            tcpTbl = tcpTbl.set(id, { ...st, sndBufSize: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    TcpSocket.drop(sock) => {
+      let id = unboxMockTcp(sock)
+      match tcpTbl.get(id) {
+        None => (),
+        Some(st) => {
+          match st.acceptTxOpt {
+            Some(tx) => tx.drop(),
+            None => ()
+          }
+          match st.outTxOpt {
+            Some(tx) => tx.drop(),
+            None => ()
+          }
+          match st.inRxOpt {
+            Some(rx) => rx.drop(),
+            None => ()
+          }
+          match st.inFutOpt {
+            Some(ft) => ft.drop(),
+            None => ()
+          }
+          tcpTbl = tcpTbl.set(id, {
+              ...st,
+              stateTag: 4,
+              acceptTxOpt: None,
+              outTxOpt: None,
+              inRxOpt: None,
+              inFutOpt: None
+          })
+        }
+      }
+      resume(())
+    },
+
+    UdpSocket.create(family) => {
+      match lookupSockFault(cfg.faults, "udp:create") {
+        Some(err) => resume(Err(err)),
+        None => {
+          let id = allocId()
+          let (inRx, inTx) = Stream.new()
+          udpIds = udpIds.push(id)
+          udpTbl = udpTbl.set(id, {
+              family: family,
+              closed: false,
+              localAddr: None,
+              remoteAddr: None,
+              inboxRx: inRx,
+              inboxTx: inTx,
+              hopLimit: 64,
+              rcvBufSize: 65536L,
+              sndBufSize: 65536L
+          })
+          resume(Ok(MockUdpSocket(id)))
+        }
+      }
+    },
+
+    UdpSocket.bind(sock, localAddress) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.localAddr {
+              Some(_) => resume(Err(SockError.InvalidState)),
+              None => {
+                if !familyEq(st.family, socketAddrFamily(localAddress)) {
+                  resume(Err(SockError.InvalidArgument))
+                } else {
+                  let rawKey = formatSocketAddress(localAddress)
+                  match lookupSockFault2(cfg.faults, "udp:bind:" ++ rawKey, rawKey) {
+                    Some(err) => resume(Err(err)),
+                    None => {
+                      let p = socketAddrPort(localAddress)
+                      let finalAddr = if p == 0 {
+                        socketAddrWithPort(localAddress, allocPort())
+                      } else {
+                        localAddress
+                      }
+                      let finalKey = formatSocketAddress(finalAddr)
+                      if p < 0 || p > 65535 {
+                        resume(Err(SockError.InvalidArgument))
+                      } else if udpAddrInUse(finalKey) {
+                        resume(Err(SockError.AddressInUse))
+                      } else {
+                        udpTbl = udpTbl.set(id, { ...st, localAddr: Some(finalAddr) })
+                        resume(Ok(()))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    UdpSocket.connect(sock, remoteAddress) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else if !familyEq(st.family, socketAddrFamily(remoteAddress)) {
+            resume(Err(SockError.InvalidArgument))
+          } else if socketAddrPort(remoteAddress) <= 0 || isUnspecifiedIp(socketAddrIp(remoteAddress)) {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            let remKey = formatSocketAddress(remoteAddress)
+            match lookupSockFault2(cfg.faults, "udp:connect:" ++ remKey, remKey) {
+              Some(err) => resume(Err(err)),
+              None => {
+                let boundLocal = match st.localAddr {
+                  Some(la) => la,
+                  None => ephemeralLoopbackAddr(st.family, allocPort())
+                }
+                udpTbl = udpTbl.set(id, {
+                    ...st,
+                    localAddr: Some(boundLocal),
+                    remoteAddr: Some(remoteAddress)
+                })
+                resume(Ok(()))
+              }
+            }
+          }
+        }
+      }
+    },
+
+    UdpSocket.disconnect(sock) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.remoteAddr {
+              None => resume(Err(SockError.InvalidState)),
+              Some(_) => {
+                udpTbl = udpTbl.set(id, { ...st, remoteAddr: None })
+                resume(Ok(()))
+              }
+            }
+          }
+        }
+      }
+    },
+
+    UdpSocket.send(sock, data, remoteAddrOpt) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else if data.len() > 65535 {
+            resume(Err(SockError.DatagramTooLarge))
+          } else {
+            let targetRes: Result<IpSocketAddress, SockError> = match st.remoteAddr {
+              Some(connAddr) => {
+                match remoteAddrOpt {
+                  None => Ok(connAddr),
+                  Some(given) => {
+                    if socketAddressEq(given, connAddr) {
+                      Ok(connAddr)
+                    } else {
+                      Err(SockError.InvalidArgument)
+                    }
+                  }
+                }
+              },
+              None => {
+                match remoteAddrOpt {
+                  Some(given) => Ok(given),
+                  None => Err(SockError.InvalidArgument)
+                }
+              }
+            }
+            match targetRes {
+              Err(err) => resume(Err(err)),
+              Ok(targetAddr) => {
+                if !familyEq(st.family, socketAddrFamily(targetAddr)) ||
+                socketAddrPort(targetAddr) <= 0 ||
+                isUnspecifiedIp(socketAddrIp(targetAddr)) {
+                  resume(Err(SockError.InvalidArgument))
+                } else {
+                  let targetKey = formatSocketAddress(targetAddr)
+                  match lookupSockFault2(cfg.faults, "udp:" ++ targetKey, targetKey) {
+                    Some(err) => resume(Err(err)),
+                    None => {
+                      let senderLocal = match st.localAddr {
+                        Some(la) => la,
+                        None => {
+                          let ephem = ephemeralLoopbackAddr(st.family, allocPort())
+                          udpTbl = udpTbl.set(id, { ...st, localAddr: Some(ephem) })
+                          ephem
+                        }
+                      }
+                      udpDatagrams = udpDatagrams + 1
+                      match lookupPeerHandler(cfg.udpPeers, targetKey) {
+                        Some(peerFn) => {
+                          match peerFn(data) {
+                            Err(peerErr) => resume(Err(peerErr)),
+                            Ok(replyBytes) => {
+                              let _ = st.inboxTx.writeOne((replyBytes, targetAddr))
+                              resume(Ok(()))
+                            }
+                          }
+                        },
+                        None => {
+                          match findBoundUdp(st.family, targetAddr) {
+                            Some(dstSt) => {
+                              let _ = dstSt.inboxTx.writeOne((data, senderLocal))
+                              resume(Ok(()))
+                            },
+                            None => resume(Ok(()))
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    UdpSocket.receive(sock) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => resume(Err(SockError.InvalidState)),
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.localAddr {
+              None => resume(Err(SockError.InvalidState)),
+              Some(la) => {
+                let lKey = formatSocketAddress(la)
+                match lookupSockFault(cfg.faults, "udp:recv:" ++ lKey) {
+                  Some(err) => resume(Err(err)),
+                  None => {
+                    let pktRes = loop((), fn(_) => {
+                        match st.inboxRx.readOne() {
+                          None => Done(Err(SockError.InvalidState)),
+                          Some(pkt) => {
+                            match st.remoteAddr {
+                              None => Done(Ok(pkt)),
+                              Some(connAddr) => {
+                                if socketAddressEq(pkt._1, connAddr) {
+                                  Done(Ok(pkt))
+                                } else {
+                                  Next(())
+                                }
+                              }
+                            }
+                          }
+                        }
+                    })
+                    resume(pktRes)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    UdpSocket.getLocalAddress(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.localAddr {
+              Some(la) => resume(Ok(la)),
+              None => resume(Err(SockError.InvalidState))
+            }
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.getRemoteAddress(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else {
+            match st.remoteAddr {
+              Some(ra) => resume(Ok(ra)),
+              None => resume(Err(SockError.InvalidState))
+            }
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.getAddressFamily(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => resume(st.family),
+        None => resume(IpAddressFamily.Ipv4)
+      }
+    },
+
+    UdpSocket.getUnicastHopLimit(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => {
+          if st.closed { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.hopLimit)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.setUnicastHopLimit(sock, val) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0 || val > 255 {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            udpTbl = udpTbl.set(id, { ...st, hopLimit: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.getReceiveBufferSize(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => {
+          if st.closed { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.rcvBufSize)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.setReceiveBufferSize(sock, val) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            udpTbl = udpTbl.set(id, { ...st, rcvBufSize: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.getSendBufferSize(sock) => {
+      match udpTbl.get(unboxMockUdp(sock)) {
+        Some(st) => {
+          if st.closed { resume(Err(SockError.InvalidState)) } else { resume(Ok(st.sndBufSize)) }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.setSendBufferSize(sock, val) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        Some(st) => {
+          if st.closed {
+            resume(Err(SockError.InvalidState))
+          } else if val <= 0L {
+            resume(Err(SockError.InvalidArgument))
+          } else {
+            udpTbl = udpTbl.set(id, { ...st, sndBufSize: val })
+            resume(Ok(()))
+          }
+        },
+        None => resume(Err(SockError.InvalidState))
+      }
+    },
+
+    UdpSocket.drop(sock) => {
+      let id = unboxMockUdp(sock)
+      match udpTbl.get(id) {
+        None => (),
+        Some(st) => {
+          st.inboxTx.drop()
+          st.inboxRx.drop()
+          udpTbl = udpTbl.set(id, { ...st, closed: true })
+        }
+      }
+      resume(())
+    }
+  }
+
+  {
+    result: res,
+    dnsQueries: dnsQueries,
+    tcpConnections: tcpConnections,
+    udpDatagrams: udpDatagrams
+  }
+}

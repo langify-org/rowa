@@ -1,0 +1,489 @@
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+import { ctEq } from "./subtle.rowa"
+
+// packages/std/crypto/chacha20poly1305.rowa — Pure Rowa RFC 8439 ChaCha20-Poly1305 & XChaCha20-Poly1305 AEAD
+//
+// - ChaCha20 / HChaCha20 execute 20 ARX rounds in unboxed 32-bit `Int` locals with zero per-block heap allocation.
+// - Poly1305 uses 5 x 26-bit Donna limbs in signed 64-bit `Int64` (products <= 55 bits, branchless mod 2^130 - 5).
+// - `Open` always verifies the 16-byte authentication tag via `ctEq` before decrypting ciphertext.
+
+type alias PolyKey = {
+  r0: Int64,
+  r1: Int64,
+  r2: Int64,
+  r3: Int64,
+  r4: Int64,
+  s1: Int64,
+  s2: Int64,
+  s3: Int64,
+  s4: Int64,
+  p0: Int64,
+  p1: Int64,
+  p2: Int64,
+  p3: Int64
+}
+
+type alias PolyAcc = {
+  h0: Int64,
+  h1: Int64,
+  h2: Int64,
+  h3: Int64,
+  h4: Int64
+}
+
+fn rotl32(x: Int, n: Int) -> Int / {} {
+  (x << n) | (x >>> (32 - n))
+}
+
+fn readLe32(b: Bytes, off: Int) -> Int / {} {
+  b.at(off) | (b.at(off + 1) << 8) | (b.at(off + 2) << 16) | (b.at(off + 3) << 24)
+}
+
+fn readLe32U64(b: Bytes, off: Int) -> Int64 / {} {
+  b.at(off).toInt64() |
+  (b.at(off + 1).toInt64() << 8L) |
+  (b.at(off + 2).toInt64() << 16L) |
+  (b.at(off + 3).toInt64() << 24L)
+}
+
+fn runChaCha20Core(
+  in0: Int, in1: Int, in2: Int, in3: Int,
+  in4: Int, in5: Int, in6: Int, in7: Int,
+  in8: Int, in9: Int, in10: Int, in11: Int,
+  in12: Int, in13: Int, in14: Int, in15: Int
+) -> Array<Int> / {} {
+  let mut s0 = in0
+  let mut s1 = in1
+  let mut s2 = in2
+  let mut s3 = in3
+  let mut s4 = in4
+  let mut s5 = in5
+  let mut s6 = in6
+  let mut s7 = in7
+  let mut s8 = in8
+  let mut s9 = in9
+  let mut s10 = in10
+  let mut s11 = in11
+  let mut s12 = in12
+  let mut s13 = in13
+  let mut s14 = in14
+  let mut s15 = in15
+  let mut r = 0
+
+  loop((), fn(_) => {
+      if r >= 10 {
+        Done(())
+      } else {
+        // Column rounds
+        s0 = s0 + s4; s12 = rotl32(s12 ^ s0, 16)
+        s8 = s8 + s12; s4 = rotl32(s4 ^ s8, 12)
+        s0 = s0 + s4; s12 = rotl32(s12 ^ s0, 8)
+        s8 = s8 + s12; s4 = rotl32(s4 ^ s8, 7)
+
+        s1 = s1 + s5; s13 = rotl32(s13 ^ s1, 16)
+        s9 = s9 + s13; s5 = rotl32(s5 ^ s9, 12)
+        s1 = s1 + s5; s13 = rotl32(s13 ^ s1, 8)
+        s9 = s9 + s13; s5 = rotl32(s5 ^ s9, 7)
+
+        s2 = s2 + s6; s14 = rotl32(s14 ^ s2, 16)
+        s10 = s10 + s14; s6 = rotl32(s6 ^ s10, 12)
+        s2 = s2 + s6; s14 = rotl32(s14 ^ s2, 8)
+        s10 = s10 + s14; s6 = rotl32(s6 ^ s10, 7)
+
+        s3 = s3 + s7; s15 = rotl32(s15 ^ s3, 16)
+        s11 = s11 + s15; s7 = rotl32(s7 ^ s11, 12)
+        s3 = s3 + s7; s15 = rotl32(s15 ^ s3, 8)
+        s11 = s11 + s15; s7 = rotl32(s7 ^ s11, 7)
+
+        // Diagonal rounds
+        s0 = s0 + s5; s15 = rotl32(s15 ^ s0, 16)
+        s10 = s10 + s15; s5 = rotl32(s5 ^ s10, 12)
+        s0 = s0 + s5; s15 = rotl32(s15 ^ s0, 8)
+        s10 = s10 + s15; s5 = rotl32(s5 ^ s10, 7)
+
+        s1 = s1 + s6; s12 = rotl32(s12 ^ s1, 16)
+        s11 = s11 + s12; s6 = rotl32(s6 ^ s11, 12)
+        s1 = s1 + s6; s12 = rotl32(s12 ^ s1, 8)
+        s11 = s11 + s12; s6 = rotl32(s6 ^ s11, 7)
+
+        s2 = s2 + s7; s13 = rotl32(s13 ^ s2, 16)
+        s8 = s8 + s13; s7 = rotl32(s7 ^ s8, 12)
+        s2 = s2 + s7; s13 = rotl32(s13 ^ s2, 8)
+        s8 = s8 + s13; s7 = rotl32(s7 ^ s8, 7)
+
+        s3 = s3 + s4; s14 = rotl32(s14 ^ s3, 16)
+        s9 = s9 + s14; s4 = rotl32(s4 ^ s9, 12)
+        s3 = s3 + s4; s14 = rotl32(s14 ^ s3, 8)
+        s9 = s9 + s14; s4 = rotl32(s4 ^ s9, 7)
+
+        r = r + 1
+        Next(())
+      }
+  })
+
+  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15]
+}
+
+fn chacha20BlockWords(key32: Bytes, counter: Int, nonce12: Bytes) -> Array<Int> / {} {
+  let c0 = 1634760805
+  let c1 = 857760878
+  let c2 = 2036477234
+  let c3 = 1797285236
+  let k0 = readLe32(key32, 0)
+  let k1 = readLe32(key32, 4)
+  let k2 = readLe32(key32, 8)
+  let k3 = readLe32(key32, 12)
+  let k4 = readLe32(key32, 16)
+  let k5 = readLe32(key32, 20)
+  let k6 = readLe32(key32, 24)
+  let k7 = readLe32(key32, 28)
+  let n0 = readLe32(nonce12, 0)
+  let n1 = readLe32(nonce12, 4)
+  let n2 = readLe32(nonce12, 8)
+  let w = runChaCha20Core(c0, c1, c2, c3, k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2)
+  [
+    w[0] + c0, w[1] + c1, w[2] + c2, w[3] + c3,
+    w[4] + k0, w[5] + k1, w[6] + k2, w[7] + k3,
+    w[8] + k4, w[9] + k5, w[10] + k6, w[11] + k7,
+    w[12] + counter, w[13] + n0, w[14] + n1, w[15] + n2
+  ]
+}
+
+fn wordsToLeBytes(words: Array<Int>, byteCount: Int) -> Bytes / {} {
+  Bytes.tabulate(byteCount, fn(j) => {
+      let w = words[j >>> 2]
+      let shift = (j & 3) << 3
+      (w >>> shift) & 255
+  })
+}
+
+fn chacha20XorAt1(key32: Bytes, nonce12: Bytes, src: Bytes, srcLen: Int) -> Bytes / {} {
+  if srcLen == 0 {
+    Bytes.empty()
+  } else {
+    let numBlocks = (srcLen + 63) >>> 6
+    let ksBlocks = loop({ bIdx: 0, acc: [] }, fn(st) => {
+        if st.bIdx >= numBlocks {
+          Done(st.acc)
+        } else {
+          let words = chacha20BlockWords(key32, 1 + st.bIdx, nonce12)
+          Next({ bIdx: st.bIdx + 1, acc: st.acc.push(words) })
+        }
+    })
+    Bytes.tabulate(srcLen, fn(idx) => {
+        let blkWords = ksBlocks[idx >>> 6]
+        let inBlk = idx & 63
+        let w = blkWords[inBlk >>> 2]
+        let ksByte = (w >>> ((inBlk & 3) << 3)) & 255
+        src.at(idx) ^ ksByte
+    })
+  }
+}
+
+fn initPolyKey(otk32: Bytes) -> PolyKey / {} {
+  let t0 = readLe32U64(otk32, 0)
+  let t1 = readLe32U64(otk32, 4)
+  let t2 = readLe32U64(otk32, 8)
+  let t3 = readLe32U64(otk32, 12)
+
+  let r0 = t0 & 67108863L
+  let r1 = ((t0 >>> 26L) | (t1 << 6L)) & 67108611L
+  let r2 = ((t1 >>> 20L) | (t2 << 12L)) & 67092735L
+  let r3 = ((t2 >>> 14L) | (t3 << 18L)) & 66076671L
+  let r4 = (t3 >>> 8L) & 1048575L
+
+  {
+    r0: r0,
+    r1: r1,
+    r2: r2,
+    r3: r3,
+    r4: r4,
+    s1: r1 * 5L,
+    s2: r2 * 5L,
+    s3: r3 * 5L,
+    s4: r4 * 5L,
+    p0: readLe32U64(otk32, 16),
+    p1: readLe32U64(otk32, 20),
+    p2: readLe32U64(otk32, 24),
+    p3: readLe32U64(otk32, 28)
+  }
+}
+
+fn polyStepWords(pk: PolyKey, acc: PolyAcc, m0: Int64, m1: Int64, m2: Int64, m3: Int64, hibit: Int64) -> PolyAcc / {} {
+  let mask26 = 67108863L
+  let h0 = acc.h0 + (m0 & mask26)
+  let h1 = acc.h1 + (((m0 >>> 26L) | (m1 << 6L)) & mask26)
+  let h2 = acc.h2 + (((m1 >>> 20L) | (m2 << 12L)) & mask26)
+  let h3 = acc.h3 + (((m2 >>> 14L) | (m3 << 18L)) & mask26)
+  let h4 = acc.h4 + ((m3 >>> 8L) | hibit)
+
+  let d0 = h0 * pk.r0 + h1 * pk.s4 + h2 * pk.s3 + h3 * pk.s2 + h4 * pk.s1
+  let d1 = h0 * pk.r1 + h1 * pk.r0 + h2 * pk.s4 + h3 * pk.s3 + h4 * pk.s2
+  let d2 = h0 * pk.r2 + h1 * pk.r1 + h2 * pk.r0 + h3 * pk.s4 + h4 * pk.s3
+  let d3 = h0 * pk.r3 + h1 * pk.r2 + h2 * pk.r1 + h3 * pk.r0 + h4 * pk.s4
+  let d4 = h0 * pk.r4 + h1 * pk.r3 + h2 * pk.r2 + h3 * pk.r1 + h4 * pk.r0
+
+  let c0 = d0 >>> 26L
+  let r0a = d0 & mask26
+  let t1 = d1 + c0
+  let c1 = t1 >>> 26L
+  let r1a = t1 & mask26
+  let t2 = d2 + c1
+  let c2 = t2 >>> 26L
+  let r2 = t2 & mask26
+  let t3 = d3 + c2
+  let c3 = t3 >>> 26L
+  let r3 = t3 & mask26
+  let t4 = d4 + c3
+  let c4 = t4 >>> 26L
+  let r4 = t4 & mask26
+
+  let r0b = r0a + c4 * 5L
+  let c5 = r0b >>> 26L
+  {
+    h0: r0b & mask26,
+    h1: r1a + c5,
+    h2: r2,
+    h3: r3,
+    h4: r4
+  }
+}
+
+fn polyFeedFullBlocks(pk: PolyKey, acc0: PolyAcc, data: Bytes, limitOff: Int) -> PolyAcc / {} {
+  let full16Bit = 16777216L
+  loop({ off: 0, acc: acc0 }, fn(st) => {
+      if st.off + 16 > limitOff {
+        Done(st.acc)
+      } else {
+        let nextAcc = polyStepWords(
+          pk,
+          st.acc,
+          readLe32U64(data, st.off),
+          readLe32U64(data, st.off + 4),
+          readLe32U64(data, st.off + 8),
+          readLe32U64(data, st.off + 12),
+          full16Bit
+        )
+        Next({ off: st.off + 16, acc: nextAcc })
+      }
+  })
+}
+
+fn polyFeedAeadPaddedSegment(pk: PolyKey, acc0: PolyAcc, seg: Bytes) -> PolyAcc / {} {
+  let n = seg.len()
+  let fullLen = n & -16
+  let acc1 = polyFeedFullBlocks(pk, acc0, seg, fullLen)
+  if fullLen == n {
+    acc1
+  } else {
+    let tailBlk = Bytes.tabulate(16, fn(i) => if fullLen + i < n { seg.at(fullLen + i) } else { 0 })
+    polyStepWords(
+      pk,
+      acc1,
+      readLe32U64(tailBlk, 0),
+      readLe32U64(tailBlk, 4),
+      readLe32U64(tailBlk, 8),
+      readLe32U64(tailBlk, 12),
+      16777216L
+    )
+  }
+}
+
+fn polyFinalize(pk: PolyKey, acc: PolyAcc) -> Bytes / {} {
+  let mask26 = 67108863L
+  let mask32 = 4294967295L
+
+  let c1 = acc.h1 >>> 26L
+  let h1a = acc.h1 & mask26
+  let t2 = acc.h2 + c1
+  let c2 = t2 >>> 26L
+  let h2 = t2 & mask26
+  let t3 = acc.h3 + c2
+  let c3 = t3 >>> 26L
+  let h3 = t3 & mask26
+  let t4 = acc.h4 + c3
+  let c4 = t4 >>> 26L
+  let h4 = t4 & mask26
+  let t0 = acc.h0 + c4 * 5L
+  let c0 = t0 >>> 26L
+  let h0 = t0 & mask26
+  let h1 = h1a + c0
+
+  let g0t = h0 + 5L
+  let gc0 = g0t >>> 26L
+  let g0 = g0t & mask26
+  let g1t = h1 + gc0
+  let gc1 = g1t >>> 26L
+  let g1 = g1t & mask26
+  let g2t = h2 + gc1
+  let gc2 = g2t >>> 26L
+  let g2 = g2t & mask26
+  let g3t = h3 + gc2
+  let gc3 = g3t >>> 26L
+  let g3 = g3t & mask26
+  let rawG4 = h4 + gc3 - 67108864L
+
+  let sel = ((rawG4 >>> 63L) - 1L) & mask26
+  let inv = sel ^ mask26
+  let g4 = rawG4 & mask26
+
+  let fH0 = (h0 & inv) | (g0 & sel)
+  let fH1 = (h1 & inv) | (g1 & sel)
+  let fH2 = (h2 & inv) | (g2 & sel)
+  let fH3 = (h3 & inv) | (g3 & sel)
+  let fH4 = (h4 & inv) | (g4 & sel)
+
+  let w0 = (fH0 | (fH1 << 26L)) & mask32
+  let w1 = ((fH1 >>> 6L) | (fH2 << 20L)) & mask32
+  let w2 = ((fH2 >>> 12L) | (fH3 << 14L)) & mask32
+  let w3 = ((fH3 >>> 18L) | (fH4 << 8L)) & mask32
+
+  let s0 = w0 + pk.p0
+  let out0 = (s0 & mask32).toInt()
+  let s1 = w1 + pk.p1 + (s0 >>> 32L)
+  let out1 = (s1 & mask32).toInt()
+  let s2 = w2 + pk.p2 + (s1 >>> 32L)
+  let out2 = (s2 & mask32).toInt()
+  let s3 = w3 + pk.p3 + (s2 >>> 32L)
+  let out3 = (s3 & mask32).toInt()
+
+  wordsToLeBytes([out0, out1, out2, out3], 16)
+}
+
+fn computeAeadTag(otk32: Bytes, aad: Bytes, ctLen: Int, ctSrc: Bytes) -> Bytes / {} {
+  let pk = initPolyKey(otk32)
+  let zeroAcc = { h0: 0L, h1: 0L, h2: 0L, h3: 0L, h4: 0L }
+  let acc1 = polyFeedAeadPaddedSegment(pk, zeroAcc, aad)
+  let ctSlice = if ctSrc.len() == ctLen { ctSrc } else { ctSrc.slice(0, ctLen) }
+  let acc2 = polyFeedAeadPaddedSegment(pk, acc1, ctSlice)
+  let aadLen64 = aad.len().toInt64()
+  let ctLen64 = ctLen.toInt64()
+  let mask32 = 4294967295L
+  let acc3 = polyStepWords(
+    pk,
+    acc2,
+    aadLen64 & mask32,
+    (aadLen64 >>> 32L) & mask32,
+    ctLen64 & mask32,
+    (ctLen64 >>> 32L) & mask32,
+    16777216L
+  )
+  polyFinalize(pk, acc3)
+}
+
+pub fn poly1305Mac(oneTimeKey: Bytes, msg: Bytes) -> Result<Bytes, String> / {} {
+  if oneTimeKey.len() != 32 {
+    Err("Poly1305 one-time key must be 32 bytes")
+  } else {
+    let pk = initPolyKey(oneTimeKey)
+    let n = msg.len()
+    let fullLen = n & -16
+    let acc0 = { h0: 0L, h1: 0L, h2: 0L, h3: 0L, h4: 0L }
+    let acc1 = polyFeedFullBlocks(pk, acc0, msg, fullLen)
+    let acc2 = if fullLen == n {
+      acc1
+    } else {
+      let rem = n - fullLen
+      let tailBlk = Bytes.tabulate(16, fn(i) => {
+          if i < rem {
+            msg.at(fullLen + i)
+          } else if i == rem {
+            1
+          } else {
+            0
+          }
+      })
+      polyStepWords(
+        pk,
+        acc1,
+        readLe32U64(tailBlk, 0),
+        readLe32U64(tailBlk, 4),
+        readLe32U64(tailBlk, 8),
+        readLe32U64(tailBlk, 12),
+        0L
+      )
+    }
+    Ok(polyFinalize(pk, acc2))
+  }
+}
+
+pub fn hchacha20(key: Bytes, nonce16: Bytes) -> Result<Bytes, String> / {} {
+  if key.len() != 32 {
+    Err("HChaCha20 key must be 32 bytes")
+  } else if nonce16.len() != 16 {
+    Err("HChaCha20 nonce must be 16 bytes")
+  } else {
+    let w = runChaCha20Core(
+      1634760805, 857760878, 2036477234, 1797285236,
+      readLe32(key, 0), readLe32(key, 4), readLe32(key, 8), readLe32(key, 12),
+      readLe32(key, 16), readLe32(key, 20), readLe32(key, 24), readLe32(key, 28),
+      readLe32(nonce16, 0), readLe32(nonce16, 4), readLe32(nonce16, 8), readLe32(nonce16, 12)
+    )
+    Ok(wordsToLeBytes([w[0], w[1], w[2], w[3], w[12], w[13], w[14], w[15]], 32))
+  }
+}
+
+pub fn chacha20Poly1305Seal(key: Bytes, nonce12: Bytes, aad: Bytes, plaintext: Bytes) -> Result<Bytes, String> / {} {
+  if key.len() != 32 {
+    Err("ChaCha20-Poly1305 key must be 32 bytes")
+  } else if nonce12.len() != 12 {
+    Err("ChaCha20-Poly1305 nonce must be 12 bytes")
+  } else {
+    let otk = wordsToLeBytes(chacha20BlockWords(key, 0, nonce12), 32)
+    let ct = chacha20XorAt1(key, nonce12, plaintext, plaintext.len())
+    let tag = computeAeadTag(otk, aad, ct.len(), ct)
+    Ok(ct.concat(tag))
+  }
+}
+
+pub fn chacha20Poly1305Open(key: Bytes, nonce12: Bytes, aad: Bytes, ciphertextAndTag: Bytes) -> Result<Bytes, String> / {} {
+  let total = ciphertextAndTag.len()
+  if key.len() != 32 {
+    Err("ChaCha20-Poly1305 key must be 32 bytes")
+  } else if nonce12.len() != 12 {
+    Err("ChaCha20-Poly1305 nonce must be 12 bytes")
+  } else if total < 16 {
+    Err("ChaCha20-Poly1305 ciphertext shorter than 16-byte tag")
+  } else {
+    let ctLen = total - 16
+    let receivedTag = ciphertextAndTag.slice(ctLen, total)
+    let otk = wordsToLeBytes(chacha20BlockWords(key, 0, nonce12), 32)
+    let expectedTag = computeAeadTag(otk, aad, ctLen, ciphertextAndTag)
+    if !ctEq(expectedTag, receivedTag) {
+      Err("ChaCha20-Poly1305 authentication failed")
+    } else {
+      Ok(chacha20XorAt1(key, nonce12, ciphertextAndTag, ctLen))
+    }
+  }
+}
+
+fn deriveXChaChaSubkeyAndNonce(key: Bytes, nonce24: Bytes) -> Result<{ subkey: Bytes, nonce12: Bytes }, String> / {} {
+  if key.len() != 32 {
+    Err("XChaCha20-Poly1305 key must be 32 bytes")
+  } else if nonce24.len() != 24 {
+    Err("XChaCha20-Poly1305 nonce must be 24 bytes")
+  } else {
+    match hchacha20(key, nonce24.slice(0, 16)) {
+      Err(e) => Err(e),
+      Ok(subkey) => {
+        let nonce12 = Bytes.tabulate(12, fn(i) => if i < 4 { 0 } else { nonce24.at(12 + i) })
+        Ok({ subkey: subkey, nonce12: nonce12 })
+      }
+    }
+  }
+}
+
+pub fn xchacha20Poly1305Seal(key: Bytes, nonce24: Bytes, aad: Bytes, plaintext: Bytes) -> Result<Bytes, String> / {} {
+  match deriveXChaChaSubkeyAndNonce(key, nonce24) {
+    Err(e) => Err(e),
+    Ok(d) => chacha20Poly1305Seal(d.subkey, d.nonce12, aad, plaintext)
+  }
+}
+
+pub fn xchacha20Poly1305Open(key: Bytes, nonce24: Bytes, aad: Bytes, ciphertextAndTag: Bytes) -> Result<Bytes, String> / {} {
+  match deriveXChaChaSubkeyAndNonce(key, nonce24) {
+    Err(e) => Err(e),
+    Ok(d) => chacha20Poly1305Open(d.subkey, d.nonce12, aad, ciphertextAndTag)
+  }
+}

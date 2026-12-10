@@ -1,0 +1,434 @@
+import { Opt(..) } from "../../control/option.rowa"
+import { Result(..) } from "../../control/result.rowa"
+import { Step(..), loop } from "../../control/loop.rowa"
+import { ByteSeq } from "../../collections/bytes.rowa"
+import { Map } from "../../collections/map.rowa"
+import { spawnBackground } from "../../control/async.rowa"
+import { readAllBytesFromStream } from "../cli.rowa"
+import { HttpRequestSpec, HttpResponseSpec } from "../http.rowa"
+import {
+  Method,
+  Scheme,
+  ErrorCode as HttpError,
+  HeaderError,
+  Fields,
+  MockFields,
+  Request,
+  MockRequest,
+  Response,
+  MockResponse
+} from "wasi:http/types@0.3.0"
+import { Client } from "wasi:http/client@0.3.0"
+
+// packages/std/wasi/mock/http.rowa — In-Memory WASI 0.3 HTTP Resource & Client Virtualization (`wasi:http@0.3.0`)
+
+type alias MockReqState = {
+  method: Method,
+  pathWithQuery: Opt<String>,
+  scheme: Opt<Scheme>,
+  authority: Opt<String>,
+  headersId: Int,
+  contentsOpt: Opt<Stream<Int>>,
+  trailersFut: Future<Result<Opt<Fields>, HttpError>>
+}
+
+type alias MockRespState = {
+  status: Int,
+  headersId: Int,
+  contentsOpt: Opt<Stream<Int>>,
+  trailersFut: Future<Result<Opt<Fields>, HttpError>>
+}
+
+pub type alias MockHttpRun<a> = {
+  result: a,
+  requests: Array<HttpRequestSpec>
+}
+
+fn unboxMockFields(f: Borrow<Fields>) -> Int {
+  match f {
+    MockFields(id) => id
+  }
+}
+
+fn unboxMockReq(r: Borrow<Request>) -> Int {
+  match r {
+    MockRequest(id) => id
+  }
+}
+
+fn unboxMockResp(r: Borrow<Response>) -> Int {
+  match r {
+    MockResponse(id) => id
+  }
+}
+
+pub fn withMockHttp(responder, prog) {
+  let mut fieldsTbl: Map<Int, Array<(String, Bytes)>> = Map.empty()
+  let mut reqTbl: Map<Int, MockReqState> = Map.empty()
+  let mut respTbl: Map<Int, MockRespState> = Map.empty()
+  let mut nextId = 1
+  let mut recorded: Array<HttpRequestSpec> = []
+
+  let allocFields = fn(entries: Array<(String, Bytes)>) => {
+    let id = nextId
+    nextId = nextId + 1
+    fieldsTbl = fieldsTbl.set(id, entries)
+    id
+  }
+
+  let allocRespFromSpec = fn(specRaw) => {
+    let spec: HttpResponseSpec = specRaw
+    let hdrPairs = spec.headers.map(fn(kv) => (kv.0, kv.1.toBytes()))
+    let fid = allocFields(hdrPairs)
+    let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+    let bodyOpt = if spec.body.isEmpty() {
+      None
+    } else {
+      let (bRx, bTx) = Stream.new()
+      spawnBackground(fn() => {
+          let _ = bTx.writeBytes(spec.body)
+          bTx.drop()
+      })
+      Some(bRx)
+    }
+    let rid = nextId
+    nextId = nextId + 1
+    respTbl = respTbl.set(rid, {
+        status: spec.status,
+        headersId: fid,
+        contentsOpt: bodyOpt,
+        trailersFut: trRx
+    })
+    MockResponse(rid)
+  }
+
+  let res = handle {
+    prog()
+  } with {
+    Fields.create() => {
+      let emptyEntries: Array<(String, Bytes)> = []
+      resume(MockFields(allocFields(emptyEntries)))
+    },
+    Fields.fromList(entries) => {
+      resume(Ok(MockFields(allocFields(entries))))
+    },
+    Fields.get(f, name) => {
+      let target = name.toAsciiLower()
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      let out0: Array<Bytes> = []
+      let hits = loop({ i: 0, acc: out0 }, fn(st) => {
+          if st.i >= entries.len() {
+            Done(st.acc)
+          } else if entries[st.i].0.toAsciiLower() == target {
+            Next({ i: st.i + 1, acc: st.acc.push(entries[st.i].1) })
+          } else {
+            Next({ i: st.i + 1, acc: st.acc })
+          }
+      })
+      resume(hits)
+    },
+    Fields.has(f, name) => {
+      let target = name.toAsciiLower()
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      let found = loop(0, fn(i) => {
+          if i >= entries.len() {
+            Done(false)
+          } else if entries[i].0.toAsciiLower() == target {
+            Done(true)
+          } else {
+            Next(i + 1)
+          }
+      })
+      resume(found)
+    },
+    Fields.set(f, name, vals) => {
+      let fid = unboxMockFields(f)
+      let target = name.toAsciiLower()
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let kept = loop({ i: 0, acc: kept0 }, fn(st) => {
+          if st.i >= entries.len() {
+            Done(st.acc)
+          } else if entries[st.i].0.toAsciiLower() == target {
+            Next({ i: st.i + 1, acc: st.acc })
+          } else {
+            Next({ i: st.i + 1, acc: st.acc.push(entries[st.i]) })
+          }
+      })
+      let updated = loop({ i: 0, acc: kept }, fn(st) => {
+          if st.i >= vals.len() {
+            Done(st.acc)
+          } else {
+            Next({ i: st.i + 1, acc: st.acc.push((name, vals[st.i])) })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, updated)
+      resume(Ok(()))
+    },
+    Fields.delete(f, name) => {
+      let fid = unboxMockFields(f)
+      let target = name.toAsciiLower()
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let kept = loop({ i: 0, acc: kept0 }, fn(st) => {
+          if st.i >= entries.len() {
+            Done(st.acc)
+          } else if entries[st.i].0.toAsciiLower() == target {
+            Next({ i: st.i + 1, acc: st.acc })
+          } else {
+            Next({ i: st.i + 1, acc: st.acc.push(entries[st.i]) })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, kept)
+      resume(Ok(()))
+    },
+    Fields.getAndDelete(f, name) => {
+      let fid = unboxMockFields(f)
+      let target = name.toAsciiLower()
+      let entries = fieldsTbl.getOr(fid, [])
+      let kept0: Array<(String, Bytes)> = []
+      let removed0: Array<Bytes> = []
+      let split = loop({ i: 0, kept: kept0, removed: removed0 }, fn(st) => {
+          if st.i >= entries.len() {
+            Done(st)
+          } else if entries[st.i].0.toAsciiLower() == target {
+            Next({ i: st.i + 1, kept: st.kept, removed: st.removed.push(entries[st.i].1) })
+          } else {
+            Next({ i: st.i + 1, kept: st.kept.push(entries[st.i]), removed: st.removed })
+          }
+      })
+      fieldsTbl = fieldsTbl.set(fid, split.kept)
+      resume(Ok(split.removed))
+    },
+    Fields.append(f, name, val) => {
+      let fid = unboxMockFields(f)
+      let entries = fieldsTbl.getOr(fid, [])
+      fieldsTbl = fieldsTbl.set(fid, entries.push((name, val)))
+      resume(Ok(()))
+    },
+    Fields.copyAll(f) => {
+      resume(fieldsTbl.getOr(unboxMockFields(f), []))
+    },
+    Fields.clone(f) => {
+      let entries = fieldsTbl.getOr(unboxMockFields(f), [])
+      resume(MockFields(allocFields(entries)))
+    },
+    Fields.drop(_) => resume(()),
+
+    Request.new(hdrs, contentsOpt, trailersFut, _optsOpt) => {
+      let rid = nextId
+      nextId = nextId + 1
+      reqTbl = reqTbl.set(rid, {
+          method: Method.Get,
+          pathWithQuery: None,
+          scheme: None,
+          authority: None,
+          headersId: unboxMockFields(hdrs),
+          contentsOpt: contentsOpt,
+          trailersFut: trailersFut
+      })
+      let txFutRx: Future<Result<Unit, HttpError>> = Future.ready(Ok(()))
+      resume((MockRequest(rid), txFutRx))
+    },
+    Request.getMethod(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.method),
+        None => resume(Method.Get)
+      }
+    },
+    Request.setMethod(req, m) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, method: m }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getPathWithQuery(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.pathWithQuery),
+        None => resume(None)
+      }
+    },
+    Request.setPathWithQuery(req, pq) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, pathWithQuery: pq }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getScheme(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.scheme),
+        None => resume(None)
+      }
+    },
+    Request.setScheme(req, sc) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, scheme: sc }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getAuthority(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => resume(st.authority),
+        None => resume(None)
+      }
+    },
+    Request.setAuthority(req, auth) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        Some(st) => { reqTbl = reqTbl.set(rid, { ...st, authority: auth }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Request.getOptions(_) => resume(None),
+    Request.getHeaders(req) => {
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => {
+          let cloned = allocFields(fieldsTbl.getOr(st.headersId, []))
+          resume(MockFields(cloned))
+        },
+        None => {
+          let emptyEntries: Array<(String, Bytes)> = []
+          resume(MockFields(allocFields(emptyEntries)))
+        }
+      }
+    },
+    Request.consumeBody(req, resFut) => {
+      resFut.drop()
+      match reqTbl.get(unboxMockReq(req)) {
+        Some(st) => {
+          let rx = match st.contentsOpt {
+            Some(s) => s,
+            None => {
+              let (emptyRx, emptyTx) = Stream.new()
+              emptyTx.drop()
+              emptyRx
+            }
+          }
+          resume((rx, st.trailersFut))
+        },
+        None => {
+          let (emptyRx, emptyTx) = Stream.new()
+          emptyTx.drop()
+          let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+          resume((emptyRx, trRx))
+        }
+      }
+    },
+    Request.drop(_) => resume(()),
+
+    Response.new(hdrs, contentsOpt, trailersFut) => {
+      let rid = nextId
+      nextId = nextId + 1
+      respTbl = respTbl.set(rid, {
+          status: 200,
+          headersId: unboxMockFields(hdrs),
+          contentsOpt: contentsOpt,
+          trailersFut: trailersFut
+      })
+      let txFutRx: Future<Result<Unit, HttpError>> = Future.ready(Ok(()))
+      resume((MockResponse(rid), txFutRx))
+    },
+    Response.getStatusCode(resp) => {
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => resume(st.status),
+        None => resume(200)
+      }
+    },
+    Response.setStatusCode(resp, code) => {
+      let rid = unboxMockResp(resp)
+      match respTbl.get(rid) {
+        Some(st) => { respTbl = respTbl.set(rid, { ...st, status: code }) },
+        None => ()
+      }
+      resume(Ok(()))
+    },
+    Response.getHeaders(resp) => {
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => {
+          let cloned = allocFields(fieldsTbl.getOr(st.headersId, []))
+          resume(MockFields(cloned))
+        },
+        None => {
+          let emptyEntries: Array<(String, Bytes)> = []
+          resume(MockFields(allocFields(emptyEntries)))
+        }
+      }
+    },
+    Response.consumeBody(resp, resFut) => {
+      resFut.drop()
+      match respTbl.get(unboxMockResp(resp)) {
+        Some(st) => {
+          let rx = match st.contentsOpt {
+            Some(s) => s,
+            None => {
+              let (emptyRx, emptyTx) = Stream.new()
+              emptyTx.drop()
+              emptyRx
+            }
+          }
+          resume((rx, st.trailersFut))
+        },
+        None => {
+          let (emptyRx, emptyTx) = Stream.new()
+          emptyTx.drop()
+          let trRx: Future<Result<Opt<Fields>, HttpError>> = Future.ready(Ok(None))
+          resume((emptyRx, trRx))
+        }
+      }
+    },
+    Response.drop(_) => resume(()),
+
+    Client.send(req) => {
+      let rid = unboxMockReq(req)
+      match reqTbl.get(rid) {
+        None => resume(Err(HttpError.InternalError(Some("invalid mock Request handle")))),
+        Some(st) => {
+          let bodyBytes = match st.contentsOpt {
+            None => Bytes.empty(),
+            Some(bodyRx) => {
+              let seq = readAllBytesFromStream(bodyRx)
+              bodyRx.drop()
+              seq.toBytes()
+            }
+          }
+          match st.trailersFut.intoVal() {
+            Ok(Some(MockFields(tfId))) => { fieldsTbl = fieldsTbl.remove(tfId) },
+            Ok(None) => (),
+            Err(_) => ()
+          }
+          let rawHdrs = fieldsTbl.getOr(st.headersId, [])
+          let strHdrs = rawHdrs.map(fn(kv) => (kv.0, kv.1.toStr()))
+          let pq = match st.pathWithQuery {
+            Some(s) => s,
+            None => "/"
+          }
+          let reqSpec: HttpRequestSpec = {
+            method: st.method,
+            schemeOpt: st.scheme,
+            authorityOpt: st.authority,
+            pathWithQuery: pq,
+            headers: strHdrs,
+            body: bodyBytes
+          }
+          let callIdx = recorded.len()
+          recorded = recorded.push(reqSpec)
+          match responder(reqSpec, callIdx) {
+            Err(httpErr) => resume(Err(httpErr)),
+            Ok(respSpec) => resume(Ok(allocRespFromSpec(respSpec)))
+          }
+        }
+      }
+    }
+  }
+  {
+    result: res,
+    requests: recorded
+  }
+}

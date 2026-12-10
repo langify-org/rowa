@@ -5,7 +5,7 @@
   rowaLib,
 }:
 let
-  stdDir = "${sources.compilerSrc}/std";
+  stdDir = "${sources.compilerSrc}/packages/std";
 
   seedTc = rowaLib.mkToolchain {
     compilerWasm = ../bootstrap/rowac.wasm;
@@ -21,7 +21,7 @@ let
   stage1 = seedTc.build {
     name = "rowac-stage1";
     src = sources.compilerSrc;
-    entry = "src/cli.rowa";
+    entry = "packages/rowac/main.rowa";
   };
 
   stage1Tc = rowaLib.mkToolchain {
@@ -31,7 +31,7 @@ let
   stage2 = stage1Tc.build {
     name = "rowac-stage2";
     src = sources.compilerSrc;
-    entry = "src/cli.rowa";
+    entry = "packages/rowac/main.rowa";
   };
 
   stage2Tc = rowaLib.mkToolchain {
@@ -41,7 +41,7 @@ let
   stage3 = stage2Tc.build {
     name = "rowac-stage3";
     src = sources.compilerSrc;
-    entry = "src/cli.rowa";
+    entry = "packages/rowac/main.rowa";
   };
 
   # Copies, not symlinks: a WASI preopen refuses a link that leaves its directory.
@@ -72,9 +72,9 @@ let
   syncWit = pkgs.writeShellApplication {
     name = "rowa-sync-wit";
     text = ''
-      cp -f "${pkgs.wasmtime.src}/crates/wasi/src/p3/wit/deps/"*.wit std/wasi/wit/
-      cp -f "${pkgs.wasmtime.src}/crates/wasi-http/src/p3/wit/deps/http.wit" std/wasi/wit/
-      chmod 644 std/wasi/wit/*.wit
+      cp -f "${pkgs.wasmtime.src}/crates/wasi/src/p3/wit/deps/"*.wit packages/std/wasi/wit/
+      cp -f "${pkgs.wasmtime.src}/crates/wasi-http/src/p3/wit/deps/http.wit" packages/std/wasi/wit/
+      chmod 644 packages/std/wasi/wit/*.wit
     '';
   };
 in

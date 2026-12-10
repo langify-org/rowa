@@ -14,7 +14,6 @@ pkgs.writeShellApplication {
     exec wasmtime run --allow-precompiled ${rowaLib.wasmFlags} \
       -S p3=y -S inherit-env=y -S "cwd=$PWD" --dir=. --dir=/ \
       --env "ROWA_STD_DIR=''${ROWA_STD_DIR:-${defaultStd}}" \
-      --env "ROWA_EXEC_DIR=" \
       "${compilerCwasm}" "$@"
   '';
 }

@@ -33,8 +33,16 @@
             inherit (seedTc) compilerCwasm;
             defaultStd = sources.stdOnlySrc;
           };
+          rowaWasm = seedTc.build {
+            name = "rowa";
+            src = sources.rowaCliSrc;
+            entry = "packages/rowa/main.rowa";
+            deps = {
+              rowac = sources.rowacPkgSrc;
+            };
+          };
           rowa = mkRowa {
-            cliCwasm = seedTc.compilerCwasm;
+            cliCwasm = rowaLib.compileCwasm "rowa" rowaWasm;
             defaultStd = sources.stdOnlySrc;
           };
 
@@ -68,8 +76,16 @@
               ;
           };
 
+          stage2RowaWasm = stagesPkg.stage2Tc.build {
+            name = "rowa-stage2";
+            src = sources.rowaCliSrc;
+            entry = "packages/rowa/main.rowa";
+            deps = {
+              rowac = sources.rowacPkgSrc;
+            };
+          };
           stage2Rowa = mkRowa {
-            cliCwasm = stagesPkg.stage2Tc.compilerCwasm;
+            cliCwasm = rowaLib.compileCwasm "rowa-stage2" stage2RowaWasm;
             defaultStd = sources.stdOnlySrc;
           };
 
@@ -126,12 +142,12 @@
             default = {
               type = "app";
               program = lib.getExe rowa;
-              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner, test runner, HTTP server & compiler driver)";
+              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, test, serve)";
             };
             rowa = {
               type = "app";
               program = lib.getExe rowa;
-              meta.description = "Rowa developer workflow CLI (run, test, serve, check, build, compose, fmt, lsp)";
+              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, test, serve)";
             };
             rowac = {
               type = "app";
@@ -146,7 +162,7 @@
             sync-wit = {
               type = "app";
               program = lib.getExe stagesPkg.syncWit;
-              meta.description = "Synchronize std/wasi/wit/*.wit from the Nix-pinned Wasmtime P3 WIT definitions";
+              meta.description = "Synchronize packages/std/wasi/wit/*.wit from the Nix-pinned Wasmtime P3 WIT definitions";
             };
           };
 

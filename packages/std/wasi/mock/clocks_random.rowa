@@ -1,0 +1,102 @@
+import { Step(..), loop } from "../../control/loop.rowa"
+import { MonotonicClock, SystemClock } from "wasi:clocks@0.3.0"
+import { Instant } from "wasi:clocks/system-clock@0.3.0"
+import { Random, Insecure, InsecureSeed } from "wasi:random@0.3.0"
+
+// packages/std/wasi/mock/clocks_random.rowa — Virtual Monotonic/System Clocks & Seeded SplitMix64 PRNG
+
+pub type alias VirtualClockRun<a> = {
+  result: a,
+  elapsedNs: Int64,
+  nowNs: Int64
+}
+
+pub fn withVirtualClock(startMonoNs: Int64, startWallSec: Int64, prog) {
+  let mut curMono = startMonoNs
+  let nsPerSec = 1000000000L
+  let out = handle {
+    prog()
+  } with {
+    MonotonicClock.now() => resume(curMono),
+    MonotonicClock.getResolution() => resume(1L),
+    MonotonicClock.waitFor(howLong) => {
+      if howLong > 0L {
+        curMono = curMono + howLong
+      } else { () }
+      resume(())
+    },
+    MonotonicClock.waitUntil(when) => {
+      if when > curMono {
+        curMono = when
+      } else { () }
+      resume(())
+    },
+    SystemClock.now() => {
+      let delta = if curMono >= startMonoNs { curMono - startMonoNs } else { 0L }
+      let sec = startWallSec + (delta / nsPerSec)
+      let nanos = (delta % nsPerSec).toInt()
+      let inst: Instant = { seconds: sec, nanoseconds: nanos }
+      resume(inst)
+    },
+    SystemClock.getResolution() => resume(1000L)
+  }
+  {
+    result: out,
+    elapsedNs: curMono - startMonoNs,
+    nowNs: curMono
+  }
+}
+
+fn splitMix64Next(st: Int64) -> { nextState: Int64, value: Int64 } {
+  let s1 = st + -7046029254386353131L
+  let z1 = (s1 ^ (s1 >>> 30L)) * -4658895280553007687L
+  let z2 = (z1 ^ (z1 >>> 27L)) * -7723592293110705685L
+  let out = z2 ^ (z2 >>> 31L)
+  { nextState: s1, value: out }
+}
+
+pub fn withSeededRng(seed: Int64, prog) {
+  let mut rngState = seed
+  let nextU64 = fn() => {
+    let step = splitMix64Next(rngState)
+    rngState = step.nextState
+    step.value
+  }
+  let genBytes = fn(maxLen: Int64) => {
+    let count = if maxLen <= 0L {
+      0
+    } else if maxLen > 65536L {
+      65536
+    } else {
+      maxLen.toInt()
+    }
+    let arr0: Array<Int> = []
+    let raw = loop({ i: 0, word: 0L, rem: 0, acc: arr0 }, fn(st) => {
+        if st.i >= count {
+          Done(st.acc)
+        } else {
+          let w = if st.rem == 0 { nextU64() } else { st.word }
+          let r = if st.rem == 0 { 8 } else { st.rem }
+          let byteVal = (w & 255L).toInt()
+          Next({
+              i: st.i + 1,
+              word: w >>> 8L,
+              rem: r - 1,
+              acc: st.acc.push(byteVal)
+          })
+        }
+    })
+    Bytes.fromArray(raw)
+  }
+  let seed0 = splitMix64Next(seed)
+  let seed1 = splitMix64Next(seed0.nextState)
+  handle {
+    prog()
+  } with {
+    Random.getRandomBytes(n) => resume(genBytes(n)),
+    Random.getRandomU64() => resume(nextU64()),
+    Insecure.getInsecureRandomBytes(n) => resume(genBytes(n)),
+    Insecure.getInsecureRandomU64() => resume(nextU64()),
+    InsecureSeed.getInsecureSeed() => resume((seed0.value, seed1.value))
+  }
+}

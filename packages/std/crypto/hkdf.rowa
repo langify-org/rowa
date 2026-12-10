@@ -1,0 +1,52 @@
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+import { hmacSha256, hmacSha256Chunks } from "./hmac.rowa"
+
+// packages/std/crypto/hkdf.rowa — Pure Rowa RFC 5869 HKDF-SHA256 (Extract & Expand)
+
+pub fn hkdfExtractSha256(salt: Bytes, ikm: Bytes) -> Bytes / {} {
+  let effectiveSalt = if salt.isEmpty() {
+    Bytes.tabulate(32, fn(_) => 0)
+  } else {
+    salt
+  }
+  hmacSha256(effectiveSalt, ikm)
+}
+
+pub fn hkdfExpandSha256(prk: Bytes, info: Bytes, outLen: Int) -> Result<Bytes, String> / {} {
+  if prk.len() < 32 {
+    Err("HKDF-Expand PRK must be at least 32 bytes")
+  } else if outLen < 0 {
+    Err("HKDF-Expand output length must be non-negative")
+  } else if outLen > 8160 {
+    Err("HKDF-Expand output length exceeds RFC 5869 limit (8160 bytes)")
+  } else if outLen == 0 {
+    Ok(Bytes.empty())
+  } else {
+    let blocksNeeded = (outLen + 31) / 32
+    let blocks = loop({ ctr: 1, prev: Bytes.empty(), acc: [] }, fn(st) => {
+        if st.ctr > blocksNeeded {
+          Done(st.acc)
+        } else {
+          let ctrByte = Bytes.one(st.ctr)
+          let chunks = if st.ctr == 1 {
+            [info, ctrByte]
+          } else {
+            [st.prev, info, ctrByte]
+          }
+          let ti = hmacSha256Chunks(prk, chunks)
+          Next({ ctr: st.ctr + 1, prev: ti, acc: st.acc.push(ti) })
+        }
+    })
+    Ok(Bytes.tabulate(outLen, fn(idx) => {
+          let blkIdx = idx >>> 5
+          let byteIdx = idx & 31
+          blocks[blkIdx].at(byteIdx)
+    }))
+  }
+}
+
+pub fn hkdfSha256(salt: Bytes, ikm: Bytes, info: Bytes, outLen: Int) -> Result<Bytes, String> / {} {
+  let prk = hkdfExtractSha256(salt, ikm)
+  hkdfExpandSha256(prk, info, outLen)
+}

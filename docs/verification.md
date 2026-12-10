@@ -75,17 +75,17 @@ Lowers Core IR constructs into kernel syntax with zero gap assumptions and pins 
 
 Passes in `Boundary.UntrustedVerifiedPass` cannot silently slip ill-typed expressions, non-exhaustive matches, skolem leaks, uncaptured local-cell accesses, Rank-2 region escapes, or non-linear `spawn` handler crossings past Core IR validation.
 
-- **Row-polymorphic type and effect inferencer** (`rowTypeAndEffectInferencer`: `src/infer/`): Unification, trait resolution, and pattern exhaustiveness inference
-- **Core IR lowering and slack elimination** (`coreLoweringAndSlackStripper`: `src/core/lower.rowa`): Trait desugaring, slack row-variable stripping, and `CMask` insertion
+- **Row-polymorphic type and effect inferencer** (`rowTypeAndEffectInferencer`: `packages/rowac/infer/`): Unification, trait resolution, and pattern exhaustiveness inference
+- **Core IR lowering and slack elimination** (`coreLoweringAndSlackStripper`: `packages/rowac/core/lower.rowa`): Trait desugaring, slack row-variable stripping, and `CMask` insertion
 
 ### Components Inside the TCB
 
 `Boundary.TrustedComponent` enumerates the five components that remain trusted and their non-proof mitigations.
 
 - **Surface intent and declaration tables** (`surfaceIntentAndDecls`): Parsing, construction of `fns`, `enums`, `effects`, and `traits` tables, and faithfulness of `PrimOp` typing rules to language intent
-- **Core JSON bridge** (`coreJsonBridge`): 1:1 serialization and deserialization between `src/core/lower.rowa` and `proof/Bridge.lean`
+- **Core JSON bridge** (`coreJsonBridge`): 1:1 serialization and deserialization between `packages/rowac/core/lower.rowa` and `proof/Bridge.lean`
 - **Lowering to kernel syntax** (`kernelLowering`): Faithfulness of `proof/Check/Lower/` when translating `DumpExpr` into `AnnotatedExpr`
-- **Wasm codegen backend** (`coreToWasmBackend`): Inlining/handler specialization, selective CPS, and WasmGC / Component ABI emission in `src/codegen/` (mitigated by Differential Conformance)
+- **Wasm codegen backend** (`coreToWasmBackend`): Inlining/handler specialization, selective CPS, and WasmGC / Component ABI emission in `packages/rowac/codegen/` (mitigated by Differential Conformance)
 - **Foundational execution engines** (`foundationalEngines`): The Lean 4 kernel (guarded by zero-forbidden-token checks), Wasmtime WASI 0.3 runtime, and Nix build sandbox
 
 ### Explicit Non-Claims

@@ -3,28 +3,28 @@ world "wasi:cli/command@0.3.0"
 import { Opt(..), Result(..), Fail, Map, isDigit, range, tryResult } from "std"
 import { println, eprintln, readFile, collectFilesWithExt } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
-import { Diag } from "../../src/diag.rowa"
-import { collectPatBoundVars, Program, Expr(..), HandlerClause(..) } from "../../src/frontend/syntax.rowa"
-import { parseProgramAt } from "../../src/frontend/parser.rowa"
-import { allStdIntrinsicNames } from "../../src/infer/engine.rowa"
 import {
+  Diag,
+  Fs,
   normalizePath,
   witDepsDirForStd,
   loadWasiWitRegistry,
   loadAndInferEntryWithStd,
-  Fs
-} from "../../src/wit/loader.rowa"
-import { lowerToCore, coreProgramToJson } from "../../src/core/lower.rowa"
-import { compileProgramToWasm } from "../../src/codegen/emit.rowa"
-import { composeComponentBytes } from "../../src/codegen/compose.rowa"
-import { compileComponentToWasm } from "../../src/codegen/world.rowa"
-import { formatRowaSource } from "../../src/tools/fmt.rowa"
+  composeComponentBytes,
+  formatRowaSource
+} from "rowac"
+import { collectPatBoundVars, Program, Expr(..), HandlerClause(..) } from "rowac/frontend/syntax"
+import { parseProgramAt } from "rowac/frontend/parser"
+import { allStdIntrinsicNames } from "rowac/infer/engine"
+import { lowerToCore, coreProgramToJson } from "rowac/core/lower"
+import { compileProgramToWasm } from "rowac/codegen/emit"
+import { compileComponentToWasm } from "rowac/codegen/world"
 import {
   HostExec,
   inferComponentWasiCaps,
   scheduleComponentRun,
   scheduleComponentServe
-} from "../../src/tools/runner.rowa"
+} from "rowa"
 
 // tests/compiler/soundness.rowa — In-Memory Effect-Mocked Compiler Soundness & Negative Verification Suite
 //
@@ -79,7 +79,7 @@ fn checkVirtualFiles(
   let cache = withOverlay(base, files)
   handle {
     handle {
-      let _ = loadAndInferEntryWithStd("std", entry)
+      let _ = loadAndInferEntryWithStd("packages/std", entry)
       Ok(())
     } with {
       Fs.tryReadFile(p) => resume(lookupVirtual(cache, p)),
@@ -98,7 +98,7 @@ fn buildVirtualFiles(
   let cache = withOverlay(base, files)
   handle {
     handle {
-      let res = loadAndInferEntryWithStd("std", entry)
+      let res = loadAndInferEntryWithStd("packages/std", entry)
       let cprog = lowerToCore(res.linked)
       let bytes = match res.worldOpt {
         Some(w) => compileComponentToWasm(res.witReg, w, cprog),
@@ -380,7 +380,7 @@ fn verifyHostExecCapabilityPlanner(base: Map<String, Result<String, String>>) ->
   let preComposeCaps = inferComponentWasiCaps("rnd_consumer", rndConsumerWasm).orFail()
   let composedRndRes = handle {
     let reg = handle {
-      loadWasiWitRegistry("std")
+      loadWasiWitRegistry("packages/std")
     } with {
       Fs.tryReadFile(p) => resume(lookupVirtual(base, p)),
       Fs.tryWriteBytes(_, _) => resume(Ok(()))
@@ -480,7 +480,7 @@ fn verifyDeepBlockSpineCompilation(base: Map<String, Result<String, String>>) ->
   let cache = withOverlay(base, [("deep_spine.rowa", src)])
   let res = handle {
     handle {
-      let loaded = loadAndInferEntryWithStd("std", "deep_spine.rowa")
+      let loaded = loadAndInferEntryWithStd("packages/std", "deep_spine.rowa")
       let cprog = lowerToCore(loaded.linked)
       let coreJsonText = `${coreProgramToJson(cprog)}`
       let wasmBytes = compileProgramToWasm(cprog)
@@ -503,7 +503,7 @@ fn verifyDeepBlockSpineCompilation(base: Map<String, Result<String, String>>) ->
 }
 
 fn runAllCompilerSoundnessChecks() -> Unit {
-  let loaded = loadBaseCache("std")
+  let loaded = loadBaseCache("packages/std")
   let base = loaded.cache
   verifyStdIntrinsicSingleUse(loaded.stdFiles, base)
 
@@ -898,7 +898,7 @@ fn runAllCompilerSoundnessChecks() -> Unit {
   ])
   let extRes = handle {
     handle {
-      let _ = loadAndInferEntryWithStd("std:/vdeps", "consumer.rowa")
+      let _ = loadAndInferEntryWithStd("packages/std:/vdeps", "consumer.rowa")
       Ok(())
     } with {
       Fs.tryReadFile(p) => resume(lookupVirtual(extFiles, p)),

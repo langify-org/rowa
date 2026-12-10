@@ -2,7 +2,7 @@
 
 > 日本語: [`stdlib.ja.md`](./stdlib.ja.md) | Root Philosophy: [`../PHILOSOPHY.md`](../PHILOSOPHY.md) | Tooling: [`tooling.md`](./tooling.md)
 
-Defines the strict-minimal admission criteria, unidirectional layering, and core invariants of `std/`.
+Defines the strict-minimal admission criteria, unidirectional layering, and core invariants of `packages/std/` (`"std"`).
 
 ## Invariant Core
 
@@ -35,8 +35,8 @@ Admits only bit-frozen foundational algorithms and thin 1:1 bindings to vendored
 
 Organizes `std/` as an acyclic hierarchy where adding standard modules imposes zero cost on programs that do not import them.
 
-- Enforces the strict unidirectional DAG `trait -> prim / control -> collections -> encoding / crypto -> wasi` with zero upward back-references.
-- Re-exports only universal primitives, control combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
+- Enforces the strict unidirectional DAG `trait -> control -> prim -> collections -> encoding -> crypto -> wasi` with zero upward back-references.
+- Re-exports only universal primitives, control and structured-concurrency combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
 
 ## Public Module Entrypoints
 
@@ -51,10 +51,10 @@ Organizes `std/` as an acyclic hierarchy where adding standard modules imposes z
 | `"std/crypto/hmac"` | RFC 2104 HMAC-SHA256 (`hmacSha256`, `verifyHmacSha256`) |
 | `"std/crypto/hkdf"` | RFC 5869 HKDF-SHA256 (`hkdfExtractSha256`, `hkdfExpandSha256`, `hkdfSha256`) |
 | `"std/crypto/chacha20poly1305"` | RFC 8439 ChaCha20-Poly1305 and XChaCha20-Poly1305 AEAD |
-| `"std/wasi"` | Core WASI 0.3 host capabilities (`cli`, `clocks`, `random`, `fs`, `async`) |
+| `"std/wasi"` | Core WASI 0.3 host capabilities (`cli`, `clocks`, `random`, `fs`) |
 | `"std/wasi/http"` | WASI 0.3 HTTP client, server, and streaming body helpers |
 | `"std/wasi/sockets"` | WASI 0.3 IPv4/IPv6 addressing, DNS resolution, and TCP/UDP helpers |
-| `"std/wasi/mock"` / `"std/wasi/mock_sockets"` | Zero-authority pure effect handlers and fault-injection harnesses for WASI 0.3 |
+| `"std/wasi/mock"` | Zero-authority pure effect handlers and fault-injection harnesses for WASI 0.3 (also importable per domain via `"std/wasi/mock/{clocks_random,cli_fs,http,sockets}"`) |
 
 ## Evolving Surface
 

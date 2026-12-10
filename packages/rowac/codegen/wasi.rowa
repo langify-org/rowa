@@ -1,0 +1,1263 @@
+import { Opt(..), Step(..), loop, repeat, range, max, runSt, refNew, refGet, refSet, ByteSeq, Map } from "std"
+import { fail, Span } from "../diag.rowa"
+import { TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
+import { PrimOp(..), CoreExpr(..), CoreClause(..), CoreFnDecl, CoreProgram, closeTy, closeRow, tyKey, rowKey, zipSubstTyMap, zipSubstRowMap, primOpName } from "../core/ir.rowa"
+import { specializeCoreBody } from "../core/lower.rowa"
+import { LowRtOp(..) } from "./ir.rowa"
+import { insUnreachable, insDrop, insI32Const, insI32Eqz, insI32Eq, insI32Ne, insI32GeS, insI32Add, insI32And, insI32Or, insI32Shl, insI32ShrU, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefNullAny, insRefNullType, insRefIsNull, insI32Load, insI32Store, insCall, insReturnCall, insCallRef, insRefFunc, insStructNew, insStructGet, insStructSet, insArrayGetU, insArrayLen, insRefCastNonNull, insRefCastNull, insRefI31, insIfElse, insBlock, insLoop, insBr, insBrIf, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
+import { canonWitResEffectName, WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
+import { FlatScalar(..), flatScalarToValType, CanonRecordField, CanonVariantCase, CanonTy(..), canonTySize, canonTyAlign, canonTyFlat, resolveWitFuncCanon, WitTypeLookupEntry, CanonFuncSig, UsedWitImportItem(..), UsedStreamSpec, UsedFutureSpec, ExportedWitFuncSpec, ExportedWitIfaceSpec, ComponentBuildSpec } from "./component.rowa"
+import { byteArrTypeIdx, ArrayLayout, EnumLayout, ClosureLayout, EvOpLayout, EvStructLayout, PendingMonoFn, AsyncRtFuncs, StreamU8RtHelpers, StreamRtHelpers, FutureRtHelpers, HostStreamImportBundle, HostFutureImportBundle, CompRtInfo, CGState, addRecDef, internFuncSig, declareRefFunc, allocFuncIdx, putCompiledFunc, getRefLayout, getRecordLayout, getEnumLayout, getClosureLayout, ensureAsyncGcTypes, ensureIdKClosure, toValType, boxToAnyRef, unboxFromAnyRef, FnCG, allocTempLocal, extractFutureElemTy, newDummyFnSt, emitInvokeKCont } from "./layout.rowa"
+import { putCompiledFnSt, ensureAsyncRtFuncs, emitSuspendOnWaitable, emitPopStreamHead, emitCurrFiberIdCode, getStreamU8RtHelpers } from "./runtime.rowa"
+import { CanonVarCaseLayout, emitUnboxNominalHandle, emitCanonStoreAt, emitCanonLoadAt, emitCanonLowerIntoFlatSlots, emitCanonLiftFromFlatSlots } from "./abi.rowa"
+
+// packages/rowac/codegen/wasi.rowa — Polymorphic Channel Dispatch, WIT Host Closures & Component Reachability
+
+pub fn getStreamRtHelpers(cg: CGState, elemRowaTy0: Ty) -> StreamRtHelpers {
+  let elemRowaTy = closeTy(elemRowaTy0)
+  let key = tyKey(elemRowaTy)
+  match refGet(cg.streamRtCache).get(key) {
+    Some(cached) => cached,
+    None => {
+      let ar = ensureAsyncRtFuncs(cg)
+      let tys = ensureAsyncGcTypes(cg)
+      let snIdx = tys.streamNodeIdx
+      let sqIdx = tys.streamQueueIdx
+      let streamRowaTy = TEnum("Stream", [elemRowaTy])
+      let wrtRowaTy = TEnum("StreamWriter", [elemRowaTy])
+      let optRowaTy = TEnum("Opt", [elemRowaTy])
+      let streamLay = getEnumLayout(cg, "Stream", [elemRowaTy])
+      let wrtLay = getEnumLayout(cg, "StreamWriter", [elemRowaTy])
+      let sHandleSub = streamLay.ctors[0].subIdx
+      let sLocalSub = streamLay.ctors[1].subIdx
+      let wHandleSub = wrtLay.ctors[0].subIdx
+      let wLocalSub = wrtLay.ctors[1].subIdx
+      let pairRow = RExtend("_0", streamRowaTy, RExtend("_1", wrtRowaTy, REmpty))
+      let pairLay = getRecordLayout(cg, pairRow)
+      let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+      let kVt = VTRefNull(kLay.closBaseIdx)
+      let sVt = toValType(cg, streamRowaTy)
+      let wVt = toValType(cg, wrtRowaTy)
+
+      let newF = allocFuncIdx(cg)
+      let readOneCpsF = allocFuncIdx(cg)
+      let writeOneCpsF = allocFuncIdx(cg)
+      let dropRF = allocFuncIdx(cg)
+      let dropWCpsF = allocFuncIdx(cg)
+      let dropWSyncF = allocFuncIdx(cg)
+      let built: StreamRtHelpers = {
+        newFuncIdx: newF,
+        readOneCpsFuncIdx: readOneCpsF,
+        writeOneCpsFuncIdx: writeOneCpsF,
+        dropRFuncIdx: dropRF,
+        dropWCpsFuncIdx: dropWCpsF,
+        dropWSyncFuncIdx: dropWSyncF
+      }
+      refSet(cg.streamRtCache, refGet(cg.streamRtCache).set(key, built))
+
+      let hostBundleOpt: Opt<{ rt: CompRtInfo, bundle: HostStreamImportBundle }> = match refGet(cg.compRtOpt) {
+        None => None,
+        Some(rt) => {
+          match rt.hostStreams.get(key) {
+            Some(b) => Some({ rt: rt, bundle: b }),
+            None => {
+              if key == tyKey(TInt) {
+                match rt.hostStreamU8 {
+                  Some(hs) => Some({
+                      rt: rt,
+                      bundle: {
+                        elemCanonOpt: Some(CU8),
+                        newImp: Some(hs.newImp),
+                        readImp: Some(hs.readImp),
+                        writeImp: Some(hs.writeImp),
+                        dropRImp: Some(hs.dropRImp),
+                        dropWImp: Some(hs.dropWImp)
+                      }
+                  }),
+                  None => None
+                }
+              } else {
+                None
+              }
+            }
+          }
+        }
+      }
+
+      // 1. `streamNew<T>()`
+      let fnStNew = newDummyFnSt(0)
+      let qLocNew = allocTempLocal(fnStNew, VTRefNull(sqIdx))
+      putCompiledFunc(cg, newF, {
+          typeIdx: internFuncSig(cg, [], [VTRefNull(pairLay.structIdx)]),
+          locals: refGet(fnStNew.extraLocals),
+          code: ByteSeq.concatAll([
+              insCall(ar.streamQueueNewIdx), insLocalSet(qLocNew),
+              insI32Const(1), insLocalGet(qLocNew), insStructNew(sLocalSub),
+              insI32Const(1), insLocalGet(qLocNew), insStructNew(wLocalSub),
+              insStructNew(pairLay.structIdx)
+          ])
+      })
+
+      // 2. `streamDropR<T>(s)`
+      let hostDropR = match hostBundleOpt {
+        Some(hb) => {
+          match hb.bundle.dropRImp {
+            Some(impDropR) => ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(sHandleSub), insStructGet(sHandleSub, 1), insCall(impDropR), insI32Const(0)]),
+            None => insUnreachable()
+          }
+        },
+        None => insUnreachable()
+      }
+      putCompiledFunc(cg, dropRF, {
+          typeIdx: internFuncSig(cg, [sVt], [VTI32]),
+          locals: [],
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(streamLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(
+                BTVal(VTI32),
+                hostDropR,
+                Some(ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(sLocalSub), insStructGet(sLocalSub, 1), insReturnCall(ar.streamCloseRIdx)]))
+              )
+          ])
+      })
+
+      // 3. `streamDropW$cps<T>(w, k)` & `streamDropWSync<T>(w)`
+      let fnStDW = newDummyFnSt(2)
+      let hostDropW = match hostBundleOpt {
+        Some(hb) => {
+          match hb.bundle.dropWImp {
+            Some(impDropW) => ByteSeq.concatAll([
+                insLocalGet(0), insRefCastNonNull(wHandleSub), insStructGet(wHandleSub, 1), insCall(impDropW),
+                emitInvokeKCont(cg, fnStDW, insLocalGet(1), insI32Const(0).concat(insRefI31()))
+            ]),
+            None => insUnreachable()
+          }
+        },
+        None => insUnreachable()
+      }
+      putCompiledFunc(cg, dropWCpsF, {
+          typeIdx: internFuncSig(cg, [wVt, kVt], [VTAnyRef]),
+          locals: refGet(fnStDW.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(wrtLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(
+                BTVal(VTAnyRef),
+                hostDropW,
+                Some(ByteSeq.concatAll([
+                      insLocalGet(0), insRefCastNonNull(wLocalSub), insStructGet(wLocalSub, 1),
+                      insLocalGet(1),
+                      insReturnCall(ar.streamCloseWCpsIdx)
+                ]))
+              )
+          ])
+      })
+      putCompiledFunc(cg, dropWSyncF, {
+          typeIdx: internFuncSig(cg, [wVt], [VTI32]),
+          locals: [],
+          code: ByteSeq.concatAll([insLocalGet(0), ensureIdKClosure(cg), insCall(dropWCpsF), insDrop(), insI32Const(0)])
+      })
+
+      // 4. `streamWriteOne$cps<T>(w, elem, k) -> anyref`
+      let fnStWO = newDummyFnSt(3)
+      let qLocWO = allocTempLocal(fnStWO, VTRefNull(sqIdx))
+      let hostWriteOne = match hostBundleOpt {
+        None => insUnreachable(),
+        Some(hb) => {
+          match hb.bundle.writeImp {
+            None => insUnreachable(),
+            Some(impWrite) => {
+              let nIdx = hb.rt.waitNodeTypeIdx
+              let onWriteF = allocFuncIdx(cg)
+              declareRefFunc(cg, onWriteF)
+              let fnStOn = newDummyFnSt(3)
+              putCompiledFnSt(
+                cg,
+                onWriteF,
+                hb.rt.waitHandlerSigIdx,
+                fnStOn,
+                ByteSeq.concatAll([
+                    insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(hb.rt.wJoinIdx),
+                    emitInvokeKCont(
+                      cg,
+                      fnStOn,
+                      insLocalGet(0).concat(insStructGet(nIdx, 5)),
+                      ByteSeq.concatAll([insLocalGet(2), insI32Const(4), insI32ShrU(), insI32Const(0), insI32Ne(), insRefI31()])
+                    )
+                ])
+              )
+              let txLoc = allocTempLocal(fnStWO, VTI32)
+              let valPtrLoc = allocTempLocal(fnStWO, VTI32)
+              let rcLoc = allocTempLocal(fnStWO, VTI32)
+              let sz = match hb.bundle.elemCanonOpt { Some(eCt) => max(4, canonTySize(eCt)), None => 4 }
+              let al = match hb.bundle.elemCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
+              let storeVal = match hb.bundle.elemCanonOpt {
+                Some(eCt) => emitCanonStoreAt(cg, fnStWO, hb.rt, eCt, elemRowaTy, valPtrLoc, 0, insLocalGet(1)),
+                None => ByteSeq.empty()
+              }
+              ByteSeq.concatAll([
+                  insLocalGet(0), insRefCastNonNull(wHandleSub), insStructGet(wHandleSub, 1), insLocalSet(txLoc),
+                  insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(hb.rt.reallocIdx), insLocalSet(valPtrLoc),
+                  storeVal,
+                  insLocalGet(txLoc), insLocalGet(valPtrLoc), insI32Const(1), insCall(impWrite), insLocalSet(rcLoc),
+                  insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
+                  insIfElse(
+                    BTVal(VTAnyRef),
+                    emitSuspendOnWaitable(hb.rt, insLocalGet(txLoc), onWriteF, insLocalGet(valPtrLoc), insI32Const(0), insI32Const(1), insLocalGet(2), 2, fnStWO),
+                    Some(emitInvokeKCont(cg, fnStWO, insLocalGet(2), ByteSeq.concatAll([insLocalGet(rcLoc), insI32Const(4), insI32ShrU(), insI32Const(0), insI32Ne(), insRefI31()])))
+                  )
+              ])
+            }
+          }
+        }
+      }
+      let localWriteOne = ByteSeq.concatAll([
+          insLocalGet(0), insRefCastNonNull(wLocalSub), insStructGet(wLocalSub, 1), insLocalTee(qLocWO),
+          insStructGet(sqIdx, 2), insI32Const(0), insI32Ne(),
+          insIfElse(
+            BTVal(VTAnyRef),
+            emitInvokeKCont(cg, fnStWO, insLocalGet(2), insI32Const(0).concat(insRefI31())),
+            Some(ByteSeq.concatAll([
+                  insLocalGet(qLocWO),
+                  insI32Const(0), insI32Const(0), insLocalGet(1), boxToAnyRef(cg, elemRowaTy), insRefNullType(snIdx), insStructNew(snIdx),
+                  insLocalGet(2),
+                  insI32Const(1), insRefI31(),
+                  insReturnCall(ar.streamPushWakeCpsIdx)
+            ]))
+          )
+      ])
+      putCompiledFunc(cg, writeOneCpsF, {
+          typeIdx: internFuncSig(cg, [wVt, toValType(cg, elemRowaTy), kVt], [VTAnyRef]),
+          locals: refGet(fnStWO.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(wrtLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(BTVal(VTAnyRef), hostWriteOne, Some(localWriteOne))
+          ])
+      })
+
+      // 5. `streamReadOne$cps<T>(s, k) -> anyref`
+      let optLay = getEnumLayout(cg, "Opt", [elemRowaTy])
+      let noneIdx = optLay.ctors.findIdx(fn(c) => c.ctor == "None")
+      let someIdx = optLay.ctors.findIdx(fn(c) => c.ctor == "Some")
+      let noneSubIdx = optLay.ctors[noneIdx].subIdx
+      let someSubIdx = optLay.ctors[someIdx].subIdx
+      let curRefIdx = getRefLayout(cg, TInt)
+
+      let wakeOneSub = addRecDef(cg, STStructSubFinal([kLay.closBaseIdx], [
+            { vt: VTRefNonNull(kLay.codeSigIdx), isMut: false },
+            { vt: sVt, isMut: false },
+            { vt: kVt, isMut: false }
+      ]))
+      let onWakeOneF = allocFuncIdx(cg)
+      declareRefFunc(cg, onWakeOneF)
+      let fnStW1 = newDummyFnSt(2)
+      let w1EnvLoc = allocTempLocal(fnStW1, VTRefNull(wakeOneSub))
+      putCompiledFunc(cg, onWakeOneF, {
+          typeIdx: kLay.codeSigIdx,
+          locals: refGet(fnStW1.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insRefCastNonNull(wakeOneSub), insLocalTee(w1EnvLoc),
+              insStructGet(wakeOneSub, 1),
+              insLocalGet(w1EnvLoc), insStructGet(wakeOneSub, 2),
+              insReturnCall(readOneCpsF)
+          ])
+      })
+
+      let fnStRO = newDummyFnSt(2)
+      let hostReadOne = match hostBundleOpt {
+        None => insUnreachable(),
+        Some(hb) => {
+          match hb.bundle.readImp {
+            None => insUnreachable(),
+            Some(impRead) => {
+              let nIdx = hb.rt.waitNodeTypeIdx
+              let decF = allocFuncIdx(cg)
+              let fnStDec = newDummyFnSt(2)
+              let liftVal = match hb.bundle.elemCanonOpt {
+                Some(eCt) => emitCanonLoadAt(cg, fnStDec, hb.rt, eCt, elemRowaTy, 0, 0),
+                None => insI32Const(0)
+              }
+              putCompiledFunc(cg, decF, {
+                  typeIdx: internFuncSig(cg, [VTI32, VTI32], [toValType(cg, optRowaTy)]),
+                  locals: refGet(fnStDec.extraLocals),
+                  code: ByteSeq.concatAll([
+                      insLocalGet(1), insI32Const(4), insI32ShrU(), insI32Eqz(),
+                      insIfElse(
+                        BTVal(toValType(cg, optRowaTy)),
+                        ByteSeq.concatAll([insI32Const(noneIdx), insStructNew(noneSubIdx)]),
+                        Some(ByteSeq.concatAll([insI32Const(someIdx), liftVal, insStructNew(someSubIdx)]))
+                      )
+                  ])
+              })
+              let onReadF = allocFuncIdx(cg)
+              declareRefFunc(cg, onReadF)
+              let fnStOn = newDummyFnSt(3)
+              putCompiledFnSt(
+                cg,
+                onReadF,
+                hb.rt.waitHandlerSigIdx,
+                fnStOn,
+                ByteSeq.concatAll([
+                    insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(hb.rt.wJoinIdx),
+                    insLocalGet(0), insStructGet(nIdx, 3),
+                    insLocalGet(2), insI32Const(15), insI32And(),
+                    insI32Store(0),
+                    emitInvokeKCont(
+                      cg,
+                      fnStOn,
+                      insLocalGet(0).concat(insStructGet(nIdx, 5)),
+                      ByteSeq.concatAll([insLocalGet(0), insStructGet(nIdx, 2), insLocalGet(2), insCall(decF)])
+                    )
+                ])
+              )
+              let hObjLoc = allocTempLocal(fnStRO, VTRefNull(sHandleSub))
+              let eofRefLoc = allocTempLocal(fnStRO, VTRefNull(curRefIdx))
+              let eofPtrLoc = allocTempLocal(fnStRO, VTI32)
+              let rxLoc = allocTempLocal(fnStRO, VTI32)
+              let retPtrLoc = allocTempLocal(fnStRO, VTI32)
+              let rcLoc = allocTempLocal(fnStRO, VTI32)
+              let sz = match hb.bundle.elemCanonOpt { Some(eCt) => max(4, canonTySize(eCt)), None => 4 }
+              let al = match hb.bundle.elemCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
+              ByteSeq.concatAll([
+                  insLocalGet(0), insRefCastNonNull(sHandleSub), insLocalTee(hObjLoc),
+                  insStructGet(sHandleSub, 1), insLocalSet(rxLoc),
+                  insLocalGet(hObjLoc), insStructGet(sHandleSub, 2), insLocalTee(eofRefLoc),
+                  insStructGet(curRefIdx, 0), insLocalTee(eofPtrLoc),
+                  insI32Eqz(),
+                  insIfElse(
+                    BTEmpty,
+                    ByteSeq.concatAll([
+                        insI32Const(0), insI32Const(0), insI32Const(4), insI32Const(4), insCall(hb.rt.reallocIdx), insLocalTee(eofPtrLoc),
+                        insI32Const(0), insI32Store(0),
+                        insLocalGet(eofRefLoc), insLocalGet(eofPtrLoc), insStructSet(curRefIdx, 0)
+                    ]),
+                    None
+                  ),
+                  insLocalGet(eofPtrLoc), insI32Load(0), insI32Const(0), insI32Ne(),
+                  insIfElse(
+                    BTVal(VTAnyRef),
+                    emitInvokeKCont(cg, fnStRO, insLocalGet(1), ByteSeq.concatAll([insI32Const(noneIdx), insStructNew(noneSubIdx)])),
+                    Some(ByteSeq.concatAll([
+                          insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(hb.rt.reallocIdx), insLocalSet(retPtrLoc),
+                          insLocalGet(rxLoc), insLocalGet(retPtrLoc), insI32Const(1), insCall(impRead), insLocalSet(rcLoc),
+                          insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
+                          insIfElse(
+                            BTVal(VTAnyRef),
+                            emitSuspendOnWaitable(hb.rt, insLocalGet(rxLoc), onReadF, insLocalGet(retPtrLoc), insLocalGet(eofPtrLoc), insI32Const(1), insLocalGet(1), 1, fnStRO),
+                            Some(ByteSeq.concatAll([
+                                  insLocalGet(eofPtrLoc), insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Store(0),
+                                  emitInvokeKCont(cg, fnStRO, insLocalGet(1), ByteSeq.concatAll([insLocalGet(retPtrLoc), insLocalGet(rcLoc), insCall(decF)]))
+                            ]))
+                          )
+                    ]))
+                  )
+              ])
+            }
+          }
+        }
+      }
+
+      let qLocRO = allocTempLocal(fnStRO, VTRefNull(sqIdx))
+      let headLocRO = allocTempLocal(fnStRO, VTRefNull(snIdx))
+      let byteSliceKindBranch = if key == tyKey(TInt) {
+        let bsLoc = allocTempLocal(fnStRO, VTRefNull(byteArrTypeIdx()))
+        let offLoc = allocTempLocal(fnStRO, VTI32)
+        let bLoc = allocTempLocal(fnStRO, VTI32)
+        ByteSeq.concatAll([
+            insLocalGet(headLocRO), insStructGet(snIdx, 2), insRefCastNonNull(byteArrTypeIdx()), insLocalSet(bsLoc),
+            insLocalGet(headLocRO), insStructGet(snIdx, 1), insLocalSet(offLoc),
+            insLocalGet(bsLoc), insLocalGet(offLoc), insArrayGetU(byteArrTypeIdx()), insLocalSet(bLoc),
+            insLocalGet(offLoc), insI32Const(1), insI32Add(),
+            insLocalGet(bsLoc), insArrayLen(), insI32GeS(),
+            insIfElse(
+              BTEmpty,
+              emitPopStreamHead(sqIdx, snIdx, qLocRO, headLocRO),
+              Some(ByteSeq.concatAll([insLocalGet(headLocRO), insLocalGet(offLoc), insI32Const(1), insI32Add(), insStructSet(snIdx, 1)]))
+            ),
+            emitInvokeKCont(cg, fnStRO, insLocalGet(1), ByteSeq.concatAll([insI32Const(someIdx), insLocalGet(bLoc), insStructNew(someSubIdx)]))
+        ])
+      } else {
+        insUnreachable()
+      }
+
+      let localReadOne = ByteSeq.concatAll([
+          insLocalGet(0), insRefCastNonNull(sLocalSub), insStructGet(sLocalSub, 1), insLocalTee(qLocRO),
+          insStructGet(sqIdx, 0), insLocalTee(headLocRO), insRefIsNull(),
+          insIfElse(
+            BTVal(VTAnyRef),
+            ByteSeq.concatAll([
+                insLocalGet(qLocRO), insStructGet(sqIdx, 2), insI32Const(0), insI32Ne(),
+                insIfElse(
+                  BTVal(VTAnyRef),
+                  emitInvokeKCont(cg, fnStRO, insLocalGet(1), ByteSeq.concatAll([insI32Const(noneIdx), insStructNew(noneSubIdx)])),
+                  Some(ByteSeq.concatAll([
+                        insLocalGet(qLocRO),
+                        insRefFunc(onWakeOneF), insLocalGet(0), insLocalGet(1), insStructNew(wakeOneSub),
+                        insStructSet(sqIdx, 3),
+                        insLocalGet(qLocRO), emitCurrFiberIdCode(cg), insStructSet(sqIdx, 4),
+                        insRefNullAny()
+                  ]))
+                )
+            ]),
+            Some(ByteSeq.concatAll([
+                  insLocalGet(headLocRO), insStructGet(snIdx, 0), insI32Eqz(),
+                  insIfElse(
+                    BTVal(VTAnyRef),
+                    ByteSeq.concatAll([
+                        emitPopStreamHead(sqIdx, snIdx, qLocRO, headLocRO),
+                        emitInvokeKCont(
+                          cg,
+                          fnStRO,
+                          insLocalGet(1),
+                          ByteSeq.concatAll([
+                              insI32Const(someIdx),
+                              insLocalGet(headLocRO), insStructGet(snIdx, 2), unboxFromAnyRef(cg, elemRowaTy),
+                              insStructNew(someSubIdx)
+                          ])
+                        )
+                    ]),
+                    Some(byteSliceKindBranch)
+                  )
+            ]))
+          )
+      ])
+      putCompiledFunc(cg, readOneCpsF, {
+          typeIdx: internFuncSig(cg, [sVt, kVt], [VTAnyRef]),
+          locals: refGet(fnStRO.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(streamLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(BTVal(VTAnyRef), hostReadOne, Some(localReadOne))
+          ])
+      })
+
+      built
+    }
+  }
+}
+
+// On-demand unified `Future<T>` runtime functions (`new`, `await$cps`, `write$cps`, `dropR`, `dropW`)!
+pub fn getFutureRtHelpers(cg: CGState, elemRowaTy0: Ty) -> FutureRtHelpers {
+  let elemRowaTy = closeTy(elemRowaTy0)
+  let key = tyKey(elemRowaTy)
+  match refGet(cg.futRtCache).get(key) {
+    Some(cached) => cached,
+    None => {
+      let ar = ensureAsyncRtFuncs(cg)
+      let tys = ensureAsyncGcTypes(cg)
+      let cIdx = tys.taskCellIdx
+      let futRowaTy = TEnum("Future", [elemRowaTy])
+      let wrtRowaTy = TEnum("FutureWriter", [elemRowaTy])
+      let futLay = getEnumLayout(cg, "Future", [elemRowaTy])
+      let wrtLay = getEnumLayout(cg, "FutureWriter", [elemRowaTy])
+      let fHandleSub = futLay.ctors[0].subIdx
+      let fLocalSub = futLay.ctors[1].subIdx
+      let wHandleSub = wrtLay.ctors[0].subIdx
+      let wLocalSub = wrtLay.ctors[1].subIdx
+      let pairRow = RExtend("_0", futRowaTy, RExtend("_1", wrtRowaTy, REmpty))
+      let pairLay = getRecordLayout(cg, pairRow)
+      let kLay = getClosureLayout(cg, [TVar(-2)], TVar(-1), REmpty)
+      let kVt = VTRefNull(kLay.closBaseIdx)
+      let fVt = toValType(cg, futRowaTy)
+      let wVt = toValType(cg, wrtRowaTy)
+
+      let newF = allocFuncIdx(cg)
+      let awaitCpsF = allocFuncIdx(cg)
+      let writeCpsF = allocFuncIdx(cg)
+      let dropRF = allocFuncIdx(cg)
+      let dropWF = allocFuncIdx(cg)
+      let built: FutureRtHelpers = {
+        newFuncIdx: newF,
+        awaitCpsFuncIdx: awaitCpsF,
+        writeCpsFuncIdx: writeCpsF,
+        dropRFuncIdx: dropRF,
+        dropWFuncIdx: dropWF
+      }
+      refSet(cg.futRtCache, refGet(cg.futRtCache).set(key, built))
+
+      let hostBundleOpt: Opt<{ rt: CompRtInfo, bundle: HostFutureImportBundle }> = match refGet(cg.compRtOpt) {
+        None => None,
+        Some(rt) => {
+          match rt.hostFutures.get(key) {
+            Some(b) => Some({ rt: rt, bundle: b }),
+            None => None
+          }
+        }
+      }
+
+      // 1. `futureNew<T>()` (always allocates WasmGC `$TaskCell`!)
+      let fnStNew = newDummyFnSt(0)
+      let cellLocNew = allocTempLocal(fnStNew, VTRefNull(cIdx))
+      putCompiledFunc(cg, newF, {
+          typeIdx: internFuncSig(cg, [], [VTRefNull(pairLay.structIdx)]),
+          locals: refGet(fnStNew.extraLocals),
+          code: ByteSeq.concatAll([
+              insCall(ar.futCellNewIdx), insLocalSet(cellLocNew),
+              insI32Const(1), insLocalGet(cellLocNew), insStructNew(fLocalSub),
+              insI32Const(1), insLocalGet(cellLocNew), insStructNew(wLocalSub),
+              insStructNew(pairLay.structIdx)
+          ])
+      })
+
+      // 2. `futureDropR<T>(f)`
+      let hostDropR = match hostBundleOpt {
+        Some(hb) => {
+          match hb.bundle.dropRImp {
+            Some(impDropR) => ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(fHandleSub), insStructGet(fHandleSub, 1), insCall(impDropR), insI32Const(0)]),
+            None => insUnreachable()
+          }
+        },
+        None => insUnreachable()
+      }
+      putCompiledFunc(cg, dropRF, {
+          typeIdx: internFuncSig(cg, [fVt], [VTI32]),
+          locals: [],
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(futLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(
+                BTVal(VTI32),
+                hostDropR,
+                Some(ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(fLocalSub), insStructGet(fLocalSub, 1), insReturnCall(ar.futCloseRIdx)]))
+              )
+          ])
+      })
+
+      // 3. `futureDropW<T>(w)`
+      let hostDropW = match hostBundleOpt {
+        Some(hb) => {
+          match hb.bundle.dropWImp {
+            Some(impDropW) => ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(wHandleSub), insStructGet(wHandleSub, 1), insCall(impDropW), insI32Const(0)]),
+            None => insUnreachable()
+          }
+        },
+        None => insUnreachable()
+      }
+      putCompiledFunc(cg, dropWF, {
+          typeIdx: internFuncSig(cg, [wVt], [VTI32]),
+          locals: [],
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(wrtLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(
+                BTVal(VTI32),
+                hostDropW,
+                Some(ByteSeq.concatAll([insLocalGet(0), insRefCastNonNull(wLocalSub), insStructGet(wLocalSub, 1), insReturnCall(ar.futCloseWIdx)]))
+              )
+          ])
+      })
+
+      // 4. `futureWrite$cps<T>(w, val, k) -> anyref`
+      let fnStW = newDummyFnSt(3)
+      let hostWrite = match hostBundleOpt {
+        None => insUnreachable(),
+        Some(hb) => {
+          match hb.bundle.writeImp {
+            None => insUnreachable(),
+            Some(impWrite) => {
+              let nIdx = hb.rt.waitNodeTypeIdx
+              let onWriteF = allocFuncIdx(cg)
+              declareRefFunc(cg, onWriteF)
+              let fnStOn = newDummyFnSt(3)
+              putCompiledFnSt(
+                cg,
+                onWriteF,
+                hb.rt.waitHandlerSigIdx,
+                fnStOn,
+                ByteSeq.concatAll([
+                    insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(hb.rt.wJoinIdx),
+                    emitInvokeKCont(
+                      cg,
+                      fnStOn,
+                      insLocalGet(0).concat(insStructGet(nIdx, 5)),
+                      ByteSeq.concatAll([insLocalGet(2), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])
+                    )
+                ])
+              )
+              let txLoc = allocTempLocal(fnStW, VTI32)
+              let valPtrLoc = allocTempLocal(fnStW, VTI32)
+              let rcLoc = allocTempLocal(fnStW, VTI32)
+              let sz = match hb.bundle.elemCanonOpt { Some(eCt) => max(4, canonTySize(eCt)), None => 4 }
+              let al = match hb.bundle.elemCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
+              let storeVal = match hb.bundle.elemCanonOpt {
+                Some(eCt) => emitCanonStoreAt(cg, fnStW, hb.rt, eCt, elemRowaTy, valPtrLoc, 0, insLocalGet(1)),
+                None => ByteSeq.empty()
+              }
+              ByteSeq.concatAll([
+                  insLocalGet(0), insRefCastNonNull(wHandleSub), insStructGet(wHandleSub, 1), insLocalSet(txLoc),
+                  insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(hb.rt.reallocIdx), insLocalSet(valPtrLoc),
+                  storeVal,
+                  insLocalGet(txLoc), insLocalGet(valPtrLoc), insCall(impWrite), insLocalSet(rcLoc),
+                  insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
+                  insIfElse(
+                    BTVal(VTAnyRef),
+                    emitSuspendOnWaitable(hb.rt, insLocalGet(txLoc), onWriteF, insLocalGet(valPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(2), 4, fnStW),
+                    Some(emitInvokeKCont(cg, fnStW, insLocalGet(2), ByteSeq.concatAll([insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Eqz(), insRefI31()])))
+                  )
+              ])
+            }
+          }
+        }
+      }
+      let localWrite = ByteSeq.concatAll([
+          insLocalGet(0), insRefCastNonNull(wLocalSub), insStructGet(wLocalSub, 1),
+          insLocalGet(1), boxToAnyRef(cg, elemRowaTy),
+          insLocalGet(2),
+          insReturnCall(ar.futWriteCpsIdx)
+      ])
+      putCompiledFunc(cg, writeCpsF, {
+          typeIdx: internFuncSig(cg, [wVt, toValType(cg, elemRowaTy), kVt], [VTAnyRef]),
+          locals: refGet(fnStW.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(wrtLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(BTVal(VTAnyRef), hostWrite, Some(localWrite))
+          ])
+      })
+
+      // 5. `futureAwait$cps<T>(f, k) -> anyref`
+      let fnStA = newDummyFnSt(2)
+      let hostAwait = match hostBundleOpt {
+        None => insUnreachable(),
+        Some(hb) => {
+          match hb.bundle.readImp {
+            None => insUnreachable(),
+            Some(impRead) => {
+              let nIdx = hb.rt.waitNodeTypeIdx
+              let onReadF = allocFuncIdx(cg)
+              declareRefFunc(cg, onReadF)
+              let fnStOn = newDummyFnSt(3)
+              let ptrLocOn = allocTempLocal(fnStOn, VTI32)
+              let liftOn = match hb.bundle.elemCanonOpt {
+                Some(eCt) => emitCanonLoadAt(cg, fnStOn, hb.rt, eCt, elemRowaTy, ptrLocOn, 0).concat(boxToAnyRef(cg, elemRowaTy)),
+                None => insI32Const(0).concat(insRefI31())
+              }
+              putCompiledFnSt(
+                cg,
+                onReadF,
+                hb.rt.waitHandlerSigIdx,
+                fnStOn,
+                ByteSeq.concatAll([
+                    insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(hb.rt.wJoinIdx),
+                    insLocalGet(0), insStructGet(nIdx, 2), insLocalSet(ptrLocOn),
+                    emitInvokeKCont(cg, fnStOn, insLocalGet(0).concat(insStructGet(nIdx, 5)), liftOn)
+                ])
+              )
+              let rxLoc = allocTempLocal(fnStA, VTI32)
+              let retPtrLoc = allocTempLocal(fnStA, VTI32)
+              let rcLoc = allocTempLocal(fnStA, VTI32)
+              let sz = match hb.bundle.elemCanonOpt { Some(eCt) => max(4, canonTySize(eCt)), None => 4 }
+              let al = match hb.bundle.elemCanonOpt { Some(eCt) => canonTyAlign(eCt), None => 4 }
+              let liftSync = match hb.bundle.elemCanonOpt {
+                Some(eCt) => emitCanonLoadAt(cg, fnStA, hb.rt, eCt, elemRowaTy, retPtrLoc, 0).concat(boxToAnyRef(cg, elemRowaTy)),
+                None => insI32Const(0).concat(insRefI31())
+              }
+              ByteSeq.concatAll([
+                  insLocalGet(0), insRefCastNonNull(fHandleSub), insStructGet(fHandleSub, 1), insLocalSet(rxLoc),
+                  insI32Const(0), insI32Const(0), insI32Const(al), insI32Const(sz), insCall(hb.rt.reallocIdx), insLocalSet(retPtrLoc),
+                  insLocalGet(rxLoc), insLocalGet(retPtrLoc), insCall(impRead), insLocalSet(rcLoc),
+                  insLocalGet(rcLoc), insI32Const(-1), insI32Eq(),
+                  insIfElse(
+                    BTVal(VTAnyRef),
+                    emitSuspendOnWaitable(hb.rt, insLocalGet(rxLoc), onReadF, insLocalGet(retPtrLoc), insI32Const(0), insI32Const(0), insLocalGet(1), 3, fnStA),
+                    Some(emitInvokeKCont(cg, fnStA, insLocalGet(1), liftSync))
+                  )
+              ])
+            }
+          }
+        }
+      }
+      let localAwait = ByteSeq.concatAll([
+          insLocalGet(0), insRefCastNonNull(fLocalSub), insStructGet(fLocalSub, 1),
+          insLocalGet(1),
+          insReturnCall(ar.taskAwaitCpsIdx)
+      ])
+      putCompiledFunc(cg, awaitCpsF, {
+          typeIdx: internFuncSig(cg, [fVt, kVt], [VTAnyRef]),
+          locals: refGet(fnStA.extraLocals),
+          code: ByteSeq.concatAll([
+              insLocalGet(0), insStructGet(futLay.baseTypeIdx, 0), insI32Eqz(),
+              insIfElse(BTVal(VTAnyRef), hostAwait, Some(localAwait))
+          ])
+      })
+
+      built
+    }
+  }
+}
+
+// --- Lazy Component Boundary Bridges (`__StreamLocal` / `__FutureLocal` -> Host Handle `i32`) ---
+
+pub fn emitCompConcurrencyPrim(
+  cg: CGState,
+  inTail: Bool,
+  op: PrimOp,
+  argCodes: Array<ByteSeq>,
+  arg0Ty: Ty,
+  resTy: Ty
+) -> ByteSeq {
+  let callOp = fn(fIdx: Int) => if inTail { insReturnCall(fIdx) } else { insCall(fIdx) }
+  match op {
+    PStreamNew => {
+      let elTy = closeTy(extractFutureElemTy(resTy))
+      if tyKey(elTy) == tyKey(TInt) {
+        callOp(getStreamU8RtHelpers(cg).newFuncIdx)
+      } else {
+        callOp(getStreamRtHelpers(cg, elTy).newFuncIdx)
+      }
+    },
+    PStreamDropR => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      if tyKey(elTy) == tyKey(TInt) {
+        argCodes[0].concat(callOp(getStreamU8RtHelpers(cg).dropRFuncIdx))
+      } else {
+        argCodes[0].concat(callOp(getStreamRtHelpers(cg, elTy).dropRFuncIdx))
+      }
+    },
+    PStreamDropW => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      if tyKey(elTy) == tyKey(TInt) {
+        argCodes[0].concat(callOp(getStreamU8RtHelpers(cg).dropWSyncFuncIdx))
+      } else {
+        argCodes[0].concat(callOp(getStreamRtHelpers(cg, elTy).dropWSyncFuncIdx))
+      }
+    },
+    PFutureNew => {
+      let elTy = closeTy(extractFutureElemTy(resTy))
+      callOp(getFutureRtHelpers(cg, elTy).newFuncIdx)
+    },
+    PFutureDropR => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      argCodes[0].concat(callOp(getFutureRtHelpers(cg, elTy).dropRFuncIdx))
+    },
+    PFutureDropW => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      argCodes[0].concat(callOp(getFutureRtHelpers(cg, elTy).dropWFuncIdx))
+    },
+    _ => fail(`codegen internal error: unlowered CPS concurrency prim '${primOpName(op)}' reached emitCompConcurrencyPrim`)
+  }
+}
+
+pub fn emitCompConcurrencyRt(
+  cg: CGState,
+  inTail: Bool,
+  op: LowRtOp,
+  argCodes: Array<ByteSeq>,
+  arg0Ty: Ty,
+  resTy: Ty
+) -> ByteSeq {
+  let _ = resTy
+  let callOp = fn(fIdx: Int) => if inTail { insReturnCall(fIdx) } else { insCall(fIdx) }
+  match op {
+    LStreamReadBytesCps => {
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(getStreamU8RtHelpers(cg).readCpsFuncIdx)])
+    },
+    LStreamWriteBytesCps => {
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(getStreamU8RtHelpers(cg).writeCpsFuncIdx)])
+    },
+    LStreamReadOneCps => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(getStreamRtHelpers(cg, elTy).readOneCpsFuncIdx)])
+    },
+    LStreamWriteOneCps => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(getStreamRtHelpers(cg, elTy).writeOneCpsFuncIdx)])
+    },
+    LStreamDropWCps => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      let fIdx = if tyKey(elTy) == tyKey(TInt) {
+        getStreamU8RtHelpers(cg).dropWCpsFuncIdx
+      } else {
+        getStreamRtHelpers(cg, elTy).dropWCpsFuncIdx
+      }
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(fIdx)])
+    },
+    LFutureAwaitCps => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      ByteSeq.concatAll([argCodes[0], argCodes[1], callOp(getFutureRtHelpers(cg, elTy).awaitCpsFuncIdx)])
+    },
+    LFutureWriteCps => {
+      let elTy = closeTy(extractFutureElemTy(arg0Ty))
+      ByteSeq.concatAll([argCodes[0], argCodes[1], argCodes[2], callOp(getFutureRtHelpers(cg, elTy).writeCpsFuncIdx)])
+    },
+    _ => fail("codegen internal error: unexpected LowRtOp in emitCompConcurrencyRt")
+  }
+}
+
+pub fn emitWitHostOpClosure(
+  cg: CGState,
+  rt: CompRtInfo,
+  effName: String,
+  opInfo: TEffectOpInfo,
+  opLay: EvOpLayout,
+  witImpOpt: Opt<{ item: UsedWitImportItem, coreFuncIdx: Int }>,
+  reg: WitRegistry
+) -> ByteSeq {
+  let closSubIdx = addRecDef(cg, STStructSubFinal([opLay.closLayout.closBaseIdx], [{ vt: VTRefNonNull(opLay.closLayout.codeSigIdx), isMut: false }]))
+  let wrapFuncIdx = allocFuncIdx(cg)
+  declareRefFunc(cg, wrapFuncIdx)
+
+  let isDeepEff = cg.deepEffs.contains(effName)
+  let nParams = opInfo.paramTys.len()
+
+  match witImpOpt {
+    None => {
+      // Unreachable operation on a partially-used WIT interface/resource!
+      putCompiledFunc(cg, wrapFuncIdx, {
+          typeIdx: opLay.closLayout.codeSigIdx,
+          locals: [],
+          code: insUnreachable()
+      })
+    },
+    Some(hit) => {
+      let coreHostIdx = hit.coreFuncIdx
+      match hit.item {
+        UWIResDrop(_, _, _) => {
+          let fnSt = newDummyFnSt(1 + nParams + (if isDeepEff { 1 } else { 0 }))
+          let unboxCall = ByteSeq.concatAll([
+              emitUnboxNominalHandle(cg, opInfo.paramTys[0], insLocalGet(1)),
+              insCall(coreHostIdx)
+          ])
+          let code = if isDeepEff {
+            unboxCall.concat(emitInvokeKCont(cg, fnSt, insLocalGet(1 + nParams), insI32Const(0).concat(insRefI31())))
+          } else {
+            unboxCall.concat(insI32Const(0))
+          }
+          putCompiledFunc(cg, wrapFuncIdx, {
+              typeIdx: opLay.closLayout.codeSigIdx,
+              locals: refGet(fnSt.extraLocals),
+              code: code
+          })
+        },
+        UWIFunc(ifc, wf, _) => {
+          let cSig = resolveWitFuncCanon(reg, ifc, wf, true)
+          let fnSt = newDummyFnSt(1 + nParams + (if isDeepEff { 1 } else { 0 }))
+
+          // 1. Lower arguments (either into indirect `argsPtr` or flat scalar slots!)
+          let mut lowerArgsCode = ByteSeq.empty()
+          let mut pushCoreCallArgs = ByteSeq.empty()
+          if cSig.indirectParams {
+            let argsPtrLoc = allocTempLocal(fnSt, VTI32)
+            lowerArgsCode = ByteSeq.concatAll([
+                insI32Const(0), insI32Const(0), insI32Const(cSig.indirectParamsAlign), insI32Const(cSig.indirectParamsSize),
+                insCall(rt.reallocIdx), insLocalSet(argsPtrLoc)
+            ])
+            range(0, nParams, fn(pi) => {
+                lowerArgsCode =
+                lowerArgsCode.concat(
+                  emitCanonStoreAt(cg, fnSt, rt, cSig.paramTys[pi], closeTy(opInfo.paramTys[pi]), argsPtrLoc, cSig.indirectParamOffsets[pi], insLocalGet(1 + pi))
+                )
+            })
+            pushCoreCallArgs = insLocalGet(argsPtrLoc)
+          } else {
+            let flatSlots = cSig.flatParams.map(fn(fs) => {
+                { loc: allocTempLocal(fnSt, flatScalarToValType(fs)), fs: fs }
+            })
+            let mut curSlot = 0
+            range(0, nParams, fn(pi) => {
+                lowerArgsCode =
+                lowerArgsCode.concat(
+                  emitCanonLowerIntoFlatSlots(cg, fnSt, rt, cSig.paramTys[pi], closeTy(opInfo.paramTys[pi]), insLocalGet(1 + pi), flatSlots, curSlot)
+                )
+                curSlot = curSlot + canonTyFlat(cSig.paramTys[pi]).len()
+            })
+            pushCoreCallArgs = flatSlots.fold(ByteSeq.empty(), fn(acc, sl) => acc.concat(insLocalGet(sl.loc)))
+          }
+
+          let retPtrLoc = if cSig.usesRetPtr { allocTempLocal(fnSt, VTI32) } else { 0 }
+          if cSig.usesRetPtr {
+            lowerArgsCode = ByteSeq.concatAll([
+                lowerArgsCode,
+                insI32Const(0), insI32Const(0), insI32Const(cSig.retPtrAlign), insI32Const(cSig.retPtrSize),
+                insCall(rt.reallocIdx), insLocalSet(retPtrLoc)
+            ])
+            pushCoreCallArgs = pushCoreCallArgs.concat(insLocalGet(retPtrLoc))
+          } else { () }
+
+          let closedRetTy = closeTy(opInfo.retTy)
+
+          if wf.isAsync {
+            // `canon lower ... async`!
+            let onSubF = allocFuncIdx(cg)
+            declareRefFunc(cg, onSubF)
+            let nIdx = rt.waitNodeTypeIdx
+            let fnStSub = newDummyFnSt(3)
+            let subPtrLoc = allocTempLocal(fnStSub, VTI32)
+            let liftSubBoxed = match cSig.retOpt {
+              Some(rCt) => emitCanonLoadAt(cg, fnStSub, rt, rCt, closedRetTy, subPtrLoc, 0).concat(boxToAnyRef(cg, closedRetTy)),
+              None => insI32Const(0).concat(insRefI31())
+            }
+            // Note: only complete when `code == 2` (`Status::Returned`); if `code == 1` (`Started`), re-insert node and keep waiting!
+            let onSubCode = ByteSeq.concatAll([
+                insLocalGet(2), insI32Const(2), insI32Ne(),
+                insIfElse(
+                  BTVal(VTAnyRef),
+                  ByteSeq.concatAll([
+                      insLocalGet(0),
+                      insGlobalGet(1), insRefCastNull(nIdx),
+                      insStructSet(nIdx, 6),
+                      insLocalGet(0), insGlobalSet(1),
+                      insRefNullAny()
+                  ]),
+                  Some(ByteSeq.concatAll([
+                        insLocalGet(0), insStructGet(nIdx, 0), insI32Const(0), insCall(rt.wJoinIdx),
+                        insLocalGet(0), insStructGet(nIdx, 0), insCall(rt.subtaskDropIdx),
+                        insLocalGet(0), insStructGet(nIdx, 2), insLocalSet(subPtrLoc),
+                        emitInvokeKCont(cg, fnStSub, insLocalGet(0).concat(insStructGet(nIdx, 5)), liftSubBoxed)
+                  ]))
+                )
+            ])
+            putCompiledFunc(cg, onSubF, { typeIdx: rt.waitHandlerSigIdx, locals: refGet(fnStSub.extraLocals), code: onSubCode })
+
+            let kParamLoc = 1 + nParams
+            let rcLoc = allocTempLocal(fnSt, VTI32)
+            let liftSyncBoxed = match cSig.retOpt {
+              Some(rCt) => emitCanonLoadAt(cg, fnSt, rt, rCt, closedRetTy, retPtrLoc, 0).concat(boxToAnyRef(cg, closedRetTy)),
+              None => insI32Const(0).concat(insRefI31())
+            }
+            let ptrForNode = if cSig.usesRetPtr { insLocalGet(retPtrLoc) } else { insI32Const(0) }
+            let asyncWrapCode = ByteSeq.concatAll([
+                lowerArgsCode,
+                pushCoreCallArgs,
+                insCall(coreHostIdx),
+                insLocalSet(rcLoc),
+                insLocalGet(rcLoc), insI32Const(15), insI32And(), insI32Const(2), insI32Eq(),
+                insIfElse(
+                  BTVal(VTAnyRef),
+                  emitInvokeKCont(cg, fnSt, insLocalGet(kParamLoc), liftSyncBoxed),
+                  Some(emitSuspendOnWaitable(
+                      rt,
+                      ByteSeq.concatAll([insLocalGet(rcLoc), insI32Const(4), insI32ShrU()]),
+                      onSubF,
+                      ptrForNode,
+                      insI32Const(0),
+                      insI32Const(0),
+                      insLocalGet(kParamLoc),
+                      0,
+                      fnSt
+                  ))
+                )
+            ])
+            putCompiledFunc(cg, wrapFuncIdx, {
+                typeIdx: opLay.closLayout.codeSigIdx,
+                locals: refGet(fnSt.extraLocals),
+                code: asyncWrapCode
+            })
+          } else {
+            // Synchronous `canon lower`!
+            let callAndLift = match cSig.retOpt {
+              None => ByteSeq.concatAll([pushCoreCallArgs, insCall(coreHostIdx), insI32Const(0)]),
+              Some(rCt) => {
+                if cSig.usesRetPtr {
+                  ByteSeq.concatAll([
+                      pushCoreCallArgs,
+                      insCall(coreHostIdx),
+                      emitCanonLoadAt(cg, fnSt, rt, rCt, closedRetTy, retPtrLoc, 0)
+                  ])
+                } else {
+                  let rFs = cSig.flatResults[0]
+                  let rSlotLoc = allocTempLocal(fnSt, flatScalarToValType(rFs))
+                  ByteSeq.concatAll([
+                      pushCoreCallArgs,
+                      insCall(coreHostIdx),
+                      insLocalSet(rSlotLoc),
+                      emitCanonLiftFromFlatSlots(cg, fnSt, rt, rCt, closedRetTy, [{ loc: rSlotLoc, fs: rFs }], 0)
+                  ])
+                }
+              }
+            }
+            let fullSyncCode = if isDeepEff {
+              let kParamLoc = 1 + nParams
+              ByteSeq.concatAll([
+                  lowerArgsCode,
+                  emitInvokeKCont(cg, fnSt, insLocalGet(kParamLoc), callAndLift.concat(boxToAnyRef(cg, closedRetTy)))
+              ])
+            } else {
+              lowerArgsCode.concat(callAndLift)
+            }
+            putCompiledFunc(cg, wrapFuncIdx, {
+                typeIdx: opLay.closLayout.codeSigIdx,
+                locals: refGet(fnSt.extraLocals),
+                code: fullSyncCode
+            })
+          }
+        }
+      }
+    }
+  }
+  insRefFunc(wrapFuncIdx).concat(insStructNew(closSubIdx))
+}
+
+// Emit shared async callback dispatcher `$dispatch_async_cb(ev: i32, w: i32, code: i32) -> i32`
+pub fn emitAsyncCallbackDispatcher(cg: CGState, rt: CompRtInfo, cbHostSigIdx: Int) -> Int {
+  let cbFuncIdx = allocFuncIdx(cg)
+  let nIdx = rt.waitNodeTypeIdx
+  let nVt = VTRefNull(nIdx)
+  // params: 0=ev, 1=w, 2=code; locals: 3=prev, 4=cur, 5=matched, 6=nextTmp
+  let loopBody = ByteSeq.concatAll([
+      insLocalGet(4), insRefIsNull(), insBrIf(1),
+      insLocalGet(4), insStructGet(nIdx, 0), insLocalGet(1), insI32Eq(),
+      insIfElse(
+        BTEmpty,
+        ByteSeq.concatAll([
+            insLocalGet(4), insStructGet(nIdx, 6), insLocalSet(6),
+            insLocalGet(3), insRefIsNull(),
+            insIfElse(
+              BTEmpty,
+              insLocalGet(6).concat(insGlobalSet(1)),
+              Some(ByteSeq.concatAll([insLocalGet(3), insLocalGet(6), insStructSet(nIdx, 6)]))
+            ),
+            insLocalGet(4), insLocalSet(5),
+            insBr(2)
+        ]),
+        Some(ByteSeq.concatAll([
+              insLocalGet(4), insLocalSet(3),
+              insLocalGet(4), insStructGet(nIdx, 6), insLocalSet(4),
+              insBr(1)
+        ]))
+      )
+  ])
+  let code = ByteSeq.concatAll([
+      insRefNullType(nIdx), insLocalSet(3),
+      insGlobalGet(1), insRefCastNull(nIdx), insLocalSet(4),
+      insRefNullType(nIdx), insLocalSet(5),
+      insBlock(BTEmpty, insLoop(BTEmpty, loopBody)),
+      insLocalGet(5), insRefIsNull(),
+      insIfElse(
+        BTVal(VTI32),
+        ByteSeq.concatAll([
+            insI32Const(2),
+            insGlobalGet(0), insI32Const(4), insI32Shl(),
+            insI32Or()
+        ]),
+        Some(ByteSeq.concatAll([
+              insLocalGet(5), insStructGet(nIdx, 7), insI32Const(0), insI32GeS(),
+              insIfElse(BTEmpty, ByteSeq.concatAll([insLocalGet(5), insStructGet(nIdx, 7), insGlobalSet(2)]), None),
+              insLocalGet(5), insRefCastNonNull(nIdx),
+              insLocalGet(0),
+              insLocalGet(2),
+              insLocalGet(5), insStructGet(nIdx, 1),
+              insCallRef(rt.waitHandlerSigIdx),
+              insDrop(),
+              insGlobalGet(0), insI32Eqz(),
+              insIfElse(
+                BTVal(VTI32),
+                insI32Const(0),
+                Some(ByteSeq.concatAll([insI32Const(2), insGlobalGet(0), insI32Const(4), insI32Shl(), insI32Or()]))
+              )
+        ]))
+      )
+  ])
+  putCompiledFunc(cg, cbFuncIdx, {
+      typeIdx: cbHostSigIdx,
+      locals: [nVt, nVt, nVt, nVt],
+      code: code
+  })
+  cbFuncIdx
+}
+
+// Monomorphized pre-scan of reachable WIT operations and structured concurrency task usage!
+pub type alias CompReachResult = {
+  usedEffOps: Array<{ effName: String, opName: String }>,
+  usesAsyncTasks: Bool,
+  specBodies: Array<CoreExpr>
+}
+
+pub fn collectCompReachability(cprog: CoreProgram, rootExportFnNames: Array<String>) -> CompReachResult {
+  let fMap = cprog.fns.fold(Map.empty(), fn(m, f) => m.set(f.name, f))
+  let iMap = cprog.impls.fold(Map.empty(), fn(m, imp) => m.set(`${imp.traitName}\$${imp.headKey}`, imp))
+
+  runSt(fn() => {
+      let freshCounter = refNew(0)
+      let mut visited: Map<String, Bool> = Map.empty()
+      let mut seenSpec: Map<String, Bool> = Map.empty()
+      let mut queue: Array<{ fnName: String, tyArgs: Array<Ty>, rowArgs: Array<Row>, depth: Map<String, Int> }> = rootExportFnNames.map(fn(nm) => {
+          match fMap.get(nm) {
+            Some(d) => {
+              fnName: nm,
+              tyArgs: d.tyVars.map(fn(_) => TUnit),
+              rowArgs: d.rowVars.map(fn(_) => REmpty),
+              depth: Map.empty()
+            },
+            None => { fnName: nm, tyArgs: [], rowArgs: [], depth: Map.empty() }
+          }
+      })
+      let mut qHead = 0
+
+      let mut usedOps: Array<{ effName: String, opName: String }> = []
+      let mut usesTasks = false
+      let mut specBodies: Array<CoreExpr> = []
+
+      repeat(fn() => {
+          if qHead >= queue.len() {
+            Done(())
+          } else {
+            let item = queue[qHead]
+            qHead = qHead + 1
+            let closedTAs = item.tyArgs.map(closeTy)
+            let closedRAs = item.rowArgs.map(closeRow)
+            let keyParts = closedTAs.map(tyKey).concat(closedRAs.map(rowKey))
+            let baseKey = `${item.fnName}<${String.join(keyParts, ",")}>`
+            let depthParts = item.depth.entries().filter(fn(kv) => kv.v > 0).map(fn(kv) => `${kv.k}:${kv.v}`)
+            let vKey = `${baseKey}|${String.join(depthParts, ",")}`
+            if !visited.has(vKey) {
+              visited = visited.set(vKey, true)
+              match fMap.get(item.fnName) {
+                None => (),
+                Some(decl) => {
+                  let tm = zipSubstTyMap(decl.tyVars, closedTAs)
+                  let rm = zipSubstRowMap(decl.rowVars, closedRAs)
+                  let specBody = specializeCoreBody(iMap, freshCounter, tm, rm, decl.body)
+                  if !seenSpec.has(baseKey) {
+                    seenSpec = seenSpec.set(baseKey, true)
+                    specBodies = specBodies.push(specBody)
+                  } else { () }
+                  loop({ work: [{ expr: specBody, depth: item.depth }], ei: 0 }, fn(st) => {
+                      if st.ei >= st.work.len() {
+                        Done(())
+                      } else {
+                        let curItem = st.work[st.ei]
+                        let curExpr = curItem.expr
+                        let curDepth = curItem.depth
+                        let pushSame = fn(w: Array<{ expr: CoreExpr, depth: Map<String, Int> }>, e: CoreExpr) => w.push({ expr: e, depth: curDepth })
+                        let pushListSame = fn(w: Array<{ expr: CoreExpr, depth: Map<String, Int> }>, es: Array<CoreExpr>) => es.fold(w, fn(acc, e) => acc.push({ expr: e, depth: curDepth }))
+                        let nextWork = match curExpr {
+                          CLit(_) | CVar(_, _) | CMutGet(_, _) => st.work,
+                          CTopFn(fnNm, tAs, rAs, _) => {
+                            queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs, depth: Map.empty() })
+                            st.work
+                          },
+                          CTraitCall(_, _, _, _, _, args, _, _) => pushListSame(st.work, args),
+                          CPerform(en, on, args, _) => {
+                            let d = match curDepth.get(en) { Some(n) => n, None => 0 }
+                            if d <= 0 && !usedOps.any(fn(u) => u.effName == en && u.opName == on) {
+                              usedOps = usedOps.push({ effName: en, opName: on })
+                            } else { () }
+                            pushListSame(st.work, args)
+                          },
+                          CPrim(op, args, _) => {
+                            match op {
+                              PAsyncScope | PAsyncSpawn | PAsyncAwait | PAsyncCancel | PAsyncRaceIndex => {
+                                usesTasks = true
+                              },
+                              _ => ()
+                            }
+                            pushListSame(st.work, args)
+                          },
+                          CLam(_, x, _, _) => {
+                            st.work.push({ expr: x, depth: Map.empty() })
+                          },
+                          CMask(mEff, x, _) => {
+                            let prev = match curDepth.get(mEff) { Some(n) => n, None => 0 }
+                            let nextD = if prev > 1 { curDepth.set(mEff, prev - 1) } else { curDepth.remove(mEff) }
+                            st.work.push({ expr: x, depth: nextD })
+                          },
+                          CField(x, _, _) | CVariant(_, x, _) | CMutSet(_, x, _) | CResume(x, _) => {
+                            pushSame(st.work, x)
+                          },
+                          CLet(_, l, _, r, _) | CLetMut(_, l, _, r, _) => {
+                            pushSame(pushSame(st.work, l), r)
+                          },
+                          CIf(c, tb, eb, _) => {
+                            pushSame(pushSame(pushSame(st.work, c), tb), eb)
+                          },
+                          CApp(f, args, _, _) => {
+                            let wAfterF = match f {
+                              CTopFn(fnNm, tAs, rAs, _) => {
+                                queue = queue.push({ fnName: fnNm, tyArgs: tAs, rowArgs: rAs, depth: curDepth })
+                                st.work
+                              },
+                              _ => pushSame(st.work, f)
+                            }
+                            pushListSame(wAfterF, args)
+                          },
+                          CEnum(_, _, args, _) => {
+                            pushListSame(st.work, args)
+                          },
+                          CRecLit(fs, _) => {
+                            fs.fold(st.work, fn(w, f) => pushSame(w, f.expr))
+                          },
+                          CRecUpdate(b, fs, _) => {
+                            fs.fold(pushSame(st.work, b), fn(w, f) => pushSame(w, f.expr))
+                          },
+                          CMatch(s, arms, _) => {
+                            arms.fold(pushSame(st.work, s), fn(w, arm) => {
+                                let w1 = match arm.guard { Some(g) => pushSame(w, g), None => w }
+                                pushSame(w1, arm.body)
+                            })
+                          },
+                          CHandle(hEffs, b, cs, _, _) => {
+                            let bodyDepth = hEffs.fold(curDepth, fn(d, eff) => {
+                                let prev = match d.get(eff) { Some(n) => n, None => 0 }
+                                d.set(eff, prev + 1)
+                            })
+                            let wWithBody = st.work.push({ expr: b, depth: bodyDepth })
+                            cs.fold(wWithBody, fn(w, cl) => {
+                                match cl { CClause(_, _, _, _, _, _, cb) => pushSame(w, cb) }
+                            })
+                          }
+                        }
+                        Next({ work: nextWork, ei: st.ei + 1 })
+                      }
+                  })
+                }
+              }
+            } else { () }
+            Next(())
+          }
+      })
+
+      { usedEffOps: usedOps, usesAsyncTasks: usesTasks, specBodies: specBodies }
+  })
+}
+
+pub fn findWitImportForEffOp(reg: WitRegistry, effName: String, opName: String, impName: String) -> Opt<UsedWitImportItem> {
+  loop(0, fn(pi) => {
+      if pi >= reg.packages.len() {
+        Done(None)
+      } else {
+        let pkg = reg.packages[pi]
+        let pkgHit = loop(0, fn(ii) => {
+            if ii >= pkg.interfaces.len() {
+              Done(None)
+            } else {
+              let ifc = pkg.interfaces[ii]
+              if ifc.canonId == effName {
+                match ifc.funcs.find(fn(wf) => wf.rowaName == opName) {
+                  Some(wf) => Done(Some(UWIFunc(ifc, wf, impName))),
+                  None => Next(ii + 1)
+                }
+              } else {
+                let resHit = loop(0, fn(ti) => {
+                    if ti >= ifc.types.len() {
+                      Done(None)
+                    } else {
+                      match ifc.types[ti].kind {
+                        WTDResource(res) => {
+                          let resEff = canonWitResEffectName(ifc.canonId, res.rowaName)
+                          if resEff == effName {
+                            if opName == "drop" {
+                              Done(Some(UWIResDrop(ifc, res.witName, impName)))
+                            } else {
+                              match res.methods.find(fn(m) => m.rowaName == opName) {
+                                Some(m) => Done(Some(UWIFunc(ifc, m, impName))),
+                                None => Next(ti + 1)
+                              }
+                            }
+                          } else {
+                            Next(ti + 1)
+                          }
+                        },
+                        _ => Next(ti + 1)
+                      }
+                    }
+                })
+                match resHit {
+                  Some(hit) => Done(Some(hit)),
+                  None => Next(ii + 1)
+                }
+              }
+            }
+        })
+        match pkgHit {
+          Some(hit) => Done(Some(hit)),
+          None => Next(pi + 1)
+        }
+      }
+  })
+}

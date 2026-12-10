@@ -1,0 +1,240 @@
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// packages/std/encoding/base64.rowa — Pure Rowa RFC 4648 Base64 & Base64url Codecs with Canonical Trailing-Bit Validation
+
+fn encodeAlphabetByte(sextet: Int, urlSafe: Bool) -> Int / {} {
+  let v = sextet & 63
+  if v < 26 {
+    65 + v
+  } else if v < 52 {
+    71 + v
+  } else if v < 62 {
+    v - 4
+  } else if v == 62 {
+    if urlSafe { 45 } else { 43 }
+  } else {
+    if urlSafe { 95 } else { 47 }
+  }
+}
+
+fn decodeAlphabetByte(b: Int, urlSafe: Bool) -> Int / {} {
+  if b >= 65 && b <= 90 {
+    b - 65
+  } else if b >= 97 && b <= 122 {
+    b - 71
+  } else if b >= 48 && b <= 57 {
+    b + 4
+  } else if !urlSafe && b == 43 {
+    62
+  } else if !urlSafe && b == 47 {
+    63
+  } else if urlSafe && b == 45 {
+    62
+  } else if urlSafe && b == 95 {
+    63
+  } else {
+    -1
+  }
+}
+
+fn encodeBase64Impl(data: Bytes, urlSafe: Bool, padded: Bool) -> String / {} {
+  let n = data.len()
+  if n == 0 {
+    ""
+  } else {
+    let fullGroups = n / 3
+    let rem = n - fullGroups * 3
+    let outLen = if rem == 0 {
+      fullGroups * 4
+    } else if padded {
+      (fullGroups + 1) * 4
+    } else {
+      fullGroups * 4 + rem + 1
+    }
+    let tailBase = fullGroups * 4
+    let srcTail = fullGroups * 3
+    Bytes.tabulate(outLen, fn(j) => {
+        if j < tailBase {
+          let g = j >>> 2
+          let k = j & 3
+          let s = g * 3
+          let b0 = data.at(s)
+          let b1 = data.at(s + 1)
+          let b2 = data.at(s + 2)
+          if k == 0 {
+            encodeAlphabetByte(b0 >>> 2, urlSafe)
+          } else if k == 1 {
+            encodeAlphabetByte(((b0 & 3) << 4) | (b1 >>> 4), urlSafe)
+          } else if k == 2 {
+            encodeAlphabetByte(((b1 & 15) << 2) | (b2 >>> 6), urlSafe)
+          } else {
+            encodeAlphabetByte(b2 & 63, urlSafe)
+          }
+        } else {
+          let k = j - tailBase
+          let b0 = data.at(srcTail)
+          if rem == 1 {
+            if k == 0 {
+              encodeAlphabetByte(b0 >>> 2, urlSafe)
+            } else if k == 1 {
+              encodeAlphabetByte((b0 & 3) << 4, urlSafe)
+            } else {
+              61
+            }
+          } else {
+            let b1 = data.at(srcTail + 1)
+            if k == 0 {
+              encodeAlphabetByte(b0 >>> 2, urlSafe)
+            } else if k == 1 {
+              encodeAlphabetByte(((b0 & 3) << 4) | (b1 >>> 4), urlSafe)
+            } else if k == 2 {
+              encodeAlphabetByte((b1 & 15) << 2, urlSafe)
+            } else {
+              61
+            }
+          }
+        }
+    }).toStr()
+  }
+}
+
+fn validateDataChars(raw: Bytes, count: Int, urlSafe: Bool) -> Bool / {} {
+  loop(0, fn(i) => {
+      if i >= count {
+        Done(true)
+      } else if decodeAlphabetByte(raw.at(i), urlSafe) < 0 {
+        Done(false)
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn decodeValidatedQuanta(raw: Bytes, dataChars: Int, outLen: Int, urlSafe: Bool) -> Bytes / {} {
+  let fullQuanta = dataChars >>> 2
+  let fullOutBytes = fullQuanta * 3
+  Bytes.tabulate(outLen, fn(idx) => {
+      if idx < fullOutBytes {
+        let q = idx / 3
+        let r = idx - q * 3
+        let base = q << 2
+        let c0 = decodeAlphabetByte(raw.at(base), urlSafe)
+        let c1 = decodeAlphabetByte(raw.at(base + 1), urlSafe)
+        if r == 0 {
+          (c0 << 2) | (c1 >>> 4)
+        } else if r == 1 {
+          let c2 = decodeAlphabetByte(raw.at(base + 2), urlSafe)
+          ((c1 & 15) << 4) | (c2 >>> 2)
+        } else {
+          let c2 = decodeAlphabetByte(raw.at(base + 2), urlSafe)
+          let c3 = decodeAlphabetByte(raw.at(base + 3), urlSafe)
+          ((c2 & 3) << 6) | c3
+        }
+      } else {
+        let base = fullQuanta << 2
+        let r = idx - fullOutBytes
+        let c0 = decodeAlphabetByte(raw.at(base), urlSafe)
+        let c1 = decodeAlphabetByte(raw.at(base + 1), urlSafe)
+        if r == 0 {
+          (c0 << 2) | (c1 >>> 4)
+        } else {
+          let c2 = decodeAlphabetByte(raw.at(base + 2), urlSafe)
+          ((c1 & 15) << 4) | (c2 >>> 2)
+        }
+      }
+  })
+}
+
+fn decodeBase64Impl(s: String, urlSafe: Bool, requirePad: Bool) -> Result<Bytes, String> / {} {
+  let raw = s.toBytes()
+  let n = raw.len()
+  if n == 0 {
+    Ok(Bytes.empty())
+  } else if requirePad {
+    if (n & 3) != 0 {
+      Err("invalid base64 length: padded input must be a multiple of 4")
+    } else {
+      let padCount = if raw.at(n - 1) == 61 {
+        if raw.at(n - 2) == 61 { 2 } else { 1 }
+      } else {
+        0
+      }
+      let dataChars = n - padCount
+      if !validateDataChars(raw, dataChars, urlSafe) {
+        Err("invalid base64 character")
+      } else if padCount == 2 {
+        let lastVal = decodeAlphabetByte(raw.at(dataChars - 1), urlSafe)
+        if (lastVal & 15) != 0 {
+          Err("non-canonical base64 trailing bits")
+        } else {
+          Ok(decodeValidatedQuanta(raw, dataChars, (n >>> 2) * 3 - 2, urlSafe))
+        }
+      } else if padCount == 1 {
+        let lastVal = decodeAlphabetByte(raw.at(dataChars - 1), urlSafe)
+        if (lastVal & 3) != 0 {
+          Err("non-canonical base64 trailing bits")
+        } else {
+          Ok(decodeValidatedQuanta(raw, dataChars, (n >>> 2) * 3 - 1, urlSafe))
+        }
+      } else {
+        Ok(decodeValidatedQuanta(raw, dataChars, (n >>> 2) * 3, urlSafe))
+      }
+    }
+  } else {
+    let rem = n & 3
+    if rem == 1 {
+      Err("invalid base64 length")
+    } else if !validateDataChars(raw, n, urlSafe) {
+      Err("invalid base64 character")
+    } else if rem == 2 {
+      let lastVal = decodeAlphabetByte(raw.at(n - 1), urlSafe)
+      if (lastVal & 15) != 0 {
+        Err("non-canonical base64 trailing bits")
+      } else {
+        Ok(decodeValidatedQuanta(raw, n, (n >>> 2) * 3 + 1, urlSafe))
+      }
+    } else if rem == 3 {
+      let lastVal = decodeAlphabetByte(raw.at(n - 1), urlSafe)
+      if (lastVal & 3) != 0 {
+        Err("non-canonical base64 trailing bits")
+      } else {
+        Ok(decodeValidatedQuanta(raw, n, (n >>> 2) * 3 + 2, urlSafe))
+      }
+    } else {
+      Ok(decodeValidatedQuanta(raw, n, (n >>> 2) * 3, urlSafe))
+    }
+  }
+}
+
+pub fn base64Encode(data: Bytes) -> String / {} {
+  encodeBase64Impl(data, false, true)
+}
+
+pub fn base64EncodeNoPad(data: Bytes) -> String / {} {
+  encodeBase64Impl(data, false, false)
+}
+
+pub fn base64UrlEncode(data: Bytes) -> String / {} {
+  encodeBase64Impl(data, true, false)
+}
+
+pub fn base64UrlEncodePadded(data: Bytes) -> String / {} {
+  encodeBase64Impl(data, true, true)
+}
+
+pub fn base64Decode(s: String) -> Result<Bytes, String> / {} {
+  decodeBase64Impl(s, false, true)
+}
+
+pub fn base64DecodeNoPad(s: String) -> Result<Bytes, String> / {} {
+  decodeBase64Impl(s, false, false)
+}
+
+pub fn base64UrlDecode(s: String) -> Result<Bytes, String> / {} {
+  decodeBase64Impl(s, true, false)
+}
+
+pub fn base64UrlDecodePadded(s: String) -> Result<Bytes, String> / {} {
+  decodeBase64Impl(s, true, true)
+}

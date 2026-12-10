@@ -1,0 +1,132 @@
+import { Debug } from "../trait/fmt.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// packages/std/collections/bytes.rowa — Array conversions for Bytes and weight-balanced coalescing ByteSeq rope
+
+pub impl Bytes {
+  pub fn fromStr(s: String) -> Bytes { s.toBytes() }
+  pub fn fromArray(xs: Array<Int>) -> Bytes {
+    Bytes.tabulate(xs.len(), fn(i) => xs[i])
+  }
+  pub fn toArray(self) -> Array<Int> {
+    let n = self.len()
+    loop({ i: 0, acc: [] }, fn(st) => {
+        if st.i >= n {
+          Done(st.acc)
+        } else {
+          Next({ i: st.i + 1, acc: st.acc.push(self.at(st.i)) })
+        }
+    })
+  }
+}
+
+pub impl Debug for Bytes {
+  fn debug(self) -> String {
+    `<Bytes ${self.len()}B>`
+  }
+}
+
+pub type ByteSeq [
+  BEmpty |
+  BRawStr(String) |
+  BCat(Int, ByteSeq, ByteSeq)
+]
+
+fn bsize(b: ByteSeq) -> Int {
+  match b {
+    BEmpty => 0,
+    BRawStr(s) => s.len(),
+    BCat(n, _, _) => n
+  }
+}
+
+fn rawCat(a: ByteSeq, b: ByteSeq) -> ByteSeq {
+  let sa = bsize(a)
+  let sb = bsize(b)
+  if sa == 0 { b } else if sb == 0 { a } else { BCat(sa + sb, a, b) }
+}
+
+fn byteSeqToStr(b: ByteSeq) -> String {
+  match b {
+    BEmpty => "",
+    BRawStr(s) => s,
+    BCat(_, l, r) => byteSeqToStr(l) ++ byteSeqToStr(r)
+  }
+}
+
+fn bcat(a: ByteSeq, b: ByteSeq) -> ByteSeq {
+  let sa = bsize(a)
+  let sb = bsize(b)
+  if sa == 0 {
+    b
+  } else if sb == 0 {
+    a
+  } else if sa + sb <= 256 {
+    BRawStr(byteSeqToStr(a) ++ byteSeqToStr(b))
+  } else if sa > sb * 3 {
+    match a {
+      BCat(_, al, ar) => {
+        if bsize(ar) <= bsize(al) * 2 {
+          rawCat(al, bcat(ar, b))
+        } else {
+          match ar {
+            BCat(_, arl, arr) => rawCat(rawCat(al, arl), bcat(arr, b)),
+            _ => rawCat(al, bcat(ar, b))
+          }
+        }
+      },
+      _ => rawCat(a, b)
+    }
+  } else if sb > sa * 3 {
+    match b {
+      BCat(_, bl, br) => {
+        if bsize(bl) <= bsize(br) * 2 {
+          rawCat(bcat(a, bl), br)
+        } else {
+          match bl {
+            BCat(_, bll, blr) => rawCat(bcat(a, bll), rawCat(blr, br)),
+            _ => rawCat(bcat(a, bl), br)
+          }
+        }
+      },
+      _ => rawCat(a, b)
+    }
+  } else {
+    rawCat(a, b)
+  }
+}
+
+fn concatAllLoop(seqs: Array<ByteSeq>, i: Int, acc: ByteSeq) -> ByteSeq {
+  if i >= seqs.len() {
+    acc
+  } else {
+    concatAllLoop(seqs, i + 1, bcat(acc, seqs[i]))
+  }
+}
+
+pub impl ByteSeq {
+  pub fn empty() -> ByteSeq { BEmpty }
+  pub fn one(byteVal: Int) -> ByteSeq { BRawStr(String.fromByte(byteVal & 255)) }
+  pub fn many(xs: Array<Int>) -> ByteSeq {
+    let n = xs.len()
+    if n == 0 {
+      BEmpty
+    } else {
+      BRawStr(Bytes.tabulate(n, fn(i) => xs[i]).toStr())
+    }
+  }
+  pub fn fromStr(s: String) -> ByteSeq {
+    if s.isEmpty() { BEmpty } else { BRawStr(s) }
+  }
+  pub fn fromBytes(b: Bytes) -> ByteSeq {
+    if b.isEmpty() { BEmpty } else { BRawStr(b.toStr()) }
+  }
+  pub fn concatAll(seqs: Array<ByteSeq>) -> ByteSeq {
+    concatAllLoop(seqs, 0, BEmpty)
+  }
+  pub fn size(self) -> Int { bsize(self) }
+  pub fn isEmpty(self) -> Bool { bsize(self) == 0 }
+  pub fn concat(self, other: ByteSeq) -> ByteSeq { bcat(self, other) }
+  pub fn toStr(self) -> String { byteSeqToStr(self) }
+  pub fn toBytes(self) -> Bytes { byteSeqToStr(self).toBytes() }
+}

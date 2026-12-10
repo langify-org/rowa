@@ -25,8 +25,8 @@ WebAssembly Component のコンパイルと、実行ホストの選択および�
 
 CLI ツールの権限境界を、Rowa のエフェクト行および出力バイナリの WIT import と 1 対 1 に一致させる。
 
-- 純粋な変換・解析ツール（`rowac`: `check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`）と、コンポーネントを実行する開発ランナー（`rowa`: `run`, `test`, `serve`）を分離する。
-- 次プロセスの起動を純 Rowa 上の代数的エフェクト `HostExec` として表現し、`rowa` の極小 `exec` ホストランタイムのみで解釈する。`rowac` は `HostExec` ハンドラを持たず、コンパイルやエディタ LSP セッション中にユーザー Wasm や外部プロセスが実行される経路を型とホスト境界の双方で遮断する。
+- 純粋な変換・解析パッケージおよび CLI（`packages/rowac`: `check`, `build`, `compose`, `dump-core`, `compile-test`, `fmt`, `lsp`）と、コンポーネントを実行する開発ランナーパッケージおよび CLI（`packages/rowa`: `run`, `test`, `serve`）を直交する別バイナリへと分離する。
+- 次プロセスの起動を `packages/rowa` 内の代数的エフェクト `HostExec` として表現し、`rowa` の極小 `exec` ホストランタイムのみで解釈する。`rowac`（およびシード `bootstrap/rowac.wasm`）は `HostExec` の宣言・ハンドラのいずれも含まず、コンパイルやエディタ LSP セッション中にユーザー Wasm や外部プロセスが実行される経路を型・バイナリ・ホスト境界のすべてで遮断する。
 - `rowa` が Wasmtime に付与するホスト権限を、対象 `.wasm` に残存する未処理 WIT import（`scanComponentBinary`）から機械的に導出する。`handle ... with` で閉じたエフェクトや `rowac compose` でリンク時に仮想化されたエフェクトはバイナリの import から消滅するため自動的にホスト権限ゼロ（default-deny）となり、`wasi:filesystem/*` が未処理で残る場合も `/` ではなくカレント `.` のみを公開する。
 
 ## 進化させる表層

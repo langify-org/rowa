@@ -151,10 +151,15 @@ let
     expectFailure = true;
   };
 
+  workspaceDeps = {
+    rowac = sources.rowacPkgSrc;
+    rowa = sources.rowaPkgSrc;
+  };
   fmtUnitWasm = stage2Tc.buildTestSuite {
     name = "fmt-unit";
     src = sources.compilerTestSrc;
     targets = [ "tests/compiler/fmt.rowa" ];
+    deps = workspaceDeps;
   };
   fmtUnitCheck = stage2Tc.runComponent {
     name = "rowa-check-fmt-unit";
@@ -164,6 +169,7 @@ let
     name = "compiler-soundness";
     src = sources.compilerTestSrc;
     entry = "tests/compiler/soundness.rowa";
+    deps = workspaceDeps;
   };
 
   webappWasm = stage2Tc.build {
@@ -231,7 +237,15 @@ let
   compilerCoreJson = stage2Tc.dumpCore {
     name = "rowac-self";
     src = sources.compilerSrc;
-    entry = "src/cli.rowa";
+    entry = "packages/rowac/main.rowa";
+  };
+  rowaCliCoreJson = stage2Tc.dumpCore {
+    name = "rowa-cli";
+    src = sources.rowaCliSrc;
+    entry = "packages/rowa/main.rowa";
+    deps = {
+      rowac = sources.rowacPkgSrc;
+    };
   };
   showcaseCoreJson = stage2Tc.dumpCore {
     name = "showcase";
@@ -629,7 +643,7 @@ let
     captureStdout = true;
   };
   lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
-    ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=${sources.lspSrc} --env ROWA_STD_DIR=${sources.lspSrc}/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
+    ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=${sources.lspSrc} --env ROWA_STD_DIR=${sources.lspSrc}/packages/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
   '';
   # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
   certifyMaxGap = 0;
@@ -654,6 +668,7 @@ in
   certify = pkgs.runCommand "rowa-check-certify" { } ''
     ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
       ${compilerCoreJson} \
+      ${rowaCliCoreJson} \
       ${showcaseCoreJson} \
       ${edgeCoreJson} \
       ${numCoreJson} \
@@ -691,7 +706,7 @@ in
 
   wit =
     if !witParityHolds then
-      throw "std/wasi/wit/*.wit drifted from Nix-pinned wasmtime (run 'nix run .#sync-wit')"
+      throw "packages/std/wasi/wit/*.wit drifted from Nix-pinned wasmtime (run 'nix run .#sync-wit')"
     else
       pkgs.emptyFile;
 

@@ -1,0 +1,95 @@
+import { Result(..) } from "../control/result.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// packages/std/encoding/hex.rowa — Pure Rowa RFC 4648 §8 Base16 (Hex) Encoder & Canonical Decoder
+
+fn nibbleToLowerByte(n: Int) -> Int / {} {
+  let v = n & 15
+  if v < 10 { 48 + v } else { 87 + v }
+}
+
+fn nibbleToUpperByte(n: Int) -> Int / {} {
+  let v = n & 15
+  if v < 10 { 48 + v } else { 55 + v }
+}
+
+fn decodeHexByte(b: Int, allowUpper: Bool) -> Int / {} {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else if allowUpper && b >= 65 && b <= 70 {
+    b - 55
+  } else {
+    -1
+  }
+}
+
+fn validateHexInput(raw: Bytes, n: Int, allowUpper: Bool) -> Bool / {} {
+  loop(0, fn(i) => {
+      if i >= n {
+        Done(true)
+      } else if decodeHexByte(raw.at(i), allowUpper) < 0 {
+        Done(false)
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn decodeHexWithMode(s: String, allowUpper: Bool) -> Result<Bytes, String> / {} {
+  let raw = s.toBytes()
+  let n = raw.len()
+  if (n & 1) != 0 {
+    Err("invalid hex length: odd number of digits")
+  } else if !validateHexInput(raw, n, allowUpper) {
+    Err("invalid hex character")
+  } else {
+    let outLen = n >>> 1
+    Ok(Bytes.tabulate(outLen, fn(i) => {
+          let hi = decodeHexByte(raw.at(i << 1), allowUpper)
+          let lo = decodeHexByte(raw.at((i << 1) + 1), allowUpper)
+          (hi << 4) | lo
+    }))
+  }
+}
+
+pub fn hexEncode(data: Bytes) -> String / {} {
+  let n = data.len()
+  if n == 0 {
+    ""
+  } else {
+    Bytes.tabulate(n << 1, fn(j) => {
+        let b = data.at(j >>> 1)
+        if (j & 1) == 0 {
+          nibbleToLowerByte(b >>> 4)
+        } else {
+          nibbleToLowerByte(b)
+        }
+    }).toStr()
+  }
+}
+
+pub fn hexEncodeUpper(data: Bytes) -> String / {} {
+  let n = data.len()
+  if n == 0 {
+    ""
+  } else {
+    Bytes.tabulate(n << 1, fn(j) => {
+        let b = data.at(j >>> 1)
+        if (j & 1) == 0 {
+          nibbleToUpperByte(b >>> 4)
+        } else {
+          nibbleToUpperByte(b)
+        }
+    }).toStr()
+  }
+}
+
+pub fn hexDecode(s: String) -> Result<Bytes, String> / {} {
+  decodeHexWithMode(s, true)
+}
+
+pub fn hexDecodeLower(s: String) -> Result<Bytes, String> / {} {
+  decodeHexWithMode(s, false)
+}

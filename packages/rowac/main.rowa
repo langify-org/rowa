@@ -1,0 +1,485 @@
+world "wasi:cli/command@0.3.0"
+
+import { Opt(..), Result(..), Step(..), loop, repeat, range, Map } from "std"
+import {
+  getArgs,
+  getEnvVar,
+  println,
+  eprintln,
+  openStdin,
+  closeStdin,
+  writeStdoutBytes,
+  readBytes,
+  readFile,
+  writeBytes,
+  isDirectory,
+  readDir,
+  collectFilesWithExt
+} from "std/wasi"
+import { Run } from "wasi:cli@0.3.0"
+import {
+  Fs,
+  normalizePath,
+  witDepsDirForStd,
+  resolveStdRoot,
+  preloadFilesForEntry,
+  preloadVirtualHarnessDeps,
+  defaultWasmOutPath,
+  discoverProjectTargets,
+  stripGlobalPathFlags,
+  pureCheckWithCache,
+  pureDumpCoreWithCache,
+  pureBuildWithCache,
+  pureComposeComponents,
+  pureCompileCombinedTestSuite,
+  formatRowaSource,
+  lspInitialState,
+  extractLspTargetPathOpt,
+  readLspFrameFromStream,
+  pureLspStepWithCache
+} from "./mod.rowa"
+
+// packages/rowac/main.rowa — Pure WASI 0.3 Compiler, Linker, Formatter & LSP CLI (`rowac`)
+//
+// Statically and physically isolated from `HostExec` and `packages/rowa`: `rowac` performs
+// pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `compile-test`,
+// `fmt`, `lsp`) and serves as the sole self-hosting bootstrap seed (`bootstrap/rowac.wasm`).
+
+fn withHostFs(thunk) {
+  handle {
+    thunk()
+  } with {
+    Fs.tryReadFile(p) => resume(readFile(p)),
+    Fs.tryWriteBytes(p, bs) => resume(writeBytes(p, bs))
+  }
+}
+
+fn printUsage() -> Unit {
+  eprintln(String.join([
+        "rowac — Pure WASI 0.3 WebAssembly Component Compiler & Language Server",
+        "",
+        "Usage:",
+        "  rowac check        <file.rowa> [--path <dir>...]",
+        "  rowac build        <file.rowa> [-o <out.wasm>] [--path <dir>...]",
+        "  rowac dump-core    <entry.rowa> [-o <out.json>] [--path <dir>...]",
+        "  rowac compose      <upstream.wasm> <downstream.wasm> [...more.wasm] [-o <out.wasm>] [--wit <file.wit>]",
+        "  rowac compile-test -o <out.wasm> [--filter <substr>] [files_or_dirs...]",
+        "  rowac fmt          [--check] [files_or_dirs...]",
+        "  rowac lsp          [--stdio]",
+        "",
+        "Environment:",
+        "  ROWA_PATH     Colon-separated search directories for bare package imports",
+        "  ROWA_STD_DIR  Explicit standard library directory (defaults to '<dir>/std' on ROWA_PATH or 'std')"
+      ], "\n"))
+}
+
+fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
+  let (rx, fut) = openStdin()
+  let mut st = lspInitialState()
+  let mut cache: Map<String, Result<String, String>> = Map.empty()
+  let mut buf = ""
+  repeat(fn() => {
+      match readLspFrameFromStream(rx, buf) {
+        None => Done(()),
+        Some((frame, rest)) => {
+          buf = rest
+          match extractLspTargetPathOpt(frame) {
+            None => (),
+            Some(info) => {
+              if info.isSave {
+                cache = Map.empty()
+              } else { () }
+              let previewDocs = match info.openTextOpt {
+                None => st.docs,
+                Some(ot) => {
+                  let filtered = st.docs.filter(fn(d) => d.path != info.path)
+                  filtered.push({ path: info.path, uri: ot.uri, src: ot.text })
+                }
+              }
+              let overlays = previewDocs.map(fn(d) => { path: d.path, src: d.src })
+              cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, info.path, overlays, cache))
+            }
+          }
+          let step = pureLspStepWithCache(stdRoot, st, frame, cache)
+          st = step.state
+          step.outFrames.each(fn(frameBytes) => {
+              let _ = writeStdoutBytes(frameBytes)
+          })
+          if step.exit {
+            Done(())
+          } else {
+            Next(())
+          }
+        }
+      }
+  })
+  closeStdin(rx, fut)
+  Ok(())
+}
+
+fn compileTestSuiteFromFs(
+  stdRoot: String,
+  rawTargets0: Array<String>,
+  filterStr: String
+) -> Result<Bytes, String> {
+  let rawTargets = if rawTargets0.len() == 0 {
+    match isDirectory("tests") {
+      Ok(true) => ["tests"],
+      _ => discoverProjectTargets(".", readDir)
+    }
+  } else {
+    rawTargets0
+  }
+  match collectFilesWithExt(rawTargets, ".rowa") {
+    Err(e) => Err(e),
+    Ok(files) => {
+      if files.len() == 0 {
+        Err("No .rowa test files found")
+      } else {
+        let cache = withHostFs(fn() => {
+            let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], c))
+            preloadVirtualHarnessDeps(stdRoot, cache0)
+        })
+        pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache)
+      }
+    }
+  }
+}
+
+fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, Unit> {
+  if args.len() == 0 {
+    printUsage()
+    Err(())
+  } else {
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+      printUsage()
+      Ok(())
+    } else if cmd == "run" || cmd == "test" || cmd == "serve" {
+      eprintln(`✗ 'rowac' is the pure compiler; use 'rowa ${cmd} ...' to execute components on Wasmtime`)
+      Err(())
+    } else if cmd == "lsp" {
+      runNativeLspLoop(stdRoot)
+    } else if cmd == "fmt" {
+      let mut checkOnly = false
+      let mut rawTargets: Array<String> = []
+      range(1, args.len(), fn(fi) => {
+          if args[fi] == "--check" {
+            checkOnly = true
+          } else {
+            rawTargets = rawTargets.push(args[fi])
+          }
+      })
+      if rawTargets.len() == 0 {
+        rawTargets = discoverProjectTargets(".", readDir)
+      } else { () }
+      match collectFilesWithExt(rawTargets, ".rowa") {
+        Err(e) => {
+          eprintln(`✗ ${e}`)
+          Err(())
+        },
+        Ok(targets) => {
+          if targets.len() == 0 {
+            eprintln("✗ No .rowa files found")
+            Err(())
+          } else {
+            let mut badCount = 0
+            let mut changedCount = 0
+            targets.each(fn(fp) => {
+                match readFile(fp) {
+                  Err(re) => {
+                    eprintln(`✗ ${re}`)
+                    badCount = badCount + 1
+                  },
+                  Ok(src) => {
+                    match formatRowaSource(fp, src) {
+                      Err(fe) => {
+                        eprintln(`✗ ${fe}`)
+                        badCount = badCount + 1
+                      },
+                      Ok(formatted) => {
+                        if formatted != src {
+                          if checkOnly {
+                            eprintln(`✗ ${fp} is not formatted (run 'rowac fmt' to fix)`)
+                            badCount = badCount + 1
+                          } else {
+                            match writeBytes(fp, formatted.toBytes()) {
+                              Ok(_) => {
+                                changedCount = changedCount + 1
+                                println(`✓ Formatted ${fp}`)
+                              },
+                              Err(we) => {
+                                eprintln(`✗ ${we}`)
+                                badCount = badCount + 1
+                              }
+                            }
+                          }
+                        } else { () }
+                      }
+                    }
+                  }
+                }
+            })
+            if badCount > 0 {
+              Err(())
+            } else {
+              if checkOnly {
+                println(`✓ All ${targets.len()} file(s) are properly formatted`)
+              } else if changedCount == 0 {
+                println(`✓ All ${targets.len()} file(s) already formatted`)
+              } else { () }
+              Ok(())
+            }
+          }
+        }
+      }
+    } else if cmd == "check" {
+      if args.len() < 2 {
+        printUsage()
+        Err(())
+      } else {
+        let inPath = args[1]
+        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        match pureCheckWithCache(stdRoot, inPath, cache) {
+          Ok(summary) => {
+            if summary.len() > 0 { println(summary) } else { () }
+            Ok(())
+          },
+          Err(err) => {
+            eprintln(`✗ ${err}`)
+            Err(())
+          }
+        }
+      }
+    } else if cmd == "dump-core" {
+      if args.len() < 2 {
+        printUsage()
+        Err(())
+      } else {
+        let inPath = args[1]
+        let mut outPathOpt: Opt<String> = None
+        let mut j = 2
+        repeat(fn() => {
+            if j >= args.len() {
+              Done(())
+            } else if args[j] == "-o" && j + 1 < args.len() {
+              outPathOpt = Some(args[j + 1])
+              j = j + 2
+              Next(())
+            } else {
+              j = j + 1
+              Next(())
+            }
+        })
+        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        match pureDumpCoreWithCache(stdRoot, inPath, cache) {
+          Err(err) => {
+            eprintln(`✗ ${err}`)
+            Err(())
+          },
+          Ok(jsonStr) => {
+            match outPathOpt {
+              None => {
+                println(jsonStr)
+                Ok(())
+              },
+              Some(outPath) => {
+                match writeBytes(outPath, (jsonStr ++ "\n").toBytes()) {
+                  Ok(_) => Ok(()),
+                  Err(ioErr) => {
+                    eprintln(`✗ ${ioErr}`)
+                    Err(())
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if cmd == "build" {
+      if args.len() < 2 {
+        printUsage()
+        Err(())
+      } else {
+        let inPath = args[1]
+        let mut outPath = defaultWasmOutPath(inPath)
+        let mut j = 2
+        repeat(fn() => {
+            if j >= args.len() {
+              Done(())
+            } else if args[j] == "-o" && j + 1 < args.len() {
+              outPath = args[j + 1]
+              j = j + 2
+              Next(())
+            } else {
+              j = j + 1
+              Next(())
+            }
+        })
+        let cache = withHostFs(fn() => preloadFilesForEntry(stdRoot, inPath, [], Map.empty()))
+        match pureBuildWithCache(stdRoot, inPath, cache) {
+          Err(err) => {
+            eprintln(`✗ ${err}`)
+            Err(())
+          },
+          Ok(built) => {
+            match writeBytes(outPath, built.bytes) {
+              Ok(_) => {
+                println(`✓ Built ${outPath} (${built.bytes.len()} bytes) — exports: ${built.exports}`)
+                Ok(())
+              },
+              Err(ioErr) => {
+                eprintln(`✗ ${ioErr}`)
+                Err(())
+              }
+            }
+          }
+        }
+      }
+    } else if cmd == "compose" {
+      let mut compPaths: Array<String> = []
+      let mut extraWits: Array<String> = []
+      let mut outPath = "composed.wasm"
+      let mut j = 1
+      repeat(fn() => {
+          if j >= args.len() {
+            Done(())
+          } else if args[j] == "-o" && j + 1 < args.len() {
+            outPath = args[j + 1]
+            j = j + 2
+            Next(())
+          } else if args[j] == "--wit" && j + 1 < args.len() {
+            extraWits = extraWits.push(args[j + 1])
+            j = j + 2
+            Next(())
+          } else {
+            compPaths = compPaths.push(args[j])
+            j = j + 1
+            Next(())
+          }
+      })
+      if compPaths.len() < 2 {
+        eprintln("✗ 'rowac compose' requires at least 2 component .wasm files (<upstream.wasm> <downstream.wasm>)")
+        printUsage()
+        Err(())
+      } else {
+        let mut witCache: Map<String, Result<String, String>> = Map.empty()
+        let depsDir = witDepsDirForStd(stdRoot)
+        let baseWits = ["cli.wit", "clocks.wit", "filesystem.wit", "http.wit", "random.wit", "sockets.wit"]
+        baseWits.each(fn(bw) => {
+            let wp = normalizePath(`${depsDir}/${bw}`)
+            witCache = witCache.set(wp, readFile(wp))
+        })
+        extraWits.each(fn(ew) => {
+            let wp = normalizePath(ew)
+            witCache = witCache.set(wp, readFile(wp))
+        })
+        let mut loadedComps: Array<{ label: String, bytes: Bytes }> = []
+        let mut readErrOpt: Opt<String> = None
+        loop(0, fn(cpi) => {
+            if cpi >= compPaths.len() || readErrOpt.isSome() {
+              Done(())
+            } else {
+              match readBytes(compPaths[cpi]) {
+                Ok(bs) => { loadedComps = loadedComps.push({ label: compPaths[cpi], bytes: bs }) },
+                Err(e) => { readErrOpt = Some(e) }
+              }
+              Next(cpi + 1)
+            }
+        })
+        match readErrOpt {
+          Some(re) => {
+            eprintln(`✗ ${re}`)
+            Err(())
+          },
+          None => {
+            match pureComposeComponents(stdRoot, extraWits, witCache, loadedComps) {
+              Err(err) => {
+                eprintln(`✗ ${err}`)
+                Err(())
+              },
+              Ok(composed) => {
+                match writeBytes(outPath, composed.bytes) {
+                  Ok(_) => {
+                    println(`✓ Composed ${outPath} (${composed.bytes.len()} bytes) — wired: [${String.join(composed.wired, ", ")}] — exports: [${String.join(composed.exports, ", ")}]`)
+                    Ok(())
+                  },
+                  Err(ioErr) => {
+                    eprintln(`✗ ${ioErr}`)
+                    Err(())
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if cmd == "compile-test" {
+      let mut outPath = ""
+      let mut filterStr = ""
+      let mut rawTargets: Array<String> = []
+      let mut j = 1
+      repeat(fn() => {
+          if j >= args.len() {
+            Done(())
+          } else if args[j] == "-o" && j + 1 < args.len() {
+            outPath = args[j + 1]
+            j = j + 2
+            Next(())
+          } else if (args[j] == "--filter" || args[j] == "-k") && j + 1 < args.len() {
+            filterStr = args[j + 1]
+            j = j + 2
+            Next(())
+          } else {
+            rawTargets = rawTargets.push(args[j])
+            j = j + 1
+            Next(())
+          }
+      })
+      if outPath.len() == 0 {
+        printUsage()
+        Err(())
+      } else {
+        match compileTestSuiteFromFs(stdRoot, rawTargets, filterStr) {
+          Err(err) => {
+            eprintln(`✗ ${err}`)
+            Err(())
+          },
+          Ok(suiteBytes) => {
+            match writeBytes(outPath, suiteBytes) {
+              Ok(_) => Ok(()),
+              Err(ioErr) => {
+                eprintln(`✗ ${ioErr}`)
+                Err(())
+              }
+            }
+          }
+        }
+      }
+    } else {
+      eprintln(`✗ unknown command '${cmd}'`)
+      printUsage()
+      Err(())
+    }
+  }
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let rawArgs = getArgs()
+    let envStdOpt = match getEnvVar("ROWA_STD_DIR") {
+      Some(s) => {
+        let t = s.trim()
+        if !t.isEmpty() { Some(t) } else { None }
+      },
+      None => None
+    }
+    let envPkgDirs = match getEnvVar("ROWA_PATH") {
+      Some(s) => s.split(":").map(fn(p) => p.trim()).filter(fn(p) => !p.isEmpty()),
+      None => []
+    }
+    let stripped = stripGlobalPathFlags(envStdOpt, rawArgs, 1)
+    let stdRoot = resolveStdRoot(stripped.explicitStdOpt, stripped.cliPkgDirs, envPkgDirs, fn(d) => isDirectory(d) == Ok(true))
+    runCompilerSubcommand(stdRoot, stripped.args)
+  }
+}

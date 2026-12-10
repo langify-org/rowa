@@ -1,0 +1,280 @@
+import { Display, Opt(..), Result(..), range, Map } from "std"
+import { Span, Diag } from "../diag.rowa"
+import { BinOp } from "../frontend/syntax.rowa"
+import {
+  TraitConstraint,
+  ForbidSpawnArg,
+  Scheme,
+  TPat,
+  TExpr,
+  THandlerClause,
+  TEnumInfo,
+  TEffectOpInfo,
+  TEffectInfo,
+  TFnDecl,
+  TTraitMethodInfo,
+  TTraitInfo,
+  TImplMethodMap,
+  TImplInfo,
+  TInherentInfo,
+  TProgram,
+  Ty(..),
+  Row
+} from "../infer/types.rowa"
+import { normalizePath, cacheLookupRead, loadAndInferEntryWithStd, Fs } from "../wit/loader.rowa"
+import { closeTy } from "../core/ir.rowa"
+import { lowerToCore } from "../core/lower.rowa"
+import { compileProgramToWasm } from "../codegen/emit.rowa"
+import { compileComponentToWasm } from "../codegen/world.rowa"
+
+// packages/rowac/tools/harness.rowa — Pure In-Memory Test-Suite & Run-Target Component Synthesizer (`/ {}`)
+
+fn formatHarnessImportPath(inPath: String) -> String / {} {
+  if inPath.startsWith("/") || inPath.startsWith("./") || inPath.startsWith("../") {
+    inPath
+  } else {
+    "./" ++ inPath
+  }
+}
+
+fn escapeRowaStr(s: String) -> String / {} {
+  let mut acc = ""
+  range(0, s.len(), fn(i) => {
+      let b = s.byteAt(i)
+      if b == 34 {
+        acc = acc ++ "\\\""
+      } else if b == 92 {
+        acc = acc ++ "\\\\"
+      } else if b == 10 {
+        acc = acc ++ "\\n"
+      } else {
+        acc = acc ++ String.fromByte(b)
+      }
+  })
+  acc
+}
+
+fn formatValExprForTy(callExpr: String, retTy: Ty) -> String / {} {
+  match closeTy(retTy) {
+    TInt => "(" ++ callExpr ++ ").display()",
+    TInt64 => "((" ++ callExpr ++ ").display() ++ \"L\")",
+    TFloat => "`${" ++ callExpr ++ "}`",
+    TBool => "(if " ++ callExpr ++ " { \"true\" } else { \"false\" })",
+    TStr => callExpr,
+    TBytes => "(\"<Bytes \" ++ (" ++ callExpr ++ ").len().display() ++ \"B>\")",
+    TUnit => "{ let _ = " ++ callExpr ++ "; \"()\" }",
+    _ => "{ let _ = " ++ callExpr ++ "; \"<wasm-gc-value>\" }"
+  }
+}
+
+fn buildRunHarnessSource(inPath: String, fns: Array<TFnDecl>) -> String / {} {
+  let impSpec = escapeRowaStr(formatHarnessImportPath(inPath))
+  let names = String.join(fns.map(fn(f) => f.name), ", ")
+  let calls = fns.map(fn(f) => {
+      let fmtE = formatValExprForTy(f.name ++ "()", f.retTy)
+      "    println(\"" ++ escapeRowaStr(f.name) ++ "() => \" ++ " ++ fmtE ++ ")"
+  })
+  String.join([
+      "world \"wasi:cli/command@0.3.0\"",
+      "import { Result(..), Display } from \"std\"",
+      "import { println } from \"std/wasi\"",
+      "import { Run } from \"wasi:cli@0.3.0\"",
+      "import { " ++ names ++ " } from \"" ++ impSpec ++ "\"",
+      "pub impl Run {",
+      "  fn run() -> Result<Unit, Unit> {",
+      String.join(calls, "\n"),
+      "    Ok(())",
+      "  }",
+      "}"
+    ], "\n")
+}
+
+type alias TestFileSpec = {
+  inPath: String,
+  displayRel: String,
+  fns: Array<TFnDecl>
+}
+
+fn stripDotSlashRel(p: String) -> String / {} {
+  if p.startsWith("./") { p.slice(2, p.len()) } else { p }
+}
+
+fn buildCombinedTestHarnessSource(specs: Array<TestFileSpec>) -> String / {} {
+  let fileCount = specs.len()
+  let mut importLines: Array<String> = []
+  let mut stepBlocks: Array<String> = []
+  specs.eachIdx(fn(mi, sp) => {
+      let impSpec = escapeRowaStr(formatHarnessImportPath(sp.inPath))
+      let escRel = escapeRowaStr(sp.displayRel)
+      let items = sp.fns.mapIdx(fn(fi, f) => `${f.name} as __t${mi}_${fi}`)
+      importLines = importLines.push("import { " ++ String.join(items, ", ") ++ " } from \"" ++ impSpec ++ "\"")
+      sp.fns.eachIdx(fn(fi, f) => {
+          let escFn = escapeRowaStr(f.name)
+          let callStr = `__t${mi}_${fi}()`
+          let block = match closeTy(f.retTy) {
+            TBool => String.join([
+                "    if " ++ callStr ++ " {",
+                "      println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => true\")",
+                "      passed = passed + 1",
+                "    } else {",
+                "      eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — returned false\")",
+                "      failed = failed + 1",
+                "    }"
+              ], "\n"),
+            TStr => String.join([
+                "    {",
+                "      let s = " ++ callStr,
+                "      if s.startsWith(\"FAIL:\") || s.startsWith(\"ERR:\") {",
+                "        eprintln(\"  ✗ " ++ escRel ++ "::" ++ escFn ++ " — \" ++ s)",
+                "        failed = failed + 1",
+                "      } else {",
+                "        println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ s)",
+                "        passed = passed + 1",
+                "      }",
+                "    }"
+              ], "\n"),
+            other => {
+              let fmtE = formatValExprForTy(callStr, other)
+              String.join([
+                  "    println(\"  ✓ " ++ escRel ++ "::" ++ escFn ++ " => \" ++ " ++ fmtE ++ ")",
+                  "    passed = passed + 1"
+                ], "\n")
+            }
+          }
+          stepBlocks = stepBlocks.push(block)
+      })
+  })
+  String.join([
+      "world \"wasi:cli/command@0.3.0\"",
+      "import { Result(..), Display } from \"std\"",
+      "import { println, eprintln, monoNowNs } from \"std/wasi\"",
+      "import { Run } from \"wasi:cli@0.3.0\"",
+      String.join(importLines, "\n"),
+      "pub impl Run {",
+      "  fn run() -> Result<Unit, Unit> {",
+      "    let t0 = monoNowNs()",
+      "    let mut passed = 0",
+      "    let mut failed = 0",
+      String.join(stepBlocks, "\n"),
+      "    let elapsedMs = (monoNowNs() - t0) / 1000000L",
+      "    if failed == 0 {",
+      "      println(\"\\n✓ \" ++ passed.display() ++ \" passed, 0 failed across " ++ fileCount.display() ++ " file(s) (\" ++ elapsedMs.display() ++ \" ms)\")",
+      "      Ok(())",
+      "    } else {",
+      "      eprintln(\"\\n✗ \" ++ passed.display() ++ \" passed, \" ++ failed.display() ++ \" failed across " ++ fileCount.display() ++ " file(s) (\" ++ elapsedMs.display() ++ \" ms)\")",
+      "      Err(())",
+      "    }",
+      "  }",
+      "}"
+    ], "\n")
+}
+
+fn pureCompileVirtualHarness(
+  stdRoot: String,
+  cache: Map<String, Result<String, String>>,
+  virtualPath: String,
+  virtualSrc: String
+) -> Bytes / { Diag } {
+  let vCanon = normalizePath(virtualPath)
+  let hRes = handle {
+    loadAndInferEntryWithStd(stdRoot, virtualPath)
+  } with {
+    Fs.tryReadFile(p) => {
+      if normalizePath(p) == vCanon {
+        resume(Ok(virtualSrc))
+      } else {
+        resume(cacheLookupRead(cache, p))
+      }
+    },
+    Fs.tryWriteBytes(_, _) => resume(Ok(()))
+  }
+  let cLinked = lowerToCore(hRes.linked)
+  match hRes.worldOpt {
+    Some(w) => compileComponentToWasm(hRes.witReg, w, cLinked),
+    None => compileProgramToWasm(cLinked)
+  }
+}
+
+pub fn pureCompileCombinedTestSuite(
+  stdRoot: String,
+  files: Array<String>,
+  filterStr: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<Bytes, String> / {} {
+  handle {
+    let mut specs: Array<TestFileSpec> = []
+    files.each(fn(inPath) => {
+        let displayRel = stripDotSlashRel(inPath)
+        let res = handle {
+          loadAndInferEntryWithStd(stdRoot, inPath)
+        } with {
+          Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+          Fs.tryWriteBytes(_, _) => resume(Ok(()))
+        }
+        match res.worldOpt {
+          Some(world) => {
+            let _ = compileComponentToWasm(res.witReg, world, lowerToCore(res.linked))
+            ()
+          },
+          None => {
+            let testFns = res.root.fns.filter(fn(f) => {
+                f.isPub && f.constraints.len() == 0 && f.params.len() == 0 && f.name.startsWith("test") &&
+                (filterStr.len() == 0 || f.name.contains(filterStr) || displayRel.contains(filterStr))
+            })
+            if testFns.len() > 0 {
+              specs = specs.push({ inPath: inPath, displayRel: displayRel, fns: testFns })
+            } else { () }
+          }
+        }
+    })
+    let hSrc = buildCombinedTestHarnessSource(specs)
+    Ok(pureCompileVirtualHarness(stdRoot, cache, "__rowa_test_suite__.rowa", hSrc))
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
+
+pub fn pureCompileRunWithCache(
+  stdRoot: String,
+  inPath: String,
+  targetFn: String,
+  cache: Map<String, Result<String, String>>
+) -> Result<{ kind: String, bytes: Bytes }, String> / {} {
+  handle {
+    let res = handle {
+      loadAndInferEntryWithStd(stdRoot, inPath)
+    } with {
+      Fs.tryReadFile(p) => resume(cacheLookupRead(cache, p)),
+      Fs.tryWriteBytes(_, _) => resume(Ok(()))
+    }
+    let cLinked = lowerToCore(res.linked)
+    match res.worldOpt {
+      Some(world) => {
+        let compBytes = compileComponentToWasm(res.witReg, world, cLinked)
+        Ok({ kind: "COMPONENT", bytes: compBytes })
+      },
+      None => {
+        let _ = compileProgramToWasm(cLinked)
+        let pubFns = res.root.fns.filter(fn(f) => f.isPub && f.constraints.len() == 0 && f.params.len() == 0)
+        let selected = if targetFn.len() > 0 {
+          pubFns.filter(fn(f) => f.name == targetFn)
+        } else {
+          pubFns
+        }
+        if selected.len() == 0 {
+          if targetFn.len() > 0 {
+            Err("no zero-argument 'pub fn " ++ targetFn ++ "' found in '" ++ inPath ++ "'")
+          } else {
+            Err("no zero-argument 'pub fn' found to run in '" ++ inPath ++ "'")
+          }
+        } else {
+          let hSrc = buildRunHarnessSource(inPath, selected)
+          let compBytes = pureCompileVirtualHarness(stdRoot, cache, "__rowa_run_harness__.rowa", hSrc)
+          Ok({ kind: "HARNESS", bytes: compBytes })
+        }
+      }
+    }
+  } with {
+    Diag.raise(msg) => Err(msg)
+  }
+}
