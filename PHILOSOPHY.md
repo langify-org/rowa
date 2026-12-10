@@ -37,7 +37,8 @@ Separates timeless core invariants from the surface mechanisms currently chosen 
 
 ## Domain Philosophies
 
-- [`docs/language/`](./docs/language/model.md): Language and compiler design philosophy ([`model.md`](./docs/language/model.md), [`data.md`](./docs/language/data.md), [`typing.md`](./docs/language/typing.md))
-- [`docs/stdlib.md`](./docs/stdlib.md): Standard library design philosophy (strict-minimal scope, `Ord` unification, and WIT boundaries)
+- [`docs/language/`](./docs/language/model.md): Language and compiler design ([`model.md`](./docs/language/model.md), [`data.md`](./docs/language/data.md), [`typing.md`](./docs/language/typing.md))
+- [`docs/stdlib.md`](./docs/stdlib.md): Standard library boundaries (strict-minimal scope, `Ord` unification, and WIT wrappers)
+- [`docs/tooling.md`](./docs/tooling.md): Package resolution (`ROWA_PATH`), host-agnostic builds, and unhandled-effect sandboxing (`rowac` / `rowa`)
 - [`docs/verification.md`](./docs/verification.md): Mechanized proofs, zero-trust translation validation, and trust boundary (TCB)
-- [`docs/documentation.md`](./docs/documentation.md): Directory and Markdown documentation philosophy
+- [`docs/documentation.md`](./docs/documentation.md): Directory and Markdown tree normalization

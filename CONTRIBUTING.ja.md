@@ -11,7 +11,7 @@
 ├── flake.nix                     # `lib` (Nix ビルド・配布系), `packages` (`rowa`, `rowac`), `overlays`, `templates`, `apps`, 並列 `checks.*`
 ├── nix/                          # 宣言的ビルド系と検証 DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `rowa.nix`, `stages.nix`, `checks.nix`)
 ├── templates/                    # `nix flake init -t` 用スタータ (`default` CLI, `http-service` WASI 0.3 HTTP)
-├── docs/                         # 領域別の設計思想と信頼境界 (language/{model,data,typing}, stdlib, verification, documentation)
+├── docs/                         # 領域別の設計と信頼境界 (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
 ├── bootstrap/                    # WASI 0.3 コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
 ├── src/                          # セルフホストコンパイラ・リンカ・ツール群 (28 モジュール, Layer 0 -> Layer 7 単方向 DAG)
@@ -70,10 +70,11 @@
 関心事ごとに単一の正本を参照・更新し、文書間で仕様を重複記載しない。
 
 - **基底思想**: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md)（English: [`PHILOSOPHY.md`](./PHILOSOPHY.md)）
-- **言語の思想**: [`docs/language/model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)（English: [`model.md`](./docs/language/model.md)・[`data.md`](./docs/language/data.md)・[`typing.md`](./docs/language/typing.md)）
-- **標準ライブラリの思想**: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md)（English: [`docs/stdlib.md`](./docs/stdlib.md)）
+- **言語**: [`docs/language/model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)（English: [`model.md`](./docs/language/model.md)・[`data.md`](./docs/language/data.md)・[`typing.md`](./docs/language/typing.md)）
+- **標準ライブラリ**: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md)（English: [`docs/stdlib.md`](./docs/stdlib.md)）
+- **ツールと実行境界**: [`docs/tooling.ja.md`](./docs/tooling.ja.md)（English: [`docs/tooling.md`](./docs/tooling.md)）
 - **検証と信頼境界**: [`docs/verification.ja.md`](./docs/verification.ja.md)（English: [`docs/verification.md`](./docs/verification.md)、型ロック: [`proof/Boundary.lean`](./proof/Boundary.lean)）
-- **文書の思想**: [`docs/documentation.ja.md`](./docs/documentation.ja.md)（English: [`docs/documentation.md`](./docs/documentation.md)）
+- **文書構造**: [`docs/documentation.ja.md`](./docs/documentation.ja.md)（English: [`docs/documentation.md`](./docs/documentation.md)）
 - **仕様の正本**: `src/`・`std/`・`tests/`・`proof/` のコード自身および各モジュール先頭の設計コメント
 
 ## 進め方

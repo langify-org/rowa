@@ -1,4 +1,4 @@
-# Documentation Philosophy
+# Documentation
 
 > 日本語: [`documentation.ja.md`](./documentation.ja.md) | Root Philosophy: [`../PHILOSOPHY.md`](../PHILOSOPHY.md)
 

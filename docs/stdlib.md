@@ -1,6 +1,6 @@
-# Standard Library Philosophy
+# Standard Library
 
-> 日本語: [`stdlib.ja.md`](./stdlib.ja.md) | Root Philosophy: [`../PHILOSOPHY.md`](../PHILOSOPHY.md)
+> 日本語: [`stdlib.ja.md`](./stdlib.ja.md) | Root Philosophy: [`../PHILOSOPHY.md`](../PHILOSOPHY.md) | Tooling: [`tooling.md`](./tooling.md)
 
 Defines the strict-minimal admission criteria, unidirectional layering, and core invariants of `std/`.
 
@@ -37,7 +37,6 @@ Organizes `std/` as an acyclic hierarchy where adding standard modules imposes z
 
 - Enforces the strict unidirectional DAG `trait -> prim / control -> collections -> encoding / crypto -> wasi` with zero upward back-references.
 - Re-exports only universal primitives, control combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
-- Resolves bare package specifiers (`"std"` as well as external packages `"pkg"` / `"pkg/sub"`) uniformly against the colon-separated `ROWA_PATH` filesystem search directories (`<dir>/<spec>.rowa` or `<dir>/<spec>/mod.rowa`, assembled declaratively by Nix `linkFarm`) without custom manifest or lockfile formats.
 
 ## Public Module Entrypoints
 

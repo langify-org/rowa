@@ -1,6 +1,6 @@
-# 標準ライブラリの思想
+# 標準ライブラリ
 
-> English: [`stdlib.md`](./stdlib.md) | 基底思想: [`../PHILOSOPHY.ja.md`](../PHILOSOPHY.ja.md)
+> English: [`stdlib.md`](./stdlib.md) | 基底思想: [`../PHILOSOPHY.ja.md`](../PHILOSOPHY.ja.md) | ツールと実行境界: [`tooling.ja.md`](./tooling.ja.md)
 
 標準ライブラリ `std/` の採択境界（厳格ミニマル原則）、層構造、および不変条件を定義する。
 
@@ -37,7 +37,6 @@
 
 - `trait -> prim / control -> collections -> encoding / crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。
 - `"std"` 入口は普遍的な基本型・制御・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
-- 相対パス以外のベア指定子（`"std"` や外部パッケージ `"pkg"` / `"pkg/sub"`）は独自マニフェストを持たず、環境変数 `ROWA_PATH`（`:` 区切り検索ディレクトリ列、Nix ビルド系が `linkFarm` で宣言的に構成）上の `<dir>/<spec>.rowa` または `<dir>/<spec>/mod.rowa` として一様に解決する。
 
 ## 公開モジュール一覧
 

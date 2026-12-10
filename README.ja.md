@@ -1,6 +1,6 @@
 # rowa
 
-> English: [`README.md`](./README.md) | 基底思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語思想: [`docs/language/model.ja.md`](./docs/language/model.ja.md) | 標準ライブラリ思想: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 文書思想: [`docs/documentation.ja.md`](./docs/documentation.ja.md) | 開発案内: [`CONTRIBUTING.ja.md`](./CONTRIBUTING.ja.md)
+> English: [`README.md`](./README.md) | 設計思想: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md) | 言語: [`docs/language/model.ja.md`](./docs/language/model.ja.md) | 標準ライブラリ: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md) | ツールと実行境界: [`docs/tooling.ja.md`](./docs/tooling.ja.md) | 検証と信頼境界: [`docs/verification.ja.md`](./docs/verification.ja.md) | 開発案内: [`CONTRIBUTING.ja.md`](./CONTRIBUTING.ja.md)
 
 Scoped Row Polymorphism によってデータ構造と代数的エフェクトを統一し、Pure Core WebAssembly 3.0（`WasmGC` + `Exception Handling` + `Tail Calls`）および WebAssembly Component Model / WASI 0.3（`@0.3.0`）へ直接コンパイルするプログラミング言語。
 
@@ -11,6 +11,38 @@ Scoped Row Polymorphism によってデータ構造と代数的エフェクト�
 | **直積（`AND`）** | レコード `{ a, b }`、タプル `(a, b)`、名目 `type {...}` / `type (...)`、WIT `record` / `flags` | `{ a: Int, b: String \| r }` | 正規化 WasmGC `struct` + Canonical ABI |
 | **直和（`OR`）** | 開放バリアント `#ok(x)`、名目 `type [...]`、WIT `variant` / `enum` / `result` | `[ #err(String) \| #ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
 | **計算（`DO`）** | 代数的エフェクト、WIT `interface` / `resource` / `async func` / `stream` / `future` | `/ { Fail<String>, Async \| e }` | Tier 1 証拠構造体 / Tier 2 `try_table` / Tier 3 選択的 CPS + `waitable-set` |
+
+## コード例
+
+```rowa
+import { Fail, Result(..), tryResult } from "std"
+
+effect Store {
+  fn load(id: Int) -> { id: Int, name: String, active: Bool }
+}
+
+fn activeName(user) {
+  if user.active { user.name } else { Fail.fail(#inactive(user.name)) }
+}
+
+fn greetUser(id: Int) {
+  if id <= 0 { Fail.fail(#invalidId(id)) } else { `Hello, ${activeName(Store.load(id))}!` }
+}
+
+pub fn demo() -> Bool / {} {
+  let res = handle {
+    tryResult(fn() => greetUser(1))
+  } with {
+    Store.load(id) => resume({ id: id, name: "Rowa", active: true })
+  }
+  res == Ok("Hello, Rowa!")
+}
+```
+
+- [`examples/showcase.rowa`](./examples/showcase.rowa): 行多相レコード・`#tag` バリアント・トレイト・`State` / `Reader` エフェクト
+- [`examples/effect_patterns.rowa`](./examples/effect_patterns.rowa): 開放バリアントエラー合成・協調的モデル検査・`mask<E>`・決定論的リプレイ
+- [`examples/http_service/`](./examples/http_service): WASI 0.3 HTTP サービス・ポリシーミドルウェア・`rowac compose` によるリンク時合成
+- [`examples/webapp/`](./examples/webapp): カスタム `.wit` コンポーネント境界（`resource` ハンドルと直接形式 `async func`）
 
 ## 使い方
 

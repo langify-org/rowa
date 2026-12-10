@@ -1,6 +1,6 @@
 # rowa
 
-> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language/model.md`](./docs/language/model.md) | Stdlib: [`docs/stdlib.md`](./docs/stdlib.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Docs: [`docs/documentation.md`](./docs/documentation.md) | Contributing: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+> 日本語: [`README.ja.md`](./README.ja.md) | Philosophy: [`PHILOSOPHY.md`](./PHILOSOPHY.md) | Language: [`docs/language/model.md`](./docs/language/model.md) | Stdlib: [`docs/stdlib.md`](./docs/stdlib.md) | Tooling: [`docs/tooling.md`](./docs/tooling.md) | Verification: [`docs/verification.md`](./docs/verification.md) | Contributing: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 
 Programming language unifying data structures and direct-style algebraic effects under Scoped Row Polymorphism, compiling directly to Pure Core WebAssembly 3.0 (`WasmGC` + `Exception Handling` + `Tail Calls`) and WebAssembly Component Model / WASI 0.3 (`@0.3.0`) components.
 
@@ -11,6 +11,38 @@ Programming language unifying data structures and direct-style algebraic effects
 | **Product (`AND`)** | Records `{ a, b }`, tuples `(a, b)`, nominal `type {...}` / `type (...)`, WIT `record` / `flags` | `{ a: Int, b: String \| r }` | Canonical WasmGC `struct` + Canonical ABI |
 | **Sum (`OR`)** | Open variants `#ok(x)`, nominal `type [...]`, WIT `variant` / `enum` / `result` | `[ #err(String) \| #ok(a) \| r ]` | WasmGC `sub (struct i32)` + `sub final` |
 | **Computation (`DO`)** | Algebraic effects, WIT `interface` / `resource` / `async func` / `stream` / `future` | `/ { Fail<String>, Async \| e }` | Tier 1 evidence structs / Tier 2 `try_table` / Tier 3 selective CPS + `waitable-set` |
+
+## Example
+
+```rowa
+import { Fail, Result(..), tryResult } from "std"
+
+effect Store {
+  fn load(id: Int) -> { id: Int, name: String, active: Bool }
+}
+
+fn activeName(user) {
+  if user.active { user.name } else { Fail.fail(#inactive(user.name)) }
+}
+
+fn greetUser(id: Int) {
+  if id <= 0 { Fail.fail(#invalidId(id)) } else { `Hello, ${activeName(Store.load(id))}!` }
+}
+
+pub fn demo() -> Bool / {} {
+  let res = handle {
+    tryResult(fn() => greetUser(1))
+  } with {
+    Store.load(id) => resume({ id: id, name: "Rowa", active: true })
+  }
+  res == Ok("Hello, Rowa!")
+}
+```
+
+- [`examples/showcase.rowa`](./examples/showcase.rowa): Row-polymorphic records, `#tag` variants, traits, and `State` / `Reader` effects
+- [`examples/effect_patterns.rowa`](./examples/effect_patterns.rowa): Open-variant error unions, cooperative model checking, `mask<E>`, and replay
+- [`examples/http_service/`](./examples/http_service): WASI 0.3 HTTP service, policy middleware, and link-time `rowac compose`
+- [`examples/webapp/`](./examples/webapp): Custom `.wit` component boundary (`resource` handles and direct-style `async func`)
 
 ## Usage
 

@@ -11,7 +11,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── flake.nix                     # Entrypoint for `lib` (Nix build/packaging), `packages` (`rowa`, `rowac`), `overlays`, `templates`, `apps`, and `checks.*`
 ├── nix/                          # Declarative build system and verification DAG (`lib.nix`, `sources.nix`, `rowac.nix`, `rowa.nix`, `stages.nix`, `checks.nix`)
 ├── templates/                    # `nix flake init -t` starters (`default` CLI, `http-service` WASI 0.3 HTTP)
-├── docs/                         # Domain philosophies and trust boundary (language/{model,data,typing}, stdlib, verification, documentation)
+├── docs/                         # Domain designs and trust boundary (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
 ├── bootstrap/                    # WASI 0.3 compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
 ├── src/                          # Self-hosted compiler, linker, and tooling (28 modules, Layer 0 -> Layer 7 unidirectional DAG)
@@ -70,10 +70,11 @@ Repository architecture, development workflow, and self-hosting verification gui
 Consult and update the single canonical source for each concern without duplicating rules across files.
 
 - **Root philosophy**: [`PHILOSOPHY.md`](./PHILOSOPHY.md) (日本語: [`PHILOSOPHY.ja.md`](./PHILOSOPHY.ja.md))
-- **Language philosophy**: [`docs/language/model.md`](./docs/language/model.md), [`data.md`](./docs/language/data.md), [`typing.md`](./docs/language/typing.md) (日本語: [`model.ja.md`](./docs/language/model.ja.md), [`data.ja.md`](./docs/language/data.ja.md), [`typing.ja.md`](./docs/language/typing.ja.md))
-- **Standard library philosophy**: [`docs/stdlib.md`](./docs/stdlib.md) (日本語: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md))
+- **Language**: [`docs/language/model.md`](./docs/language/model.md), [`data.md`](./docs/language/data.md), [`typing.md`](./docs/language/typing.md) (日本語: [`model.ja.md`](./docs/language/model.ja.md), [`data.ja.md`](./docs/language/data.ja.md), [`typing.ja.md`](./docs/language/typing.ja.md))
+- **Standard library**: [`docs/stdlib.md`](./docs/stdlib.md) (日本語: [`docs/stdlib.ja.md`](./docs/stdlib.ja.md))
+- **Tooling and execution boundary**: [`docs/tooling.md`](./docs/tooling.md) (日本語: [`docs/tooling.ja.md`](./docs/tooling.ja.md))
 - **Verification and trust boundary**: [`docs/verification.md`](./docs/verification.md) (日本語: [`docs/verification.ja.md`](./docs/verification.ja.md), type lock: [`proof/Boundary.lean`](./proof/Boundary.lean))
-- **Documentation philosophy**: [`docs/documentation.md`](./docs/documentation.md) (日本語: [`docs/documentation.ja.md`](./docs/documentation.ja.md))
+- **Documentation**: [`docs/documentation.md`](./docs/documentation.md) (日本語: [`docs/documentation.ja.md`](./docs/documentation.ja.md))
 - **Canonical specification**: The executable code and proofs in `src/`, `std/`, `tests/`, and `proof/`, plus module-top design comments
 
 ## Approach

@@ -41,6 +41,11 @@ in
     ../docs/verification.md
   ];
 
+  readmeDocsSrc = sourceOf [
+    ../README.ja.md
+    ../README.md
+  ];
+
   fmtSrc = sourceOf [
     ../src
     ../std

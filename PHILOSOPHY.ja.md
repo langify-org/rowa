@@ -35,9 +35,10 @@
 - 核となる不変条件は厳格に維持する。
 - 表層の記法・構成・実装戦略は仮説として扱い、実践で摩擦や冗長さが見つかり次第より単純な形へ更新する。
 
-## 領域別の思想
+## 領域別の設計
 
-- [`docs/language/`](./docs/language/model.ja.md): プログラミング言語およびコンパイラの設計思想（[`model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)）
-- [`docs/stdlib.ja.md`](./docs/stdlib.ja.md): 標準ライブラリ（厳格ミニマル原則・`Ord` 一本化・WIT 境界）の設計思想
+- [`docs/language/`](./docs/language/model.ja.md): 言語およびコンパイラの設計（[`model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)）
+- [`docs/stdlib.ja.md`](./docs/stdlib.ja.md): 標準ライブラリ（厳格ミニマル原則・`Ord` 一本化・WIT 境界）
+- [`docs/tooling.ja.md`](./docs/tooling.ja.md): パッケージ解決（`ROWA_PATH`）・ホスト非依存ビルド・未処理エフェクト最小権限（`rowac` / `rowa`）
 - [`docs/verification.ja.md`](./docs/verification.ja.md): 機械証明される定理・ゼロトラスト翻訳検証・信頼境界（TCB）
-- [`docs/documentation.ja.md`](./docs/documentation.ja.md): ディレクトリおよび Markdown 文書の設計思想
+- [`docs/documentation.ja.md`](./docs/documentation.ja.md): ディレクトリおよび Markdown 文書の木構造正規化

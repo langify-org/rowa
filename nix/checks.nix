@@ -93,6 +93,31 @@ let
         cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
       '';
 
+  # Pure Nix extraction and verification of ```rowa``` examples in `README.{md,ja.md}`.
+  extractRowaBlocks =
+    mdPath:
+    let
+      afterOpen = lib.tail (lib.splitString "```rowa\n" (builtins.readFile mdPath));
+    in
+    map (seg: builtins.head (lib.splitString "\n```" seg)) afterOpen;
+  enReadmeBlocks = extractRowaBlocks "${sources.readmeDocsSrc}/README.md";
+  jaReadmeBlocks = extractRowaBlocks "${sources.readmeDocsSrc}/README.ja.md";
+  readmeExampleCode =
+    if enReadmeBlocks == [ ] || enReadmeBlocks != jaReadmeBlocks then
+      throw "README.md and README.ja.md must contain identical ```rowa``` code blocks"
+    else
+      (lib.concatStringsSep "\n\n" enReadmeBlocks) + "\n";
+  readmeExampleSrc = pkgs.writeTextDir "readme_example.rowa" readmeExampleCode;
+  readmeExampleFmt = stage2Tc.checkFmt {
+    name = "rowa-check-readme-fmt";
+    src = readmeExampleSrc;
+  };
+  readmeExampleWasm = stage2Tc.build {
+    name = "readme-example";
+    src = readmeExampleSrc;
+    entry = "readme_example.rowa";
+  };
+
   # Declarative build derivations for unit, compiler, WASI 0.3, HTTP, compose & LSP targets
   seedJudgeWasm = seedTc.build {
     name = "seed-judge";
@@ -252,6 +277,11 @@ let
   coreExportsCheck = stage2Tc.verifyCoreExports {
     name = "rowa-check-core-wasm";
     cases = [
+      {
+        wasm = readmeExampleWasm;
+        export = "demo";
+        expected = "1";
+      }
       {
         wasm = wtShowcaseWasm;
         export = "demoClosuresAndRec";
@@ -705,6 +735,7 @@ in
     pkgs.runCommand "rowa-check-downstream"
       {
         deps = [
+          readmeExampleFmt
           tplDefaultTests
           tplHttpTests
           tplHttpWasm

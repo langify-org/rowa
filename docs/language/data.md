@@ -4,9 +4,7 @@
 
 Defines the symmetric design and rationale connecting anonymous open `Row` data with single-keyword nominal `type` declarations and `type alias` bindings.
 
-## Symmetry of Structure and Nominality
-
-### Anonymous Open Rows
+## Anonymous Open Rows
 
 Represents declaration-free structural data uniformly through bracket shapes and lowercase labels.
 
@@ -14,7 +12,7 @@ Represents declaration-free structural data uniformly through bracket shapes and
 - **Structural variants `[#tag(T) | r]`**: Express anonymous sums. Requiring **`#` plus a lowercase label** (`#ok(42)`, `#missing`) across expressions, patterns, and types eliminates syntactic collisions with variable lookups, function calls, wildcard pattern bindings, type variables, and uppercase nominal constructors while preventing constructor typos from silently escaping as open variants.
 - **Structural trait derivation**: Closed anonymous tuples, records, and structural variants automatically derive `Eq`, `Ord`, and `Debug` whenever their constituent types satisfy the trait.
 
-### Single Nominalization and Transparent Aliases
+## Single Nominalization and Transparent Aliases
 
 Replaces shape-specific declaration keywords (`struct`, `enum`, `newtype`) with a clean split between **nominal sealing (`type`)** and **transparent naming (`type alias`)**.
 
@@ -25,7 +23,7 @@ Replaces shape-specific declaration keywords (`struct`, `enum`, `newtype`) with 
 - **Why nominalization is single-step**: A two-step scheme that defines an anonymous recursive type before sealing it diverges into an infinite equi-recursive expansion on step one and leaves sum constructor names implicit. Sealing in one step via `type` simultaneously provides the iso-recursive fold point for finite unification, the anchor for `impl` blocks and traits, and a fixed flat WasmGC struct layout.
 - **Transparent aliases `type alias Name<...> = Ty`**: Restricted strictly to non-nominal type abbreviations, statically rejecting cyclic alias definitions.
 
-### Module Encapsulation and Kernel Lowering
+## Module Encapsulation and Kernel Lowering
 
 Reduces all three nominal forms to one visibility rule at module boundaries and one representation in the verified core.
 

@@ -1,4 +1,4 @@
-# 文書の思想
+# 文書構造
 
 > English: [`documentation.md`](./documentation.md) | 基底思想: [`../PHILOSOPHY.ja.md`](../PHILOSOPHY.ja.md)
 
