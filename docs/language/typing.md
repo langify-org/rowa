@@ -30,16 +30,23 @@ Prevents values and unconstrained type variables from silently disappearing or c
 
 ## Operator and Total-Order Invariants
 
+### Pure Operator Desugaring and Orphan Coherence
+
+Fixes the surface operator vocabulary and precedence in the grammar while eliminating privileged operator nodes from Core IR in favor of ordinary pure (`/ {}`) method and trait dispatch.
+
+- **Static `/ {}` purity enforcement**: Desugars short-circuit `&&` and `||` directly to `if` expressions and resolves every other operator (arithmetic, bitwise, unary `-`/`!`, comparison, concatenation `++`, and indexing `[]`) to a pure (`/ {}`) inherent method (supporting heterogeneous operands and custom `index`) or `"std"` operator trait, statically rejecting effectful operator implementations.
+- **Coherence (orphan rule)**: Outside `"std"`, permits `impl Trait for Type` only when the current module defines either `Trait` or `Type`, and permits inherent `impl Type` only within the module defining nominal `Type`, preventing `import`-dependent operator hijacking.
+
 ### Signed Arithmetic vs Logical Right Shift
 
 Separates signed arithmetic shifts from unsigned bit-extraction shifts on two's-complement `Int` and `Int64`.
 
-- **`>>` (arithmetic right shift `shr_s`)**: Preserves the sign bit (`-4 >> 1 == -2`), matching the signed semantics of `/`, `%`, and `<`.
-- **`>>>` (logical right shift `shr_u`)**: Zero-fills high bits, making unsigned bit manipulation in cryptography, encoding, and binary serialization explicit in source.
+- **`>>` (arithmetic right shift `Shr` / `shr_s`)**: Preserves the sign bit (`-4 >> 1 == -2`), matching the signed semantics of `/`, `%`, and `<`.
+- **`>>>` (logical right shift `UShr` / `shr_u`)**: Zero-fills high bits, making unsigned bit manipulation in cryptography, encoding, and binary serialization explicit in source.
 
 ### Total-Order Contract and Floating Point
 
 Preserves `Ord` strictly as a mathematical total order that can never corrupt balanced-tree invariants in `Map`, `Set`, or `binarySearch`.
 
-- Because IEEE 754 `Float` violates reflexivity and total ordering in the presence of `NaN`, `Float` does not implement `Ord` (while primitive operators `==`, `<`, `<=` remain direct IEEE 754 instructions).
+- Because IEEE 754 `Float` violates reflexivity and total ordering in the presence of `NaN`, `Float` implements `PartialOrd` rather than `Ord` (keeping direct IEEE 754 `<`, `<=`, `>`, `>=` comparisons while statically rejecting `Map<Float, _>` keys).
 - Deterministic sorting over floating-point values uses the canonical bit-level total comparator `Float.totalCmp` paired with `Array.sortBy`.

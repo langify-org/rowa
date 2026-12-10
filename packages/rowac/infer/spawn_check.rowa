@@ -172,12 +172,8 @@ fn collectMutAssignedCallables(
       }
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, rhs, a1)
     },
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) => {
+    TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) => {
       collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, x, acc)
-    },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
-      let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, l, acc)
-      collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, r, a1)
     },
     TELetIn(x, v, _, b, _) | TELetMut(x, v, _, b, _) => {
       let a1 = collectMutAssignedCallables(canonSchemes, fnParams, paramRowVars, localMap, varName, v, acc)
@@ -259,7 +255,7 @@ fn callableEffectsOfExpr(
 ) -> CallableSummary {
   match e {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
-    TEUnaryNeg(_) | TEUnaryNot(_) | TEBinOp(_, _, _, _) | TEMutAssign(_, _, _) => emptyCallableSummary(),
+    TEMutAssign(_, _, _) => emptyCallableSummary(),
     TELam(ps, body, _, _) => {
       let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, lm1, body)
@@ -308,7 +304,7 @@ fn callableEffectsOfExpr(
     TETraitCall(_, _, _, _, _, es, _, _) | TEPerform(_, _, es, _) => {
       es.fold(emptyCallableSummary(), fn(acc, x) => mergeCallableSummary(acc, callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, x)))
     },
-    TEArrIndex(tg, _, _) | TEField(tg, _, _) | TETag(_, tg, _) | TEResume(tg, _) => {
+    TEField(tg, _, _) | TETag(_, tg, _) | TEResume(tg, _) => {
       callableEffectsOfExpr(canonSchemes, fnParams, paramRowVars, localMap, tg)
     },
     TERecLit(fs, _) => {
@@ -363,15 +359,9 @@ fn directEffectsOfBody(
       let base = if isIntrinsicFiberSafeEff(en) { emptyCallableSummary() } else { { effs: [en], paramIdxs: [] } }
       args.fold(base, fn(acc, a) => mergeCallableSummary(acc, directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, a)))
     },
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) => {
       directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, x)
-    },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
-      mergeCallableSummary(
-        directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, l),
-        directEffectsOfBody(canonSchemes, fnParams, paramRowVars, localMap, r)
-      )
     },
     TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
       loop({ cur: e, lm: localMap, acc: emptyCallableSummary() }, fn(st) => {
@@ -613,7 +603,7 @@ fn analyzeSpawnExprWithStacks(
         None => emptySpawnRes()
       }
     },
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) |
+    TEField(x, _, _) | TETag(_, x, _) |
     TEMutAssign(_, x, _) | TEResume(x, _) => {
       analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, x)
     },
@@ -624,12 +614,6 @@ fn analyzeSpawnExprWithStacks(
     TELam(ps, body, _, _) => {
       let lm1 = dropShadowedLocals(localMap, ps.map(fn(p) => p.name))
       analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, lm1, stacks, body)
-    },
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => {
-      mergeSpawnRes(
-        analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, l),
-        analyzeSpawnExprWithStacks(canonSchemes, fnParams, paramRowVars, localMap, stacks, r)
-      )
     },
     TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
       loop({ cur: e, lm: localMap, acc: emptySpawnRes() }, fn(st) => {

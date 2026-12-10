@@ -1,6 +1,5 @@
 import { Opt(..), Step(..), loop, refGet, refSet, Map } from "std"
 import { fail, Span } from "../diag.rowa"
-import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
   Ty(..), Row(..),
   TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo,
@@ -542,15 +541,15 @@ fn buildCaptureSnapsLoop(cg: CpsState, savedTrailVar: String, baseLenExpr: LowEx
   let rClos = restoreClosTy()
   let sClos = snapClosTy()
   let stepCall = LApp(
-    LOp(LPrim(PArrGet), [LVar(savedTrailVar, tArr), LVar(iVar, TInt)], sClos),
+    LOp(LPrim(PWasmArrGet), [LVar(savedTrailVar, tArr), LVar(iVar, TInt)], sClos),
     [],
     REmpty,
     rClos
   )
   let nextAcc = LOp(LRt(LTrailArrPush), [LVar(accVar, sArr), stepCall], sArr)
-  let nextIdx = LOp(LPrim(PBin(OpAdd)), [LVar(iVar, TInt), LLit(CLInt(1))], TInt)
+  let nextIdx = LOp(LPrim(PI32Add), [LVar(iVar, TInt), LLit(CLInt(1))], TInt)
   let loopBody = LIf(
-    LOp(LPrim(PBin(OpGe)), [LVar(iVar, TInt), LVar(nVar, TInt)], TBool),
+    LOp(LPrim(PI32GeS), [LVar(iVar, TInt), LVar(nVar, TInt)], TBool),
     LVar(accVar, sArr),
     LJump(lid, [nextIdx, nextAcc], sArr),
     sArr
@@ -579,14 +578,14 @@ fn buildRunSnapsLoop(cg: CpsState, snapsVar: String) -> LowExpr {
   let sArr = snapsArrTy()
   let rClos = restoreClosTy()
   let callRestore = LApp(
-    LOp(LPrim(PArrGet), [LVar(snapsVar, sArr), LVar(iVar, TInt)], rClos),
+    LOp(LPrim(PWasmArrGet), [LVar(snapsVar, sArr), LVar(iVar, TInt)], rClos),
     [],
     REmpty,
     TUnit
   )
-  let nextIdx = LOp(LPrim(PBin(OpAdd)), [LVar(iVar, TInt), LLit(CLInt(1))], TInt)
+  let nextIdx = LOp(LPrim(PI32Add), [LVar(iVar, TInt), LLit(CLInt(1))], TInt)
   let loopBody = LIf(
-    LOp(LPrim(PBin(OpGe)), [LVar(iVar, TInt), LVar(nVar, TInt)], TBool),
+    LOp(LPrim(PI32GeS), [LVar(iVar, TInt), LVar(nVar, TInt)], TBool),
     LLit(CLUnit),
     LLet("_mrs", callRestore, TUnit, LJump(lid, [nextIdx], TUnit), TUnit),
     TUnit
@@ -1447,24 +1446,6 @@ pub fn cpsLowerExpr(cg: CpsState, ctx: CpsCtx, expr: LowExpr, k: CpsCont) -> Low
       },
       LOp(op, args, resTy) => {
         match op {
-          LPrim(PBin(OpAnd)) => {
-            if args.len() == 2 {
-              cpsLowerExpr(cg, ctx, LIf(args[0], args[1], LLit(CLBool(false)), TBool), k)
-            } else {
-              cpsEvalList(cg, ctx, args, 0, [], fn(dArgs) => {
-                  applyCont(k, LOp(op, dArgs, cpsTy(cg, resTy)))
-              })
-            }
-          },
-          LPrim(PBin(OpOr)) => {
-            if args.len() == 2 {
-              cpsLowerExpr(cg, ctx, LIf(args[0], LLit(CLBool(true)), args[1], TBool), k)
-            } else {
-              cpsEvalList(cg, ctx, args, 0, [], fn(dArgs) => {
-                  applyCont(k, LOp(op, dArgs, cpsTy(cg, resTy)))
-              })
-            }
-          },
           LPrim(PRunSt) => {
             if args.len() == 1 {
               match args[0] {

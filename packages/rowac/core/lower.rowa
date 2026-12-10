@@ -5,12 +5,11 @@ import {
 } from "std"
 import { Json(..), JsonEntry } from "std/encoding/json"
 import { demangleIdent, fail, Span, Diag } from "../diag.rowa"
-import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
   Ty(..), Row(..),
   TPat(..), TExpr(..), THandlerClause(..),
   TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TFnDecl, TProgram,
-  texprTy, flattenRow, ppTy, tyHeadKeyOpt,
+  flattenRow, ppTy, tyHeadKeyOpt,
   collectVarsTy, substVarsTy, substVarsRow
 } from "../infer/types.rowa"
 import {
@@ -116,8 +115,8 @@ fn orderedStructuralRecordFields(row: Row) -> { isTuple: Bool, fields: Array<{ l
   }
 }
 
-fn coreStrConcat(a: CoreExpr, b: CoreExpr) -> CoreExpr {
-  CPrim(PBin(OpStrConcat), [a, b], TStr)
+fn coreStrConcat(a: CoreExpr, b: CoreExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
+  resolveOrDeferTraitCall("Concat", "concat", TStr, [], [], [a, b], REmpty, TStr)
 }
 
 fn typeHasFreeTyOrRowVar(t: Ty) -> Bool {
@@ -153,7 +152,8 @@ fn buildStructuralTraitCoreExpr(
         let body = fields.reverse().fold(CLit(CLInt(0)), fn(rest, f) => {
             let cv = freshCoreVar("__scmp")
             let cmpF = resolveOrDeferTraitCall("Ord", "cmp", f.ty, [], [], [CField(e0, f.label, f.ty), CField(e1, f.label, f.ty)], REmpty, TInt)
-            CLet(cv, cmpF, TInt, CIf(CPrim(PBin(OpNeq), [CVar(cv, TInt), CLit(CLInt(0))], TBool), CVar(cv, TInt), rest, TInt), TInt)
+            let isZero = resolveOrDeferTraitCall("Eq", "eq", TInt, [], [], [CVar(cv, TInt), CLit(CLInt(0))], REmpty, TBool)
+            CLet(cv, cmpF, TInt, CIf(isZero, rest, CVar(cv, TInt), TInt), TInt)
         })
         CLet(v0, args[0], closedSelf, CLet(v1, args[1], closedSelf, body, TInt), TInt)
       } else if trName == "Debug" && mName == "debug" && args.len() == 1 {
@@ -501,9 +501,6 @@ fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
         CPrim(primOpFromBuiltinName(bName), args.map(lowerTExpr), t)
       }
     },
-    TEUnaryNeg(x) => CPrim(PNeg, [lowerTExpr(x)], texprTy(x)),
-    TEUnaryNot(x) => CPrim(PNot, [lowerTExpr(x)], TBool),
-    TEBinOp(op, l, r, t) => CPrim(PBin(op), [lowerTExpr(l), lowerTExpr(r)], t),
     TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
       let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
           match st.cur {
@@ -537,7 +534,6 @@ fn lowerTExpr(expr: TExpr) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
     TELam(ps, b, eff, t) => CLam(ps, lowerTExpr(b), eff, t),
     TEApp(f, args, eff, t) => CApp(lowerTExpr(f), args.map(lowerTExpr), eff, t),
     TEArrLit(es, et, t) => CPrim(PArrLit(et), es.map(lowerTExpr), t),
-    TEArrIndex(tg, ix, t) => CPrim(PArrGet, [lowerTExpr(tg), lowerTExpr(ix)], t),
     TERecLit(fs, t) => CRecLit(fs.map(fn(f) => { label: f.label, expr: lowerTExpr(f.expr) }), t),
     TERecUpdate(base, fs, t) => CRecUpdate(lowerTExpr(base), fs.map(fn(f) => { label: f.label, expr: lowerTExpr(f.expr) }), t),
     TEField(tg, lbl, t) => CField(lowerTExpr(tg), lbl, t),

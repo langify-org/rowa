@@ -15,11 +15,11 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
 ├── bootstrap/                    # Pure compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
 ├── packages/                     # Pure-Rowa package workspace (linear DAG `std -> rowac -> rowa` on `ROWA_PATH=packages`)
-│   ├── std/                      #   Package 0: Standard library over 48 single-use Wasm primitives (`"std"`, on-demand loading)
+│   ├── std/                      #   Package 0: Standard library over 95 single-use Wasm primitives (`"std"`, on-demand loading)
 │   │   ├── mod.rowa              #     `"std"` public boundary
-│   │   ├── trait/                #     Layer 1: Core trait contracts (`cmp.rowa`, `fmt.rowa` — `Eq`, `Ord`, `Display`, `Debug`)
+│   │   ├── trait/                #     Layer 1: Core and operator trait contracts (`cmp.rowa`, `fmt.rowa`, `ops.rowa`)
 │   │   ├── control/              #     Layer 2: Control, scoped regions, and structured concurrency (`fail`, `option`, `result`, `loop`, `st`, `state`, `reader`, `async`)
-│   │   ├── prim/                 #     Layer 3: Primitive implementations (`unit`, `bool`, `bytes`, `string`, `int`, `float`, `char`)
+│   │   ├── prim/                 #     Layer 3: Primitive and single-use scalar operator implementations (`ops`, `unit`, `bool`, `bytes`, `string`, `int`, `float`, `char`)
 │   │   ├── collections/          #     Layer 4: Persistent collections (`array`, `bytes`, `string`, `deque`, `map`, `set`)
 │   │   ├── encoding/             #     Layer 5: Frozen RFC data formats (`hex.rowa`, `base64.rowa`, `json.rowa`)
 │   │   ├── crypto/               #     Layer 6: Pure-Rowa ARX cryptography and hashing (`subtle`, `sha256`, `hmac`, `hkdf`, `chacha20poly1305`)

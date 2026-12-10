@@ -301,102 +301,13 @@ private def restoreMutSnapshots (snaps : List (Nat × Nat × Val)) (cells : Arra
       if idx < arr.size then arr.set! idx (declP, v) else arr
     ) cells
 
-private def evalBinOpPrim (op : String) (v₁ v₂ : Val) : Except String Val :=
-  match op with
-  | "add" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (a + b))
-      | .int64 a, .int64 b => .ok (.int64 (a + b))
-      | .float a, .float b => .ok (.float (a + b))
-      | _, _ => .error "add: unsupported operands"
-  | "sub" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (a - b))
-      | .int64 a, .int64 b => .ok (.int64 (a - b))
-      | .float a, .float b => .ok (.float (a - b))
-      | _, _ => .error "sub: unsupported operands"
-  | "mul" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (a * b))
-      | .int64 a, .int64 b => .ok (.int64 (a * b))
-      | .float a, .float b => .ok (.float (a * b))
-      | _, _ => .error "mul: unsupported operands"
-  | "div" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (a / b))
-      | .int64 a, .int64 b => .ok (.int64 (a / b))
-      | .float a, .float b => .ok (.float (a / b))
-      | _, _ => .error "div: unsupported operands"
-  | "mod" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (a % b))
-      | .int64 a, .int64 b => .ok (.int64 (a % b))
-      | _, _ => .error "mod: unsupported operands"
-  | "bitAnd" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (Int32.ofBitVec (a.toBitVec &&& b.toBitVec)))
-      | .int64 a, .int64 b => .ok (.int64 (Int64.ofBitVec (a.toBitVec &&& b.toBitVec)))
-      | _, _ => .error "bitAnd: unsupported operands"
-  | "bitOr" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (Int32.ofBitVec (a.toBitVec ||| b.toBitVec)))
-      | .int64 a, .int64 b => .ok (.int64 (Int64.ofBitVec (a.toBitVec ||| b.toBitVec)))
-      | _, _ => .error "bitOr: unsupported operands"
-  | "bitXor" =>
-      match v₁, v₂ with
-      | .int a, .int b => .ok (.int (Int32.ofBitVec (a.toBitVec ^^^ b.toBitVec)))
-      | .int64 a, .int64 b => .ok (.int64 (Int64.ofBitVec (a.toBitVec ^^^ b.toBitVec)))
-      | _, _ => .error "bitXor: unsupported operands"
-  | "shl" =>
-      match v₁, v₂ with
-      | .int a, .int b =>
-          let sh := b.toBitVec.toNat % 32
-          .ok (.int (Int32.ofBitVec (a.toBitVec <<< sh)))
-      | .int64 a, .int64 b =>
-          let sh := b.toBitVec.toNat % 64
-          .ok (.int64 (Int64.ofBitVec (a.toBitVec <<< sh)))
-      | _, _ => .error "shl: unsupported operands"
-  | "shrS" =>
-      match v₁, v₂ with
-      | .int a, .int b =>
-          let sh := b.toBitVec.toNat % 32
-          .ok (.int (Int32.ofBitVec (BitVec.sshiftRight a.toBitVec sh)))
-      | .int64 a, .int64 b =>
-          let sh := b.toBitVec.toNat % 64
-          .ok (.int64 (Int64.ofBitVec (BitVec.sshiftRight a.toBitVec sh)))
-      | _, _ => .error "shrS: unsupported operands"
-  | "shrU" =>
-      match v₁, v₂ with
-      | .int a, .int b =>
-          let sh := b.toBitVec.toNat % 32
-          .ok (.int (Int32.ofBitVec (a.toBitVec >>> sh)))
-      | .int64 a, .int64 b =>
-          let sh := b.toBitVec.toNat % 64
-          .ok (.int64 (Int64.ofBitVec (a.toBitVec >>> sh)))
-      | _, _ => .error "shrU: unsupported operands"
-  | "eq" => .ok (.bool (valEqPure 128 v₁ v₂))
-  | "neq" => .ok (.bool (!valEqPure 128 v₁ v₂))
-  | "lt" => .ok (.bool (valCmpPure 128 v₁ v₂ < 0))
-  | "le" => .ok (.bool (valCmpPure 128 v₁ v₂ <= 0))
-  | "gt" => .ok (.bool (valCmpPure 128 v₁ v₂ > 0))
-  | "ge" => .ok (.bool (valCmpPure 128 v₁ v₂ >= 0))
-  | "strConcat" =>
-      match v₁, v₂ with
-      | .str a, .str b => .ok (.str (a ++ b))
-      | _, _ => .error "strConcat expects strings"
-  | other => .error s!"unknown binary primitive '{other}'"
-
 private def evalPrimValues (op : String) (vargs : List Val) (st : EvalStore) : EvalM :=
   match op, vargs with
-  | "neg", [.int x] => .ok (.done (.int (-x)) st)
-  | "neg", [.int64 x] => .ok (.done (.int64 (-x)) st)
-  | "neg", [.float x] => .ok (.done (.float (-x)) st)
-  | "not", [.bool b] => .ok (.done (.bool (!b)) st)
   | "arrLit", elems => .ok (.done (.arr elems.toArray) st)
-  | "arrGet", [.arr xs, .int idx] =>
+  | "__wasm_array_get", [.arr xs, .int idx] =>
       let i := idx.toInt
       if i >= 0 && i.toNat < xs.size then .ok (.done xs[i.toNat]! st)
-      else .error s!"arrGet index out of bounds: {i}"
+      else .error s!"__wasm_array_get index out of bounds: {i}"
   | "__wasm_array_len", [.arr xs] =>
       .ok (.done (.int (Int32.ofInt (Int.ofNat xs.size))) st)
   | "__wasm_array_new_default", [.int len] =>
@@ -485,12 +396,72 @@ private def evalPrimValues (op : String) (vargs : List Val) (st : EvalStore) : E
       .ok (.done (.int64 (Int64.ofBitVec x.toBits.toBitVec)) st)
   | "__wasm_f64_reinterpret_i64", [.int64 n] =>
       .ok (.done (.float (Float.ofBits (UInt64.ofBitVec n.toBitVec))) st)
+  | "__wasm_f64_neg", [.float x] => .ok (.done (.float (-x)) st)
   | "__wasm_f64_abs", [.float x] => .ok (.done (.float x.abs) st)
   | "__wasm_f64_sqrt", [.float x] => .ok (.done (.float x.sqrt) st)
   | "__wasm_f64_floor", [.float x] => .ok (.done (.float x.floor) st)
   | "__wasm_f64_ceil", [.float x] => .ok (.done (.float x.ceil) st)
   | "__wasm_f64_trunc", [.float x] =>
       .ok (.done (.float (if x < 0.0 then -((-x).floor) else x.floor)) st)
+  | "__wasm_i32_eqz", [.bool b] => .ok (.done (.bool (!b)) st)
+  | "__wasm_i32_add", [.int a, .int b] => .ok (.done (.int (a + b)) st)
+  | "__wasm_i32_sub", [.int a, .int b] => .ok (.done (.int (a - b)) st)
+  | "__wasm_i32_mul", [.int a, .int b] => .ok (.done (.int (a * b)) st)
+  | "__wasm_i32_div_s", [.int a, .int b] =>
+      if b == 0 then .error "__wasm_i32_div_s: division by zero"
+      else .ok (.done (.int (a / b)) st)
+  | "__wasm_i32_rem_s", [.int a, .int b] =>
+      if b == 0 then .error "__wasm_i32_rem_s: division by zero"
+      else .ok (.done (.int (a % b)) st)
+  | "__wasm_i32_and", [.int a, .int b] => .ok (.done (.int (Int32.ofBitVec (a.toBitVec &&& b.toBitVec))) st)
+  | "__wasm_i32_or", [.int a, .int b] => .ok (.done (.int (Int32.ofBitVec (a.toBitVec ||| b.toBitVec))) st)
+  | "__wasm_i32_xor", [.int a, .int b] => .ok (.done (.int (Int32.ofBitVec (a.toBitVec ^^^ b.toBitVec))) st)
+  | "__wasm_i32_shl", [.int a, .int b] =>
+      .ok (.done (.int (Int32.ofBitVec (a.toBitVec <<< (b.toBitVec.toNat % 32)))) st)
+  | "__wasm_i32_shr_s", [.int a, .int b] =>
+      .ok (.done (.int (Int32.ofBitVec (BitVec.sshiftRight a.toBitVec (b.toBitVec.toNat % 32)))) st)
+  | "__wasm_i32_shr_u", [.int a, .int b] =>
+      .ok (.done (.int (Int32.ofBitVec (a.toBitVec >>> (b.toBitVec.toNat % 32)))) st)
+  | "__wasm_i32_eq", [.int a, .int b] => .ok (.done (.bool (a == b)) st)
+  | "__wasm_i32_lt_s", [.int a, .int b] => .ok (.done (.bool (a < b)) st)
+  | "__wasm_i32_le_s", [.int a, .int b] => .ok (.done (.bool (a <= b)) st)
+  | "__wasm_i32_gt_s", [.int a, .int b] => .ok (.done (.bool (a > b)) st)
+  | "__wasm_i32_ge_s", [.int a, .int b] => .ok (.done (.bool (a >= b)) st)
+  | "__wasm_i64_add", [.int64 a, .int64 b] => .ok (.done (.int64 (a + b)) st)
+  | "__wasm_i64_sub", [.int64 a, .int64 b] => .ok (.done (.int64 (a - b)) st)
+  | "__wasm_i64_mul", [.int64 a, .int64 b] => .ok (.done (.int64 (a * b)) st)
+  | "__wasm_i64_div_s", [.int64 a, .int64 b] =>
+      if b == 0 then .error "__wasm_i64_div_s: division by zero"
+      else .ok (.done (.int64 (a / b)) st)
+  | "__wasm_i64_rem_s", [.int64 a, .int64 b] =>
+      if b == 0 then .error "__wasm_i64_rem_s: division by zero"
+      else .ok (.done (.int64 (a % b)) st)
+  | "__wasm_i64_and", [.int64 a, .int64 b] => .ok (.done (.int64 (Int64.ofBitVec (a.toBitVec &&& b.toBitVec))) st)
+  | "__wasm_i64_or", [.int64 a, .int64 b] => .ok (.done (.int64 (Int64.ofBitVec (a.toBitVec ||| b.toBitVec))) st)
+  | "__wasm_i64_xor", [.int64 a, .int64 b] => .ok (.done (.int64 (Int64.ofBitVec (a.toBitVec ^^^ b.toBitVec))) st)
+  | "__wasm_i64_shl", [.int64 a, .int64 b] =>
+      .ok (.done (.int64 (Int64.ofBitVec (a.toBitVec <<< (b.toBitVec.toNat % 64)))) st)
+  | "__wasm_i64_shr_s", [.int64 a, .int64 b] =>
+      .ok (.done (.int64 (Int64.ofBitVec (BitVec.sshiftRight a.toBitVec (b.toBitVec.toNat % 64)))) st)
+  | "__wasm_i64_shr_u", [.int64 a, .int64 b] =>
+      .ok (.done (.int64 (Int64.ofBitVec (a.toBitVec >>> (b.toBitVec.toNat % 64)))) st)
+  | "__wasm_i64_eq", [.int64 a, .int64 b] => .ok (.done (.bool (a == b)) st)
+  | "__wasm_i64_lt_s", [.int64 a, .int64 b] => .ok (.done (.bool (a < b)) st)
+  | "__wasm_i64_le_s", [.int64 a, .int64 b] => .ok (.done (.bool (a <= b)) st)
+  | "__wasm_i64_gt_s", [.int64 a, .int64 b] => .ok (.done (.bool (a > b)) st)
+  | "__wasm_i64_ge_s", [.int64 a, .int64 b] => .ok (.done (.bool (a >= b)) st)
+  | "__wasm_f64_add", [.float a, .float b] => .ok (.done (.float (a + b)) st)
+  | "__wasm_f64_sub", [.float a, .float b] => .ok (.done (.float (a - b)) st)
+  | "__wasm_f64_mul", [.float a, .float b] => .ok (.done (.float (a * b)) st)
+  | "__wasm_f64_div", [.float a, .float b] => .ok (.done (.float (a / b)) st)
+  | "__wasm_f64_eq", [.float a, .float b] => .ok (.done (.bool (a == b)) st)
+  | "__wasm_f64_lt", [.float a, .float b] => .ok (.done (.bool (a < b)) st)
+  | "__wasm_f64_le", [.float a, .float b] => .ok (.done (.bool (a <= b)) st)
+  | "__wasm_f64_gt", [.float a, .float b] => .ok (.done (.bool (a > b)) st)
+  | "__wasm_f64_ge", [.float a, .float b] => .ok (.done (.bool (a >= b)) st)
+  | "__rt_str_concat", [.str a, .str b] => .ok (.done (.str (a ++ b)) st)
+  | "__rt_str_eq", [.str a, .str b] => .ok (.done (.bool (a == b)) st)
+  | "__rt_bytes_eq", [.bytes a, .bytes b] => .ok (.done (.bool (a == b)) st)
   | "__wasm_i8_array_len", [.bytes bs] =>
       .ok (.done (.int (Int32.ofInt (Int.ofNat bs.size))) st)
   | "__wasm_i8_array_get_u", [.bytes bs, .int idx] =>
@@ -508,9 +479,6 @@ private def evalPrimValues (op : String) (vargs : List Val) (st : EvalStore) : E
   | "__wasm_struct_set_ref", [.refVal addr, v] =>
       if h : addr < st.heap.size then .ok (.done .unit { st with heap := st.heap.set! addr v })
       else .error s!"__wasm_struct_set_ref invalid address {addr}"
-  | _, [v₁, v₂] => do
-      let r ← evalBinOpPrim op v₁ v₂
-      .ok (.done r st)
   | _, _ => .error s!"unsupported primitive '{op}' with {vargs.length} arg(s)"
 
 mutual
@@ -569,18 +537,6 @@ mutual
             bindOutcome fuel' (evalExpr fuel' prog env fnE st) fun vf st₁ =>
               evalList fuel' prog env argEs st₁ fun vargs st₂ =>
                 applyCallee fuel' prog env.curPrompt vf vargs st₂
-        | .prim "and" _ [l, r] _ =>
-            bindOutcome fuel' (evalExpr fuel' prog env l st) fun vl st₁ =>
-              match vl with
-              | .bool false => .ok (.done (.bool false) st₁)
-              | .bool true => evalExpr fuel' prog env r st₁
-              | _ => .error "and expects Bool"
-        | .prim "or" _ [l, r] _ =>
-            bindOutcome fuel' (evalExpr fuel' prog env l st) fun vl st₁ =>
-              match vl with
-              | .bool true => .ok (.done (.bool true) st₁)
-              | .bool false => evalExpr fuel' prog env r st₁
-              | _ => .error "or expects Bool"
         | .prim "__rt_run_st" _ [thunkE] _ =>
             bindOutcome fuel' (evalExpr fuel' prog env thunkE st) fun vt st₁ =>
               applyCallee fuel' prog env.curPrompt vt [] st₁

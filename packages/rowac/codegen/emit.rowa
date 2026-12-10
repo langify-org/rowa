@@ -1,6 +1,5 @@
 import { Opt(..), Step(..), loop, repeat, range, runSt, refNew, refGet, refSet, ByteSeq, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
-import { BinOp(..) } from "../frontend/syntax.rowa"
 import { flattenRow, ppTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
 import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, collectCorePatBoundVars, closeTy, closeRow, canonRowFields, canonEffNames, multisetEffNames, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
 import { specializeCoreBody } from "../core/lower.rowa"
@@ -641,112 +640,6 @@ fn bindHandlerParamsLoop(
   }
 }
 
-fn emitBinOpCode(cg: CGState, fnSt: FnCG, inTail: Bool, op: BinOp, lhs: LowExpr, rhs: LowExpr) -> ByteSeq {
-  match op {
-    OpAnd => {
-      let lCode = emitExpr(cg, fnSt, lhs)
-      let d0 = refGet(fnSt.blockDepth)
-      refSet(fnSt.blockDepth, d0 + 1)
-      let rCode = emitExprAt(cg, fnSt, inTail, rhs)
-      refSet(fnSt.blockDepth, d0)
-      lCode.concat(insIfElse(BTVal(VTI32), rCode, Some(insI32Const(0))))
-    },
-    OpOr => {
-      let lCode = emitExpr(cg, fnSt, lhs)
-      let d0 = refGet(fnSt.blockDepth)
-      refSet(fnSt.blockDepth, d0 + 1)
-      let rCode = emitExprAt(cg, fnSt, inTail, rhs)
-      refSet(fnSt.blockDepth, d0)
-      lCode.concat(insIfElse(BTVal(VTI32), insI32Const(1), Some(rCode)))
-    },
-    OpStrConcat => {
-      ByteSeq.concatAll([emitExpr(cg, fnSt, lhs), emitExpr(cg, fnSt, rhs), insCall(refGet(cg.rtConcatIdx))])
-    },
-    OpEq => {
-      let lCode = emitExpr(cg, fnSt, lhs)
-      let rCode = emitExpr(cg, fnSt, rhs)
-      match lowExprTy(lhs) {
-        TStr => ByteSeq.concatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx))]),
-        TBytes => ByteSeq.concatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx))]),
-        TInt64 => ByteSeq.concatAll([lCode, rCode, insI64Eq()]),
-        TFloat => ByteSeq.concatAll([lCode, rCode, insF64Eq()]),
-        _ => ByteSeq.concatAll([lCode, rCode, insI32Eq()])
-      }
-    },
-    OpNeq => {
-      let lCode = emitExpr(cg, fnSt, lhs)
-      let rCode = emitExpr(cg, fnSt, rhs)
-      match lowExprTy(lhs) {
-        TStr => ByteSeq.concatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx)), insI32Eqz()]),
-        TBytes => ByteSeq.concatAll([lCode, rCode, insCall(refGet(cg.rtEqIdx)), insI32Eqz()]),
-        TInt64 => ByteSeq.concatAll([lCode, rCode, insI64Ne()]),
-        TFloat => ByteSeq.concatAll([lCode, rCode, insF64Ne()]),
-        _ => ByteSeq.concatAll([lCode, rCode, insI32Ne()])
-      }
-    },
-    _ => {
-      let lCode = emitExpr(cg, fnSt, lhs)
-      let rCode = emitExpr(cg, fnSt, rhs)
-      let opIns = match lowExprTy(lhs) {
-        TInt64 => {
-          match op {
-            OpAdd => insI64Add(),
-            OpSub => insI64Sub(),
-            OpMul => insI64Mul(),
-            OpDiv => insI64DivS(),
-            OpMod => insI64RemS(),
-            OpBitAnd => insI64And(),
-            OpBitOr => insI64Or(),
-            OpBitXor => insI64Xor(),
-            OpShl => insI64Shl(),
-            OpShrS => insI64ShrS(),
-            OpShrU => insI64ShrU(),
-            OpLt => insI64LtS(),
-            OpLe => insI64LeS(),
-            OpGt => insI64GtS(),
-            OpGe => insI64GeS(),
-            _ => ByteSeq.empty()
-          }
-        },
-        TFloat => {
-          match op {
-            OpAdd => insF64Add(),
-            OpSub => insF64Sub(),
-            OpMul => insF64Mul(),
-            OpDiv => insF64Div(),
-            OpLt => insF64Lt(),
-            OpLe => insF64Le(),
-            OpGt => insF64Gt(),
-            OpGe => insF64Ge(),
-            _ => ByteSeq.empty()
-          }
-        },
-        _ => {
-          match op {
-            OpAdd => insI32Add(),
-            OpSub => insI32Sub(),
-            OpMul => insI32Mul(),
-            OpDiv => insI32DivS(),
-            OpMod => insI32RemS(),
-            OpBitAnd => insI32And(),
-            OpBitOr => insI32Or(),
-            OpBitXor => insI32Xor(),
-            OpShl => insI32Shl(),
-            OpShrS => insI32ShrS(),
-            OpShrU => insI32ShrU(),
-            OpLt => insI32LtS(),
-            OpLe => insI32LeS(),
-            OpGt => insI32GtS(),
-            OpGe => insI32GeS(),
-            _ => ByteSeq.empty()
-          }
-        }
-      }
-      ByteSeq.concatAll([lCode, rCode, opIns])
-    }
-  }
-}
-
 fn extractWasmArrElemTy(t: Ty) -> Ty {
   match closeTy(t) {
     TEnum("WasmArray", as) => if as.len() >= 2 { as [1] } else { TUnit },
@@ -848,7 +741,7 @@ fn lowContainsLocal(varName: String, e: LowExpr) -> Bool {
 fn isOffsetAtLeastVar(prefVar: String, e: LowExpr) -> Bool {
   match e {
     LVar(v, _) => v == prefVar,
-    LOp(LPrim(PBin(OpAdd)), args, _) => {
+    LOp(LPrim(PI32Add), args, _) => {
       if args.len() != 2 {
         false
       } else {
@@ -1201,17 +1094,6 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
       match lowOp {
         LPrim(pop) => {
           match pop {
-            PNeg => {
-              let x = args[0]
-              match lowExprTy(x) {
-                TInt => insI32Const(0).concat(emitExpr(cg, fnSt, x)).concat(insI32Sub()),
-                TInt64 => insI64ConstSmall(0).concat(emitExpr(cg, fnSt, x)).concat(insI64Sub()),
-                TFloat => emitExpr(cg, fnSt, x).concat(insF64Neg()),
-                _ => insI32Const(0).concat(emitExpr(cg, fnSt, x)).concat(insI32Sub())
-              }
-            },
-            PNot => emitExpr(cg, fnSt, args[0]).concat(insI32Eqz()),
-            PBin(bop) => emitBinOpCode(cg, fnSt, inTail, bop, args[0], args[1]),
             PArrLit(elemTy) => {
               let lay = getArrayLayout(cg, elemTy)
               let k = args.len()
@@ -1225,7 +1107,7 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
                   insStructNew(lay.viewIdx)
               ])
             },
-            PArrGet => {
+            PWasmArrGet => {
               let target = args[0]
               let idx = args[1]
               let elemTy = match lowExprTy(target) {
@@ -1246,6 +1128,51 @@ fn emitExprAt(cg: CGState, fnSt: FnCG, inTail: Bool, e: LowExpr) -> ByteSeq {
                   insArrayGet(lay.rawIdx)
               ])
             },
+            PI32Add => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Add()]),
+            PI32Sub => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Sub()]),
+            PI32Mul => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Mul()]),
+            PI32DivS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32DivS()]),
+            PI32RemS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32RemS()]),
+            PI32And => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32And()]),
+            PI32Or => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Or()]),
+            PI32Xor => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Xor()]),
+            PI32Shl => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Shl()]),
+            PI32ShrS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32ShrS()]),
+            PI32ShrU => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32ShrU()]),
+            PI32Eq => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32Eq()]),
+            PI32LtS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32LtS()]),
+            PI32LeS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32LeS()]),
+            PI32GtS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32GtS()]),
+            PI32GeS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI32GeS()]),
+            PI32Eqz => emitExpr(cg, fnSt, args[0]).concat(insI32Eqz()),
+            PI64Add => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Add()]),
+            PI64Sub => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Sub()]),
+            PI64Mul => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Mul()]),
+            PI64DivS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64DivS()]),
+            PI64RemS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64RemS()]),
+            PI64And => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64And()]),
+            PI64Or => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Or()]),
+            PI64Xor => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Xor()]),
+            PI64Shl => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Shl()]),
+            PI64ShrS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64ShrS()]),
+            PI64ShrU => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64ShrU()]),
+            PI64Eq => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64Eq()]),
+            PI64LtS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64LtS()]),
+            PI64LeS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64LeS()]),
+            PI64GtS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64GtS()]),
+            PI64GeS => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insI64GeS()]),
+            PF64Neg => emitExpr(cg, fnSt, args[0]).concat(insF64Neg()),
+            PF64Add => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Add()]),
+            PF64Sub => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Sub()]),
+            PF64Mul => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Mul()]),
+            PF64Div => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Div()]),
+            PF64Eq => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Eq()]),
+            PF64Lt => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Lt()]),
+            PF64Le => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Le()]),
+            PF64Gt => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Gt()]),
+            PF64Ge => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insF64Ge()]),
+            PStrConcat => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insCall(refGet(cg.rtConcatIdx))]),
+            PStrEq | PBytesEq => ByteSeq.concatAll([emitExpr(cg, fnSt, args[0]), emitExpr(cg, fnSt, args[1]), insCall(refGet(cg.rtEqIdx))]),
             PArrLen => {
               let elemTy = match lowExprTy(args[0]) {
                 TArray(et) => et,

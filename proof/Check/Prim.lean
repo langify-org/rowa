@@ -24,18 +24,6 @@ structure ValidatorCtx where
   /-- Rigid type and row variables bound by the enclosing handler clauses (`Σ`). -/
   rigid       : List Int := []
 
-def isNumericDumpTy : DumpTy → Bool
-  | .int | .int64 | .float => true
-  | _ => false
-
-def isIntegralDumpTy : DumpTy → Bool
-  | .int | .int64 => true
-  | _ => false
-
-def isEqPrimDumpTy : DumpTy → Bool
-  | .int | .int64 | .float | .bool | .str | .bytes | .unit => true
-  | _ => false
-
 def requireAsyncEff (ctx : ValidatorCtx) (op : String) : Except String Unit :=
   if effCoversLabel ctx.activeEff "Async" then .ok ()
   else .error s!"[{ctx.fnName}] channel/async primitive '{op}' requires effect 'Async'"
@@ -262,12 +250,12 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
           if elemOk && argTys.all (fun aty => dumpTyEq dumpTyFuel aty el) then .ok (.array el)
           else .error s!"[{ctx.fnName}] arrLit element type mismatch"
       | _ => .error s!"[{ctx.fnName}] arrLit must have Array<T> type"
-  | "arrGet" =>
+  | "__wasm_array_get" =>
       match argTys with
       | [.array el, idxTy] =>
           if dumpTyEq dumpTyFuel idxTy .int && dumpTyEq dumpTyFuel el t then .ok el
-          else .error s!"[{ctx.fnName}] arrGet signature mismatch"
-      | _ => .error s!"[{ctx.fnName}] arrGet expects (Array<T>, Int)"
+          else .error s!"[{ctx.fnName}] __wasm_array_get signature mismatch"
+      | _ => .error s!"[{ctx.fnName}] __wasm_array_get expects (Array<T>, Int)"
   | "__wasm_array_len" =>
       match argTys with
       | [.array _] =>
@@ -330,9 +318,40 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
   | "__rt_bytes_to_str" =>
       if dumpTyListEq dumpTyFuel argTys [.bytes] && dumpTyEq dumpTyFuel t .str then .ok .str
       else .error s!"[{ctx.fnName}] __rt_bytes_to_str signature mismatch"
-  | "strConcat" =>
+  | "__rt_str_concat" =>
       if dumpTyListEq dumpTyFuel argTys [.str, .str] && dumpTyEq dumpTyFuel t .str then .ok .str
-      else .error s!"[{ctx.fnName}] strConcat signature mismatch"
+      else .error s!"[{ctx.fnName}] __rt_str_concat signature mismatch"
+  | "__rt_str_eq" =>
+      if dumpTyListEq dumpTyFuel argTys [.str, .str] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] __rt_str_eq signature mismatch"
+  | "__rt_bytes_eq" =>
+      if dumpTyListEq dumpTyFuel argTys [.bytes, .bytes] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] __rt_bytes_eq signature mismatch"
+  | "__wasm_i32_add" | "__wasm_i32_sub" | "__wasm_i32_mul" | "__wasm_i32_div_s" | "__wasm_i32_rem_s"
+  | "__wasm_i32_and" | "__wasm_i32_or" | "__wasm_i32_xor"
+  | "__wasm_i32_shl" | "__wasm_i32_shr_s" | "__wasm_i32_shr_u" =>
+      if dumpTyListEq dumpTyFuel argTys [.int, .int] && dumpTyEq dumpTyFuel t .int then .ok .int
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "__wasm_i32_eq" | "__wasm_i32_lt_s" | "__wasm_i32_le_s" | "__wasm_i32_gt_s" | "__wasm_i32_ge_s" =>
+      if dumpTyListEq dumpTyFuel argTys [.int, .int] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "__wasm_i32_eqz" =>
+      if dumpTyListEq dumpTyFuel argTys [.bool] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] __wasm_i32_eqz signature mismatch"
+  | "__wasm_i64_add" | "__wasm_i64_sub" | "__wasm_i64_mul" | "__wasm_i64_div_s" | "__wasm_i64_rem_s"
+  | "__wasm_i64_and" | "__wasm_i64_or" | "__wasm_i64_xor"
+  | "__wasm_i64_shl" | "__wasm_i64_shr_s" | "__wasm_i64_shr_u" =>
+      if dumpTyListEq dumpTyFuel argTys [.int64, .int64] && dumpTyEq dumpTyFuel t .int64 then .ok .int64
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "__wasm_i64_eq" | "__wasm_i64_lt_s" | "__wasm_i64_le_s" | "__wasm_i64_gt_s" | "__wasm_i64_ge_s" =>
+      if dumpTyListEq dumpTyFuel argTys [.int64, .int64] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "__wasm_f64_add" | "__wasm_f64_sub" | "__wasm_f64_mul" | "__wasm_f64_div" =>
+      if dumpTyListEq dumpTyFuel argTys [.float, .float] && dumpTyEq dumpTyFuel t .float then .ok .float
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
+  | "__wasm_f64_eq" | "__wasm_f64_lt" | "__wasm_f64_le" | "__wasm_f64_gt" | "__wasm_f64_ge" =>
+      if dumpTyListEq dumpTyFuel argTys [.float, .float] && dumpTyEq dumpTyFuel t .bool then .ok .bool
+      else .error s!"[{ctx.fnName}] {op} signature mismatch"
   -- Numeric conversions, unary & binary arithmetic/comparison/logical ops
   | "__wasm_i64_extend_i32_s" =>
       if dumpTyListEq dumpTyFuel argTys [.int] && dumpTyEq dumpTyFuel t .int64 then .ok .int64
@@ -358,45 +377,9 @@ def checkDumpPrim (ctx : ValidatorCtx) (op : String) (elemTyOpt : Option DumpTy)
   | "__wasm_f64_reinterpret_i64" =>
       if dumpTyListEq dumpTyFuel argTys [.int64] && dumpTyEq dumpTyFuel t .float then .ok .float
       else .error s!"[{ctx.fnName}] __wasm_f64_reinterpret_i64 signature mismatch"
-  | "__wasm_f64_abs" | "__wasm_f64_sqrt" | "__wasm_f64_floor" | "__wasm_f64_ceil" | "__wasm_f64_trunc" =>
+  | "__wasm_f64_neg" | "__wasm_f64_abs" | "__wasm_f64_sqrt" | "__wasm_f64_floor" | "__wasm_f64_ceil" | "__wasm_f64_trunc" =>
       if dumpTyListEq dumpTyFuel argTys [.float] && dumpTyEq dumpTyFuel t .float then .ok .float
       else .error s!"[{ctx.fnName}] {op} signature mismatch"
-  | "neg" =>
-      match argTys with
-      | [a] =>
-          if isNumericDumpTy a && dumpTyEq dumpTyFuel a t then .ok a
-          else .error s!"[{ctx.fnName}] neg type mismatch"
-      | _ => .error s!"[{ctx.fnName}] neg arity mismatch"
-  | "not" =>
-      if dumpTyListEq dumpTyFuel argTys [.bool] && dumpTyEq dumpTyFuel t .bool then .ok .bool
-      else .error s!"[{ctx.fnName}] not expects Bool"
-  | "and" | "or" =>
-      if dumpTyListEq dumpTyFuel argTys [.bool, .bool] && dumpTyEq dumpTyFuel t .bool then .ok .bool
-      else .error s!"[{ctx.fnName}] {op} expects (Bool, Bool) -> Bool"
-  | "add" | "sub" | "mul" | "div" =>
-      match argTys with
-      | [a, b] =>
-          if isNumericDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel a t then .ok a
-          else .error s!"[{ctx.fnName}] {op} numeric operand mismatch"
-      | _ => .error s!"[{ctx.fnName}] {op} expects 2 numeric arguments"
-  | "mod" | "bitAnd" | "bitOr" | "bitXor" | "shl" | "shrS" | "shrU" =>
-      match argTys with
-      | [a, b] =>
-          if isIntegralDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel a t then .ok a
-          else .error s!"[{ctx.fnName}] {op} integral operand mismatch"
-      | _ => .error s!"[{ctx.fnName}] {op} expects 2 integral arguments"
-  | "lt" | "le" | "gt" | "ge" =>
-      match argTys with
-      | [a, b] =>
-          if isNumericDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel t .bool then .ok .bool
-          else .error s!"[{ctx.fnName}] {op} numeric comparison operand mismatch"
-      | _ => .error s!"[{ctx.fnName}] {op} expects 2 numeric arguments"
-  | "eq" | "neq" =>
-      match argTys with
-      | [a, b] =>
-          if isEqPrimDumpTy a && dumpTyEq dumpTyFuel a b && dumpTyEq dumpTyFuel t .bool then .ok .bool
-          else .error s!"[{ctx.fnName}] {op} scalar equality operand mismatch"
-      | _ => .error s!"[{ctx.fnName}] {op} expects 2 scalar arguments"
   | other =>
       .error s!"[{ctx.fnName}] unknown PrimOp '{other}'"
 

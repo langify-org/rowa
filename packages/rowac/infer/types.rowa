@@ -4,7 +4,7 @@ import {
   EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
   TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
   WorldDecl, Program,
-  BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
+  TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
 } from "../frontend/syntax.rowa"
 
 // packages/rowac/infer/types.rowa — Core Typed AST, Scoped Row Polymorphism & O(1) Union-Find Unifier
@@ -89,9 +89,6 @@ pub type TExpr [
   TESccFnRef(String, Ty) |
   TETopFnRef(String, Array<Ty>, Array<Row>, Ty) |
   TEBuiltin(String, Array<TExpr>, Ty) |
-  TEUnaryNeg(TExpr) |
-  TEUnaryNot(TExpr) |
-  TEBinOp(BinOp, TExpr, TExpr, Ty) |
   TELetIn(String, TExpr, Ty, TExpr, Ty) |
   TELetMut(String, TExpr, Ty, TExpr, Ty) |
   TEMutVarGet(String, Ty) |
@@ -100,7 +97,6 @@ pub type TExpr [
   TELam(Array<{ name: String, ty: Ty }>, TExpr, Row, Ty) |
   TEApp(TExpr, Array<TExpr>, Row, Ty) |
   TEArrLit(Array<TExpr>, Ty, Ty) |
-  TEArrIndex(TExpr, TExpr, Ty) |
   TERecLit(Array<{ label: String, expr: TExpr }>, Ty) |
   TERecUpdate(TExpr, Array<{ label: String, expr: TExpr }>, Ty) |
   TEField(TExpr, String, Ty) |
@@ -238,9 +234,6 @@ pub fn texprTy(e: TExpr) -> Ty {
     TESccFnRef(_, t) => t,
     TETopFnRef(_, _, _, t) => t,
     TEBuiltin(_, _, t) => t,
-    TEUnaryNeg(inner) => texprTy(inner),
-    TEUnaryNot(_) => TBool,
-    TEBinOp(_, _, _, t) => t,
     TELetIn(_, _, _, _, t) => t,
     TELetMut(_, _, _, _, t) => t,
     TEMutVarGet(_, t) => t,
@@ -249,7 +242,6 @@ pub fn texprTy(e: TExpr) -> Ty {
     TELam(_, _, _, t) => t,
     TEApp(_, _, _, t) => t,
     TEArrLit(_, _, t) => t,
-    TEArrIndex(_, _, t) => t,
     TERecLit(_, t) => t,
     TERecUpdate(_, _, t) => t,
     TEField(_, _, t) => t,
@@ -434,8 +426,7 @@ pub fn containsTResume(e: TExpr) -> Bool / {} {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
     TELocalVar(_, _) | TEMutVarGet(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => false,
     TEResume(_, _) => true,
-    TEUnaryNeg(x) | TEUnaryNot(x) | TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEMask(_, x, _) => containsTResume(x),
-    TEBinOp(_, l, r, _) | TEArrIndex(l, r, _) => containsTResume(l) || containsTResume(r),
+    TEField(x, _, _) | TETag(_, x, _) | TEMutAssign(_, x, _) | TEMask(_, x, _) => containsTResume(x),
     TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => containsTResume(v) || containsTResume(b),
     TEIf(c, tb, eb, _) => containsTResume(c) || containsTResume(tb) || containsTResume(eb),
     TELam(_, b, _, _) => containsTResume(b),
@@ -531,9 +522,6 @@ pub fn mapChildrenTExpr(
     TESccFnRef(f, t) => TESccFnRef(f, fTy(t)),
     TETopFnRef(f, ts, rs, t) => TETopFnRef(f, ts.map(fTy), rs.map(fRow), fTy(t)),
     TEBuiltin(b, args, t) => TEBuiltin(b, args.map(fExpr), fTy(t)),
-    TEUnaryNeg(x) => TEUnaryNeg(fExpr(x)),
-    TEUnaryNot(x) => TEUnaryNot(fExpr(x)),
-    TEBinOp(op, l, r, t) => TEBinOp(op, fExpr(l), fExpr(r), fTy(t)),
     TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
       let unrolled = loop({ cur: expr, frames: [] }, fn(st) => {
           match st.cur {
@@ -570,7 +558,6 @@ pub fn mapChildrenTExpr(
     },
     TEApp(f, args, eff, t) => TEApp(fExpr(f), args.map(fExpr), fRow(eff), fTy(t)),
     TEArrLit(es, et, t) => TEArrLit(es.map(fExpr), fTy(et), fTy(t)),
-    TEArrIndex(tg, ix, t) => TEArrIndex(fExpr(tg), fExpr(ix), fTy(t)),
     TERecLit(fs, t) => TERecLit(fs.map(fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t)),
     TERecUpdate(base, fs, t) => {
       TERecUpdate(fExpr(base), fs.map(fn(f) => { label: f.label, expr: fExpr(f.expr) }), fTy(t))
@@ -649,9 +636,11 @@ pub type alias InferCtx = {
   unqualCtors: Map<String, String>,
   effects: Map<String, TEffectInfo>,
   traits: Map<String, TTraitInfo>,
+  impls: Map<String, TImplInfo>,
   inherents: Map<String, TInherentInfo>,
   staticInhFns: Array<String>,
   typeAliases: Map<String, TypeAliasDecl>,
+  declBounds: Array<TraitConstraint>,
   currEff: Row,
   activeLocals: Array<String>,
   frameId: Int,

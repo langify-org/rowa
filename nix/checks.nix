@@ -2,7 +2,7 @@
 #
 # Suite taxonomy (each top-level check owns a single non-overlapping axis):
 # - `seed`:        Self-hosting bootstrap fingerprint, currency (`seed == stage1`), and fixed point (`stage2 == stage3`)
-# - `arch`:        Pure Rowa philosophy & repository invariants (import DAGs, 48 single-use intrinsics, bilingual doc trees, `Boundary.lean` lock, `README` example)
+# - `arch`:        Pure Rowa philosophy & repository invariants (import DAGs, 95 single-use intrinsics, bilingual doc trees, `Boundary.lean` lock, `README` example)
 # - `wit`:         Byte-for-byte parity with Nix-pinned Wasmtime WASI 0.3 `.wit` definitions
 # - `fmt`:         Idempotent formatting across all `.rowa` sources
 # - `proof`:       Lean 4 mechanized soundness metatheory (`0 sorry`), `Boundary.lean` type lock, and `rowa-certify`
@@ -328,21 +328,58 @@ let
     src = readmeExampleSrc;
     entry = "readme_example.rowa";
   };
-  repoExtraCoreJsons =
+  dumpExtraCmd =
+    i: entry:
+    "${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${sources.stdOnlySrc} --env ROWA_PATH=${rowaLib.mkRowaPath workspaceDeps} ${stage2Tc.compilerCwasm} dump-core ${lib.escapeShellArg entry} -o \"$out/${toString i}.core.json\" >/dev/null";
+
+  # Partition into 3 memory-bounded parallel shards so 32-core machines do not OOM
+  # spawning 8 simultaneous 135 MB compiler-SDK dumps/certifications at once.
+  mkExtraCertifyShard =
+    shardIdx: entries:
     let
-      dumpCmds = lib.imap0 (
-        i: entry:
-        "${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${sources.stdOnlySrc} --env ROWA_PATH=${rowaLib.mkRowaPath workspaceDeps} ${stage2Tc.compilerCwasm} dump-core ${lib.escapeShellArg entry} -o \"$out/${toString i}.core.json\" >/dev/null"
-      ) extraCertifyEntries;
+      jsons = pkgs.runCommand "rowa-repo-core-jsons-${toString shardIdx}" { } ''
+        mkdir -p "$out"
+        cd ${sources.certifyRepoSrc}
+        ${lib.concatStringsSep "\n" (lib.imap0 dumpExtraCmd entries)}
+      '';
     in
-    pkgs.runCommand "rowa-repo-core-jsons" { } ''
-      mkdir -p "$out"
-      cd ${sources.certifyRepoSrc}
-      ${lib.concatStringsSep "\n" dumpCmds}
+    pkgs.runCommand "rowa-check-certify-shard-${toString shardIdx}" { } ''
+      ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} ${jsons}/*.core.json > "$out"
     '';
+
+  extraShard0 = lib.filter (e: e != null) (
+    lib.imap0 (i: e: if lib.mod i 3 == 0 then e else null) extraCertifyEntries
+  );
+  extraShard1 = lib.filter (e: e != null) (
+    lib.imap0 (i: e: if lib.mod i 3 == 1 then e else null) extraCertifyEntries
+  );
+  extraShard2 = lib.filter (e: e != null) (
+    lib.imap0 (i: e: if lib.mod i 3 == 2 then e else null) extraCertifyEntries
+  );
 
   # Upper bound on tier C: locked to 0 (`Boundary.theorem_zero_gap_assumptions`).
   certifyMaxGap = 0;
+
+  baseCertifyShard = pkgs.runCommand "rowa-check-certify-base" { } ''
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${cfShowcase.coreJson} \
+      ${cfEdge.coreJson} \
+      ${cfNum.coreJson} \
+      ${cfJson.coreJson} \
+      ${cfDeep.coreJson} \
+      ${cfMut.coreJson} \
+      ${cfPats.coreJson} \
+      ${cfMockPure.coreJson} \
+      ${cfCrypto.coreJson} \
+      ${readmeExampleCoreJson} > "$out"
+  '';
+
+  allCertifyChecks = [
+    baseCertifyShard
+    (mkExtraCertifyShard 0 extraShard0)
+    (mkExtraCertifyShard 1 extraShard1)
+    (mkExtraCertifyShard 2 extraShard2)
+  ];
 
   # 8. `wasi`: Live WASI 0.3 CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition.
   wasiCliCheck = stage2Tc.runComponent {
@@ -557,19 +594,7 @@ in
   proof = proofPkg;
 
   certify = pkgs.runCommand "rowa-check-certify" { } ''
-    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
-      ${cfShowcase.coreJson} \
-      ${cfEdge.coreJson} \
-      ${cfNum.coreJson} \
-      ${cfJson.coreJson} \
-      ${cfDeep.coreJson} \
-      ${cfMut.coreJson} \
-      ${cfPats.coreJson} \
-      ${cfMockPure.coreJson} \
-      ${cfCrypto.coreJson} \
-      ${readmeExampleCoreJson} \
-      ${repoExtraCoreJsons}/*.core.json
-    touch "$out"
+    cat ${lib.escapeShellArgs allCertifyChecks} > "$out"
   '';
 
   conformance =

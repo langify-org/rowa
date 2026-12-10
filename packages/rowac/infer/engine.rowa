@@ -8,6 +8,30 @@ import { MonoIntrinsicSpec, monoIntrinsicSpecs, finalizeLamRowTails, inferExpr }
 
 // packages/rowac/infer/engine.rowa — Tarjan SCCs, Trait Solver, Rigid Contract Validation & Module Inferencer
 
+fn binOpCallDots(op: BinOp, acc: Array<String>) -> Array<String> {
+  match op {
+    OpAdd => acc.pushUnique("__dot$add"),
+    OpSub => acc.pushUnique("__dot$sub"),
+    OpMul => acc.pushUnique("__dot$mul"),
+    OpDiv => acc.pushUnique("__dot$div"),
+    OpMod => acc.pushUnique("__dot$rem"),
+    OpBitAnd => acc.pushUnique("__dot$bitAnd"),
+    OpBitOr => acc.pushUnique("__dot$bitOr"),
+    OpBitXor => acc.pushUnique("__dot$bitXor"),
+    OpShl => acc.pushUnique("__dot$shl"),
+    OpShrS => acc.pushUnique("__dot$shr"),
+    OpShrU => acc.pushUnique("__dot$ushr"),
+    OpStrConcat => acc.pushUnique("__dot$concat"),
+    OpEq => acc.pushUnique("__dot$eq"),
+    OpNeq => acc.pushUnique("__dot$eq").pushUnique("__dot$not"),
+    OpLt => acc.pushUnique("__dot$lt").pushUnique("__dot$cmp"),
+    OpLe => acc.pushUnique("__dot$le").pushUnique("__dot$cmp"),
+    OpGt => acc.pushUnique("__dot$gt").pushUnique("__dot$cmp"),
+    OpGe => acc.pushUnique("__dot$ge").pushUnique("__dot$cmp"),
+    OpAnd | OpOr => acc
+  }
+}
+
 fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<String> {
   match e {
     ELitInt(_) => acc,
@@ -15,12 +39,12 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     ELitFloat(_) => acc,
     ELitBool(_) => acc,
     ELitStr(_) => acc,
-    ETemplate(_, parts) => parts.fold(acc.pushUnique("__dot$display"), fn(a, p) => collectCallsExpr(bound, p.expr, a)),
+    ETemplate(_, parts) => parts.fold(acc.pushUnique("__dot$display").pushUnique("__dot$concat"), fn(a, p) => collectCallsExpr(bound, p.expr, a)),
     ELitUnit => acc,
     EQualVar(_, m) => acc.pushUnique("__dot$" ++ m),
     EVar(x) => if bound.contains(x) || acc.contains(x) { acc } else { acc.push(x) },
-    EUnaryNeg(x) => collectCallsExpr(bound, x, acc),
-    EUnaryNot(x) => collectCallsExpr(bound, x, acc),
+    EUnaryNeg(x) => collectCallsExpr(bound, x, acc.pushUnique("__dot$neg")),
+    EUnaryNot(x) => collectCallsExpr(bound, x, acc.pushUnique("__dot$not")),
     EField(x, _) => collectCallsExpr(bound, x, acc),
     EMethodCall(r, m, as) => {
       let acc1 = collectCallsExpr(bound, r, acc.pushUnique("__dot$" ++ m))
@@ -29,8 +53,8 @@ fn collectCallsExpr(bound: Array<String>, e: Expr, acc: Array<String>) -> Array<
     EAssign(_, x) => collectCallsExpr(bound, x, acc),
     EResume(x) => collectCallsExpr(bound, x, acc),
     EMask(_, x) => collectCallsExpr(bound, x, acc),
-    EBinOp(_, l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
-    EArrIndex(l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc)),
+    EBinOp(op, l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, binOpCallDots(op, acc))),
+    EArrIndex(l, r) => collectCallsExpr(bound, r, collectCallsExpr(bound, l, acc.pushUnique("__dot$index"))),
     ELetIn(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     ELetMut(x, _, v, b) => collectCallsExpr(bound.push(x), b, collectCallsExpr(bound, v, acc)),
     EIf(c, tb, eb) => collectCallsExpr(bound, eb, collectCallsExpr(bound, tb, collectCallsExpr(bound, c, acc))),
@@ -182,6 +206,7 @@ fn computeFnSCCs(fns: Array<FnDecl>, dotInhMap: Map<String, Array<String>>) -> A
 
 fn stdPolyIntrinsicEntries() -> Array<{ name: String, arity: Int }> {
   [
+    { name: "__wasm_array_get", arity: 2 },
     { name: "__wasm_array_len", arity: 1 },
     { name: "__wasm_array_new_default", arity: 1 },
     { name: "__wasm_array_set", arity: 3 },
@@ -930,6 +955,8 @@ fn inferModuleBody(
   })
 
   // 4c. Pre-register local `impl` headers (both Trait `impl` and Inherent `impl`) & synthesize underlying `FnDecl`s
+  let localEnumNames = prog.enums.map(fn(ed) => ed.name)
+  let localTraitNames = prog.traits.map(fn(td) => td.name)
   let mut synthFns = []
   let mut implMethodSpecs = Map.empty()
   let mut inhMethodSpecs = Map.empty()
@@ -1025,6 +1052,9 @@ fn inferModuleBody(
               Some(ti) => ti,
               None => fail("unknown trait '" ++ kind.trName ++ "' in impl")
             }
+            if !allowStdIntrinsics && !localTraitNames.contains(trInfo.name) && !localEnumNames.contains(headKey) {
+              fail("orphan impl error: cannot implement external trait '" ++ trInfo.name ++ "' for external type '" ++ headKey ++ "' (define either the trait or the target type in this module)")
+            } else { () }
             let implKey = trInfo.name ++ "$" ++ headKey
             if implMap.has(implKey) {
               fail("duplicate impl of trait '" ++ trInfo.name ++ "' for type '" ++ headKey ++ "'")
@@ -1095,6 +1125,9 @@ fn inferModuleBody(
             implMap = implMap.set(implKey, impInfo)
             localImplKeys = localImplKeys.push(implKey)
           } else {
+            if !allowStdIntrinsics && !localEnumNames.contains(headKey) {
+              fail("orphan impl error: cannot define inherent methods on external type '" ++ headKey ++ "' outside its defining module")
+            } else { () }
             imp.methods.each(fn(md) => {
                 refSet(st.currSpan, md.span)
                 let hasSelf = md.params.len() > 0 && md.params[0].name == "self"
@@ -1341,9 +1374,11 @@ fn inferModuleBody(
             unqualCtors: unqualCtors,
             effects: effMap,
             traits: traitMap,
+            impls: implMap,
             inherents: inhMap,
             staticInhFns: staticInhFnNames,
             typeAliases: aliasMap,
+            declBounds: sp.declBounds,
             currEff: sp.fnEff,
             activeLocals: [],
             frameId: freshId(st),

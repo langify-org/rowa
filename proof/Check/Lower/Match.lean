@@ -286,8 +286,17 @@ def compileMatchRows
                       let treeT ← compileMatchRows lowerSub g resTy fuel env rowsT
                       let treeF ← compileMatchRows lowerSub g resTy fuel env rowsF
                       return .ifElse (.var oIdx) treeT treeF
+                  | .lit .unit => do
+                      let rowsEq ← liftPure (specializeLitRows o .unit true rows)
+                      compileMatchRows lowerSub g resTy fuel env rowsEq
                   | .lit l => do
-                      let cond ← lowerSub env (.prim "eq" none [.var o oDt, .lit l] .bool) .bool
+                      let eqOp := match l with
+                        | .int _ => "__wasm_i32_eq"
+                        | .int64 _ => "__wasm_i64_eq"
+                        | .float _ => "__wasm_f64_eq"
+                        | .str _ => "__rt_str_eq"
+                        | .bool _ | .unit => "__wasm_i32_eq"
+                      let cond ← lowerSub env (.prim eqOp none [.var o oDt, .lit l] .bool) .bool
                       let rowsEq ← liftPure (specializeLitRows o l true rows)
                       let rowsNe ← liftPure (specializeLitRows o l false rows)
                       let treeEq ← compileMatchRows lowerSub g resTy fuel env rowsEq

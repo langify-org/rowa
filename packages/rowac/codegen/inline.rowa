@@ -1,6 +1,5 @@
 import { Opt(..), Step(..), loop, range, refGet, refSet, Map } from "std"
 import { Span } from "../diag.rowa"
-import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
   Ty(..), Row(..),
   TraitConstraint, TImplMethodMap, TImplInfo,
@@ -110,19 +109,20 @@ fn isPureSimpleVal(e: LowExpr) -> Bool {
       match op {
         LPrim(pop) => {
           let pureOp = match pop {
-            PNeg | PNot => true,
-            PBin(bop) => {
-              match bop {
-                OpDiv | OpMod => false,
-                _ => true
-              }
-            },
             PArrLit(_) | PArrLen | PBytesLen |
+            PI32Add | PI32Sub | PI32Mul |
+            PI32And | PI32Or | PI32Xor | PI32Shl | PI32ShrS | PI32ShrU |
+            PI32Eq | PI32LtS | PI32LeS | PI32GtS | PI32GeS | PI32Eqz |
+            PI64Add | PI64Sub | PI64Mul |
+            PI64And | PI64Or | PI64Xor | PI64Shl | PI64ShrS | PI64ShrU |
+            PI64Eq | PI64LtS | PI64LeS | PI64GtS | PI64GeS |
+            PF64Neg | PF64Add | PF64Sub | PF64Mul | PF64Div |
+            PF64Eq | PF64Lt | PF64Le | PF64Gt | PF64Ge |
             PIntToInt64 | PInt64ToInt |
             PIntToFloat | PInt64ToFloat | PFloatToInt | PFloatToInt64 |
             PFloatToBits | PFloatFromBits | PFloatAbs | PFloatSqrt |
             PFloatFloor | PFloatCeil | PFloatTrunc |
-            PStrToBytes | PBytesToStr => true,
+            PStrToBytes | PBytesToStr | PStrConcat | PStrEq | PBytesEq => true,
             _ => false
           }
           pureOp && args.all(isPureSimpleVal)
@@ -2367,9 +2367,6 @@ fn countTailSelfCalls(
       countTailSelfCalls(selfName, expTAs, expRAs, arity, tb) +
       countTailSelfCalls(selfName, expTAs, expRAs, arity, eb)
     },
-    LOp(LPrim(PBin(OpAnd)), bArgs, _) | LOp(LPrim(PBin(OpOr)), bArgs, _) => {
-      if bArgs.len() == 2 { countTailSelfCalls(selfName, expTAs, expRAs, arity, bArgs[1]) } else { 0 }
-    },
     LMatch(_, arms, _) => {
       arms.fold(0, fn(n, arm) => n + countTailSelfCalls(selfName, expTAs, expRAs, arity, arm.body))
     },
@@ -2422,20 +2419,6 @@ fn rewriteTopTailSelfCalls(
         rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, eb),
         t
       )
-    },
-    LOp(LPrim(PBin(OpAnd)), bArgs, t) => {
-      if bArgs.len() == 2 {
-        LOp(LPrim(PBin(OpAnd)), [bArgs[0], rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, bArgs[1])], t)
-      } else {
-        e
-      }
-    },
-    LOp(LPrim(PBin(OpOr)), bArgs, t) => {
-      if bArgs.len() == 2 {
-        LOp(LPrim(PBin(OpOr)), [bArgs[0], rewriteTopTailSelfCalls(selfName, expTAs, expRAs, loopId, arity, retTy, bArgs[1])], t)
-      } else {
-        e
-      }
     },
     LMatch(scr, arms, t) => {
       let arms1 = arms.map(fn(arm) => {

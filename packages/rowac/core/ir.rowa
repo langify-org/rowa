@@ -1,6 +1,5 @@
 import { Opt(..), Step(..), loop, Map, Ord } from "std"
 import { fail, Span } from "../diag.rowa"
-import { BinOp(..) } from "../frontend/syntax.rowa"
 import {
   Ty(..), Row(..),
   TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo,
@@ -16,12 +15,52 @@ import {
 //    (`proof/`): `CoreExpr`, `PrimOp`, `Ty`, and `Row` correspond directly to `proof/Syntax.lean`.
 
 pub type PrimOp [
-  PNeg |
-  PNot |
-  PBin(BinOp) |
   PArrLit(Ty) |
-  PArrGet |
+  PWasmArrGet |
   PArrLen |
+  PI32Add |
+  PI32Sub |
+  PI32Mul |
+  PI32DivS |
+  PI32RemS |
+  PI32And |
+  PI32Or |
+  PI32Xor |
+  PI32Shl |
+  PI32ShrS |
+  PI32ShrU |
+  PI32Eq |
+  PI32LtS |
+  PI32LeS |
+  PI32GtS |
+  PI32GeS |
+  PI32Eqz |
+  PI64Add |
+  PI64Sub |
+  PI64Mul |
+  PI64DivS |
+  PI64RemS |
+  PI64And |
+  PI64Or |
+  PI64Xor |
+  PI64Shl |
+  PI64ShrS |
+  PI64ShrU |
+  PI64Eq |
+  PI64LtS |
+  PI64LeS |
+  PI64GtS |
+  PI64GeS |
+  PF64Neg |
+  PF64Add |
+  PF64Sub |
+  PF64Mul |
+  PF64Div |
+  PF64Eq |
+  PF64Lt |
+  PF64Le |
+  PF64Gt |
+  PF64Ge |
   PIntToInt64 |
   PInt64ToInt |
   PIntToFloat |
@@ -37,8 +76,11 @@ pub type PrimOp [
   PFloatTrunc |
   PBytesLen |
   PBytesGet |
+  PBytesEq |
   PStrToBytes |
   PBytesToStr |
+  PStrConcat |
+  PStrEq |
   PI8ArrNewDefault |
   PI8ArrSet |
   PI8ArrCopy |
@@ -142,39 +184,54 @@ pub type alias CoreProgram = {
   fns: Array<CoreFnDecl>
 }
 
-pub fn binOpName(op: BinOp) -> String {
-  match op {
-    OpAdd => "add",
-    OpSub => "sub",
-    OpMul => "mul",
-    OpDiv => "div",
-    OpMod => "mod",
-    OpBitAnd => "bitAnd",
-    OpBitOr => "bitOr",
-    OpBitXor => "bitXor",
-    OpShl => "shl",
-    OpShrS => "shrS",
-    OpShrU => "shrU",
-    OpEq => "eq",
-    OpNeq => "neq",
-    OpLt => "lt",
-    OpGt => "gt",
-    OpLe => "le",
-    OpGe => "ge",
-    OpAnd => "and",
-    OpOr => "or",
-    OpStrConcat => "strConcat"
-  }
-}
-
 pub fn primOpName(op: PrimOp) -> String {
   match op {
-    PNeg => "neg",
-    PNot => "not",
-    PBin(bop) => binOpName(bop),
     PArrLit(_) => "arrLit",
-    PArrGet => "arrGet",
+    PWasmArrGet => "__wasm_array_get",
     PArrLen => "__wasm_array_len",
+    PI32Add => "__wasm_i32_add",
+    PI32Sub => "__wasm_i32_sub",
+    PI32Mul => "__wasm_i32_mul",
+    PI32DivS => "__wasm_i32_div_s",
+    PI32RemS => "__wasm_i32_rem_s",
+    PI32And => "__wasm_i32_and",
+    PI32Or => "__wasm_i32_or",
+    PI32Xor => "__wasm_i32_xor",
+    PI32Shl => "__wasm_i32_shl",
+    PI32ShrS => "__wasm_i32_shr_s",
+    PI32ShrU => "__wasm_i32_shr_u",
+    PI32Eq => "__wasm_i32_eq",
+    PI32LtS => "__wasm_i32_lt_s",
+    PI32LeS => "__wasm_i32_le_s",
+    PI32GtS => "__wasm_i32_gt_s",
+    PI32GeS => "__wasm_i32_ge_s",
+    PI32Eqz => "__wasm_i32_eqz",
+    PI64Add => "__wasm_i64_add",
+    PI64Sub => "__wasm_i64_sub",
+    PI64Mul => "__wasm_i64_mul",
+    PI64DivS => "__wasm_i64_div_s",
+    PI64RemS => "__wasm_i64_rem_s",
+    PI64And => "__wasm_i64_and",
+    PI64Or => "__wasm_i64_or",
+    PI64Xor => "__wasm_i64_xor",
+    PI64Shl => "__wasm_i64_shl",
+    PI64ShrS => "__wasm_i64_shr_s",
+    PI64ShrU => "__wasm_i64_shr_u",
+    PI64Eq => "__wasm_i64_eq",
+    PI64LtS => "__wasm_i64_lt_s",
+    PI64LeS => "__wasm_i64_le_s",
+    PI64GtS => "__wasm_i64_gt_s",
+    PI64GeS => "__wasm_i64_ge_s",
+    PF64Neg => "__wasm_f64_neg",
+    PF64Add => "__wasm_f64_add",
+    PF64Sub => "__wasm_f64_sub",
+    PF64Mul => "__wasm_f64_mul",
+    PF64Div => "__wasm_f64_div",
+    PF64Eq => "__wasm_f64_eq",
+    PF64Lt => "__wasm_f64_lt",
+    PF64Le => "__wasm_f64_le",
+    PF64Gt => "__wasm_f64_gt",
+    PF64Ge => "__wasm_f64_ge",
     PIntToInt64 => "__wasm_i64_extend_i32_s",
     PInt64ToInt => "__wasm_i32_wrap_i64",
     PIntToFloat => "__wasm_f64_convert_i32_s",
@@ -190,8 +247,11 @@ pub fn primOpName(op: PrimOp) -> String {
     PFloatTrunc => "__wasm_f64_trunc",
     PBytesLen => "__wasm_i8_array_len",
     PBytesGet => "__wasm_i8_array_get_u",
+    PBytesEq => "__rt_bytes_eq",
     PStrToBytes => "__rt_str_to_bytes",
     PBytesToStr => "__rt_bytes_to_str",
+    PStrConcat => "__rt_str_concat",
+    PStrEq => "__rt_str_eq",
     PI8ArrNewDefault => "__wasm_i8_array_new_default",
     PI8ArrSet => "__wasm_i8_array_set",
     PI8ArrCopy => "__wasm_i8_array_copy",
@@ -227,7 +287,51 @@ pub fn primOpName(op: PrimOp) -> String {
 
 pub fn primOpFromBuiltinName(bName: String) -> PrimOp {
   match bName {
+    "__wasm_array_get" => PWasmArrGet,
     "__wasm_array_len" => PArrLen,
+    "__wasm_i32_add" => PI32Add,
+    "__wasm_i32_sub" => PI32Sub,
+    "__wasm_i32_mul" => PI32Mul,
+    "__wasm_i32_div_s" => PI32DivS,
+    "__wasm_i32_rem_s" => PI32RemS,
+    "__wasm_i32_and" => PI32And,
+    "__wasm_i32_or" => PI32Or,
+    "__wasm_i32_xor" => PI32Xor,
+    "__wasm_i32_shl" => PI32Shl,
+    "__wasm_i32_shr_s" => PI32ShrS,
+    "__wasm_i32_shr_u" => PI32ShrU,
+    "__wasm_i32_eq" => PI32Eq,
+    "__wasm_i32_lt_s" => PI32LtS,
+    "__wasm_i32_le_s" => PI32LeS,
+    "__wasm_i32_gt_s" => PI32GtS,
+    "__wasm_i32_ge_s" => PI32GeS,
+    "__wasm_i32_eqz" => PI32Eqz,
+    "__wasm_i64_add" => PI64Add,
+    "__wasm_i64_sub" => PI64Sub,
+    "__wasm_i64_mul" => PI64Mul,
+    "__wasm_i64_div_s" => PI64DivS,
+    "__wasm_i64_rem_s" => PI64RemS,
+    "__wasm_i64_and" => PI64And,
+    "__wasm_i64_or" => PI64Or,
+    "__wasm_i64_xor" => PI64Xor,
+    "__wasm_i64_shl" => PI64Shl,
+    "__wasm_i64_shr_s" => PI64ShrS,
+    "__wasm_i64_shr_u" => PI64ShrU,
+    "__wasm_i64_eq" => PI64Eq,
+    "__wasm_i64_lt_s" => PI64LtS,
+    "__wasm_i64_le_s" => PI64LeS,
+    "__wasm_i64_gt_s" => PI64GtS,
+    "__wasm_i64_ge_s" => PI64GeS,
+    "__wasm_f64_neg" => PF64Neg,
+    "__wasm_f64_add" => PF64Add,
+    "__wasm_f64_sub" => PF64Sub,
+    "__wasm_f64_mul" => PF64Mul,
+    "__wasm_f64_div" => PF64Div,
+    "__wasm_f64_eq" => PF64Eq,
+    "__wasm_f64_lt" => PF64Lt,
+    "__wasm_f64_le" => PF64Le,
+    "__wasm_f64_gt" => PF64Gt,
+    "__wasm_f64_ge" => PF64Ge,
     "__wasm_i64_extend_i32_s" => PIntToInt64,
     "__wasm_i32_wrap_i64" => PInt64ToInt,
     "__wasm_f64_convert_i32_s" => PIntToFloat,
@@ -243,8 +347,11 @@ pub fn primOpFromBuiltinName(bName: String) -> PrimOp {
     "__wasm_f64_trunc" => PFloatTrunc,
     "__wasm_i8_array_len" => PBytesLen,
     "__wasm_i8_array_get_u" => PBytesGet,
+    "__rt_bytes_eq" => PBytesEq,
     "__rt_str_to_bytes" => PStrToBytes,
     "__rt_bytes_to_str" => PBytesToStr,
+    "__rt_str_concat" => PStrConcat,
+    "__rt_str_eq" => PStrEq,
     "__wasm_i8_array_new_default" => PI8ArrNewDefault,
     "__wasm_i8_array_set" => PI8ArrSet,
     "__wasm_i8_array_copy" => PI8ArrCopy,

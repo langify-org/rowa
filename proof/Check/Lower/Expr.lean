@@ -483,7 +483,7 @@ def lowerExpr : Nat → ValidatorGlobal → LowerEnv → DumpExpr → LowerM Low
       | .topFn nm ts rs t => lowerTopFn g env nm ts rs t
       | .traitCall tr mn selfTy extraTys rowArgs args _ t =>
           lowerTraitCall rec' g env tr mn selfTy extraTys rowArgs args t
-      | .prim "add" none [a, b] .int => lowerIntAdd rec' env a b
+      | .prim "__wasm_i32_add" none [a, b] .int => lowerIntAdd rec' env a b
       | .prim op _ args t => lowerPrim rec' env op args t
       | .recLit fs t => lowerRecLit rec' env fs t
       | .field tg lbl t => lowerField rec' env tg lbl t
