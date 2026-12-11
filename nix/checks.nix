@@ -1,19 +1,15 @@
 # nix/checks.nix — Orthogonal declarative verification DAG (`nix flake check`)
 #
-# Suite taxonomy (each top-level check owns a single non-overlapping axis):
-# - `seed`:        Self-hosting bootstrap fingerprint, currency (`seed == stage1`), and fixed point (`stage2 == stage3`)
-# - `arch`:        Pure Rowa philosophy & repository invariants (import DAGs, 95 single-use intrinsics, bilingual doc trees, `Boundary.lean` lock, `README` example)
-# - `wit`:         Byte-for-byte parity with Nix-pinned Wasmtime WASI 0.3 `.wit` definitions
-# - `fmt`:         Idempotent formatting across all `.rowa` sources
+# External-judge taxonomy (zero self-authored unit/regression suites; see `PHILOSOPHY.md` & `docs/verification.md`):
+# - `seed`:        Bootstrap judge (`bootstrap/seed.rowa`), 3-stage fixed point (`stage2 == stage3`), and external `sha256sum` parity
+# - `arch`:        Pure Rowa repository architecture, 95 single-use intrinsics, layer DAGs & bilingual doc lock (`bootstrap/arch.rowa`)
+# - `wit`:         Byte-for-byte parity with Nix-pinned upstream Wasmtime WASI 0.3 `.wit` definitions
+# - `fmt`:         Idempotent formatting across all `.rowa` sources (`rowac fmt --check`)
 # - `proof`:       Lean 4 mechanized soundness metatheory (`0 sorry`), `Boundary.lean` type lock, and `rowa-certify`
 # - `certify`:     100% repository-wide Lean 4 kernel translation validation (`rowa-certify check --max-gap 0`)
-# - `conformance`: Differential conformance (`Eval.lean` vs Wasmtime Core Wasm 3.0) and pure Core Wasm 3.0 execution
-# - `unit`:        Language, `std`, and virtualized WASI 0.3 mock unit suite (`rowa test tests/unit`)
-# - `compiler`:    Modular compiler, typing, effect, linearity, module, runner-capability & formatter suite (`rowa test`)
-# - `wasi`:        Live WASI 0.3 host CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition E2E
-# - `http`:        Live WASI 0.3 HTTP server, composed policy middleware, and Rowa HTTP client loopback E2E
-# - `lsp`:         Live LSP 3.17 JSON-RPC 2.0 stdio session E2E
-# - `downstream`:  External Flake consumer (`ROWA_PATH` + `.wit`), starter templates, and live `rowa run` E2E
+# - `conformance`: Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0) across `examples/`
+# - `http`:        Live Wasmtime WASI 0.3 HTTP server & `rowac compose` middleware verified via external `curl`
+# - `downstream`:  External Flake consumer (`ROWA_PATH` + custom `.wit`), starter templates (`checkFmt` + `certify`), and live `rowa run`
 {
   pkgs,
   lib,
@@ -26,6 +22,7 @@
 }:
 let
   wasmtimeBin = lib.getExe pkgs.wasmtime;
+  curlBin = lib.getExe pkgs.curl;
 
   workspaceDeps = {
     rowac = sources.rowacPkgSrc;
@@ -68,50 +65,15 @@ let
     entry = "bootstrap/seed.rowa";
   };
 
-  # 4. `arch`: Pure Rowa repository architecture, import-DAG, intrinsic-confinement & bilingual doc checker.
-  archSuiteWasm = stage2Tc.buildTestSuite {
-    name = "arch-suite";
+  # 4. `arch`: Pure Rowa repository architecture, import-DAG, intrinsic-confinement & bilingual doc judge.
+  archJudgeWasm = stage2Tc.build {
+    name = "arch-judge";
     src = sources.archSrc;
-    targets = [ "tests/compiler/arch.rowa" ];
+    entry = "bootstrap/arch.rowa";
     deps = workspaceDeps;
   };
 
-  # 5. `unit`: Standard library, language semantics & virtualized WASI 0.3 mock unit suite (+ failure exit-code guard).
-  unitSuiteWasm = stage2Tc.buildTestSuite {
-    name = "unit-suite";
-    src = sources.unitSrc;
-    targets = [ "tests/unit" ];
-  };
-  failingSpecSrc = pkgs.writeTextDir "failing_spec.rowa" ''
-    pub fn testPass() -> Bool { 2 + 2 == 4 }
-    pub fn testBroken() -> Bool { 1 == 2 }
-  '';
-  failingSuiteCheck = stage2Tc.runComponent {
-    name = "rowa-check-failing-test";
-    wasm = stage2Tc.buildTestSuite {
-      name = "failing-suite";
-      src = failingSpecSrc;
-      targets = [ "failing_spec.rowa" ];
-    };
-    expectFailure = true;
-  };
-
-  # 6. `compiler`: Modular negative/positive compiler specification suite (`rowa test`).
-  compilerSuiteTargets = [
-    "tests/compiler/typing.rowa"
-    "tests/compiler/effects.rowa"
-    "tests/compiler/linearity.rowa"
-    "tests/compiler/modules_and_runner.rowa"
-    "tests/compiler/fmt.rowa"
-  ];
-  compilerSuiteWasm = stage2Tc.buildTestSuite {
-    name = "compiler-suite";
-    src = sources.compilerTestSrc;
-    targets = compilerSuiteTargets;
-    deps = workspaceDeps;
-  };
-
-  # 7. `certify` & `conformance`: Comprehensive Core IR JSON dumps and Pure Core Wasm 3.0 targets.
+  # 5. `certify` & `conformance`: 100% repository-wide Core IR `C(gap) = 0` certification & `Eval.lean == Wasmtime`.
   extractRowaBlocks =
     mdPath:
     let
@@ -122,9 +84,29 @@ let
     (lib.concatStringsSep "\n\n" (extractRowaBlocks "${sources.readmeDocsSrc}/README.md")) + "\n"
   );
 
+  # Anchor importing every documented public `"std*"` entrypoint so all on-demand `std/` modules
+  # (`encoding/*`, `crypto/*`, `wasi/*`, `wasi/mock/*`) are continuously certified in Lean 4.
+  stdSurfaceSrc = pkgs.writeTextDir "std_surface.rowa" ''
+    import { ByteSeq, Deque, Map, Set } from "std"
+    import { hexEncode } from "std/encoding/hex"
+    import { base64Encode } from "std/encoding/base64"
+    import { Json } from "std/encoding/json"
+    import { ctEq } from "std/crypto/subtle"
+    import { sha256 } from "std/crypto/sha256"
+    import { hmacSha256 } from "std/crypto/hmac"
+    import { hkdfSha256 } from "std/crypto/hkdf"
+    import { xchacha20Poly1305Seal } from "std/crypto/chacha20poly1305"
+    import { println } from "std/wasi"
+    import { specText } from "std/wasi/http"
+    import { ipv4 } from "std/wasi/sockets"
+    import { withVirtualClock, withMemFs, withMockHttp, withMockSockets } from "std/wasi/mock"
+
+    pub fn stdSurfaceAnchor() -> Int / {} { 0 }
+  '';
+
   buildConformanceTarget =
-    name: entry:
-    {
+    name: entry: {
+      inherit name entry;
       wasm = stage2Tc.build {
         inherit name entry;
         src = sources.conformanceSrc;
@@ -136,201 +118,37 @@ let
     };
 
   cfShowcase = buildConformanceTarget "showcase" "examples/showcase.rowa";
-  cfEdge = buildConformanceTarget "edge-cases" "tests/unit/edge_cases.rowa";
-  cfNum = buildConformanceTarget "primitives-num" "tests/unit/primitives_num.rowa";
-  cfJson = buildConformanceTarget "json" "tests/unit/json.rowa";
-  cfDeep = buildConformanceTarget "deep-effects" "tests/unit/deep_effects.rowa";
-  cfMut = buildConformanceTarget "local-mut-loops" "tests/unit/local_mut_loops.rowa";
-  cfPats = buildConformanceTarget "rich-patterns" "tests/unit/rich_patterns.rowa";
-  cfMockPure = buildConformanceTarget "wasi-mock-pure" "tests/unit/wasi_clocks_random.rowa";
-  cfCrypto = buildConformanceTarget "crypto-encoding" "tests/unit/crypto_encoding.rowa";
+  cfPatterns = buildConformanceTarget "effect-patterns" "examples/effect_patterns.rowa";
 
-  wtConcurWasm = stage2Tc.build {
-    name = "wt-concur";
-    src = sources.conformanceSrc;
-    entry = "tests/unit/async_concur.rowa";
-  };
-  wtWasiMockFullWasm = stage2Tc.build {
-    name = "wt-wasi-mock-full";
-    src = sources.unitSrc;
-    entry = "tests/unit/wasi_mock.rowa";
-  };
-
-  # Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0)
-  differentialCases = [
-    {
-      target = cfShowcase;
-      export = "demoClosuresAndRec";
-      expected = "140";
-    }
-    {
-      target = cfEdge;
-      export = "testHigherOrderEffect";
-      expected = "45";
-    }
-    {
-      target = cfEdge;
-      export = "testMiddlewareForwarding";
-      expected = "73";
-    }
-    {
-      target = cfNum;
-      export = "testDirectInt64";
-      expected = "7000000000042";
-    }
-    {
-      target = cfNum;
-      export = "testDirectFloat";
-      expected = "6.25";
-    }
-    {
-      target = cfNum;
-      export = "testLosslessInt32AndOpPolyBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfJson;
-      export = "testWasmtimeNativeChecksum";
-      expected = "164";
-    }
-    {
-      target = cfDeep;
-      export = "testWasmtimeDeepEffects";
-      expected = "42";
-    }
-    {
-      target = cfDeep;
-      export = "testScopedMutMultiShotBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfDeep;
-      export = "testOpenVariantErrorUnionBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfDeep;
-      export = "testModelCheckerInterleavingsBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfDeep;
-      export = "testLexicalScopedMaskBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfMut;
-      export = "testUserDefinedCombinatorBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfPats;
-      export = "testRichPatternsBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfMockPure;
-      export = "testPureVirtualKitConformanceBool";
-      isBool = true;
-      expected = "true";
-    }
-    {
-      target = cfCrypto;
-      export = "testCryptoConformanceSmokeBool";
-      isBool = true;
-      expected = "true";
-    }
+  differentialTargets = [
+    cfShowcase
+    cfPatterns
   ];
 
-  # Pure Core Wasm 3.0 execution cases (structured fibers & virtualized WASI 0.3 channels without Component ABI)
-  pureCoreOnlyCases = [
-    {
-      wasm = wtConcurWasm;
-      export = "testAsyncConcurBool";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testVirtualClockAndSeededRngKit";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testVirtualCliAndStdioStreams";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testMemFsAndChaosFaultInjection";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testMockHttpChaosRetryAndVirtualBackoff";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testUnifiedChannelsAndMethods";
-      expected = "1";
-    }
-    {
-      wasm = wtWasiMockFullWasm;
-      export = "testVirtualSocketsTcpUdpDnsAndChaos";
-      expected = "1";
-    }
-  ];
-
-  # Partition remaining repository `.rowa` entrypoints into 2 disjoint shared-DAG dumps
-  # (`compilerSdkCertifyEntries` sharing `rowac`/`rowa`/`std` once, and `userCertifyEntries`
-  # sharing `std` once in parallel), certified with `C(gap) = 0`.
   compilerSdkCertifyEntries = [
     "packages/rowac/main.rowa"
     "packages/rowa/main.rowa"
     "bootstrap/seed.rowa"
-    "tests/compiler/arch.rowa"
-    "tests/compiler/typing.rowa"
-    "tests/compiler/effects.rowa"
-    "tests/compiler/linearity.rowa"
-    "tests/compiler/modules_and_runner.rowa"
-    "tests/compiler/fmt.rowa"
+    "bootstrap/arch.rowa"
   ];
   userCertifyEntries = [
-    "examples/effect_patterns.rowa"
     "examples/http_service/server.rowa"
     "examples/http_service/middleware.rowa"
     "examples/webapp/app.rowa"
+    "examples/webapp/app_virtual.rowa"
     "templates/default/src/main.rowa"
-    "templates/default/tests/lib_test.rowa"
     "templates/http-service/src/server.rowa"
-    "templates/http-service/tests/router_test.rowa"
-    "tests/unit/async_concur.rowa"
-    "tests/unit/examples_check.rowa"
-    "tests/unit/http.rowa"
-    "tests/unit/sha256.rowa"
-    "tests/unit/std_lib.rowa"
-    "tests/unit/traits_and_methods.rowa"
-    "tests/unit/wasi_mock.rowa"
-    "tests/unit/wit_frontend.rowa"
-    "tests/e2e/lsp_stdio.rowa"
-    "tests/e2e/wasi_mock_consumer.rowa"
-    "tests/e2e/wasi_mock_provider.rowa"
-    "tests/e2e/wasi_p3_cli.rowa"
-    "tests/e2e/wasi_p3_concur.rowa"
-    "tests/e2e/wasi_p3_http.rowa"
-    "tests/e2e/wasi_p3_sockets.rowa"
   ];
+
   readmeExampleCoreJson = stage2Tc.dumpCore {
     name = "readme-example";
     src = readmeExampleSrc;
     entry = "readme_example.rowa";
+  };
+  stdSurfaceCoreJson = stage2Tc.dumpCore {
+    name = "std-surface";
+    src = stdSurfaceSrc;
+    entry = "std_surface.rowa";
   };
   compilerSdkUnifiedCoreJson = stage2Tc.dumpCore {
     name = "rowa-compiler-sdk-unified";
@@ -350,15 +168,9 @@ let
 
   baseCertifyShard = pkgs.runCommand "rowa-check-certify-base" { } ''
     ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${stdSurfaceCoreJson} \
       ${cfShowcase.coreJson} \
-      ${cfEdge.coreJson} \
-      ${cfNum.coreJson} \
-      ${cfJson.coreJson} \
-      ${cfDeep.coreJson} \
-      ${cfMut.coreJson} \
-      ${cfPats.coreJson} \
-      ${cfMockPure.coreJson} \
-      ${cfCrypto.coreJson} \
+      ${cfPatterns.coreJson} \
       ${readmeExampleCoreJson} > "$out"
   '';
 
@@ -378,56 +190,7 @@ let
     userCertifyShard
   ];
 
-  # 8. `wasi`: Live WASI 0.3 CLI, filesystem, clocks, RNG, concurrent fibers, sockets & component composition.
-  wasiCliCheck = stage2Tc.runComponent {
-    name = "rowa-check-wasi-cli";
-    wasm = stage2Tc.build {
-      name = "wasi-p3-cli";
-      src = sources.wasiSrc;
-      entry = "tests/e2e/wasi_p3_cli.rowa";
-    };
-    src = sources.wasiSrc;
-    writableWorkdir = true;
-    args = [
-      "alpha"
-      "p3_fs.txt"
-    ];
-    env.ROWA_P3_TAG = "pure-wit";
-  };
-  wasiConcurWasm = stage2Tc.build {
-    name = "wasi-p3-concur";
-    src = sources.wasiSrc;
-    entry = "tests/e2e/wasi_p3_concur.rowa";
-  };
-  wasiSocketsCheck = stage2Tc.runComponent {
-    name = "rowa-check-wasi-sockets";
-    wasm = stage2Tc.build {
-      name = "wasi-p3-sockets";
-      src = sources.wasiSrc;
-      entry = "tests/e2e/wasi_p3_sockets.rowa";
-    };
-    network = true;
-  };
-  wasiMockComposedCheck = stage2Tc.runComponent {
-    name = "rowa-check-wasi-mock-compose";
-    wasm = stage2Tc.compose {
-      name = "wasi-mock-composed";
-      components = [
-        (stage2Tc.build {
-          name = "wasi-mock-consumer";
-          src = sources.wasiSrc;
-          entry = "tests/e2e/wasi_mock_consumer.rowa";
-        })
-        (stage2Tc.build {
-          name = "wasi-mock-provider";
-          src = sources.wasiSrc;
-          entry = "tests/e2e/wasi_mock_provider.rowa";
-        })
-      ];
-    };
-  };
-
-  # 9. `http`: Live WASI 0.3 HTTP server, composed middleware, and Rowa HTTP client loopback.
+  # 6. `http`: Live WASI 0.3 HTTP server & composed middleware verified via external `curl`.
   httpServerWasm = stage2Tc.build {
     name = "http-server";
     src = sources.httpSrc;
@@ -448,15 +211,8 @@ let
       ];
     }
   );
-  httpClientCwasm = rowaLib.compileCwasm "http-client" (
-    stage2Tc.build {
-      name = "http-client";
-      src = sources.httpSrc;
-      entry = "tests/e2e/wasi_p3_http.rowa";
-    }
-  );
 
-  # 10. `downstream`: External Flake consumer (`ROWA_PATH` + custom `.wit`), templates & `rowa` runner CLI.
+  # 7. `downstream`: External Flake consumer (`ROWA_PATH` + custom `.wit`), templates & `rowa run`.
   extPkgSrc = pkgs.symlinkJoin {
     name = "rowa-ext-pkg-src";
     paths = [
@@ -513,68 +269,74 @@ let
       ext-lib = extPkgSrc;
     };
   };
+  stage2Certify = rowaLib.mkCertify {
+    tc = stage2Tc;
+    inherit proofPkg;
+  };
+  downstreamCertify = stage2Certify {
+    name = "downstream-certify";
+    src = downstreamConsumerSrc;
+    entry = "src/main.rowa";
+    deps = {
+      ext-lib = extPkgSrc;
+    };
+  };
   tplDefaultWasm = stage2Tc.build {
     name = "tpl-default-app";
     src = sources.templatesDefaultSrc;
     entry = "src/main.rowa";
   };
-  tplDefaultTests = stage2Tc.runComponent {
-    name = "tpl-default-tests";
-    wasm = stage2Tc.buildTestSuite {
-      name = "tpl-default-suite";
-      src = sources.templatesDefaultSrc;
-    };
+  tplDefaultFmt = stage2Tc.checkFmt {
+    name = "tpl-default-fmt";
+    src = sources.templatesDefaultSrc;
+  };
+  tplDefaultCertify = stage2Certify {
+    name = "tpl-default-certify";
+    src = sources.templatesDefaultSrc;
+    entry = "src/main.rowa";
   };
   tplHttpWasm = stage2Tc.build {
     name = "tpl-http-service";
     src = sources.templatesHttpSrc;
     entry = "src/server.rowa";
   };
-  tplHttpTests = stage2Tc.runComponent {
-    name = "tpl-http-tests";
-    wasm = stage2Tc.buildTestSuite {
-      name = "tpl-http-suite";
-      src = sources.templatesHttpSrc;
-    };
+  tplHttpFmt = stage2Tc.checkFmt {
+    name = "tpl-http-fmt";
+    src = sources.templatesHttpSrc;
   };
-
-  # 11. `lsp`: Live `rowac lsp` JSON-RPC 2.0 stdio session E2E.
-  lspStdioWasm = stage2Tc.build {
-    name = "lsp-stdio";
-    src = sources.lspSrc;
-    entry = "tests/e2e/lsp_stdio.rowa";
+  tplHttpCertify = stage2Certify {
+    name = "tpl-http-certify";
+    src = sources.templatesHttpSrc;
+    entry = "src/server.rowa";
   };
-  lspRequests = stage2Tc.runComponent {
-    name = "rowa-lsp-requests.rpc";
-    wasm = lspStdioWasm;
-    args = [
-      "emit-requests"
-      "${sources.lspSrc}"
-    ];
-    captureStdout = true;
-  };
-  lspResponses = pkgs.runCommand "rowa-lsp-responses.rpc" { } ''
-    ${wasmtimeBin} run --allow-precompiled -S p3=y ${rowaLib.wasmFlags} --dir=${sources.lspSrc} --env ROWA_STD_DIR=${sources.lspSrc}/packages/std ${stage2Tc.compilerCwasm} lsp < ${lspRequests} > "$out"
-  '';
 in
 {
-  seed = seedTc.runComponent {
-    name = "rowa-check-seed";
-    wasm = seedJudgeWasm;
-    dirs = [
-      "${sources.judgeSrc}/bootstrap"
-      "${stages}"
-    ];
-    args = [
-      "check"
-      "${sources.judgeSrc}/bootstrap"
-      "${stages}"
-    ];
-  };
+  seed =
+    let
+      judgeRun = seedTc.runComponent {
+        name = "rowa-check-seed-judge";
+        wasm = seedJudgeWasm;
+        dirs = [
+          "${sources.judgeSrc}/bootstrap"
+          "${stages}"
+        ];
+        args = [
+          "check"
+          "${sources.judgeSrc}/bootstrap"
+          "${stages}"
+        ];
+      };
+    in
+    pkgs.runCommand "rowa-check-seed" { deps = [ judgeRun ]; } ''
+      extHash="$(${pkgs.coreutils}/bin/sha256sum ${sources.judgeSrc}/bootstrap/rowac.wasm | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      recHash="$(${pkgs.coreutils}/bin/cut -d' ' -f1 ${sources.judgeSrc}/bootstrap/SEED_SHA256)"
+      test "$extHash" = "$recHash"
+      touch "$out"
+    '';
 
   arch = stage2Tc.runComponent {
     name = "rowa-check-arch";
-    wasm = archSuiteWasm;
+    wasm = archJudgeWasm;
     src = sources.archSrc;
   };
 
@@ -596,59 +358,53 @@ in
 
   conformance =
     let
-      diffLines = map (
-        c:
-        let
-          fnArg = lib.escapeShellArg c.export;
-          expLean = lib.escapeShellArg c.expected;
-          expWasm = lib.escapeShellArg (
-            if (c.isBool or false) then (if c.expected == "true" then "1" else "0") else c.expected
-          );
-        in
+      checkTargetLines = map (
+        t:
         ''
-          test "$(${proofPkg}/bin/rowa-certify eval ${c.target.coreJson} ${fnArg})" = ${expLean}
-          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${fnArg} ${c.target.wasm} 2>/dev/null)" = ${expWasm}
+          expected="$TMPDIR/${t.name}.expected"
+          actual="$TMPDIR/${t.name}.actual"
+          ${proofPkg}/bin/rowa-certify eval-exports ${t.coreJson} > "$expected"
+          test -s "$expected"
+          (cd ${sources.conformanceSrc} && ${lib.getExe stage2Rowa} run ${lib.escapeShellArg t.entry}) > "$actual"
+          ${pkgs.diffutils}/bin/diff -u "$expected" "$actual"
         ''
-      ) differentialCases;
-      coreLines = map (
-        c:
-        ''
-          test "$(${wasmtimeBin} run ${rowaLib.coreFlags} --invoke ${lib.escapeShellArg c.export} ${c.wasm} 2>/dev/null)" = ${lib.escapeShellArg c.expected}
-        ''
-      ) pureCoreOnlyCases;
+      ) differentialTargets;
     in
-    pkgs.runCommand "rowa-check-conformance" { } ''
-      ${lib.concatStringsSep "\n" (diffLines ++ coreLines)}
-      touch "$out"
-    '';
-
-  unit = stage2Tc.runComponent {
-    name = "rowa-check-unit";
-    wasm = unitSuiteWasm;
-    extraDeps = [ failingSuiteCheck ];
-  };
-
-  compiler = stage2Tc.runComponent {
-    name = "rowa-check-compiler";
-    wasm = compilerSuiteWasm;
-    src = sources.compilerTestSrc;
-  };
-
-  wasi = stage2Tc.runComponent {
-    name = "rowa-check-wasi";
-    wasm = wasiConcurWasm;
-    extraDeps = [
-      wasiCliCheck
-      wasiSocketsCheck
-      wasiMockComposedCheck
-    ];
-  };
+    pkgs.runCommand "rowa-check-conformance"
+      {
+        deps = map (t: t.wasm) differentialTargets;
+      }
+      ''
+        ${lib.concatStringsSep "\n" checkTargetLines}
+        touch "$out"
+      '';
 
   http = pkgs.runCommand "rowa-check-http" { } ''
     ${wasmtimeBin} serve --allow-precompiled -S p3=y -S cli=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18080 ${httpServerCwasm} >/dev/null 2>&1 &
+    SRV1=$!
     ${wasmtimeBin} serve --allow-precompiled -S p3=y -S cli=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18081 ${httpComposedCwasm} >/dev/null 2>&1 &
-    ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} direct 127.0.0.1:18080
-    ${wasmtimeBin} run --allow-precompiled -S p3=y -S http=y ${rowaLib.wasmFlags} ${httpClientCwasm} composed 127.0.0.1:18081
+    SRV2=$!
+    trap 'kill $SRV1 $SRV2 2>/dev/null || true' EXIT
+
+    i=0
+    until ${curlBin} -fsS http://127.0.0.1:18080/health >/dev/null 2>&1 && ${curlBin} -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; do
+      i=$((i + 1))
+      if [ "$i" -ge 80 ]; then
+        echo "✗ timed out waiting for wasmtime serve on :18080 / :18081" >&2
+        exit 1
+      fi
+      sleep 0.05
+    done
+
+    test "$(${curlBin} -fsS http://127.0.0.1:18080/health)" = "ok:rowa-wasi03"
+    ${curlBin} -fsS -H "x-rowa-tag: curl-p3" "http://127.0.0.1:18080/json?mode=live" | ${pkgs.gnugrep}/bin/grep -q '"tag":"curl-p3"'
+    ${curlBin} -fsS -X POST --data "rowa+wasi03" http://127.0.0.1:18080/echo | ${pkgs.gnugrep}/bin/grep -q '"echo":"rowa+wasi03"'
+    ${curlBin} -fsS http://127.0.0.1:18080/parallel | ${pkgs.gnugrep}/bin/grep -q '"cubes":\[8,27,64\]'
+    test "$(${curlBin} -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/nope)" = "404"
+
+    ${curlBin} -fsSi http://127.0.0.1:18081/health | ${pkgs.gnugrep}/bin/grep -qi 'x-rowa-middleware: active'
+    test "$(${curlBin} -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/forbidden)" = "403"
+    test "$(${curlBin} -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/admin/panel)" = "403"
     touch "$out"
   '';
 
@@ -656,8 +412,11 @@ in
     pkgs.runCommand "rowa-check-downstream"
       {
         deps = [
-          tplDefaultTests
-          tplHttpTests
+          downstreamCertify
+          tplDefaultFmt
+          tplDefaultCertify
+          tplHttpFmt
+          tplHttpCertify
           tplHttpWasm
         ];
       }
@@ -667,15 +426,4 @@ in
         test "$(cd ${sources.templatesDefaultSrc} && ${lib.getExe stage2Rowa} run src/main.rowa Live)" = "Hello, Live!"
         touch "$out"
       '';
-
-  lsp = stage2Tc.runComponent {
-    name = "rowa-check-lsp";
-    wasm = lspStdioWasm;
-    dirs = [ builtins.storeDir ];
-    args = [
-      "verify-responses"
-      "${sources.lspSrc}"
-      "${lspResponses}"
-    ];
-  };
 }

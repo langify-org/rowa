@@ -9,18 +9,14 @@ import {
   readBytes,
   readFile,
   writeBytes,
-  isDirectory,
-  readDir,
-  collectFilesWithExt
+  isDirectory
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import {
   resolveStdRoot,
   preloadFilesForEntry,
   preloadVirtualHarnessDeps,
-  discoverProjectTargets,
   pureBuildWithCache,
-  pureCompileCombinedTestSuite,
   pureCompileRunWithCache
 } from "rowac"
 import {
@@ -30,18 +26,17 @@ import {
   scheduleComponentServe
 } from "./mod.rowa"
 
-// packages/rowa/main.rowa — Effect-Sandboxed WASI 0.3 Component Runner CLI (`rowa`: `run`, `test`, `serve`)
+// packages/rowa/main.rowa — Effect-Sandboxed WASI 0.3 Component Runner CLI (`rowa`: `run`, `serve`)
 //
-// Orthogonal to `rowac`: handles only execution commands (`run`, `test`, `serve`), compiling `.rowa`
+// Orthogonal to `rowac`: handles only execution commands (`run`, `serve`), compiling `.rowa`
 // sources in memory via the `"rowac"` SDK and discharging `HostExec` with unhandled-WIT least privilege.
 
 fn printRowaUsage() -> Unit {
   eprintln(String.join([
-        "rowa — Effect-Sandboxed WASI 0.3 Component Runner (`run`, `test`, `serve`)",
+        "rowa — Effect-Sandboxed WASI 0.3 Component Runner (`run`, `serve`)",
         "",
         "Usage:",
         "  rowa run   [--dir <dir>...] [--env <K=V>...] <file.rowa | component.wasm> [fnName | args...]",
-        "  rowa test  [files_or_dirs...] [--filter <substr>]",
         "  rowa serve [--dir <dir>...] [--env <K=V>...] <entry.rowa | component.wasm> [--addr <host:port>] [-- <wasmtime-args...>]",
         "",
         "Options:",
@@ -50,33 +45,6 @@ fn printRowaUsage() -> Unit {
         "  --dir <dir>   Grant additional preopened host directory to run/serve",
         "  --env <K=V>   Grant explicit environment variable to run/serve"
       ], "\n"))
-}
-
-fn compileTestSuiteFromFs(
-  stdRoot: String,
-  rawTargets0: Array<String>,
-  filterStr: String
-) -> Result<Bytes, String> {
-  let rawTargets = if rawTargets0.len() == 0 {
-    match isDirectory("tests") {
-      Ok(true) => ["tests"],
-      _ => discoverProjectTargets(".", readDir)
-    }
-  } else {
-    rawTargets0
-  }
-  match collectFilesWithExt(rawTargets, ".rowa") {
-    Err(e) => Err(e),
-    Ok(files) => {
-      if files.len() == 0 {
-        Err("No .rowa test files found")
-      } else {
-        let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], readFile, c))
-        let cache = preloadVirtualHarnessDeps(stdRoot, readFile, cache0)
-        pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache)
-      }
-    }
-  }
 }
 
 fn runRowaCli(
@@ -255,84 +223,6 @@ fn runRowaCli(
                               }
                             }
                           }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } else if cmd == "test" {
-          let mut filterStr = ""
-          let mut extraDirs: Array<String> = []
-          let mut extraEnvs: Array<String> = []
-          let mut rawTargets: Array<String> = []
-          let mut optErrOpt: Opt<String> = None
-          let mut j = idx + 1
-          repeat(fn() => {
-              if j >= rawArgs.len() || optErrOpt.isSome() {
-                Done(())
-              } else if rawArgs[j] == "--filter" || rawArgs[j] == "-k" || rawArgs[j] == "--dir" || rawArgs[j] == "--env" || rawArgs[j] == "--std" || rawArgs[j] == "--path" {
-                let fl = rawArgs[j]
-                if j + 1 >= rawArgs.len() {
-                  optErrOpt = Some(`missing value after '${fl}'`)
-                  Done(())
-                } else {
-                  let v = rawArgs[j + 1]
-                  if fl == "--filter" || fl == "-k" {
-                    filterStr = v
-                  } else if fl == "--dir" {
-                    extraDirs = extraDirs.push(v)
-                  } else if fl == "--env" {
-                    extraEnvs = extraEnvs.push(v)
-                  } else if fl == "--std" {
-                    explicitStdOpt = Some(v)
-                  } else {
-                    cliPkgDirs = cliPkgDirs.push(v)
-                  }
-                  j = j + 2
-                  Next(())
-                }
-              } else if rawArgs[j] == "-h" || rawArgs[j] == "--help" {
-                optErrOpt = Some("__HELP__")
-                Done(())
-              } else {
-                rawTargets = rawTargets.push(rawArgs[j])
-                j = j + 1
-                Next(())
-              }
-          })
-          match optErrOpt {
-            Some(oe) => {
-              if oe == "__HELP__" {
-                printRowaUsage()
-                Ok(())
-              } else {
-                eprintln(`✗ ${oe}`)
-                Err(())
-              }
-            },
-            None => {
-              let stdRoot = resolveStdRoot(explicitStdOpt, cliPkgDirs, envPkgDirs, hasDir)
-              match compileTestSuiteFromFs(stdRoot, rawTargets, filterStr) {
-                Err(ce) => {
-                  eprintln(`✗ ${ce}`)
-                  Err(())
-                },
-                Ok(suiteBytes) => {
-                  let outWasm = `${execDir}/test.wasm`
-                  match writeBytes(outWasm, suiteBytes) {
-                    Err(we) => {
-                      eprintln(`✗ ${we}`)
-                      Err(())
-                    },
-                    Ok(_) => {
-                      match scheduleComponentRun("test-suite", suiteBytes, outWasm, getInitialCwd(), extraDirs, extraEnvs, []) {
-                        Ok(_) => Ok(()),
-                        Err(se) => {
-                          eprintln(`✗ ${se}`)
-                          Err(())
                         }
                       }
                     }

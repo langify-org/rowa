@@ -13,7 +13,7 @@ Repository architecture, development workflow, and self-hosting verification gui
 ├── templates/                    # `nix flake init -t` starters (`default` CLI, `http-service` WASI 0.3 HTTP)
 ├── docs/                         # Domain designs and trust boundary (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Zero-`sorry` Lean 4 metatheory, type-locked TCB manifest (`Boundary.lean`), and zero-trust Core IR verifier
-├── bootstrap/                    # Pure compiler seed (`rowac.wasm`, `SEED_SHA256`) and Pure Rowa judge/promoter (`seed.rowa`)
+├── bootstrap/                    # Pure compiler seed (`rowac.wasm`, `SEED_SHA256`), seed judge/promoter (`seed.rowa`), and architecture lock (`arch.rowa`)
 ├── packages/                     # Pure-Rowa package workspace (linear DAG `std -> rowac -> rowa` on `ROWA_PATH=packages`)
 │   ├── std/                      #   Package 0: Standard library over 95 single-use Wasm primitives (`"std"`, on-demand loading)
 │   │   ├── mod.rowa              #     `"std"` public boundary
@@ -31,17 +31,13 @@ Repository architecture, development workflow, and self-hosting verification gui
 │   │   ├── wit/                  #     Layer 3: `.wit` parser (`idl.rowa`) and on-demand `ROWA_PATH` module DAG loader (`loader.rowa`)
 │   │   ├── core/                 #     Layer 4: Canonical minimal Core IR (`ir.rowa`) and trait desugaring / Lean JSON bridge (`lower.rowa`)
 │   │   ├── codegen/              #     Layer 5: Low IR, optimization, selective CPS, WasmGC, Canonical ABI, and Component linker (`ir`, `wasm`, `component`, `compose`, `cps`, `layout`, `inline`, `runtime`, `abi`, `wasi`, `emit`, `world`)
-│   │   ├── tools/                #     Layer 6: Formatter (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), and test/run harness synthesizer (`harness.rowa`)
+│   │   ├── tools/                #     Layer 6: Formatter (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), and `rowa run` harness synthesizer (`harness.rowa`)
 │   │   ├── mod.rowa              #     Layer 7a: `"rowac"` Compiler SDK boundary (zero `std/wasi` and zero `HostExec` imports)
-│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `compile-test`, `fmt`, `lsp`)
+│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
 │   └── rowa/                     #   Package 2: Least-privilege component runner (depends on `"rowac"` SDK, built by `rowac`)
 │       ├── mod.rowa              #     `"rowa"` Runner SDK boundary (`HostExec` effect and unhandled-WIT-import capability planner)
-│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `test`, `serve` only)
-├── examples/                     # Showcase, algebraic-effect & model-checking patterns, WASI 0.3 HTTP service + middleware, webapp examples
-└── tests/                        # 100% Pure Rowa verification suite (executed in parallel by `nix/checks.nix`)
-    ├── unit/                     #   Language, standard library, and `std/wasi/mock` unit tests (`rowa test`)
-    ├── compiler/                 #   Repository architecture (`arch.rowa`), negative type/effect/linearity, boundary, and formatter checks (`rowa test`)
-    └── e2e/                      #   Live WASI 0.3 CLI, sockets, concurrent fibers, composed component virtualization, HTTP, and LSP stdio checks
+│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve` only)
+└── examples/                     # Showcase, algebraic-effect & model-checking patterns, WASI 0.3 HTTP service + middleware, webapp examples
 ```
 
 ## References
@@ -54,7 +50,7 @@ Consult and update the single canonical source for each concern without duplicat
 - **Tooling and execution boundary**: [`docs/tooling.md`](./docs/tooling.md) (日本語: [`docs/tooling.ja.md`](./docs/tooling.ja.md))
 - **Verification and trust boundary**: [`docs/verification.md`](./docs/verification.md) (日本語: [`docs/verification.ja.md`](./docs/verification.ja.md), type lock: [`proof/Boundary.lean`](./proof/Boundary.lean))
 - **Documentation**: [`docs/documentation.md`](./docs/documentation.md) (日本語: [`docs/documentation.ja.md`](./docs/documentation.ja.md))
-- **Canonical specification**: The executable code and proofs in `packages/`, `tests/`, and `proof/`, plus module-top design comments
+- **Canonical specification**: The executable code and proofs in `packages/` and `proof/`, plus module-top design comments
 
 ## Approach
 
@@ -62,7 +58,7 @@ Consult and update the single canonical source for each concern without duplicat
 - Respect the unidirectional dependency DAGs shown above (`packages/` linear `std -> rowac -> rowa`, `packages/rowac/` Layer 0 -> 7, `packages/std/` unidirectional DAG, `proof/` Lean 4 metatheory and Core IR verifier) with zero upward back-references or cycles.
 - Confine raw compiler intrinsics strictly inside `packages/std/`, isolate `HostExec` inside `packages/rowa/`, keep backend control and runtime operations inside `packages/rowac/codegen/`, and keep general optimization passes independent of standard library symbol names.
 - Synchronize module-top rationale comments (Why, memory invariants, Lean theorem correspondence) whenever changing non-obvious mechanisms, and follow `docs/documentation.md` when editing Markdown files.
-- Keep all compiler, tooling, test, and build logic purely in Rowa (on Wasmtime WASI 0.3) and declarative Nix (`flake.nix` + `nix/`), introducing no ad-hoc shell or external scripting runtimes.
+- Keep all compiler, tooling, structural verification, and build logic purely in Rowa (on Wasmtime WASI 0.3), declarative Nix (`flake.nix` + `nix/`), and Lean 4 (`proof/`), introducing no ad-hoc shell or external scripting runtimes.
 
 ## Verification
 
@@ -73,8 +69,7 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 - `rowac check packages/rowac/main.rowa`: Type- and effect-check the pure compiler
 - `rowac check packages/rowa/main.rowa`: Type- and effect-check the runner CLI
 - `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: Emit canonical deterministic Core IR JSON (deduplicating the shared module DAG across multiple entrypoints)
-- `rowa test tests/unit`: Run language and standard library unit tests (or pass `tests/unit/<file>.rowa`)
-- `rowa test tests/compiler`: Run repository architecture (`arch.rowa`), negative soundness, `ROWA_PATH`, capability, and formatter checks
+- `rowa run bootstrap/arch.rowa`: Run repository architecture, 95-intrinsic confinement, layer DAG, and bilingual doc-lock checks
 - `rowac fmt`: Format all `.rowa` files idempotently across the repository
 
 ### Full Promotion and Verification
@@ -82,4 +77,4 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 Seed invariants are documented at the top of `bootstrap/seed.rowa`, and the declarative build/verification DAG lives under `nix/`. Entering `nix develop` / `direnv` links `.git/hooks/pre-commit` (`nix flake check`), and `nix run .#sync-wit` syncs vendored WASI 0.3 `.wit` definitions from Nix-pinned Wasmtime.
 
 1. `nix run .#promote`: Verifies `stage2` across all parallel checks and the 3-stage fixed point (`stage2.wasm == stage3.wasm`) before updating `bootstrap/rowac.wasm` and `SEED_SHA256`
-2. `nix flake check`: Evaluates and runs all 13 parallel checks (`seed`, `arch`, `wit`, `fmt`, `proof`, `certify`, `conformance`, `unit`, `compiler`, `wasi`, `http`, `lsp`, `downstream`), returning immediately from the Nix store for unchanged inputs
+2. `nix flake check`: Evaluates and runs all 9 parallel external-judge and boundary checks (`seed`, `arch`, `wit`, `fmt`, `proof`, `certify`, `conformance`, `http`, `downstream`), returning immediately from the Nix store for unchanged inputs

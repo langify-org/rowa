@@ -19,7 +19,14 @@ Proving the entire compiler in Lean (CompCert style) would freeze language evolu
 Two mechanical gates prevent the Japanese and English documents from drifting out of sync with the Lean proofs.
 
 1. **Lean type lock** (`lake build Boundary`): [`proof/Boundary.lean`](../proof/Boundary.lean) pins every theorem signature, the exhaustive assumption classification, and the kernel `rfl` tamper-rejection proofs at compile time.
-2. **Architecture check lock** (`tests/compiler/arch.rowa` / `checks.arch`): Mechanically verifies exact set equality between the public declarations of [`proof/Boundary.lean`](../proof/Boundary.lean) and the `` `Boundary.<ident>` `` references in both documents alongside heading-tree parity.
+2. **Architecture check lock** (`checks.arch`): Mechanically verifies exact set equality between the public declarations of [`proof/Boundary.lean`](../proof/Boundary.lean) and the `` `Boundary.<ident>` `` references in both documents alongside heading-tree parity.
+
+### External Judges over Self-Authored Tests
+
+Having the same author (human or AI) write both implementation and tests within the same stability layer replicates the author's assumptions without providing independent assurance; self-authored unit suites are therefore omitted by default.
+
+- **Boundary-only verification**: Restricts automated checks strictly to passing the evolving implementation layer through higher-stability layers and external executable implementations (the Lean 4 kernel, `wasm-tools validate`, Wasmtime, and standard external tools) alongside mechanical repository-architecture locks.
+- **Defect absorption**: Resolves defects not by accumulating isolated point-regression scripts, but by decomposing modules until their behavior is self-evident, tightening static type boundaries, or strengthening the formal translation validator.
 
 ## Mechanized Kernel Theorems
 

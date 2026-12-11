@@ -105,6 +105,11 @@
             lib.attrValues (removeAttrs checks [ "seed" ])
           );
 
+          certify = rowaLib.mkCertify {
+            tc = seedTc;
+            proofPkg = checks.proof;
+          };
+
           preCommitHook = pkgs.writeShellScript "rowa-pre-commit" "exec nix flake check";
         in
         {
@@ -117,7 +122,7 @@
               mkRowaPath
               mkToolchain
               ;
-            inherit mkDevShell;
+            inherit mkDevShell certify;
           };
 
           packages = {
@@ -132,12 +137,12 @@
             default = {
               type = "app";
               program = lib.getExe rowa;
-              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, test, serve)";
+              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, serve)";
             };
             rowa = {
               type = "app";
               program = lib.getExe rowa;
-              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, test, serve)";
+              meta.description = "Rowa developer workflow CLI (effect-sandboxed WASI 0.3 runner: run, serve)";
             };
             rowac = {
               type = "app";
@@ -183,11 +188,11 @@
       templates = {
         default = {
           path = ./templates/default;
-          description = "Rowa WASI 0.3 CLI component and unit test suite";
+          description = "Rowa WASI 0.3 CLI component";
         };
         http-service = {
           path = ./templates/http-service;
-          description = "Rowa WASI 0.3 HTTP service component and unit test suite";
+          description = "Rowa WASI 0.3 HTTP service component";
         };
       };
     };

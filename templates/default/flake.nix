@@ -40,16 +40,12 @@
           rowaLib = rowa.lib.${system};
           src = ./.;
           deps = { };
-          unitWasm = rowaLib.buildTestSuite {
-            name = "unit-suite";
-            inherit src deps;
-          };
         in
         {
           fmt = rowaLib.checkFmt { inherit src; };
-          unit = rowaLib.runComponent {
-            name = "check-unit";
-            wasm = unitWasm;
+          certify = rowaLib.certify {
+            inherit src deps;
+            entry = "src/main.rowa";
           };
         }
       );

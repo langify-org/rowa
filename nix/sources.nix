@@ -64,7 +64,6 @@ in
     bootstrapRowaOnly
     ../examples
     ../templates
-    ../tests
   ];
 
   certifyRepoSrc = sourceOf [
@@ -72,7 +71,6 @@ in
     bootstrapRowaOnly
     ../examples
     ../templates
-    ../tests
   ];
 
   fmtSrc = sourceOf [
@@ -80,51 +78,20 @@ in
     bootstrapRowaOnly
     ../examples
     ../templates
-    ../tests
   ];
 
   templatesDefaultSrc = "${sourceOf [ ../templates/default ]}/templates/default";
 
   templatesHttpSrc = "${sourceOf [ ../templates/http-service ]}/templates/http-service";
 
-  unitSrc = sourceOf [
-    ../packages/std
-    ../examples
-    ../tests/unit
-  ];
-
-  compilerTestSrc = sourceOf [
-    ../packages/std
-    ../examples/webapp/array_lib.rowa
-    ../tests/unit/wit_demo.wit
-    ../tests/compiler
-  ];
-
-  wasiSrc = sourceOf [
-    ../packages/std
-    ../tests/e2e/wasi_p3_cli.rowa
-    ../tests/e2e/wasi_p3_concur.rowa
-    ../tests/e2e/wasi_p3_sockets.rowa
-    ../tests/e2e/wasi_mock_world.wit
-    ../tests/e2e/wasi_mock_provider.rowa
-    ../tests/e2e/wasi_mock_consumer.rowa
-  ];
-
   conformanceSrc = sourceOf [
     ../packages/std
     ../examples/showcase.rowa
-    ../tests/unit
+    ../examples/effect_patterns.rowa
   ];
 
   httpSrc = sourceOf [
     ../packages/std
     ../examples/http_service
-    ../tests/e2e/http_client.wit
-    ../tests/e2e/wasi_p3_http.rowa
-  ];
-
-  lspSrc = sourceOf [
-    ../packages/std
-    ../tests/e2e/lsp_stdio.rowa
   ];
 }

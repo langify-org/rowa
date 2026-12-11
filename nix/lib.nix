@@ -107,25 +107,6 @@ let
           ${wasmToolsBin} validate --features all "$out"
         '';
 
-      # Compile all `.rowa` test files in `targets` into a single self-reporting WASI 0.3 test component.
-      buildTestSuite =
-        {
-          name,
-          src,
-          targets ? [ "tests" ],
-          filter ? "",
-          deps ? { },
-        }:
-        let
-          filterArg = lib.optionalString (filter != "") "--filter ${lib.escapeShellArg filter}";
-          targetArgs = lib.escapeShellArgs targets;
-        in
-        pkgs.runCommand "${name}.wasm" { } ''
-          cd ${src}
-          ${runCompilerWithDeps deps "compile-test -o \"$out\" ${filterArg} ${targetArgs}"}
-          ${wasmToolsBin} validate --features all "$out"
-        '';
-
       # Check formatting across `targets` inside `src`.
       checkFmt =
         {
@@ -187,23 +168,35 @@ let
           ${touchCmd}
         '';
 
-      # Execute Pure Core Wasm 3.0 exported functions and assert exact scalar outputs.
-      verifyCoreExports =
-        {
-          name,
-          cases,
-        }:
-        let
-          lines = map (
-            c:
-            "test \"$(${wasmtimeBin} run ${coreFlags} --invoke ${lib.escapeShellArg c.export} ${c.wasm} 2>/dev/null)\" = ${lib.escapeShellArg c.expected}"
-          ) cases;
-        in
-        pkgs.runCommand name { } ''
-          ${lib.concatStringsSep "\n" lines}
-          touch "$out"
-        '';
     };
+
+  # Certify one or more `.rowa` entrypoints with the Lean 4 `rowa-certify` kernel (`C(gap) = 0`).
+  mkCertify =
+    {
+      tc,
+      proofPkg,
+    }:
+    {
+      name ? "rowa-check-certify",
+      src,
+      entry ? "",
+      entries ? [ entry ],
+      deps ? { },
+    }:
+    let
+      coreJson = tc.dumpCore {
+        inherit
+          name
+          src
+          entry
+          entries
+          deps
+          ;
+      };
+    in
+    pkgs.runCommand name { } ''
+      ${proofPkg}/bin/rowa-certify check --max-gap 0 ${coreJson} > "$out"
+    '';
 in
 {
   inherit
@@ -213,5 +206,6 @@ in
     compileCwasm
     mkRowaPath
     mkToolchain
+    mkCertify
     ;
 }

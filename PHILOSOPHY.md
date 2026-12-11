@@ -30,15 +30,16 @@ Prioritizes artifacts verified deterministically by machines over prose claims.
 
 ### Invariant Core and Evolving Surface
 
-Separates timeless core invariants from the surface mechanisms currently chosen to express them.
+Arranges proofs, types, and implementations along a single continuous spectrum of stability governed by how essential each claim is to preserve.
 
-- Preserves core invariants strictly.
-- Treats surface syntax, layout, and implementation tactics as working hypotheses, simplifying them whenever practice exposes friction.
+- **Pinning claims by importance**: Locks non-negotiable guarantees in the highest-stability layers (mechanized Lean 4 kernel proofs, followed by Rowa types and `.wit` boundary contracts) so they act as higher-level types constraining lower-level implementations.
+- **Keeping tactics unpinned and free of same-layer tests**: Leaves replaceable tactics (such as a specific internal algorithm or complexity) deliberately unpinned so better implementations can be swapped in without friction; omits self-authored same-layer tests and resolves complexity by decomposing modules until their correctness is self-evident.
+- **Continuous surface simplification**: Provided pinned upper-layer claims hold, treats surface syntax, layout, and implementation tactics as working hypotheses, simplifying them whenever practice exposes friction.
 
 ## Domain Philosophies
 
 - [`docs/language/`](./docs/language/model.md): Language and compiler design ([`model.md`](./docs/language/model.md), [`data.md`](./docs/language/data.md), [`typing.md`](./docs/language/typing.md))
 - [`docs/stdlib.md`](./docs/stdlib.md): Standard library boundaries (strict-minimal scope, `Ord` unification, and WIT wrappers)
 - [`docs/tooling.md`](./docs/tooling.md): Package resolution (`ROWA_PATH`), host-agnostic builds, and unhandled-effect sandboxing (`rowac` / `rowa`)
-- [`docs/verification.md`](./docs/verification.md): Mechanized proofs, zero-trust translation validation, and trust boundary (TCB)
+- [`docs/verification.md`](./docs/verification.md): Mechanized proofs, zero-trust translation validation, and external-judge trust boundary (TCB)
 - [`docs/documentation.md`](./docs/documentation.md): Directory and Markdown tree normalization

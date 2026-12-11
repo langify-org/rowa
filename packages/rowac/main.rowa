@@ -23,7 +23,6 @@ import {
   resolveStdRoot,
   preloadFilesForEntry,
   preloadFilesForEntries,
-  preloadVirtualHarnessDeps,
   defaultWasmOutPath,
   discoverProjectTargets,
   stripGlobalPathFlags,
@@ -31,7 +30,6 @@ import {
   pureDumpCoreMultiWithCache,
   pureBuildWithCache,
   pureComposeComponents,
-  pureCompileCombinedTestSuite,
   formatRowaSource,
   lspInitialState,
   extractLspTargetPathOpt,
@@ -42,21 +40,20 @@ import {
 // packages/rowac/main.rowa — Pure WASI 0.3 Compiler, Linker, Formatter & LSP CLI (`rowac`)
 //
 // Statically and physically isolated from `HostExec` and `packages/rowa`: `rowac` performs
-// pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `compile-test`,
-// `fmt`, `lsp`) and serves as the sole self-hosting bootstrap seed (`bootstrap/rowac.wasm`).
+// pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
+// and serves as the sole self-hosting bootstrap seed (`bootstrap/rowac.wasm`).
 
 fn printUsage() -> Unit {
   eprintln(String.join([
         "rowac — Pure WASI 0.3 WebAssembly Component Compiler & Language Server",
         "",
         "Usage:",
-        "  rowac check        <file.rowa> [--path <dir>...]",
-        "  rowac build        <file.rowa> [-o <out.wasm>] [--path <dir>...]",
-        "  rowac dump-core    <entry.rowa> [...more.rowa] [-o <out.json>] [--path <dir>...]",
-        "  rowac compose      <upstream.wasm> <downstream.wasm> [...more.wasm] [-o <out.wasm>] [--wit <file.wit>]",
-        "  rowac compile-test -o <out.wasm> [--filter <substr>] [files_or_dirs...]",
-        "  rowac fmt          [--check] [files_or_dirs...]",
-        "  rowac lsp          [--stdio]",
+        "  rowac check     <file.rowa> [--path <dir>...]",
+        "  rowac build     <file.rowa> [-o <out.wasm>] [--path <dir>...]",
+        "  rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>] [--path <dir>...]",
+        "  rowac compose   <upstream.wasm> <downstream.wasm> [...more.wasm] [-o <out.wasm>] [--wit <file.wit>]",
+        "  rowac fmt       [--check] [files_or_dirs...]",
+        "  rowac lsp       [--stdio]",
         "",
         "Environment:",
         "  ROWA_PATH     Colon-separated search directories for bare package imports",
@@ -108,33 +105,6 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
   Ok(())
 }
 
-fn compileTestSuiteFromFs(
-  stdRoot: String,
-  rawTargets0: Array<String>,
-  filterStr: String
-) -> Result<Bytes, String> {
-  let rawTargets = if rawTargets0.len() == 0 {
-    match isDirectory("tests") {
-      Ok(true) => ["tests"],
-      _ => discoverProjectTargets(".", readDir)
-    }
-  } else {
-    rawTargets0
-  }
-  match collectFilesWithExt(rawTargets, ".rowa") {
-    Err(e) => Err(e),
-    Ok(files) => {
-      if files.len() == 0 {
-        Err("No .rowa test files found")
-      } else {
-        let cache0 = files.fold(Map.empty(), fn(c, fp) => preloadFilesForEntry(stdRoot, fp, [], readFile, c))
-        let cache = preloadVirtualHarnessDeps(stdRoot, readFile, cache0)
-        pureCompileCombinedTestSuite(stdRoot, files, filterStr, cache)
-      }
-    }
-  }
-}
-
 fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, Unit> {
   if args.len() == 0 {
     printUsage()
@@ -144,7 +114,7 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
     if cmd == "-h" || cmd == "--help" || cmd == "help" {
       printUsage()
       Ok(())
-    } else if cmd == "run" || cmd == "test" || cmd == "serve" {
+    } else if cmd == "run" || cmd == "serve" {
       eprintln(`✗ 'rowac' is the pure compiler; use 'rowa ${cmd} ...' to execute components on Wasmtime`)
       Err(())
     } else if cmd == "lsp" {
@@ -399,48 +369,6 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
                     Err(())
                   }
                 }
-              }
-            }
-          }
-        }
-      }
-    } else if cmd == "compile-test" {
-      let mut outPath = ""
-      let mut filterStr = ""
-      let mut rawTargets: Array<String> = []
-      let mut j = 1
-      repeat(fn() => {
-          if j >= args.len() {
-            Done(())
-          } else if args[j] == "-o" && j + 1 < args.len() {
-            outPath = args[j + 1]
-            j = j + 2
-            Next(())
-          } else if (args[j] == "--filter" || args[j] == "-k") && j + 1 < args.len() {
-            filterStr = args[j + 1]
-            j = j + 2
-            Next(())
-          } else {
-            rawTargets = rawTargets.push(args[j])
-            j = j + 1
-            Next(())
-          }
-      })
-      if outPath.len() == 0 {
-        printUsage()
-        Err(())
-      } else {
-        match compileTestSuiteFromFs(stdRoot, rawTargets, filterStr) {
-          Err(err) => {
-            eprintln(`✗ ${err}`)
-            Err(())
-          },
-          Ok(suiteBytes) => {
-            match writeBytes(outPath, suiteBytes) {
-              Ok(_) => Ok(()),
-              Err(ioErr) => {
-                eprintln(`✗ ${ioErr}`)
-                Err(())
               }
             }
           }

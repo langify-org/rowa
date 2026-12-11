@@ -58,9 +58,8 @@ nix flake init -t github:langify-org/rowa#http-service
 
 nix develop
 
-# 開発ワークフロー CLI (rowa: 未処理エフェクト分の最小権限のみで実行・テスト・HTTP サーブ)
+# 開発ワークフロー CLI (rowa: 未処理エフェクト分の最小権限のみで実行・HTTP サーブ)
 rowa run examples/showcase.rowa
-rowa test tests/unit
 rowa serve examples/http_service/server.rowa --addr 127.0.0.1:8080
 
 # 純コンパイラ・リンカ・AST ツール (rowac: ユーザー Wasm を実行しない)
@@ -75,7 +74,7 @@ rowac lsp
 
 ## Flake 連携
 
-外部リポジトリの `flake.nix` から `rowa.lib.${system}`（`build`・`compose`・`buildTestSuite`・`checkFmt`・`mkDevShell`）を直接利用し、特定ランタイムに依存しない標準 `.wasm` Component を出力できる。`deps` に渡した外部パッケージは Nix によって `ROWA_PATH` 上へ束ねられ、独自マニフェスト無しでビルド・`rowa`・`rowac lsp` に共有される。
+外部リポジトリの `flake.nix` から `rowa.lib.${system}`（`build`・`compose`・`certify`・`checkFmt`・`mkDevShell`）を直接利用し、特定ランタイムに依存しない標準 `.wasm` Component を出力できる。`deps` に渡した外部パッケージは Nix によって `ROWA_PATH` 上へ束ねられ、独自マニフェスト無しでビルド・`rowa`・`rowac lsp` に共有される。
 
 ```nix
 {

@@ -60,7 +60,6 @@ nix develop
 
 # Developer workflow CLI (rowa: runs & serves components with only unhandled-effect capabilities)
 rowa run examples/showcase.rowa
-rowa test tests/unit
 rowa serve examples/http_service/server.rowa --addr 127.0.0.1:8080
 
 # Pure compiler, linker & AST tooling (rowac: executes zero user Wasm)
@@ -75,7 +74,7 @@ rowac lsp
 
 ## Flake Integration
 
-Downstream repositories consume `rowa.lib.${system}` (`build`, `compose`, `buildTestSuite`, `checkFmt`, `mkDevShell`) directly from `flake.nix` to produce standard, host-agnostic `.wasm` Components. External packages in `deps` are assembled onto `ROWA_PATH` by Nix and shared across builds, `rowa`, and `rowac lsp` with zero custom manifest files.
+Downstream repositories consume `rowa.lib.${system}` (`build`, `compose`, `certify`, `checkFmt`, `mkDevShell`) directly from `flake.nix` to produce standard, host-agnostic `.wasm` Components. External packages in `deps` are assembled onto `ROWA_PATH` by Nix and shared across builds, `rowa`, and `rowac lsp` with zero custom manifest files.
 
 ```nix
 {

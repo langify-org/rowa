@@ -774,7 +774,7 @@ fn inferRank2ForallArg(
       let freeQEffRvs = collectVarsRow(zonkRow(st, qEff), { tvs: [], rvs: [] }).rvs
       let outerEff = ctx.currEff
 
-      let (tBuilt, directForallOpt) = match argExpr {
+      let (tBuilt, nonLamMetaOpt) = match argExpr {
         ELam(params, body) => {
           if params.len() != instPs.len() {
             fail(`Rank-2 callback expects ${instPs.len()} argument(s), got ${params.len()}`)
@@ -819,7 +819,7 @@ fn inferRank2ForallArg(
           let zInstEff = zonkRow(st, instEff)
           let zInstRet = zonkTy(st, instRet)
           let etaLam = TELam(paramPairs, TEApp(zonkTExpr(st, tFn), argRefs, zInstEff, zInstRet), zInstEff, TArrow(paramPairs.map(fn(p) => p.ty), zInstRet, zInstEff))
-          (etaLam, if hadForall { Some(tFn0) } else { None })
+          (etaLam, Some({ origExpr: tFn0, hadForall: hadForall, instantiatedExpr: tFn }))
         }
       }
 
@@ -840,19 +840,37 @@ fn inferRank2ForallArg(
         TELam(ps1, b1, eff1, _) => {
           let ret1 = replaceRank2SkolemsTy(regToVar, zRet)
           let pTys1 = ps1.map(fn(p) => p.ty)
-          match directForallOpt {
-            Some(origPoly) => {
-              let zOrig = zonkTExpr(st, origPoly)
-              if exactAlphaRank2Eq(texprTy(zOrig), freshQVars, pTys1, ret1, eff1) {
+          let forallTy1 = TForall(freshQVars, pTys1, ret1, eff1)
+          match nonLamMetaOpt {
+            Some(meta) => {
+              let zOrig = zonkTExpr(st, meta.origExpr)
+              let zOrigTy = texprTy(zOrig)
+              if meta.hadForall && exactAlphaRank2Eq(zOrigTy, freshQVars, pTys1, ret1, eff1) {
                 zOrig
               } else {
-                let innerLam = TELam(ps1, b1, eff1, TArrow(pTys1, ret1, eff1))
-                TETyLam(freshQVars, innerLam, TForall(freshQVars, pTys1, ret1, eff1))
+                let isTrivialRef = match zOrig {
+                  TELocalVar(_, _) | TETopFnRef(_, _, _, _) | TESccFnRef(_, _) => true,
+                  _ => false
+                }
+                let origHasSkolem = skSetup.regIds.any(fn(rid) => regionInTy(rid, zOrigTy))
+                if !isTrivialRef && !origHasSkolem {
+                  let tmpFn = `__rkfn$${freshId(st)}`
+                  let argRefs1 = ps1.map(fn(p) => TELocalVar(p.name, p.ty))
+                  let calleeInEta = match replaceRank2SkolemsTExpr(regToVar, zonkTExpr(st, meta.instantiatedExpr)) {
+                    TETyApp(_, instArgs1, instArrow1) => TETyApp(TELocalVar(tmpFn, zOrigTy), instArgs1, instArrow1),
+                    _ => TELocalVar(tmpFn, zOrigTy)
+                  }
+                  let hoistedLam = TELam(ps1, TEApp(calleeInEta, argRefs1, eff1, ret1), eff1, TArrow(pTys1, ret1, eff1))
+                  TELetIn(tmpFn, zOrig, zOrigTy, TETyLam(freshQVars, hoistedLam, forallTy1), forallTy1)
+                } else {
+                  let innerLam = TELam(ps1, b1, eff1, TArrow(pTys1, ret1, eff1))
+                  TETyLam(freshQVars, innerLam, forallTy1)
+                }
               }
             },
             None => {
               let innerLam = TELam(ps1, b1, eff1, TArrow(pTys1, ret1, eff1))
-              TETyLam(freshQVars, innerLam, TForall(freshQVars, pTys1, ret1, eff1))
+              TETyLam(freshQVars, innerLam, forallTy1)
             }
           }
         },
@@ -1123,6 +1141,66 @@ pub fn inferOneArgWithHint(st: InferSt, ctx: InferCtx, argExpr: Expr, expTy: Ty)
         },
         _ => inferExpr(st, ctx, argExpr)
       }
+    }
+  }
+}
+
+fn collectFreeMutNamesTExpr(boundMuts: Array<String>, expr: TExpr, acc: Array<String>) -> Array<String> / {} {
+  match expr {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TESccFnRef(_, _) | TETopFnRef(_, _, _, _) => acc,
+    TEMutVarGet(x, _) => if boundMuts.contains(x) { acc } else { acc.pushUnique(x) },
+    TEMutAssign(x, rhs, _) => {
+      let a1 = if boundMuts.contains(x) { acc } else { acc.pushUnique(x) }
+      collectFreeMutNamesTExpr(boundMuts, rhs, a1)
+    },
+    TELetIn(_, _, _, _, _) | TELetMut(_, _, _, _, _) => {
+      loop({ cur: expr, bm: boundMuts, out: acc }, fn(s) => {
+          match s.cur {
+            TELetIn(_, v, _, b, _) => {
+              Next({ cur: b, bm: s.bm, out: collectFreeMutNamesTExpr(s.bm, v, s.out) })
+            },
+            TELetMut(x, v, _, b, _) => {
+              let out1 = collectFreeMutNamesTExpr(s.bm, v, s.out)
+              Next({ cur: b, bm: s.bm.push(x), out: out1 })
+            },
+            other => Done(collectFreeMutNamesTExpr(s.bm, other, s.out))
+          }
+      })
+    },
+    TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) | TEMask(_, x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => {
+      collectFreeMutNamesTExpr(boundMuts, x, acc)
+    },
+    TEIf(c, tb, eb, _) => {
+      collectFreeMutNamesTExpr(boundMuts, eb, collectFreeMutNamesTExpr(boundMuts, tb, collectFreeMutNamesTExpr(boundMuts, c, acc)))
+    },
+    TELam(_, b, _, _) => collectFreeMutNamesTExpr(boundMuts, b, acc),
+    TEApp(f, args, _, _) => {
+      args.fold(collectFreeMutNamesTExpr(boundMuts, f, acc), fn(a, x) => collectFreeMutNamesTExpr(boundMuts, x, a))
+    },
+    TEBuiltin(_, args, _) | TEArrLit(args, _, _) | TEEnumCtor(_, _, args, _) |
+    TETraitCall(_, _, _, _, _, args, _, _) | TEPerform(_, _, args, _) => {
+      args.fold(acc, fn(a, x) => collectFreeMutNamesTExpr(boundMuts, x, a))
+    },
+    TERecLit(fs, _) => fs.fold(acc, fn(a, f) => collectFreeMutNamesTExpr(boundMuts, f.expr, a)),
+    TERecUpdate(b, fs, _) => {
+      fs.fold(collectFreeMutNamesTExpr(boundMuts, b, acc), fn(a, f) => collectFreeMutNamesTExpr(boundMuts, f.expr, a))
+    },
+    TEMatch(scr, arms, _) => {
+      let a1 = collectFreeMutNamesTExpr(boundMuts, scr, acc)
+      arms.fold(a1, fn(a, arm) => {
+          let a2 = match arm.guard {
+            Some(g) => collectFreeMutNamesTExpr(boundMuts, g, a),
+            None => a
+          }
+          collectFreeMutNamesTExpr(boundMuts, arm.body, a2)
+      })
+    },
+    TEHandle(_, b, cs, _, _) => {
+      let a1 = collectFreeMutNamesTExpr(boundMuts, b, acc)
+      cs.fold(a1, fn(a, cl) => {
+          match cl { THClause(_, _, _, _, _, _, cb) => collectFreeMutNamesTExpr(boundMuts, cb, a) }
+      })
     }
   }
 }
@@ -2279,6 +2357,12 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
         let canonHandledEffs = effSetup.canonEffs.reverse()
         let innerEff = effSetup.row
         let tBody = inferExpr(st, { ...ctx, currEff: innerEff }, body)
+        let bodyMutEffs = collectFreeMutNamesTExpr([], tBody, []).fold([], fn(acc, mutNm) => {
+            match ctx.env.get(mutNm) {
+              Some(EnvMutLocal(_, effLbl, _)) => acc.pushUnique(effLbl),
+              _ => acc
+            }
+        })
         let resTy = zonkTy(st, texprTy(tBody))
         let tClauses = clauses.map(fn(cl) => {
             match cl {
@@ -2333,7 +2417,7 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
                     ...ctx,
                     env: pBuild.env,
                     currEff: outerEff,
-                    resumeCtx: Some({ opRet: instRet, handleRes: resTy, outerEff: outerEff, clauseFrame: ctx.frameId })
+                    resumeCtx: Some({ opRet: instRet, handleRes: resTy, outerEff: outerEff, bodyMutEffs: bodyMutEffs, clauseFrame: ctx.frameId })
                   }
                   let tClauseBody = inferExpr(st, clCtx, cb)
                   unifyTy(st, texprTy(tClauseBody), resTy)
@@ -2389,8 +2473,13 @@ pub fn inferExpr(st: InferSt, ctx: InferCtx, expr: Expr) -> TExpr {
           let tArg = inferExpr(st, ctx, arg)
           unifyTy(st, texprTy(tArg), rc.opRet)
           let _ = if ctx.frameId != rc.clauseFrame {
+            let curAfterMuts = rc.bodyMutEffs.fold(ctx.currEff, fn(curRow, mutLbl) => {
+                let rest = freshRowVar(st)
+                unifyRow(st, "effect", curRow, RExtend(mutLbl, TUnit, rest))
+                rest
+            })
             let flatOuter = flattenRow(zonkRow(st, rc.outerEff))
-            let remEff = flatOuter.items.fold(ctx.currEff, fn(curRow, it) => {
+            let remEff = flatOuter.items.fold(curAfterMuts, fn(curRow, it) => {
                 let rest = freshRowVar(st)
                 unifyRow(st, "effect", curRow, RExtend(it.label, it.ty, rest))
                 rest

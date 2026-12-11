@@ -30,15 +30,16 @@
 
 ### 不変の核と進化する表層
 
-体系の存在理由である「不変の核」と、それを現時点で表現する「表層の手法」を分離する。
+証明・型・実装を別種の道具ではなく、守りたい主張（約束）の重要度に応じた連続的な固定度の階層として配置する。
 
-- 核となる不変条件は厳格に維持する。
-- 表層の記法・構成・実装戦略は仮説として扱い、実践で摩擦や冗長さが見つかり次第より単純な形へ更新する。
+- **主張の重要度に応じた固定**: 絶対に譲れない主張ほど動かない上位層（核計算の Lean 4 証明、次いで Rowa の型と `.wit` 契約）で固定し、それらが下位の実装に対する「上位の型」として働く構成とする。
+- **手段の非固定と同層テストの排除**: 現時点のアルゴリズムや内部手順など、より良い方法が見つかり次第差し替えたい手段はあえてテストで縛らない。同じ実装層内に自作テストを二重記述せず、複雑さは実装自身の責務分離と自明化によって解消する。
+- **表層の継続的単純化**: 上位の固定された主張を満たす限り、表層の記法・構成・実装戦略は仮説として扱い、実践で摩擦や冗長さが見つかり次第より単純な形へ更新する。
 
 ## 領域別の設計
 
 - [`docs/language/`](./docs/language/model.ja.md): 言語およびコンパイラの設計（[`model.ja.md`](./docs/language/model.ja.md)・[`data.ja.md`](./docs/language/data.ja.md)・[`typing.ja.md`](./docs/language/typing.ja.md)）
 - [`docs/stdlib.ja.md`](./docs/stdlib.ja.md): 標準ライブラリ（厳格ミニマル原則・`Ord` 一本化・WIT 境界）
 - [`docs/tooling.ja.md`](./docs/tooling.ja.md): パッケージ解決（`ROWA_PATH`）・ホスト非依存ビルド・未処理エフェクト最小権限（`rowac` / `rowa`）
-- [`docs/verification.ja.md`](./docs/verification.ja.md): 機械証明される定理・ゼロトラスト翻訳検証・信頼境界（TCB）
+- [`docs/verification.ja.md`](./docs/verification.ja.md): 機械証明される定理・ゼロトラスト翻訳検証・外部審判による検証境界（TCB）
 - [`docs/documentation.ja.md`](./docs/documentation.ja.md): ディレクトリおよび Markdown 文書の木構造正規化

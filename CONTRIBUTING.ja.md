@@ -13,7 +13,7 @@
 ├── templates/                    # `nix flake init -t` 用スタータ (`default` CLI, `http-service` WASI 0.3 HTTP)
 ├── docs/                         # 領域別の設計と信頼境界 (language/{model,data,typing}, stdlib, tooling, verification, documentation)
 ├── proof/                        # Lean 4 機械証明・型固定 TCB マニフェスト (`Boundary.lean`)・ゼロトラスト Core IR 検証器 (`0 sorry`)
-├── bootstrap/                    # 純コンパイラシード (`rowac.wasm`, `SEED_SHA256`) と純 Rowa 判定・昇格器 (`seed.rowa`)
+├── bootstrap/                    # 純コンパイラシード (`rowac.wasm`, `SEED_SHA256`), シード判定・昇格器 (`seed.rowa`), 構造・文書ロック (`arch.rowa`)
 ├── packages/                     # 純 Rowa ワークスペース (`ROWA_PATH=packages` 上の一直線 DAG: `std -> rowac -> rowa`)
 │   ├── std/                      #   パッケージ 0: 単一利用 95 Wasm 命令上の標準ライブラリ (`"std"`, オンデマンド読み込み)
 │   │   ├── mod.rowa              #     `"std"` 公開境界
@@ -31,17 +31,13 @@
 │   │   ├── wit/                  #     Layer 3: `.wit` パーサ (`idl.rowa`) とオンデマンド `ROWA_PATH` モジュール DAG ローダ (`loader.rowa`)
 │   │   ├── core/                 #     Layer 4: 正規最小 Core IR (`ir.rowa`) とトレイト脱糖・Lean JSON ブリッジ (`lower.rowa`)
 │   │   ├── codegen/              #     Layer 5: Low IR・最適化・選択的 CPS・WasmGC・Canonical ABI・Component 合成 (`ir`, `wasm`, `component`, `compose`, `cps`, `layout`, `inline`, `runtime`, `abi`, `wasi`, `emit`, `world`)
-│   │   ├── tools/                #     Layer 6: フォーマッタ (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), テスト/実行ハーネス合成 (`harness.rowa`)
+│   │   ├── tools/                #     Layer 6: フォーマッタ (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), `rowa run` ハーネス合成 (`harness.rowa`)
 │   │   ├── mod.rowa              #     Layer 7a: `"rowac"` Compiler SDK 公開境界 (`std/wasi`・`HostExec` 非依存)
-│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `compile-test`, `fmt`, `lsp`)
+│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
 │   └── rowa/                     #   パッケージ 2: 最小権限コンポーネントランナー (`"rowac"` SDK に依存・`rowac` でビルド)
 │       ├── mod.rowa              #     `"rowa"` Runner SDK 公開境界 (`HostExec` エフェクトと未処理 WIT import 権限プランナ)
-│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `test`, `serve` 専用)
-├── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
-└── tests/                        # 100% Pure Rowa 検証スイート (`nix/checks.nix` が並列実行)
-    ├── unit/                     #   言語・標準ライブラリ・`std/wasi/mock` 単体テスト (`rowa test`)
-    ├── compiler/                 #   `"rowac"` / `"rowa"` SDK を介した構造規約 (`arch.rowa`)・否定型/エフェクト/線形性・フォーマッタ検証 (`rowa test`)
-    └── e2e/                      #   WASI 0.3 実機 CLI・ソケット・並行ファイバ・コンポーネント合成・HTTP・LSP stdio 検証
+│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve` 専用)
+└── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
 ```
 
 ## 参照先
@@ -54,7 +50,7 @@
 - **ツールと実行境界**: [`docs/tooling.ja.md`](./docs/tooling.ja.md)（English: [`docs/tooling.md`](./docs/tooling.md)）
 - **検証と信頼境界**: [`docs/verification.ja.md`](./docs/verification.ja.md)（English: [`docs/verification.md`](./docs/verification.md)、型ロック: [`proof/Boundary.lean`](./proof/Boundary.lean)）
 - **文書構造**: [`docs/documentation.ja.md`](./docs/documentation.ja.md)（English: [`docs/documentation.md`](./docs/documentation.md)）
-- **仕様の正本**: `packages/`・`tests/`・`proof/` のコード自身および各モジュール先頭の設計コメント
+- **仕様の正本**: `packages/`・`proof/` のコード自身および各モジュール先頭の設計コメント
 
 ## 進め方
 
@@ -62,7 +58,7 @@
 - ディレクトリ構成とレイヤー依存は上図（`packages/` の `std -> rowac -> rowa` 一直線 DAG、`packages/rowac/` 内部の Layer 0 -> 7、`packages/std/` 内部の単方向 DAG、`proof/` の Lean 4 証明と Core IR 検証器）に従い、逆方向参照や循環依存を作らない。
 - 生のコンパイラ組み込みは `packages/std/` 内部のみに閉じ込め、`HostExec` は `packages/rowa/` のみに隔離し、バックエンド固有の制御構造・ランタイム操作は `packages/rowac/codegen/` 内に閉じ込め、汎用最適化パスは標準ライブラリ固有の名前に依存させない。
 - コードだけでは読み取りにくい設計理由（Why）・メモリ不変条件・Lean 定理との対応を変更した際は、該当モジュール先頭のコメントを同期更新する。Markdown 文書の編集時は `docs/documentation.ja.md` の木構造と役割分担に従う。
-- コンパイラ・ツール・テスト・ビルドはすべて Rowa（Wasmtime WASI 0.3）と宣言的 Nix（`flake.nix` + `nix/`）のみで完結させ、シェルスクリプトや外部スクリプトランタイムを持ち込まない。
+- コンパイラ・ツール・構造検証・ビルドはすべて Rowa（Wasmtime WASI 0.3）と宣言的 Nix（`flake.nix` + `nix/`）および Lean 4（`proof/`）のみで完結させ、シェルスクリプトや外部スクリプトランタイムを持ち込まない。
 
 ## 検証
 
@@ -73,8 +69,7 @@
 - `rowac check packages/rowac/main.rowa`: 純コンパイラ全体の型・エフェクト検査
 - `rowac check packages/rowa/main.rowa`: ランナー CLI の型・エフェクト検査
 - `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: 正規 Core IR の決定論的 JSON 出力（複数指定時は共有モジュール DAG を 1 回のみ展開）
-- `rowa test tests/unit`: 言語・標準ライブラリ単体テストの実行（個別指定は `tests/unit/<file>.rowa`）
-- `rowa test tests/compiler`: 構造・思想規約（`arch.rowa`）および否定型・エフェクト・線形性・境界・フォーマッタ検査の実行
+- `rowa run bootstrap/arch.rowa`: 構造規約・95 命令隔離・レイヤー DAG・日英文書ロックの即時検査
 - `rowac fmt`: リポジトリ内全 `.rowa` ソースの冪等整形
 
 ### 変更時の通し確認
@@ -82,4 +77,4 @@
 シード判定の意味は `bootstrap/seed.rowa` の先頭コメント、宣言的ビルドと並列チェックの依存関係は `nix/` に定義されている。`nix develop` / `direnv` 入室時に `.git/hooks/pre-commit`（`nix flake check`）が自動リンクされ、上流 Wasmtime 更新時の WIT 同期は `nix run .#sync-wit` で行う。
 
 1. `nix run .#promote`: `packages/rowac/`・`packages/std/` 変更時のシード昇格。stage2 による並列検証通過と 3 ステージ不動点（`stage2.wasm == stage3.wasm`）を確認したうえで `bootstrap/rowac.wasm` と `SEED_SHA256` を更新
-2. `nix flake check`: `seed`・`arch`・`wit`・`fmt`・`proof`・`certify`・`conformance`・`unit`・`compiler`・`wasi`・`http`・`lsp`・`downstream` の全 13 導出を並列検証（未変更入力は Nix ストアから即座に返る）
+2. `nix flake check`: `seed`・`arch`・`wit`・`fmt`・`proof`・`certify`・`conformance`・`http`・`downstream` の全 9 外部審判・境界チェックを並列検証（未変更入力は Nix ストアから即座に返る）

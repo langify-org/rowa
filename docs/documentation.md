@@ -29,7 +29,7 @@ Uses Markdown constructs strictly according to their structural type rather than
 
 Maintains no standalone prose specification (`SPEC`); executable code and mechanized proofs are the specification.
 
-- Expresses syntax, types, and runtime behavior directly through `packages/`, `tests/`, and `proof/`.
+- Expresses syntax, types, and runtime behavior directly through `packages/` and `proof/`.
 - Records non-obvious rationale (Why), memory invariants, and Lean theorem links in module-top header comments.
 
 ### Orthogonal Document Roles

@@ -1,5 +1,8 @@
+world "wasi:cli/command@0.3.0"
+
 import { Opt(..), Result(..), Fail, Step(..), loop, isAlphaNum, Map, Set, tryResult } from "std"
-import { readFile, isDirectory, collectFilesWithExt } from "std/wasi"
+import { println, eprintln, readFile, isDirectory, collectFilesWithExt } from "std/wasi"
+import { Run } from "wasi:cli@0.3.0"
 import {
   Diag,
   Expr(..),
@@ -10,32 +13,22 @@ import {
   allStdIntrinsicNames,
   isWitSpec,
   normalizePath,
+  preloadFilesForEntry,
+  pureBuildWithCache,
   formatRowaSource
 } from "rowac"
-import { loadStdBaseCache, buildVirtualFiles } from "./harness.rowa"
 
-// tests/compiler/arch.rowa — Mechanized Repository Architecture, Layer DAG & Bilingual Doc Invariants
+// bootstrap/arch.rowa — Mechanized Repository Architecture, Layer DAG & Bilingual Doc Judge (`checks.arch`)
 //
 // Enforces `PHILOSOPHY.md` / `CONTRIBUTING.md` / `docs/documentation.md` directly in Pure Rowa:
 // 1. 95 compiler intrinsics called strictly once across `packages/std/` and 0 times outside `packages/std/`.
-// 2. Unidirectional import DAGs across `packages/{std, rowac, rowa}` and `tests/`, zero WASI leaks in
+// 2. Unidirectional import DAGs across `packages/{std, rowac, rowa}` and `bootstrap/`, zero WASI leaks in
 //    `packages/rowac/mod.rowa`, and public `mod.rowa` SDK boundary discipline.
 // 3. Zero forbidden escape-hatch tokens (`sorry`, `axiom`, `admit`, `native_decide`, `implemented_by`,
 //    `unsafe`, `extern`) across all Lean 4 proof modules (`proof/**/*.lean`).
 // 4. 1:1 bilingual Markdown pairing, heading-level tree parity (`#`/`##`/`###`, no jumps, no `---`),
 //    bidirectional `proof/Boundary.lean` <-> `docs/verification.{ja.,}md` declaration lock, and
 //    formatted, typechecked, compilable `README.{ja.,}md` ```rowa``` code example parity.
-
-fn runArchCheck(body: () -> Unit) -> String {
-  let outcome: Result<String, String> = tryResult(fn() => {
-      body()
-      "ok"
-  })
-  match outcome {
-    Ok(s) => s,
-    Err(msg) => "FAIL: " ++ msg
-  }
-}
 
 fn readOrFail(path: String) -> String {
   match readFile(path) {
@@ -153,37 +146,35 @@ fn countFileIntrinsics(
   })
 }
 
-pub fn testStdIntrinsicSingleUseAndConfinement() -> String {
-  runArchCheck(fn() => {
-      let declared = allStdIntrinsicNames()
-      let intrSet = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, true))
-      let zeroCounts = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, 0))
+fn verifyStdIntrinsicSingleUseAndConfinement() -> Unit {
+  let declared = allStdIntrinsicNames()
+  let intrSet = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, true))
+  let zeroCounts = declared.fold(Map.empty(), fn(m, nm) => m.set(nm, 0))
 
-      let stdFiles = enumerateFiles(["packages/std"], ".rowa")
-      let stdCounts = stdFiles.fold(zeroCounts, fn(c, p) => {
-          countFileIntrinsics(intrSet, p, readOrFail(p), c)
-      })
-      stdCounts.each(fn(nm, cnt) => {
-          if !intrSet.has(nm) {
-            Fail.fail(`undeclared intrinsic '${nm}' referenced in packages/std/`)
-          } else if cnt == 0 {
-            Fail.fail(`compiler intrinsic '${nm}' is used 0 times in packages/std/ (dead intrinsic)`)
-          } else if cnt != 1 {
-            Fail.fail(`compiler intrinsic '${nm}' is used ${cnt} times in packages/std/ (must be used strictly once)`)
+  let stdFiles = enumerateFiles(["packages/std"], ".rowa")
+  let stdCounts = stdFiles.fold(zeroCounts, fn(c, p) => {
+      countFileIntrinsics(intrSet, p, readOrFail(p), c)
+  })
+  stdCounts.each(fn(nm, cnt) => {
+      if !intrSet.has(nm) {
+        Fail.fail(`undeclared intrinsic '${nm}' referenced in packages/std/`)
+      } else if cnt == 0 {
+        Fail.fail(`compiler intrinsic '${nm}' is used 0 times in packages/std/ (dead intrinsic)`)
+      } else if cnt != 1 {
+        Fail.fail(`compiler intrinsic '${nm}' is used ${cnt} times in packages/std/ (must be used strictly once)`)
+      } else { () }
+  })
+
+  let nonStdFiles = enumerateFiles(
+    ["packages/rowac", "packages/rowa", "bootstrap", "examples", "templates"],
+    ".rowa"
+  )
+  nonStdFiles.each(fn(p) => {
+      let nonStdCounts = countFileIntrinsics(intrSet, p, readOrFail(p), Map.empty())
+      nonStdCounts.each(fn(nm, cnt) => {
+          if cnt > 0 {
+            Fail.fail(`raw compiler intrinsic '${nm}' leaked outside packages/std/ into '${p}'`)
           } else { () }
-      })
-
-      let nonStdFiles = enumerateFiles(
-        ["packages/rowac", "packages/rowa", "bootstrap", "examples", "templates", "tests"],
-        ".rowa"
-      )
-      nonStdFiles.each(fn(p) => {
-          let nonStdCounts = countFileIntrinsics(intrSet, p, readOrFail(p), Map.empty())
-          nonStdCounts.each(fn(nm, cnt) => {
-              if cnt > 0 {
-                Fail.fail(`raw compiler intrinsic '${nm}' leaked outside packages/std/ into '${p}'`)
-              } else { () }
-          })
       })
   })
 }
@@ -252,109 +243,103 @@ fn rowacLayerRank(rel: String) -> Int {
   }
 }
 
-pub fn testUnidirectionalPackageAndLayerDag() -> String {
-  runArchCheck(fn() => {
-      // 1. `packages/std`: strict 7-layer DAG (`trait -> control -> prim -> collections -> encoding -> crypto -> wasi`)
-      enumerateFiles(["packages/std"], ".rowa").each(fn(p) => {
-          let rel = p.slice(13, p.len())
-          let srcRank = stdLayerRank(rel)
-          let hdr = parseModuleHeaderQuiet(readOrFail(p))
-          if !hdr.ok {
-            Fail.fail(`failed to parse module header of '${p}'`)
-          } else { () }
-          hdr.importDecls.each(fn(id) => {
-              let sp = id.fromSpec
-              if isWitSpec(sp) {
-                if srcRank != 7 {
-                  Fail.fail(`WIT import '${sp}' in '${p}' violates packages/std/ layering (allowed only in Layer 7 wasi/)`)
-                } else { () }
-              } else if sp.startsWith("./") || sp.startsWith("../") {
-                let tgt = resolveRelativeRowaPath(p, sp)
-                if !tgt.startsWith("packages/std/") {
-                  Fail.fail(`relative import '${sp}' in '${p}' escapes packages/std/`)
-                } else { () }
-                let tgtRel = tgt.slice(13, tgt.len())
-                let tgtRank = stdLayerRank(tgtRel)
-                if tgtRank > srcRank || (rel == "mod.rowa" && tgtRel == "mod.rowa") {
-                  Fail.fail(`packages/std/ layer back-edge: '${rel}' (Layer ${srcRank}) imports '${tgtRel}' (Layer ${tgtRank})`)
-                } else { () }
-              } else {
-                Fail.fail(`packages/std/ module '${p}' must use intra-package relative imports, found bare '${sp}'`)
-              }
-          })
+fn verifyUnidirectionalPackageAndLayerDag() -> Unit {
+  enumerateFiles(["packages/std"], ".rowa").each(fn(p) => {
+      let rel = p.slice(13, p.len())
+      let srcRank = stdLayerRank(rel)
+      let hdr = parseModuleHeaderQuiet(readOrFail(p))
+      if !hdr.ok {
+        Fail.fail(`failed to parse module header of '${p}'`)
+      } else { () }
+      hdr.importDecls.each(fn(id) => {
+          let sp = id.fromSpec
+          if isWitSpec(sp) {
+            if srcRank != 7 {
+              Fail.fail(`WIT import '${sp}' in '${p}' violates packages/std/ layering (allowed only in Layer 7 wasi/)`)
+            } else { () }
+          } else if sp.startsWith("./") || sp.startsWith("../") {
+            let tgt = resolveRelativeRowaPath(p, sp)
+            if !tgt.startsWith("packages/std/") {
+              Fail.fail(`relative import '${sp}' in '${p}' escapes packages/std/`)
+            } else { () }
+            let tgtRel = tgt.slice(13, tgt.len())
+            let tgtRank = stdLayerRank(tgtRel)
+            if tgtRank > srcRank || (rel == "mod.rowa" && tgtRel == "mod.rowa") {
+              Fail.fail(`packages/std/ layer back-edge: '${rel}' (Layer ${srcRank}) imports '${tgtRel}' (Layer ${tgtRank})`)
+            } else { () }
+          } else {
+            Fail.fail(`packages/std/ module '${p}' must use intra-package relative imports, found bare '${sp}'`)
+          }
       })
+  })
 
-      // 2. `packages/rowac`: strict Layer 0 -> 8 DAG, zero `rowa` dependency, WASI confined to `main.rowa`
-      enumerateFiles(["packages/rowac"], ".rowa").each(fn(p) => {
-          let rel = p.slice(15, p.len())
-          let srcRank = rowacLayerRank(rel)
-          let hdr = parseModuleHeaderQuiet(readOrFail(p))
-          if !hdr.ok {
-            Fail.fail(`failed to parse module header of '${p}'`)
+  enumerateFiles(["packages/rowac"], ".rowa").each(fn(p) => {
+      let rel = p.slice(15, p.len())
+      let srcRank = rowacLayerRank(rel)
+      let hdr = parseModuleHeaderQuiet(readOrFail(p))
+      if !hdr.ok {
+        Fail.fail(`failed to parse module header of '${p}'`)
+      } else { () }
+      hdr.importDecls.each(fn(id) => {
+          let sp = id.fromSpec
+          if sp.startsWith("./") || sp.startsWith("../") {
+            let tgt = resolveRelativeRowaPath(p, sp)
+            if !tgt.startsWith("packages/rowac/") {
+              Fail.fail(`relative import '${sp}' in '${p}' escapes packages/rowac/`)
+            } else { () }
+            let tgtRel = tgt.slice(15, tgt.len())
+            let tgtRank = rowacLayerRank(tgtRel)
+            if tgtRank > srcRank {
+              Fail.fail(`packages/rowac/ layer back-edge: '${rel}' (Layer ${srcRank}) imports '${tgtRel}' (Layer ${tgtRank})`)
+            } else { () }
+          } else if sp == "std/wasi" || sp.startsWith("std/wasi/") || isWitSpec(sp) {
+            if rel != "main.rowa" {
+              Fail.fail(`pure compiler module '${p}' must not import WASI capability '${sp}' (confined to packages/rowac/main.rowa)`)
+            } else { () }
+          } else if sp != "std" && !sp.startsWith("std/") {
+            Fail.fail(`packages/rowac/ module '${p}' imports forbidden external package '${sp}'`)
           } else { () }
-          hdr.importDecls.each(fn(id) => {
-              let sp = id.fromSpec
-              if sp.startsWith("./") || sp.startsWith("../") {
-                let tgt = resolveRelativeRowaPath(p, sp)
-                if !tgt.startsWith("packages/rowac/") {
-                  Fail.fail(`relative import '${sp}' in '${p}' escapes packages/rowac/`)
-                } else { () }
-                let tgtRel = tgt.slice(15, tgt.len())
-                let tgtRank = rowacLayerRank(tgtRel)
-                if tgtRank > srcRank {
-                  Fail.fail(`packages/rowac/ layer back-edge: '${rel}' (Layer ${srcRank}) imports '${tgtRel}' (Layer ${tgtRank})`)
-                } else { () }
-              } else if sp == "std/wasi" || sp.startsWith("std/wasi/") || isWitSpec(sp) {
-                if rel != "main.rowa" {
-                  Fail.fail(`pure compiler module '${p}' must not import WASI capability '${sp}' (confined to packages/rowac/main.rowa)`)
-                } else { () }
-              } else if sp != "std" && !sp.startsWith("std/") {
-                Fail.fail(`packages/rowac/ module '${p}' imports forbidden external package '${sp}'`)
-              } else { () }
-          })
       })
+  })
 
-      // 3. `packages/rowa`: depends only on `"std*"` and public `"rowac"` (`mod.rowa`), WASI confined to `main.rowa`
-      enumerateFiles(["packages/rowa"], ".rowa").each(fn(p) => {
-          let rel = p.slice(14, p.len())
-          let hdr = parseModuleHeaderQuiet(readOrFail(p))
-          if !hdr.ok {
-            Fail.fail(`failed to parse module header of '${p}'`)
+  enumerateFiles(["packages/rowa"], ".rowa").each(fn(p) => {
+      let rel = p.slice(14, p.len())
+      let hdr = parseModuleHeaderQuiet(readOrFail(p))
+      if !hdr.ok {
+        Fail.fail(`failed to parse module header of '${p}'`)
+      } else { () }
+      hdr.importDecls.each(fn(id) => {
+          let sp = id.fromSpec
+          if sp.startsWith("./") || sp.startsWith("../") {
+            let tgt = resolveRelativeRowaPath(p, sp)
+            if !tgt.startsWith("packages/rowa/") {
+              Fail.fail(`relative import '${sp}' in '${p}' escapes packages/rowa/`)
+            } else { () }
+          } else if sp == "std/wasi" || sp.startsWith("std/wasi/") || isWitSpec(sp) {
+            if rel != "main.rowa" {
+              Fail.fail(`Runner SDK '${p}' must not import WASI capability '${sp}' (confined to packages/rowa/main.rowa)`)
+            } else { () }
+          } else if sp != "std" && !sp.startsWith("std/") && sp != "rowac" {
+            Fail.fail(`packages/rowa/ module '${p}' imports forbidden or non-public subpath '${sp}' (use public \"rowac\" SDK)`)
           } else { () }
-          hdr.importDecls.each(fn(id) => {
-              let sp = id.fromSpec
-              if sp.startsWith("./") || sp.startsWith("../") {
-                let tgt = resolveRelativeRowaPath(p, sp)
-                if !tgt.startsWith("packages/rowa/") {
-                  Fail.fail(`relative import '${sp}' in '${p}' escapes packages/rowa/`)
-                } else { () }
-              } else if sp == "std/wasi" || sp.startsWith("std/wasi/") || isWitSpec(sp) {
-                if rel != "main.rowa" {
-                  Fail.fail(`Runner SDK '${p}' must not import WASI capability '${sp}' (confined to packages/rowa/main.rowa)`)
-                } else { () }
-              } else if sp != "std" && !sp.startsWith("std/") && sp != "rowac" {
-                Fail.fail(`packages/rowa/ module '${p}' imports forbidden or non-public subpath '${sp}' (use public \"rowac\" SDK)`)
-              } else { () }
-          })
       })
+  })
 
-      // 4. `tests/`: zero relative escapes into `packages/`, public `"rowac"` / `"rowa"` SDK boundary only
-      enumerateFiles(["tests"], ".rowa").each(fn(p) => {
-          let hdr = parseModuleHeaderQuiet(readOrFail(p))
-          if !hdr.ok {
-            Fail.fail(`failed to parse module header of '${p}'`)
+  enumerateFiles(["bootstrap", "examples", "templates"], ".rowa").each(fn(p) => {
+      let hdr = parseModuleHeaderQuiet(readOrFail(p))
+      if !hdr.ok {
+        Fail.fail(`failed to parse module header of '${p}'`)
+      } else { () }
+      hdr.importDecls.each(fn(id) => {
+          let sp = id.fromSpec
+          if sp.startsWith("./") || sp.startsWith("../") {
+            let tgt = resolveRelativeRowaPath(p, sp)
+            if tgt.startsWith("packages/") {
+              Fail.fail(`'${p}' reaches into '${tgt}' via relative path (import public \"std\" / \"rowac\" / \"rowa\" package instead)`)
+            } else { () }
+          } else if sp.startsWith("rowac/") || sp.startsWith("rowa/") {
+            Fail.fail(`'${p}' bypasses public package boundary via '${sp}' (use \"rowac\" / \"rowa\" mod.rowa SDK)`)
           } else { () }
-          hdr.importDecls.each(fn(id) => {
-              let sp = id.fromSpec
-              if sp.startsWith("./") || sp.startsWith("../") {
-                let tgt = resolveRelativeRowaPath(p, sp)
-                if tgt.startsWith("packages/") {
-                  Fail.fail(`test '${p}' reaches into '${tgt}' via relative path (import public \"std\" / \"rowac\" / \"rowa\" package instead)`)
-                } else { () }
-              } else if sp.startsWith("rowac/") || sp.startsWith("rowa/") {
-                Fail.fail(`test '${p}' bypasses public package boundary via '${sp}' (use \"rowac\" / \"rowa\" mod.rowa SDK)`)
-              } else { () }
-          })
       })
   })
 }
@@ -398,18 +383,16 @@ fn findForbiddenLeanToken(src: String) -> Opt<String> / {} {
   })
 }
 
-pub fn testLeanProofZeroEscapeHatches() -> String {
-  runArchCheck(fn() => {
-      let leanFiles = enumerateFiles(["proof"], ".lean")
-      if leanFiles.len() == 0 {
-        Fail.fail("no .lean files found under proof/")
-      } else { () }
-      leanFiles.each(fn(lp) => {
-          match findForbiddenLeanToken(readOrFail(lp)) {
-            Some(bad) => Fail.fail(`forbidden escape-hatch token '${bad}' found in '${lp}'`),
-            None => ()
-          }
-      })
+fn verifyLeanProofZeroEscapeHatches() -> Unit {
+  let leanFiles = enumerateFiles(["proof"], ".lean")
+  if leanFiles.len() == 0 {
+    Fail.fail("no .lean files found under proof/")
+  } else { () }
+  leanFiles.each(fn(lp) => {
+      match findForbiddenLeanToken(readOrFail(lp)) {
+        Some(bad) => Fail.fail(`forbidden escape-hatch token '${bad}' found in '${lp}'`),
+        None => ()
+      }
   })
 }
 
@@ -515,56 +498,81 @@ fn extractRowaCodeBlocks(mdSrc: String) -> Array<String> / {} {
   }
 }
 
-pub fn testBilingualDocTreeAndBoundaryLock() -> String {
-  runArchCheck(fn() => {
-      let rootPairs = [
-        ("README.ja.md", "README.md"),
-        ("PHILOSOPHY.ja.md", "PHILOSOPHY.md"),
-        ("CONTRIBUTING.ja.md", "CONTRIBUTING.md")
-      ]
-      let allDocs = enumerateFiles(["docs"], ".md")
-      let jaDocs = allDocs.filter(fn(p) => p.endsWith(".ja.md"))
-      let enDocs = allDocs.filter(fn(p) => !p.endsWith(".ja.md"))
-      if jaDocs.len() != enDocs.len() {
-        Fail.fail(`bilingual docs/ file count mismatch: ${jaDocs.len()} .ja.md vs ${enDocs.len()} .md`)
+fn verifyBilingualDocTreeAndBoundaryLock() -> Unit {
+  let rootPairs = [
+    ("README.ja.md", "README.md"),
+    ("PHILOSOPHY.ja.md", "PHILOSOPHY.md"),
+    ("CONTRIBUTING.ja.md", "CONTRIBUTING.md")
+  ]
+  let allDocs = enumerateFiles(["docs"], ".md")
+  let jaDocs = allDocs.filter(fn(p) => p.endsWith(".ja.md"))
+  let enDocs = allDocs.filter(fn(p) => !p.endsWith(".ja.md"))
+  if jaDocs.len() != enDocs.len() {
+    Fail.fail(`bilingual docs/ file count mismatch: ${jaDocs.len()} .ja.md vs ${enDocs.len()} .md`)
+  } else { () }
+  let docPairs = jaDocs.map(fn(jp) => {
+      let ep = jp.slice(0, jp.len() - 6) ++ ".md"
+      if !enDocs.contains(ep) {
+        Fail.fail(`missing English counterpart '${ep}' for '${jp}'`)
       } else { () }
-      let docPairs = jaDocs.map(fn(jp) => {
-          let ep = jp.slice(0, jp.len() - 6) ++ ".md"
-          if !enDocs.contains(ep) {
-            Fail.fail(`missing English counterpart '${ep}' for '${jp}'`)
-          } else { () }
-          (jp, ep)
-      })
+      (jp, ep)
+  })
 
-      rootPairs.concat(docPairs).each(fn((jp, ep)) => {
-          let jLevels = inspectMarkdownStructure(jp, readOrFail(jp))
-          let eLevels = inspectMarkdownStructure(ep, readOrFail(ep))
-          if jLevels != eLevels {
-            Fail.fail(`heading-tree mismatch between '${jp}' and '${ep}'`)
-          } else { () }
-      })
-
-      let leanDecls = extractLeanBoundaryDecls(readOrFail("proof/Boundary.lean"))
-      let jaRefs = extractDocBoundaryRefs(readOrFail("docs/verification.ja.md"))
-      let enRefs = extractDocBoundaryRefs(readOrFail("docs/verification.md"))
-      if leanDecls.len() == 0 || leanDecls != jaRefs || leanDecls != enRefs {
-        Fail.fail("Boundary.lean <-> docs/verification.{ja.,}md declaration set drift detected")
-      } else { () }
-
-      let jaBlocks = extractRowaCodeBlocks(readOrFail("README.ja.md"))
-      let enBlocks = extractRowaCodeBlocks(readOrFail("README.md"))
-      if jaBlocks.len() == 0 || jaBlocks != enBlocks {
-        Fail.fail("README.ja.md and README.md must contain identical ```rowa``` code blocks")
-      } else { () }
-      let readmeCode = String.join(enBlocks, "\n\n") ++ "\n"
-      let formattedReadme = formatRowaSource("readme_example.rowa", readmeCode).orFail()
-      if formattedReadme != readmeCode {
-        Fail.fail("README.{ja.,}md ```rowa``` block is not formatted according to 'rowac fmt'")
-      } else { () }
-      let base = loadStdBaseCache()
-      let readmeWasm = buildVirtualFiles(base, [("readme_example.rowa", readmeCode)], "readme_example.rowa").orFail()
-      if readmeWasm.len() == 0 {
-        Fail.fail("README.{ja.,}md ```rowa``` example produced empty Wasm binary")
+  rootPairs.concat(docPairs).each(fn((jp, ep)) => {
+      let jLevels = inspectMarkdownStructure(jp, readOrFail(jp))
+      let eLevels = inspectMarkdownStructure(ep, readOrFail(ep))
+      if jLevels != eLevels {
+        Fail.fail(`heading-tree mismatch between '${jp}' and '${ep}'`)
       } else { () }
   })
+
+  let leanDecls = extractLeanBoundaryDecls(readOrFail("proof/Boundary.lean"))
+  let jaRefs = extractDocBoundaryRefs(readOrFail("docs/verification.ja.md"))
+  let enRefs = extractDocBoundaryRefs(readOrFail("docs/verification.md"))
+  if leanDecls.len() == 0 || leanDecls != jaRefs || leanDecls != enRefs {
+    Fail.fail("Boundary.lean <-> docs/verification.{ja.,}md declaration set drift detected")
+  } else { () }
+
+  let jaBlocks = extractRowaCodeBlocks(readOrFail("README.ja.md"))
+  let enBlocks = extractRowaCodeBlocks(readOrFail("README.md"))
+  if jaBlocks.len() == 0 || jaBlocks != enBlocks {
+    Fail.fail("README.ja.md and README.md must contain identical ```rowa``` code blocks")
+  } else { () }
+  let readmeCode = String.join(enBlocks, "\n\n") ++ "\n"
+  let formattedReadme = formatRowaSource("readme_example.rowa", readmeCode).orFail()
+  if formattedReadme != readmeCode {
+    Fail.fail("README.{ja.,}md ```rowa``` block is not formatted according to 'rowac fmt'")
+  } else { () }
+  let cache = preloadFilesForEntry(
+    "packages/std",
+    "readme_example.rowa",
+    [],
+    readFile,
+    Map.empty().set("readme_example.rowa", Ok(readmeCode))
+  )
+  let built = pureBuildWithCache("packages/std", "readme_example.rowa", cache).orFail()
+  if built.bytes.len() == 0 {
+    Fail.fail("README.{ja.,}md ```rowa``` example produced empty Wasm binary")
+  } else { () }
+}
+
+pub impl Run {
+  fn run() -> Result<Unit, Unit> {
+    let outcome: Result<Unit, String> = tryResult(fn() => {
+        verifyStdIntrinsicSingleUseAndConfinement()
+        verifyUnidirectionalPackageAndLayerDag()
+        verifyLeanProofZeroEscapeHatches()
+        verifyBilingualDocTreeAndBoundaryLock()
+    })
+    match outcome {
+      Ok(_) => {
+        println("✓ arch: 95 single-use std intrinsics, unidirectional layer DAGs, 0 Lean escape hatches & bilingual doc locks verified")
+        Ok(())
+      },
+      Err(msg) => {
+        eprintln("✗ arch: " ++ msg)
+        Err(())
+      }
+    }
+  }
 }

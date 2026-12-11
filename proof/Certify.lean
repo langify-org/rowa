@@ -16,6 +16,9 @@ Subcommands:
 - `rowa-certify eval <core.json> <fnName>`:
   Evaluates `<fnName>` in Lean 4's independent delimited-continuation Core IR reference evaluator
   (`Rowa.Eval.evalDumpProgram`) and prints its canonical output for differential testing against Wasmtime.
+- `rowa-certify eval-exports <core.json>`:
+  Evaluates every monomorphic 0-argument `pub fn` export in `Rowa.Eval.evalDumpProgram` and prints
+  `<fnName>() => <value>` lines matching `rowa run` for differential conformance against Wasmtime.
 -/
 
 open Rowa.Bridge
@@ -100,6 +103,30 @@ def main (args : List String) : IO UInt32 := do
           | .ok outStr =>
               IO.println outStr
               return 0
+  | ["eval-exports", path] =>
+      let raw ← IO.FS.readFile path
+      match parseDumpProgram raw with
+      | .error err =>
+          IO.eprintln s!"✗ [{path}] JSON parse error: {err}"
+          return 1
+      | .ok prog =>
+          let targets := prog.fns.filter (fun d =>
+            d.isPub && d.tyVars.isEmpty && d.rowVars.isEmpty && d.params.isEmpty)
+          if targets.isEmpty then
+            IO.eprintln s!"✗ [{path}] no 0-arg public exports found"
+            return 1
+          for decl in targets do
+            match evalDumpProgram prog decl.name with
+            | .error err =>
+                IO.eprintln s!"✗ [{path}::{decl.name}] evaluation error: {err}"
+                return 1
+            | .ok outStr =>
+                let rendered :=
+                  match decl.ret with
+                  | .int64 => s!"{outStr}L"
+                  | _ => outStr
+                IO.println s!"{decl.name}() => {rendered}"
+          return 0
   | _ =>
-      IO.eprintln "Usage:\n  rowa-certify check [--max-gap <n>] <core1.json> [...]\n  rowa-certify profile <core.json> [<fnName> ...]\n  rowa-certify eval <core.json> <fnName>"
+      IO.eprintln "Usage:\n  rowa-certify check [--max-gap <n>] <core1.json> [...]\n  rowa-certify profile <core.json> [<fnName> ...]\n  rowa-certify eval <core.json> <fnName>\n  rowa-certify eval-exports <core.json>"
       return 1
