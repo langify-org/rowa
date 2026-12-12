@@ -1,0 +1,140 @@
+import { Opt(..), Result(..), Step(..), Display, Fail, loop, tryOpt } from "std"
+import { Name(..), BinOp(..), CmpOp(..), IExpr(..), BExpr(..), PExpr(..), SExpr(..), Store, Audit } from "./lower_model_iface.rowa"
+
+// packages/rowac/core/lower_model.spec.rowa — Self-evident reference semantics for `lower_model.rowa`.
+//
+// (a) `eval` and `evalCond` define the direct big-step interpreter the Core stack/slot lowering must refine:
+//     `X`/`Y`/`Z` start bound to inputs, environments are newest-first association lists (shadowing = first match),
+//     `&&`/`||` short-circuit (guarding partial `Div` / `Divides`), and pairs/sums destructure directly.
+// (b) `checkout` states the clean transactional protocol over `/ { Store, Audit }` with LIFO rollback on refusal.
+// (c) `Scope` models lexical scope chains as an association list against the O(1) per-name stack implementation.
+
+type alias Env = Array<{ n: Name, v: Int }>
+
+fn look(env: Env, x: Name) -> Int / { Fail<Unit> } {
+  match env.find(fn(b) => b.n == x) {
+    Some(b) => b.v,
+    None => Fail.fail(())
+  }
+}
+
+fn evI(env: Env, e: IExpr) -> Int / { Fail<Unit> } {
+  match e {
+    Num(i) => i,
+    Ref(x) => look(env, x),
+    Bin(op, a, b) => {
+      let x = evI(env, a)
+      let y = evI(env, b)
+      match op {
+        Plus => x + y,
+        Minus => x - y,
+        Times => x * y,
+        Div => if y == 0 || (x == -2147483648 && y == -1) { Fail.fail(()) } else { x / y }
+      }
+    },
+    IfI(c, t, f) => if evB(env, c) { evI(env, t) } else { evI(env, f) },
+    LetI(x, v, body) => evI([{ n: x, v: evI(env, v) }].concat(env), body),
+    SplitI(p, x, y, body) => {
+      let pr = evP(env, p)
+      evI([{ n: y, v: pr.1 }, { n: x, v: pr.0 }].concat(env), body)
+    },
+    CaseI(s, x, onL, onR) => {
+      let sv = evS(env, s)
+      let env1 = [{ n: x, v: sv.val }].concat(env)
+      if sv.right { evI(env1, onR) } else { evI(env1, onL) }
+    }
+  }
+}
+
+fn evB(env: Env, e: BExpr) -> Bool / { Fail<Unit> } {
+  match e {
+    Flag(b) => b,
+    Cmp(op, a, b) => {
+      let x = evI(env, a)
+      let y = evI(env, b)
+      match op { Less => x < y, Same => x == y }
+    },
+    Divides(d, n) => {
+      let dv = evI(env, d)
+      let nv = evI(env, n)
+      if dv <= 0 { Fail.fail(()) } else { nv % dv == 0 }
+    },
+    AndB(a, b) => if evB(env, a) { evB(env, b) } else { false },
+    OrB(a, b) => if evB(env, a) { true } else { evB(env, b) },
+    NotB(a) => !evB(env, a)
+  }
+}
+
+fn evP(env: Env, e: PExpr) -> (Int, Int) / { Fail<Unit> } {
+  match e {
+    PairI(a, b) => (evI(env, a), evI(env, b)),
+    IfP(c, t, f) => if evB(env, c) { evP(env, t) } else { evP(env, f) }
+  }
+}
+
+fn evS(env: Env, e: SExpr) -> { right: Bool, val: Int } / { Fail<Unit> } {
+  match e {
+    Inj(right, a) => { right: right, val: evI(env, a) },
+    IfS(c, t, f) => if evB(env, c) { evS(env, t) } else { evS(env, f) }
+  }
+}
+
+fn initEnv(x: Int, y: Int, z: Int) -> Env / {} {
+  [{ n: X, v: x }, { n: Y, v: y }, { n: Z, v: z }]
+}
+
+pub fn eval(e: IExpr, x: Int, y: Int, z: Int) -> Opt<Int> / {} {
+  tryOpt(fn() => evI(initEnv(x, y, z), e))
+}
+
+pub fn evalCond(e: BExpr, x: Int, y: Int, z: Int) -> Opt<Bool> / {} {
+  tryOpt(fn() => evB(initEnv(x, y, z), e))
+}
+
+pub fn checkout(lines: Array<{ item: Int, qty: Int }>) -> Result<Array<Int>, String> / { Store, Audit } {
+  let wanted = lines.filter(fn(l) => l.qty > 0)
+  let step = loop({ i: 0, toks: [] }, fn(st) => {
+      if st.i >= wanted.len() {
+        Done(Ok(st.toks))
+      } else {
+        match Store.reserve(wanted[st.i].item, wanted[st.i].qty) {
+          Ok(tok) => Next({ i: st.i + 1, toks: st.toks.push(tok) }),
+          Err(why) => {
+            st.toks.reverse().each(fn(t) => Store.release(t))
+            Audit.log("rollback " ++ st.toks.len().display() ++ ": " ++ why)
+            Done(Err(why))
+          }
+        }
+      }
+  })
+  match step {
+    Ok(toks) => {
+      Audit.log("committed " ++ toks.len().display())
+      Ok(toks)
+    },
+    Err(why) => Err(why)
+  }
+}
+
+pub type Scope(Array<{ n: Name, v: Int }>)
+
+pub impl Scope {
+  pub fn empty() -> Scope { Scope([]) }
+
+  pub fn bind(self, n: Name, v: Int) -> Scope { Scope([{ n: n, v: v }].concat(self.0)) }
+
+  pub fn unbind(self) -> Scope { Scope(self.0.drop(1)) }
+
+  pub fn lookup(self, n: Name) -> Opt<Int> { self.0.find(fn(b) => b.n == n).map(fn(b) => b.v) }
+
+  pub fn depth(self) -> Int { self.0.len() }
+}
+
+pub fn law_eval_let_shadowing(x: Name, a: Int, b: Int) -> Bool / {} {
+  eval(LetI(x, Num(a), LetI(x, Num(b), Ref(x))), 0, 0, 0) == Some(b)
+}
+
+pub fn law_eval_short_circuit_guard(d: Int, n: Int) -> Bool / {} {
+  let guarded = AndB(Cmp(Less, Num(0), Ref(X)), Divides(Ref(X), Ref(Y)))
+  evalCond(guarded, d, n, 0) == Some(d > 0 && n % d == 0)
+}

@@ -225,3 +225,19 @@ pub fn scheduleComponentServe(
     }
   }
 }
+
+// `rowa verify`: the synthesized `*.spec.rowa` suite must be closed over its inputs. Refuse to launch it if the
+// binary would need any authority beyond stdout/stderr (filesystem, environment, sockets or HTTP).
+pub fn scheduleVerifyRun(wasmBytes: Bytes, wasmPath: String) -> Result<Unit, String> / { HostExec } {
+  match inferComponentWasiCaps("verify", wasmBytes) {
+    Err(e) => Err(e),
+    Ok(caps) => {
+      if caps.http || caps.network || caps.fsDot || caps.inheritEnv {
+        Err("verification component unexpectedly requires host authority (expected stdout/stderr only)")
+      } else {
+        HostExec.exec("wasmtime", buildWasmtimeRunArgs(caps, None, [], [], wasmPath, []))
+        Ok(())
+      }
+    }
+  }
+}

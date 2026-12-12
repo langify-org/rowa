@@ -29,6 +29,8 @@ import {
 // 4. 1:1 bilingual Markdown pairing, heading-level tree parity (`#`/`##`/`###`, no jumps, no `---`),
 //    bidirectional `proof/Boundary.lean` <-> `docs/verification.{ja.,}md` declaration lock, and
 //    formatted, typechecked, compilable `README.{ja.,}md` ```rowa``` code example parity.
+// 5. Every `foo.spec.rowa` contract is a zero-authority pure module (no `world`, no WASI/WIT imports),
+//    pairs with a sibling `foo.rowa` or declares `pub fn law_*`, and is never imported by a non-spec module.
 
 fn readOrFail(path: String) -> String {
   match readFile(path) {
@@ -208,7 +210,7 @@ fn stdLayerRank(rel: String) -> Int {
     3
   } else if rel.startsWith("collections/") || rel == "mod.rowa" {
     4
-  } else if rel.startsWith("encoding/") {
+  } else if rel.startsWith("encoding/") || rel == "verify.rowa" {
     5
   } else if rel.startsWith("crypto/") {
     6
@@ -339,6 +341,43 @@ fn verifyUnidirectionalPackageAndLayerDag() -> Unit {
             } else { () }
           } else if sp.startsWith("rowac/") || sp.startsWith("rowa/") {
             Fail.fail(`'${p}' bypasses public package boundary via '${sp}' (use \"rowac\" / \"rowa\" mod.rowa SDK)`)
+          } else { () }
+      })
+  })
+}
+
+fn verifySpecContractDiscipline() -> Unit {
+  let allFiles = enumerateFiles(["packages", "bootstrap", "examples", "templates"], ".rowa")
+  let specFiles = allFiles.filter(fn(p) => p.endsWith(".spec.rowa"))
+  specFiles.each(fn(sp) => {
+      let prog = handle {
+        parseProgramAt(sp, readOrFail(sp))
+      } with {
+        Diag.raise(msg) => Fail.fail(`failed to parse '${sp}':\n${msg}`)
+      }
+      match prog.worldOpt {
+        Some(_) => Fail.fail(`spec contract '${sp}' must be a pure module (no 'world' declaration)`),
+        None => ()
+      }
+      prog.importDecls.each(fn(id) => {
+          let fs = id.fromSpec
+          if fs == "std/wasi" || fs.startsWith("std/wasi/") || isWitSpec(fs) {
+            Fail.fail(`spec contract '${sp}' must have zero authority, found WASI capability import '${fs}'`)
+          } else { () }
+      })
+      let implPath = sp.slice(0, sp.len() - 10) ++ ".rowa"
+      let hasImpl = allFiles.contains(implPath)
+      let hasLaw = prog.fns.any(fn(fd) => fd.isPub && fd.name.startsWith("law_"))
+      if !hasImpl && !hasLaw {
+        Fail.fail(`spec contract '${sp}' has neither a sibling '${implPath}' nor any 'pub fn law_*' declaration`)
+      } else { () }
+  })
+  allFiles.filter(fn(p) => !p.endsWith(".spec.rowa")).each(fn(p) => {
+      let hdr = parseModuleHeaderQuiet(readOrFail(p))
+      hdr.importDecls.each(fn(id) => {
+          let fs = id.fromSpec
+          if (fs.startsWith("./") || fs.startsWith("../")) && resolveRelativeRowaPath(p, fs).endsWith(".spec.rowa") {
+            Fail.fail(`'${p}' imports spec contract '${fs}' (specs are leaf judges and must never be depended upon)`)
           } else { () }
       })
   })
@@ -561,12 +600,13 @@ pub impl Run {
     let outcome: Result<Unit, String> = tryResult(fn() => {
         verifyStdIntrinsicSingleUseAndConfinement()
         verifyUnidirectionalPackageAndLayerDag()
+        verifySpecContractDiscipline()
         verifyLeanProofZeroEscapeHatches()
         verifyBilingualDocTreeAndBoundaryLock()
     })
     match outcome {
       Ok(_) => {
-        println("✓ arch: 95 single-use std intrinsics, unidirectional layer DAGs, 0 Lean escape hatches & bilingual doc locks verified")
+        println("✓ arch: 95 single-use std intrinsics, unidirectional layer DAGs, zero-authority spec contracts, 0 Lean escape hatches & bilingual doc locks verified")
         Ok(())
       },
       Err(msg) => {

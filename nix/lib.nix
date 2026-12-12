@@ -54,8 +54,16 @@ let
         deps: argsStr:
         "${wasmtimeBin} run --allow-precompiled -S p3=y ${wasmFlags} -S \"cwd=$PWD\" --dir=. --dir=/ --env ROWA_STD_DIR=${stdDir} ${depEnvFlag deps} ${compilerCwasm} ${argsStr}";
       runCompiler = runCompilerWithDeps { };
-    in
-    {
+      verifyFlags =
+        {
+          trials,
+          seed,
+          std,
+        }:
+        lib.optionalString (std != null) "--std ${lib.escapeShellArg std} "
+        + lib.optionalString (trials != null) "-t ${toString trials} "
+        + lib.optionalString (seed != null) "-s ${toString seed} ";
+      self = {
       inherit
         compilerWasm
         compilerCwasm
@@ -85,10 +93,11 @@ let
           entry ? "",
           entries ? [ entry ],
           deps ? { },
+          std ? null,
         }:
         pkgs.runCommand "${name}.core.json" { } ''
           cd ${src}
-          ${runCompilerWithDeps deps "dump-core ${lib.escapeShellArgs entries} -o \"$out\""} >/dev/null
+          ${runCompilerWithDeps deps "dump-core ${lib.optionalString (std != null) "--std ${lib.escapeShellArg std} "}${lib.escapeShellArgs entries} -o \"$out\""} >/dev/null
         '';
 
       # Link an ordered chain of WASI 0.3 components (`upstream -> ... -> downstream`) in Pure Rowa.
@@ -168,7 +177,54 @@ let
           ${touchCmd}
         '';
 
+      # Synthesize, compile and run the `*.spec.rowa` observational-refinement suite (`rowac verify`).
+      # The verification component is validated by `wasm-tools` and executed with zero ambient authority
+      # (no preopened dirs, no network, no env): every spec/impl pair is compiled into the binary itself.
+      verify =
+        {
+          name,
+          src,
+          targets ? [ "." ],
+          deps ? { },
+          trials ? null,
+          seed ? null,
+          std ? null,
+        }:
+        let
+          wasm = pkgs.runCommand "${name}.wasm" { } ''
+            cd ${src}
+            ${runCompilerWithDeps deps "verify ${verifyFlags { inherit trials seed std; }}${lib.escapeShellArgs targets} -o \"$out\""} >/dev/null
+            ${wasmToolsBin} validate --features all "$out"
+          '';
+        in
+        self.runComponent {
+          inherit name wasm;
+          captureStdout = true;
+        };
+
+      # Emit the pure (zero-WASI) verification core module `$out/<module>.rowa` (exporting
+      # `verifyAllSpecs() -> String / {}`) plus its renamed spec copies, importing the contracts by absolute
+      # `${src}/...` paths, so the suite itself can be certified (`rowa-certify --max-gap 0`) and conformed.
+      verifyCoreSource =
+        {
+          name,
+          src,
+          module ? "verify_core",
+          targets ? [ "." ],
+          deps ? { },
+          trials ? null,
+          seed ? null,
+          std ? null,
+        }:
+        pkgs.runCommand name { } ''
+          mkdir -p "$out"
+          cd ${src}
+          ${runCompilerWithDeps deps "verify --core-source ${verifyFlags { inherit trials seed std; }}${lib.escapeShellArgs targets} -o \"$out/${module}.rowa\""} >/dev/null
+        '';
+
     };
+    in
+    self;
 
   # Certify one or more `.rowa` entrypoints with the Lean 4 `rowa-certify` kernel (`C(gap) = 0`).
   mkCertify =

@@ -35,14 +35,16 @@
 
 `std/` 内部を非巡回の層に分割し、標準ライブラリの充実が未使用コードのコストにならない構造を保つ。
 
-- `trait -> control -> prim -> collections -> encoding -> crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。
-- `"std"` 入口は普遍的な基本型・制御・並行ファイバ・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
+- `trait -> control -> prim -> collections -> {encoding, verify} -> crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。Layer 5 の `verify.rowa` は組み込みと WASI に依存しない純 Rowa の選択列エンジンであり、`encoding/` と同じく Layer 1–4 のみを参照する。
+- 各モジュールの振る舞い契約は同階層の `*.spec.rowa`（`collections/map.spec.rowa`・`collections/byteseq.spec.rowa`・`encoding/json.spec.rowa`）に素朴参照定義と `law_*` 法則として置き、本番ビルドの import 木には含めない。spec は同じ層規則に従うため、Layer 4 の spec は `verify.rowa` を import せず、生成器と縮小は `rowac verify` が合成する検証ハーネス側が担う。
+- `"std"` 入口は普遍的な基本型・制御・並行ファイバ・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`verify`・`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
 
 ## 公開モジュール一覧
 
 | import パス | 提供する公開境界 |
 |---|---|
 | `"std"` | 基本・演算子トレイト（`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Semigroup`）、文字判定、制御・局所状態（`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`）、不透明コレクション（`ByteSeq`, `Deque`, `Map`, `MapBuilder`, `Set`, `SetBuilder`）、構造化並行コンビネータ（`asyncScope`, `parMap`, `race` 等） |
+| `"std/verify"` | 選択列（Choice-Stream）検証エンジン。`Gen` エフェクト（`choose`, `size`, `reject`）と `assume`・`withSize`・`withSeed`（64 ビット SplitMix64）、全 0 テープが最小値へ写る生成器（`genBool`, `genRange`, `genIntRange`, `genSmallKey`, `genInt`, `genInt64`, `genFloat`, `genAsciiString`, `genBytes`, `genOpt`, `genResult`, `genArray`）、小規模網羅 -> 乱択 -> shortlex 縮小の判定器（`checkGenEquiv`, `checkProp`, `checkDiff`） |
 | `"std/encoding/hex"` | RFC 4648 Base16 符号化・復号（`hexEncode`, `hexEncodeUpper`, `hexDecode`） |
 | `"std/encoding/base64"` | RFC 4648 標準 / URL-safe Base64 符号化と正規パディング検査付き復号 |
 | `"std/encoding/json"` | RFC 8259 厳格 JSON AST（`Json`, `JsonEntry`）・解析・直列化 |

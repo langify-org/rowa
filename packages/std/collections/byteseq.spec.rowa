@@ -1,0 +1,81 @@
+import { Step(..), loop } from "../control/loop.rowa"
+
+// packages/std/collections/byteseq.spec.rowa — Self-evident reference model of the `ByteSeq` rope
+// (implemented in bytes.rowa as a weight-balanced coalescing tree). A byte sequence is just `Bytes`.
+
+pub type ByteSeq(Bytes)
+
+fn bytesOfInts(xs: Array<Int>) -> Bytes {
+  Bytes.tabulate(xs.len(), fn(i) => xs[i])
+}
+
+fn joinAll(seqs: Array<ByteSeq>) -> Bytes {
+  seqs.fold(Bytes.empty(), fn(acc, s) => acc ++ s.0)
+}
+
+pub impl ByteSeq {
+  pub fn empty() -> ByteSeq { ByteSeq(Bytes.empty()) }
+
+  pub fn one(byteVal: Int) -> ByteSeq { ByteSeq(Bytes.one(byteVal & 255)) }
+
+  pub fn many(xs: Array<Int>) -> ByteSeq { ByteSeq(bytesOfInts(xs)) }
+
+  pub fn fromStr(s: String) -> ByteSeq { ByteSeq(s.toBytes()) }
+
+  pub fn fromBytes(b: Bytes) -> ByteSeq { ByteSeq(b) }
+
+  pub fn concatAll(seqs: Array<ByteSeq>) -> ByteSeq { ByteSeq(joinAll(seqs)) }
+
+  pub fn size(self) -> Int { self.0.len() }
+
+  pub fn isEmpty(self) -> Bool { self.0.len() == 0 }
+
+  pub fn concat(self, other: ByteSeq) -> ByteSeq { ByteSeq(self.0 ++ other.0) }
+
+  pub fn toStr(self) -> String { self.0.toStr() }
+
+  pub fn toBytes(self) -> Bytes { self.0 }
+}
+
+// --- Laws: the rope is a monoid homomorphism onto `Bytes` ---
+
+// Concatenation is associative regardless of how the rope rebalances.
+pub fn law_byteseq_concat_assoc(a: Bytes, b: Bytes, c: Bytes) -> Bool / {} {
+  let x = ByteSeq.fromBytes(a)
+  let y = ByteSeq.fromBytes(b)
+  let z = ByteSeq.fromBytes(c)
+  x.concat(y).concat(z).toBytes() == x.concat(y.concat(z)).toBytes()
+}
+
+// `empty` is a two-sided identity and `size` / `isEmpty` agree with the flattened bytes.
+pub fn law_byteseq_empty_identity(a: Bytes) -> Bool / {} {
+  let x = ByteSeq.fromBytes(a)
+  let e = ByteSeq.empty()
+  e.concat(x).toBytes() == a && x.concat(e).toBytes() == a &&
+  x.size() == a.len() && x.isEmpty() == (a.len() == 0) && e.isEmpty()
+}
+
+// Repeating `parts` well past the 256-byte coalescing threshold, left-folded `concat`,
+// `concatAll`, and a right fold all flatten to the same bytes and size.
+pub fn law_byteseq_long_concat_matches(parts: Array<Bytes>) -> Bool / {} {
+  let n = parts.len()
+  let reps = n * 12
+  let seqs = loop({ i: 0, out: [] }, fn(st) => {
+      if st.i >= reps { Done(st.out) } else { Next({ i: st.i + 1, out: st.out.push(ByteSeq.fromBytes(parts[st.i % n])) }) }
+  })
+  let expected = seqs.fold(Bytes.empty(), fn(acc, s) => acc ++ s.toBytes())
+  let left = seqs.fold(ByteSeq.empty(), fn(acc, s) => acc.concat(s))
+  let right = seqs.reverse().fold(ByteSeq.empty(), fn(acc, s) => s.concat(acc))
+  let all = ByteSeq.concatAll(seqs)
+  left.toBytes() == expected && right.toBytes() == expected && all.toBytes() == expected &&
+  left.size() == expected.len() && all.size() == expected.len()
+}
+
+// Every byte constructor agrees with the corresponding `Bytes` / `String` constructor.
+pub fn law_byteseq_constructors(xs: Array<Int>, s: String) -> Bool / {} {
+  let masked = xs.map(fn(x) => x & 255)
+  ByteSeq.many(masked).toBytes() == bytesOfInts(masked) &&
+  ByteSeq.fromStr(s).toStr() == s &&
+  ByteSeq.fromStr(s).toBytes() == s.toBytes() &&
+  masked.all(fn(x) => ByteSeq.one(x).toBytes() == Bytes.one(x))
+}

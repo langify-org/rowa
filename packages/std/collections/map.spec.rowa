@@ -1,0 +1,184 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Opt(..) } from "../control/option.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+import { runSt, refNew, refGet, refSet } from "../control/st.rowa"
+
+// packages/std/collections/map.spec.rowa — Self-evident reference model of `Map<k, v>` (map.rowa).
+// A map is an `Array` of entries kept strictly sorted by unique key; every operation is a linear scan.
+
+pub type Map<k, v>(Array<{ k: k, v: v }>)
+
+// The Rank-2 transient builder is just a mutable cell holding a persistent reference map.
+pub type MapBuilder<h, k, v>(Ref<h, Map<k, v>>)
+
+// Index of the first entry whose key is `>= key` (the insertion point).
+fn insertionPoint<k: Ord, v>(es: Array<{ k: k, v: v }>, key: k) -> Int {
+  loop(0, fn(i) => {
+      if i >= es.len() || es[i].k.cmp(key) >= 0 { Done(i) } else { Next(i + 1) }
+  })
+}
+
+fn lookup<k: Ord, v>(m: Map<k, v>, key: k) -> Opt<v> {
+  match m.0.find(fn(e) => e.k.cmp(key) == 0) {
+    Some(e) => Some(e.v),
+    None => None
+  }
+}
+
+fn upsert<k: Ord, v>(m: Map<k, v>, key: k, val: v) -> Map<k, v> {
+  let es = m.0
+  let i = insertionPoint(es, key)
+  if i < es.len() && es[i].k.cmp(key) == 0 {
+    Map(es.take(i).push({ k: key, v: val }).concat(es.drop(i + 1)))
+  } else {
+    Map(es.take(i).push({ k: key, v: val }).concat(es.drop(i)))
+  }
+}
+
+fn without<k: Ord, v>(m: Map<k, v>, key: k) -> Map<k, v> {
+  Map(m.0.filter(fn(e) => e.k.cmp(key) != 0))
+}
+
+pub impl<h, k, v> MapBuilder<h, k, v> {
+  pub fn isEmpty(self) -> Bool / { St<h> | e } { refGet(self.0).0.isEmpty() }
+
+  pub fn size(self) -> Int / { St<h> | e } { refGet(self.0).0.len() }
+
+  pub fn get<k: Ord>(self, key: k) -> Opt<v> / { St<h> | e } { lookup(refGet(self.0), key) }
+
+  pub fn getOr<k: Ord>(self, key: k, fallback: v) -> v / { St<h> | e } {
+    match lookup(refGet(self.0), key) { Some(x) => x, None => fallback }
+  }
+
+  pub fn has<k: Ord>(self, key: k) -> Bool / { St<h> | e } { lookup(refGet(self.0), key).isSome() }
+
+  pub fn set<k: Ord>(self, key: k, val: v) -> Unit / { St<h> | e } { refSet(self.0, upsert(refGet(self.0), key, val)) }
+
+  pub fn update<k: Ord>(self, key: k, defaultVal: v, f: (v) -> v / { St<h> | e }) -> Unit / { St<h> | e } {
+    let cur = match lookup(refGet(self.0), key) { Some(x) => x, None => defaultVal }
+    let next = f(cur)
+    refSet(self.0, upsert(refGet(self.0), key, next))
+  }
+
+  pub fn remove<k: Ord>(self, key: k) -> Unit / { St<h> | e } { refSet(self.0, without(refGet(self.0), key)) }
+}
+
+pub impl<k, v> Map<k, v> {
+  pub fn empty() -> Map<k, v> { Map([]) }
+
+  pub fn build(f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let cell = refNew(Map([]))
+        f(MapBuilder(cell))
+        refGet(cell)
+    })
+  }
+
+  pub fn edit(self, f: <h>(MapBuilder<h, k, v>) -> Unit / { St<h> | e }) -> Map<k, v> / { e } {
+    runSt(fn() => {
+        let cell = refNew(self)
+        f(MapBuilder(cell))
+        refGet(cell)
+    })
+  }
+
+  pub fn fromEntries<k: Ord>(entries: Array<{ k: k, v: v }>) -> Map<k, v> {
+    entries.fold(Map([]), fn(m, e) => upsert(m, e.k, e.v))
+  }
+
+  pub fn fromPairs<k: Ord>(pairs: Array<(k, v)>) -> Map<k, v> {
+    pairs.fold(Map([]), fn(m, p) => upsert(m, p.0, p.1))
+  }
+
+  pub fn isEmpty(self) -> Bool { self.0.isEmpty() }
+
+  pub fn size(self) -> Int { self.0.len() }
+
+  pub fn get<k: Ord>(self, key: k) -> Opt<v> { lookup(self, key) }
+
+  pub fn getOr<k: Ord>(self, key: k, fallback: v) -> v {
+    match lookup(self, key) {
+      Some(x) => x,
+      None => fallback
+    }
+  }
+
+  pub fn has<k: Ord>(self, key: k) -> Bool { lookup(self, key).isSome() }
+
+  pub fn set<k: Ord>(self, key: k, val: v) -> Map<k, v> { upsert(self, key, val) }
+
+  pub fn remove<k: Ord>(self, key: k) -> Map<k, v> { without(self, key) }
+
+  pub fn keys(self) -> Array<k> { self.0.map(fn(e) => e.k) }
+
+  pub fn values(self) -> Array<v> { self.0.map(fn(e) => e.v) }
+
+  pub fn entries(self) -> Array<{ k: k, v: v }> { self.0 }
+}
+
+// --- Laws: Rank-2 CoW transients (`Map.build` / `m.edit`) refine the persistent `set` / `remove` ---
+// Keys are folded into `0..7` so overwrites, deletions and AVL rotations collide constantly.
+
+pub type alias MapOp = [#set({ k: Int, v: Int }) | #del(Int)]
+
+fn opKey(k: Int) -> Int { k & 7 }
+
+fn applyOp(m: Map<Int, Int>, op: MapOp) -> Map<Int, Int> {
+  match op {
+    #set(e) => m.set(opKey(e.k), e.v),
+    #del(k) => m.remove(opKey(k))
+  }
+}
+
+fn persistentOf(ops: Array<MapOp>) -> Map<Int, Int> {
+  ops.fold(Map.empty(), applyOp)
+}
+
+fn sameEntries(x: Map<Int, Int>, y: Map<Int, Int>) -> Bool {
+  x.size() == y.size() && x.keys() == y.keys() && x.values() == y.values()
+}
+
+// `Map.build` replaying `ops` on a transient equals folding the persistent `set` / `remove`.
+pub fn law_map_build_matches_set(ops: Array<MapOp>) -> Bool / {} {
+  let built = Map.build(fn(b) => {
+      ops.each(fn(op) => match op {
+          #set(e) => b.set(opKey(e.k), e.v),
+          #del(k) => b.remove(opKey(k))
+      })
+  })
+  sameEntries(built, persistentOf(ops))
+}
+
+// Transient reads (`size` / `get` / `has`) agree with the persistent map after every single step.
+pub fn law_map_builder_reads_match(ops: Array<MapOp>) -> Bool / {} {
+  let mut ok = true
+  let mut shadow: Map<Int, Int> = Map.empty()
+  let _ = Map.build(fn(b) => {
+      ops.each(fn(op) => {
+          match op {
+            #set(e) => b.set(opKey(e.k), e.v),
+            #del(k) => b.remove(opKey(k))
+          }
+          shadow = applyOp(shadow, op)
+          let probe = match op { #set(e) => opKey(e.k), #del(k) => opKey(k) }
+          if b.size() != shadow.size() || b.get(probe) != shadow.get(probe) || b.has(probe) != shadow.has(probe) {
+            ok = false
+          } else { () }
+      })
+  })
+  ok
+}
+
+// `m.edit` equals the persistent fold of `base ++ ops`, and the pre-`edit` map is left uncorrupted (CoW).
+pub fn law_map_edit_preserves_original(base: Array<MapOp>, ops: Array<MapOp>) -> Bool / {} {
+  let orig = persistentOf(base)
+  let before = orig.entries()
+  let edited = orig.edit(fn(b) => {
+      ops.each(fn(op) => match op {
+          #set(e) => b.set(opKey(e.k), e.v),
+          #del(k) => b.remove(opKey(k))
+      })
+  })
+  sameEntries(edited, persistentOf(base.concat(ops))) && sameEntries(orig, persistentOf(base)) &&
+  orig.keys() == before.map(fn(e) => e.k) && orig.values() == before.map(fn(e) => e.v)
+}

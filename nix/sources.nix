@@ -90,6 +90,11 @@ in
     ../examples/effect_patterns.rowa
   ];
 
+  # Repository-relative paths of every `*.spec.rowa` observational-refinement contract under `packages/`.
+  specContracts = map (p: lib.removePrefix "${toString root}/" (toString p)) (
+    lib.filter (p: lib.hasSuffix ".spec.rowa" (toString p)) (lib.filesystem.listFilesRecursive ../packages)
+  );
+
   httpSrc = sourceOf [
     ../packages/std
     ../examples/http_service

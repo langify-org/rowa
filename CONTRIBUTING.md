@@ -20,8 +20,9 @@ Repository architecture, development workflow, and self-hosting verification gui
 │   │   ├── trait/                #     Layer 1: Core and operator trait contracts (`cmp.rowa`, `fmt.rowa`, `ops.rowa`)
 │   │   ├── control/              #     Layer 2: Control, scoped regions, and structured concurrency (`fail`, `option`, `result`, `loop`, `st`, `state`, `reader`, `async`)
 │   │   ├── prim/                 #     Layer 3: Primitive and single-use scalar operator implementations (`ops`, `unit`, `bool`, `bytes`, `string`, `int`, `float`, `char`)
-│   │   ├── collections/          #     Layer 4: Persistent collections (`array`, `bytes`, `string`, `deque`, `map`, `set`)
-│   │   ├── encoding/             #     Layer 5: Frozen RFC data formats (`hex.rowa`, `base64.rowa`, `json.rowa`)
+│   │   ├── collections/          #     Layer 4: Persistent collections (`array`, `bytes`, `string`, `deque`, `map`, `set`) and behavioral contracts (`map.spec.rowa`, `byteseq.spec.rowa`)
+│   │   ├── encoding/             #     Layer 5: Frozen RFC data formats (`hex.rowa`, `base64.rowa`, `json.rowa`) and law contracts (`json.spec.rowa`)
+│   │   ├── verify.rowa           #     Layer 5: Choice-Stream verification engine (`"std/verify"`: `Gen`, small-scope exhaustive + SplitMix64 random + shortlex shrinking)
 │   │   ├── crypto/               #     Layer 6: Pure-Rowa ARX cryptography and hashing (`subtle`, `sha256`, `hmac`, `hkdf`, `chacha20poly1305`)
 │   │   └── wasi/                 #     Layer 7: Thin WASI 0.3 bindings and pure virtualization tree (`cli`, `clocks`, `random`, `fs`, `http`, `sockets`, `mock/*`, `wit/*.wit`)
 │   ├── rowac/                    #   Package 1: Pure compiler, linker, and AST tooling (zero `HostExec`, sole seed target, Layer 0 -> 7 DAG)
@@ -29,14 +30,14 @@ Repository architecture, development workflow, and self-hosting verification gui
 │   │   ├── frontend/             #     Layer 1: Surface AST (`syntax.rowa`) and parser (`parser.rowa`)
 │   │   ├── infer/                #     Layer 2: Row-polymorphic inference, exhaustiveness, `spawn` & linear WIT `resource` checks (`types`, `exhaustiveness`, `spawn_check`, `resource_check`, `expr`, `engine`)
 │   │   ├── wit/                  #     Layer 3: `.wit` parser (`idl.rowa`) and on-demand `ROWA_PATH` module DAG loader (`loader.rowa`)
-│   │   ├── core/                 #     Layer 4: Canonical minimal Core IR (`ir.rowa`) and trait desugaring / Lean JSON bridge (`lower.rowa`)
+│   │   ├── core/                 #     Layer 4: Canonical minimal Core IR (`ir.rowa`), trait desugaring / Lean JSON bridge (`lower.rowa`), and `*.spec.rowa` lowering / effect-protocol contracts
 │   │   ├── codegen/              #     Layer 5: Low IR, optimization, selective CPS, WasmGC, Canonical ABI, and Component linker (`ir`, `wasm`, `component`, `compose`, `cps`, `layout`, `inline`, `runtime`, `abi`, `wasi`, `emit`, `world`)
-│   │   ├── tools/                #     Layer 6: Formatter (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), and `rowa run` harness synthesizer (`harness.rowa`)
+│   │   ├── tools/                #     Layer 6: Formatter (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), `rowa run` harness synthesizer (`harness.rowa`), and spec-refinement harness synthesizer (`spec_verify.rowa`)
 │   │   ├── mod.rowa              #     Layer 7a: `"rowac"` Compiler SDK boundary (zero `std/wasi` and zero `HostExec` imports)
-│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
+│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`, `verify`)
 │   └── rowa/                     #   Package 2: Least-privilege component runner (depends on `"rowac"` SDK, built by `rowac`)
 │       ├── mod.rowa              #     `"rowa"` Runner SDK boundary (`HostExec` effect and unhandled-WIT-import capability planner)
-│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve` only)
+│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve`, `verify` only)
 └── examples/                     # Showcase, algebraic-effect & model-checking patterns, WASI 0.3 HTTP service + middleware, webapp examples
 ```
 
@@ -71,10 +72,11 @@ Inside `nix develop` (or `direnv`), the pure compiler `rowac` (`nix/rowac.nix`) 
 - `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: Emit canonical deterministic Core IR JSON (deduplicating the shared module DAG across multiple entrypoints)
 - `rowa run bootstrap/arch.rowa`: Run repository architecture, 95-intrinsic confinement, layer DAG, and bilingual doc-lock checks
 - `rowac fmt`: Format all `.rowa` files idempotently across the repository
+- `rowa verify [targets...]`: Check observational refinement of `*.spec.rowa` against sibling implementations (default target `.`, printing a shrunk counterexample on failure)
 
 ### Full Promotion and Verification
 
 Seed invariants are documented at the top of `bootstrap/seed.rowa`, and the declarative build/verification DAG lives under `nix/`. Entering `nix develop` / `direnv` links `.git/hooks/pre-commit` (`nix flake check`), and `nix run .#sync-wit` syncs vendored WASI 0.3 `.wit` definitions from Nix-pinned Wasmtime.
 
 1. `nix run .#promote`: Verifies `stage2` across all parallel checks and the 3-stage fixed point (`stage2.wasm == stage3.wasm`) before updating `bootstrap/rowac.wasm` and `SEED_SHA256`
-2. `nix flake check`: Evaluates and runs all 9 parallel external-judge and boundary checks (`seed`, `arch`, `wit`, `fmt`, `proof`, `certify`, `conformance`, `http`, `downstream`), returning immediately from the Nix store for unchanged inputs
+2. `nix flake check`: Evaluates and runs all 10 parallel external-judge and boundary checks (`seed`, `arch`, `wit`, `fmt`, `proof`, `certify`, `conformance`, `verify`, `http`, `downstream`), returning immediately from the Nix store for unchanged inputs

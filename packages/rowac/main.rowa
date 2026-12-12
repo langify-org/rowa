@@ -14,7 +14,8 @@ import {
   writeBytes,
   isDirectory,
   readDir,
-  collectFilesWithExt
+  collectFilesWithExt,
+  getInitialCwd
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import {
@@ -34,13 +35,19 @@ import {
   lspInitialState,
   extractLspTargetPathOpt,
   readLspFrameFromStream,
-  pureLspStepWithCache
+  pureLspStepWithCache,
+  parseVerifyArgs,
+  verifyImportPrefixFor,
+  selectSpecTargets,
+  preloadSpecVerifyFiles,
+  pureVerifyWithCache,
+  pureVerifyCoreWithCache
 } from "./mod.rowa"
 
 // packages/rowac/main.rowa — Pure WASI 0.3 Compiler, Linker, Formatter & LSP CLI (`rowac`)
 //
 // Statically and physically isolated from `HostExec` and `packages/rowa`: `rowac` performs
-// pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
+// pure AST/IR/Wasm transformations (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`, `verify`)
 // and serves as the sole self-hosting bootstrap seed (`bootstrap/rowac.wasm`).
 
 fn printUsage() -> Unit {
@@ -53,6 +60,8 @@ fn printUsage() -> Unit {
         "  rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>] [--path <dir>...]",
         "  rowac compose   <upstream.wasm> <downstream.wasm> [...more.wasm] [-o <out.wasm>] [--wit <file.wit>]",
         "  rowac fmt       [--check] [files_or_dirs...]",
+        "  rowac verify    [targets...] [-t <trials>] [-s <seed>] [-o <out.wasm>]",
+        "  rowac verify    --core-source [targets...] [-t <trials>] [-s <seed>] -o <out.rowa>",
         "  rowac lsp       [--stdio]",
         "",
         "Environment:",
@@ -105,6 +114,88 @@ fn runNativeLspLoop(stdRoot: String) -> Result<Unit, Unit> {
   Ok(())
 }
 
+fn collectSpecTargets(rawTargets: Array<String>) -> Result<Array<String>, String> {
+  match collectFilesWithExt(rawTargets, ".rowa") {
+    Err(e) => Err(e),
+    Ok(files) => {
+      let specs = selectSpecTargets(files, fn(p) => match readFile(p) { Ok(_) => true, Err(_) => false })
+      if specs.len() == 0 {
+        Err("no '*.spec.rowa' contracts found in " ++ String.join(rawTargets, ", "))
+      } else {
+        Ok(specs)
+      }
+    }
+  }
+}
+
+fn runVerifySubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, Unit> {
+  match parseVerifyArgs(args, 1) {
+    Err(e) => {
+      eprintln(`✗ ${e}`)
+      Err(())
+    },
+    Ok(va) => {
+      match collectSpecTargets(va.targets) {
+        Err(e) => {
+          eprintln(`✗ ${e}`)
+          Err(())
+        },
+        Ok(specs) => {
+          let cache = preloadSpecVerifyFiles(stdRoot, specs, readFile, Map.empty())
+          if va.coreSource {
+            let outPath = match va.outOpt { Some(o) => o, None => "verify_core.rowa" }
+            let prefix = verifyImportPrefixFor(outPath, getInitialCwd())
+            match pureVerifyCoreWithCache(stdRoot, specs, va.opts, outPath, prefix, cache) {
+              Err(err) => {
+                eprintln(`✗ ${err}`)
+                Err(())
+              },
+              Ok(res) => {
+                let mut bad = false
+                res.files.each(fn(f) => {
+                    match writeBytes(f.path, f.src.toBytes()) {
+                      Ok(_) => (),
+                      Err(ioErr) => {
+                        eprintln(`✗ ${ioErr}`)
+                        bad = true
+                      }
+                    }
+                })
+                if bad {
+                  Err(())
+                } else {
+                  println(`✓ Emitted ${outPath} (+${res.files.len() - 1} spec copies) — exports: verifyAllSpecs, verifyAllSpecsOk, runAllSpecsWith — ${res.summary}`)
+                  Ok(())
+                }
+              }
+            }
+          } else {
+            let outPath = match va.outOpt { Some(o) => o, None => "verify.wasm" }
+            match pureVerifyWithCache(stdRoot, specs, va.opts, cache) {
+              Err(err) => {
+                eprintln(`✗ ${err}`)
+                Err(())
+              },
+              Ok(built) => {
+                match writeBytes(outPath, built.bytes) {
+                  Ok(_) => {
+                    println(`✓ Built ${outPath} (${built.bytes.len()} bytes) — ${built.summary}`)
+                    Ok(())
+                  },
+                  Err(ioErr) => {
+                    eprintln(`✗ ${ioErr}`)
+                    Err(())
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, Unit> {
   if args.len() == 0 {
     printUsage()
@@ -119,6 +210,8 @@ fn runCompilerSubcommand(stdRoot: String, args: Array<String>) -> Result<Unit, U
       Err(())
     } else if cmd == "lsp" {
       runNativeLspLoop(stdRoot)
+    } else if cmd == "verify" {
+      runVerifySubcommand(stdRoot, args)
     } else if cmd == "fmt" {
       let mut checkOnly = false
       let mut rawTargets: Array<String> = []

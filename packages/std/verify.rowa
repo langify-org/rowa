@@ -1,0 +1,525 @@
+// packages/std/verify.rowa — Choice-Stream property & observational-refinement verification engine
+//
+// Every generator is an ordinary direct-style function over one algebraic effect (`Gen`), so a
+// generated value is fully determined by the *choice stream* (`Array<Int>`) its `Gen.choose`
+// calls observe. The runner (`checkGenEquiv`) drives that stream three ways:
+//   1. Small-scope DFS: exhaustively enumerates shallow choice trees (`0`, `false`, `[]`, `None`, ...).
+//   2. Seeded random: counter-based SplitMix64 with unbiased rejection sampling, `size` 1 -> 16.
+//   3. Shortlex shrinking: deletes chunks / lowers entries of the failing tape and replays it.
+// The tail of the stream left after `genInput` is replayed *identically* into `runSpec` and
+// `runImpl`, so effectful specs whose handlers draw injected responses from `Gen` observe the same
+// world. Pure Layer 5 module: no compiler intrinsics, no WASI imports.
+
+import { Eq } from "./trait/cmp.rowa"
+import { Opt(..) } from "./control/option.rowa"
+import { Result(..) } from "./control/result.rowa"
+import { Step(..), loop } from "./control/loop.rowa"
+
+// --- The Choice Effect ---
+
+pub effect Gen {
+  fn choose(hi: Int) -> Int
+  fn size() -> Int
+  fn reject() -> Unit
+}
+
+pub fn assume(cond: Bool) -> Unit / { Gen } {
+  if cond { () } else { Gen.reject() }
+}
+
+pub fn withSize(sz: Int, body: () -> a / { Gen }) -> a / { Gen } {
+  handle {
+    body()
+  } with {
+    Gen.choose(hi) => resume(Gen.choose(hi)),
+    Gen.size() => resume(sz),
+    Gen.reject() => resume(Gen.reject())
+  }
+}
+
+// --- Counter-Based SplitMix64 (64-bit, unbiased) ---
+
+fn smGamma() -> Int64 { -7046029254386353131L }
+
+fn smMix(z0: Int64) -> Int64 {
+  let z1 = (z0 ^ (z0 >>> 30L)) * -4658895280553007687L
+  let z2 = (z1 ^ (z1 >>> 27L)) * -7723592293110705685L
+  z2 ^ (z2 >>> 31L)
+}
+
+// Independent sub-stream for choice position `pos` of a run seeded with `base`.
+fn smAt(base: Int64, pos: Int) -> Int64 {
+  smMix(base + (pos.toInt64() + 1L) * smGamma())
+}
+
+// Uniform in `[0, hi)` by rejection sampling 31-bit draws below the largest multiple of `hi`:
+// no modulo bias and no signed overflow (all arithmetic in `Int64`).
+fn smBelow(sub: Int64, hi: Int) -> Int / {} {
+  if hi <= 1 {
+    0
+  } else {
+    let hi64 = hi.toInt64()
+    let span = 2147483648L
+    let limit = span - (span % hi64)
+    loop(1, fn(k) => {
+        let r = smMix(sub + k.toInt64() * smGamma()) >>> 33L
+        if r < limit { Done((r % hi64).toInt()) } else { Next(k + 1) }
+    })
+  }
+}
+
+fn defaultSize() -> Int { 10 }
+
+// Closes `Gen` with a seeded stream; `Gen.reject()` re-runs `body` on fresh stream positions.
+pub fn withSeed(seed: Int, body: () -> a / { Gen }) -> a / {} {
+  let base = smMix(seed.toInt64())
+  let mut n = 0
+  loop(0, fn(attempt) => {
+      let r = handle {
+        Some(body())
+      } with {
+        Gen.choose(hi) => {
+          let v = smBelow(smAt(base, n), hi)
+          n = n + 1
+          resume(v)
+        },
+        Gen.size() => resume(defaultSize()),
+        Gen.reject() => None
+      }
+      match r {
+        Some(x) => Done(x),
+        None => Next(attempt + 1)
+      }
+  })
+}
+
+// --- Generators (an all-`0` tape always yields the minimal value) ---
+
+fn minInt(a: Int, b: Int) -> Int { if a <= b { a } else { b } }
+fn maxInt(a: Int, b: Int) -> Int { if a >= b { a } else { b } }
+
+pub fn genBool() -> Bool / { Gen } {
+  Gen.choose(2) == 1
+}
+
+pub fn genRange(hi: Int) -> Int / { Gen } {
+  if hi <= 1 { 0 } else { Gen.choose(hi) }
+}
+
+pub fn genIntRange(lo: Int, hi: Int) -> Int / { Gen } {
+  if hi <= lo { lo } else { lo + genRange(hi - lo) }
+}
+
+pub fn genSmallKey() -> Int / { Gen } {
+  Gen.choose(8)
+}
+
+fn genSigned(mag: Int) -> Int / { Gen } {
+  if mag == 0 { 0 } else if genBool() { 0 - mag } else { mag }
+}
+
+fn genBits16() -> Int / { Gen } {
+  genRange(65536)
+}
+
+pub fn genInt() -> Int / { Gen } {
+  let k = Gen.choose(8)
+  if k == 0 {
+    0
+  } else if k <= 5 {
+    genSigned(genRange(maxInt(Gen.size(), 1) + 1))
+  } else if k == 6 {
+    let bounds = [1, -1, 2, 127, 128, 255, 256, 65535, 65536, 2147483647, -2147483648, -2147483647]
+    bounds[genRange(bounds.len())]
+  } else {
+    (genBits16() << 16) | genBits16()
+  }
+}
+
+pub fn genInt64() -> Int64 / { Gen } {
+  let k = Gen.choose(8)
+  if k == 0 {
+    0L
+  } else if k <= 5 {
+    genSigned(genRange(maxInt(Gen.size(), 1) + 1)).toInt64()
+  } else if k == 6 {
+    let bounds = [
+      1L, -1L, 2147483647L, -2147483648L, 4294967295L, 4294967296L,
+      9223372036854775807L, -9223372036854775807L - 1L
+    ]
+    bounds[genRange(bounds.len())]
+  } else {
+    let a = genBits16().toInt64()
+    let b = genBits16().toInt64()
+    let c = genBits16().toInt64()
+    let d = genBits16().toInt64()
+    (a << 48L) | (b << 32L) | (c << 16L) | d
+  }
+}
+
+// Finite floats only (never `NaN` / `Inf`), so `==` stays reflexive.
+pub fn genFloat() -> Float / { Gen } {
+  let k = Gen.choose(4)
+  if k == 0 {
+    0.0
+  } else if k == 1 {
+    genSigned(genRange(maxInt(Gen.size(), 1) + 1)).toFloat()
+  } else if k == 2 {
+    let num = genSigned(genRange(10001)).toFloat()
+    let den = (1 + genRange(1000)).toFloat()
+    num / den
+  } else {
+    let bounds = [1.0, -1.0, 0.5, 0.1, -2.5, 1.0e15, 1.0e300, -1.0e300, 1.0e-300, 1.7976931348623157e308]
+    bounds[genRange(bounds.len())]
+  }
+}
+
+fn genIntArray(maxLen: Int, elem: () -> Int / { Gen }) -> Array<Int> / { Gen } {
+  let len = genRange(minInt(maxInt(Gen.size(), 0), maxLen) + 1)
+  loop({ i: 0, out: [] }, fn(st) => {
+      if st.i >= len { Done(st.out) } else { Next({ i: st.i + 1, out: st.out.push(elem()) }) }
+  })
+}
+
+fn asciiByte(idx: Int) -> Int {
+  if idx < 26 { 97 + idx } else if idx < 36 { 48 + (idx - 26) } else { 32 }
+}
+
+pub fn genAsciiString() -> String / { Gen } {
+  let codes = genIntArray(10, fn() => asciiByte(Gen.choose(37)))
+  Bytes.fromArray(codes).toStr()
+}
+
+pub fn genBytes() -> Bytes / { Gen } {
+  Bytes.fromArray(genIntArray(12, fn() => Gen.choose(256)))
+}
+
+pub fn genOpt(elem: () -> a / { Gen }) -> Opt<a> / { Gen } {
+  if Gen.choose(2) == 0 { None } else { Some(elem()) }
+}
+
+pub fn genResult(ok: () -> a / { Gen }, err: () -> e / { Gen }) -> Result<a, e> / { Gen } {
+  if Gen.choose(2) == 0 { Ok(ok()) } else { Err(err()) }
+}
+
+pub fn genArray(elem: () -> a / { Gen }) -> Array<a> / { Gen } {
+  let len = genRange(minInt(maxInt(Gen.size(), 0), 12) + 1)
+  loop({ i: 0, out: [] }, fn(st) => {
+      if st.i >= len { Done(st.out) } else { Next({ i: st.i + 1, out: st.out.push(elem()) }) }
+  })
+}
+
+// --- Choice-Stream Driver ---
+
+// Where a run's choices come from: a replayed `tape` prefix, then either `0`s (DFS / shrinking)
+// or the SplitMix64 sub-stream of `base` (random trials).
+type Source {
+  tape: Array<Int>,
+  useRng: Bool,
+  base: Int64,
+  sz: Int
+}
+
+type Drive<c> {
+  out: Opt<c>,
+  vals: Array<Int>,
+  his: Array<Int>,
+  next: Int
+}
+
+fn pickAt(src: Source, pos: Int, hi: Int) -> Int / {} {
+  if hi <= 1 {
+    0
+  } else if pos < src.tape.len() {
+    let raw = src.tape[pos]
+    if raw < 0 { 0 } else if raw >= hi { raw % hi } else { raw }
+  } else if src.useRng {
+    smBelow(smAt(src.base, pos), hi)
+  } else {
+    0
+  }
+}
+
+// Runs `body` reading choices from stream position `start`, recording each `{ val, hi }` taken.
+fn drive(src: Source, start: Int, body: () -> c / { Gen }) -> Drive<c> / {} {
+  let mut pos = start
+  let mut vals: Array<Int> = []
+  let mut his: Array<Int> = []
+  let out = handle {
+    Some(body())
+  } with {
+    Gen.choose(hi) => {
+      let v = pickAt(src, pos, hi)
+      vals = vals.push(v)
+      his = his.push(hi)
+      pos = pos + 1
+      resume(v)
+    },
+    Gen.size() => resume(src.sz),
+    Gen.reject() => None
+  }
+  Drive { out: out, vals: vals, his: his, next: pos }
+}
+
+type Outcome<a, b> [
+  OPass |
+  OSkip |
+  OFail(a, b, b)
+]
+
+type Trial<a, b> {
+  outcome: Outcome<a, b>,
+  vals: Array<Int>,
+  his: Array<Int>
+}
+
+// Position-wise union of the spec and impl post-input streams (spec's entry wins on overlap).
+fn mergeStream(xs: Array<Int>, ys: Array<Int>) -> Array<Int> {
+  if ys.len() <= xs.len() { xs } else { xs.concat(ys.drop(xs.len())) }
+}
+
+fn runTrial<b: Eq>(
+  src: Source,
+  genInput: () -> a / { Gen },
+  runSpec: (a) -> b / { Gen },
+  runImpl: (a) -> b / { Gen }
+) -> Trial<a, b> / {} {
+  let inR = drive(src, 0, genInput)
+  match inR.out {
+    None => Trial { outcome: OSkip, vals: inR.vals, his: inR.his },
+    Some(x) => {
+      let sR = drive(src, inR.next, fn() => runSpec(x))
+      let iR = drive(src, inR.next, fn() => runImpl(x))
+      let vals = inR.vals.concat(mergeStream(sR.vals, iR.vals))
+      let his = inR.his.concat(mergeStream(sR.his, iR.his))
+      let outcome = match (sR.out, iR.out) {
+        (Some(exp), Some(act)) => if exp == act { OPass } else { OFail(x, exp, act) },
+        _ => OSkip
+      }
+      Trial { outcome: outcome, vals: vals, his: his }
+    }
+  }
+}
+
+fn isFail(o: Outcome<a, b>) -> Bool {
+  match o {
+    OFail(_, _, _) => true,
+    _ => false
+  }
+}
+
+// Trailing `0`s are equivalent to the implicit all-`0` fallback, so they are stripped.
+fn trimZeros(t: Array<Int>) -> Array<Int> {
+  let n = loop(t.len(), fn(i) => {
+      if i > 0 && t[i - 1] == 0 { Next(i - 1) } else { Done(i) }
+  })
+  t.take(n)
+}
+
+// Shortlex order: shorter tapes first, then lexicographically smaller.
+fn shortlexLt(x: Array<Int>, y: Array<Int>) -> Bool {
+  if x.len() != y.len() {
+    x.len() < y.len()
+  } else {
+    loop(0, fn(i) => {
+        if i >= x.len() {
+          Done(false)
+        } else if x[i] != y[i] {
+          Done(x[i] < y[i])
+        } else {
+          Next(i + 1)
+        }
+    })
+  }
+}
+
+// DFS successor: advance the rightmost choice that still has an untried sibling.
+fn nextDfsTape(vals: Array<Int>, his: Array<Int>) -> Opt<Array<Int>> {
+  let j = loop(vals.len() - 1, fn(i) => {
+      if i < 0 { Done(-1) } else if vals[i] + 1 < his[i] { Done(i) } else { Next(i - 1) }
+  })
+  if j < 0 { None } else { Some(vals.take(j).push(vals[j] + 1)) }
+}
+
+type Found {
+  trial: Int,
+  tape: Array<Int>,
+  sz: Int
+}
+
+fn zeroSource(tape: Array<Int>, sz: Int) -> Source {
+  Source { tape: tape, useRng: false, base: 0L, sz: sz }
+}
+
+fn dfsSize() -> Int { 3 }
+fn dfsMaxPaths() -> Int { 32 }
+fn randomMaxSize() -> Int { 16 }
+fn shrinkMaxProbes() -> Int { 200 }
+
+// Phase 3: bounded shortlex shrinking of a reproducing failure tape.
+fn shrinkTape<b: Eq>(
+  start: Array<Int>,
+  sz: Int,
+  genInput: () -> a / { Gen },
+  runSpec: (a) -> b / { Gen },
+  runImpl: (a) -> b / { Gen }
+) -> { tape: Array<Int>, steps: Int } / {} {
+  let mut best = start
+  let mut steps = 0
+  let mut probes = 0
+  // Accepts `cand` iff it is shortlex-smaller and still reproduces a non-skipped failure.
+  let attempt = fn(cand: Array<Int>) => {
+    if probes >= shrinkMaxProbes() || !shortlexLt(cand, best) {
+      false
+    } else {
+      probes = probes + 1
+      let r = runTrial(zeroSource(cand, sz), genInput, runSpec, runImpl)
+      if isFail(r.outcome) {
+        let norm = trimZeros(r.vals)
+        best = if shortlexLt(norm, cand) { norm } else { cand }
+        steps = steps + 1
+        true
+      } else {
+        false
+      }
+    }
+  }
+  let chunks = [8, 4, 2, 1]
+  loop(0, fn(pass) => {
+      let before = steps
+      chunks.each(fn(len) => {
+          let _ = loop(0, fn(i) => {
+              if i + len > best.len() || probes >= shrinkMaxProbes() {
+                Done(())
+              } else {
+                let cand = best.take(i).concat(best.drop(i + len))
+                if attempt(cand) { Next(i) } else { Next(i + 1) }
+              }
+          })
+      })
+      let _ = loop(0, fn(i) => {
+          if i >= best.len() || probes >= shrinkMaxProbes() {
+            Done(())
+          } else {
+            let x = best[i]
+            if x > 0 {
+              let tried0 = attempt(best.set(i, 0))
+              let triedHalf = if tried0 { true } else { x / 2 > 0 && attempt(best.set(i, x / 2)) }
+              let _ = if triedHalf { true } else { attempt(best.set(i, x - 1)) }
+              ()
+            }
+            Next(i + 1)
+          }
+      })
+      if steps == before || probes >= shrinkMaxProbes() || pass >= 16 { Done(()) } else { Next(pass + 1) }
+  })
+  { tape: best, steps: steps }
+}
+
+pub fn checkGenEquiv<b: Eq>(
+  trials: Int,
+  seed: Int,
+  genInput: () -> a / { Gen },
+  runSpec: (a) -> b / { Gen },
+  runImpl: (a) -> b / { Gen }
+) -> Result<{ exhaustive: Int, random: Int }, { trial: Int, shrunkSteps: Int, input: a, expected: b, actual: b }> / {} {
+  // Phase 1: small-scope exhaustive DFS over shallow choice trees.
+  let dfsLimit = minInt(trials, dfsMaxPaths())
+  let mut exhaustive = 0
+  let mut paths = 0
+  let mut found: Opt<Found> = None
+  let mut origin: Opt<Trial<a, b>> = None
+  let _ = loop([], fn(tape) => {
+      if paths >= dfsLimit {
+        Done(())
+      } else {
+        let r = runTrial(zeroSource(tape, dfsSize()), genInput, runSpec, runImpl)
+        let idx = paths
+        paths = paths + 1
+        match r.outcome {
+          OFail(_, _, _) => {
+            found = Some(Found { trial: idx, tape: trimZeros(r.vals), sz: dfsSize() })
+            origin = Some(r)
+            Done(())
+          },
+          other => {
+            match other { OPass => { exhaustive = exhaustive + 1 }, _ => () }
+            match nextDfsTape(r.vals, r.his) {
+              Some(t) => Next(t),
+              None => Done(())
+            }
+          }
+        }
+      }
+  })
+
+  // Phase 2: seeded random trials with `size` scaling 1 -> 16.
+  let master = smMix(seed.toInt64() ^ 6148914691236517205L)
+  let mut random = 0
+  let _ = loop(0, fn(i) => {
+      if found.isSome() || i >= trials {
+        Done(())
+      } else {
+        let sz = 1 + (i * (randomMaxSize() - 1)) / maxInt(trials - 1, 1)
+        let src = Source { tape: [], useRng: true, base: smAt(master, i), sz: sz }
+        let r = runTrial(src, genInput, runSpec, runImpl)
+        match r.outcome {
+          OFail(_, _, _) => {
+            found = Some(Found { trial: paths + i, tape: trimZeros(r.vals), sz: sz })
+            origin = Some(r)
+            Done(())
+          },
+          OPass => {
+            random = random + 1
+            Next(i + 1)
+          },
+          OSkip => Next(i + 1)
+        }
+      }
+  })
+
+  match (found, origin) {
+    (Some(f), Some(orig)) => {
+      // Phase 3: replay the recorded tape against the `0` fallback, then shrink if it reproduces.
+      let replay = runTrial(zeroSource(f.tape, f.sz), genInput, runSpec, runImpl)
+      let final = if isFail(replay.outcome) {
+        let s = shrinkTape(f.tape, f.sz, genInput, runSpec, runImpl)
+        let last = runTrial(zeroSource(s.tape, f.sz), genInput, runSpec, runImpl)
+        { outcome: last.outcome, steps: s.steps }
+      } else {
+        { outcome: orig.outcome, steps: 0 }
+      }
+      match final.outcome {
+        OFail(x, exp, act) => Err({ trial: f.trial, shrunkSteps: final.steps, input: x, expected: exp, actual: act }),
+        _ => match orig.outcome {
+          OFail(x, exp, act) => Err({ trial: f.trial, shrunkSteps: 0, input: x, expected: exp, actual: act }),
+          _ => Ok({ exhaustive: exhaustive, random: random })
+        }
+      }
+    },
+    _ => Ok({ exhaustive: exhaustive, random: random })
+  }
+}
+
+pub fn checkProp(
+  trials: Int,
+  seed: Int,
+  gen: () -> a / { Gen },
+  prop: (a) -> Bool / {}
+) -> Result<{ exhaustive: Int, random: Int }, { trial: Int, shrunkSteps: Int, input: a }> / {} {
+  let r = checkGenEquiv(trials, seed, gen, fn(_x) => true, fn(x) => prop(x))
+  match r {
+    Ok(stats) => Ok(stats),
+    Err(e) => Err({ trial: e.trial, shrunkSteps: e.shrunkSteps, input: e.input })
+  }
+}
+
+pub fn checkDiff<b: Eq>(
+  trials: Int,
+  seed: Int,
+  gen: () -> a / { Gen },
+  oracle: (a) -> b / {},
+  fast: (a) -> b / {}
+) -> Result<{ exhaustive: Int, random: Int }, { trial: Int, shrunkSteps: Int, input: a, expected: b, actual: b }> / {} {
+  checkGenEquiv(trials, seed, gen, fn(x) => oracle(x), fn(x) => fast(x))
+}

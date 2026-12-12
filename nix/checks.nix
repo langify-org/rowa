@@ -7,7 +7,8 @@
 # - `fmt`:         Idempotent formatting across all `.rowa` sources (`rowac fmt --check`)
 # - `proof`:       Lean 4 mechanized soundness metatheory (`0 sorry`), `Boundary.lean` type lock, and `rowa-certify`
 # - `certify`:     100% repository-wide Lean 4 kernel translation validation (`rowa-certify check --max-gap 0`)
-# - `conformance`: Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0) across `examples/`
+# - `conformance`: Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0) across `examples/` and the pure verification core
+# - `verify`:      `*.spec.rowa` observational refinement (`rowac verify`, zero authority) + Lean certification of contracts & verification core
 # - `http`:        Live Wasmtime WASI 0.3 HTTP server & `rowac compose` middleware verified via external `curl`
 # - `downstream`:  External Flake consumer (`ROWA_PATH` + custom `.wit`), starter templates (`checkFmt` + `certify`), and live `rowa run`
 {
@@ -96,6 +97,7 @@ let
     import { hmacSha256 } from "std/crypto/hmac"
     import { hkdfSha256 } from "std/crypto/hkdf"
     import { xchacha20Poly1305Seal } from "std/crypto/chacha20poly1305"
+    import { Gen, assume, withSize, withSeed, genBool, genRange, genIntRange, genSmallKey, genInt, genInt64, genFloat, genAsciiString, genBytes, genOpt, genResult, genArray, checkGenEquiv, checkProp, checkDiff } from "std/verify"
     import { println } from "std/wasi"
     import { specText } from "std/wasi/http"
     import { ipv4 } from "std/wasi/sockets"
@@ -107,6 +109,7 @@ let
   buildConformanceTarget =
     name: entry: {
       inherit name entry;
+      src = sources.conformanceSrc;
       wasm = stage2Tc.build {
         inherit name entry;
         src = sources.conformanceSrc;
@@ -188,7 +191,86 @@ let
     baseCertifyShard
     compilerSdkCertifyShard
     userCertifyShard
+    verifyCertifyShard
   ];
+
+  # `Eval.lean` reference oracle == Wasmtime (`rowa run`) over every 0-argument public export.
+  mkConformance =
+    name: targets:
+    let
+      checkTargetLines = map (t: ''
+        expected="$TMPDIR/${t.name}.expected"
+        actual="$TMPDIR/${t.name}.actual"
+        ${proofPkg}/bin/rowa-certify eval-exports ${t.coreJson} > "$expected"
+        test -s "$expected"
+        (cd ${t.src} && ROWA_STD_DIR=${stage2Tc.stdDir} ${lib.getExe stage2Rowa} run ${lib.escapeShellArg t.entry}) > "$actual"
+        ${pkgs.diffutils}/bin/diff -u "$expected" "$actual"
+      '') targets;
+    in
+    pkgs.runCommand name
+      {
+        deps = map (t: t.wasm) targets;
+      }
+      ''
+        ${lib.concatStringsSep "\n" checkTargetLines}
+        touch "$out"
+      '';
+
+  # 8. `verify`: `*.spec.rowa` observational refinement (`spec.rowa ⊒ impl.rowa`) closing the chain
+  # `spec.rowa ⊒ impl.rowa ⊒ Eval.lean ⊒ Wasmtime`. The contracts and their impls share one tree with
+  # the std root (`--std packages/std`) so std contracts never load a second copy of their own module.
+  specVerifySrc = sources.compilerSrc;
+  specVerifyStd = "packages/std";
+  specVerifyTargets = [
+    "packages/std"
+    "packages/rowac"
+  ];
+  # (a) Zero-authority WASI 0.3 verification component (`rowac verify`), full trial budget.
+  verifyRun = stage2Tc.verify {
+    name = "rowa-check-verify-run";
+    src = specVerifySrc;
+    std = specVerifyStd;
+    targets = specVerifyTargets;
+  };
+  # (b)+(c) Pure verification core (`rowac verify --core-source`): Lean-certified and differentially
+  # executed by `Eval.lean` vs Wasmtime on a reduced, fixed-seed trial budget.
+  verifyCoreDir = stage2Tc.verifyCoreSource {
+    name = "rowa-verify-core-src";
+    src = specVerifySrc;
+    std = specVerifyStd;
+    targets = specVerifyTargets;
+    trials = 4;
+    seed = 42;
+  };
+  verifyCoreTarget = {
+    name = "verify-core";
+    entry = "verify_core.rowa";
+    src = verifyCoreDir;
+    wasm = stage2Tc.build {
+      name = "verify-core";
+      src = verifyCoreDir;
+      entry = "verify_core.rowa";
+    };
+    coreJson = stage2Tc.dumpCore {
+      name = "verify-core";
+      src = verifyCoreDir;
+      entry = "verify_core.rowa";
+    };
+  };
+  specContractCoreJsons = map (
+    p:
+    stage2Tc.dumpCore {
+      name = "spec-${lib.replaceStrings [ "/" "." ] [ "-" "-" ] p}";
+      src = specVerifySrc;
+      std = specVerifyStd;
+      entry = p;
+    }
+  ) sources.specContracts;
+  verifyCertifyShard = pkgs.runCommand "rowa-check-certify-verify" { } ''
+    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
+      ${lib.escapeShellArgs specContractCoreJsons} \
+      ${verifyCoreTarget.coreJson} > "$out"
+  '';
 
   # 6. `http`: Live WASI 0.3 HTTP server & composed middleware verified via external `curl`.
   httpServerWasm = stage2Tc.build {
@@ -356,27 +438,15 @@ in
     cat ${lib.escapeShellArgs allCertifyChecks} > "$out"
   '';
 
-  conformance =
-    let
-      checkTargetLines = map (
-        t:
-        ''
-          expected="$TMPDIR/${t.name}.expected"
-          actual="$TMPDIR/${t.name}.actual"
-          ${proofPkg}/bin/rowa-certify eval-exports ${t.coreJson} > "$expected"
-          test -s "$expected"
-          (cd ${sources.conformanceSrc} && ${lib.getExe stage2Rowa} run ${lib.escapeShellArg t.entry}) > "$actual"
-          ${pkgs.diffutils}/bin/diff -u "$expected" "$actual"
-        ''
-      ) differentialTargets;
-    in
-    pkgs.runCommand "rowa-check-conformance"
+  conformance = mkConformance "rowa-check-conformance" (differentialTargets ++ [ verifyCoreTarget ]);
+
+  verify =
+    pkgs.runCommand "rowa-check-verify"
       {
-        deps = map (t: t.wasm) differentialTargets;
+        deps = [ verifyCoreTarget.wasm ];
       }
       ''
-        ${lib.concatStringsSep "\n" checkTargetLines}
-        touch "$out"
+        cat ${verifyRun} ${verifyCertifyShard} > "$out"
       '';
 
   http = pkgs.runCommand "rowa-check-http" { } ''

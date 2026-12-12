@@ -35,14 +35,16 @@ Admits only bit-frozen foundational algorithms and thin 1:1 bindings to vendored
 
 Organizes `std/` as an acyclic hierarchy where adding standard modules imposes zero cost on programs that do not import them.
 
-- Enforces the strict unidirectional DAG `trait -> control -> prim -> collections -> encoding -> crypto -> wasi` with zero upward back-references.
-- Re-exports only universal primitives, control and structured-concurrency combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
+- Enforces the strict unidirectional DAG `trait -> control -> prim -> collections -> {encoding, verify} -> crypto -> wasi` with zero upward back-references. Layer 5 `verify.rowa` is an intrinsic-free, WASI-free pure-Rowa choice-stream engine that, like `encoding/`, references Layers 1–4 only.
+- Places each module's behavioral contract beside it as `*.spec.rowa` (`collections/map.spec.rowa`, `collections/byteseq.spec.rowa`, `encoding/json.spec.rowa`) holding naive reference definitions and `law_*` laws, outside every production import tree. Specs obey the same layer rules, so Layer 4 specs never import `verify.rowa`; generators and shrinking live in the harness synthesized by `rowac verify`.
+- Re-exports only universal primitives, control and structured-concurrency combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `verify`, `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
 
 ## Public Module Entrypoints
 
 | Import Path | Exported Boundary |
 |---|---|
 | `"std"` | Core and operator traits (`Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `UShr`, `Semigroup`), ASCII classification, control & scoped state (`Opt`, `Result`, `Fail`, `Step`, `loop`, `Break`, `runSt`, `State`, `Reader`, `bracket`, `ensuring`), opaque persistent collections (`ByteSeq`, `Deque`, `Map`, `MapBuilder`, `Set`, `SetBuilder`), structured concurrency (`asyncScope`, `parMap`, `race`, etc.) |
+| `"std/verify"` | Choice-Stream verification engine: the `Gen` effect (`choose`, `size`, `reject`) with `assume`, `withSize`, and `withSeed` (64-bit SplitMix64); generators whose all-zero tape maps to the minimal value (`genBool`, `genRange`, `genIntRange`, `genSmallKey`, `genInt`, `genInt64`, `genFloat`, `genAsciiString`, `genBytes`, `genOpt`, `genResult`, `genArray`); and small-scope exhaustive -> random -> shortlex-shrinking judges (`checkGenEquiv`, `checkProp`, `checkDiff`) |
 | `"std/encoding/hex"` | RFC 4648 Base16 encoding and decoding (`hexEncode`, `hexEncodeUpper`, `hexDecode`) |
 | `"std/encoding/base64"` | RFC 4648 standard and URL-safe Base64 encoding and canonical-checked decoding |
 | `"std/encoding/json"` | RFC 8259 strict JSON AST (`Json`, `JsonEntry`), parser, and serializer |
