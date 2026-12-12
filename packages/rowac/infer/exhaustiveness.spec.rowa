@@ -1,0 +1,447 @@
+import { Opt(..), runSt, Map } from "std"
+import { Diag } from "../diag.rowa"
+import { Pattern(..) } from "../frontend/syntax.rowa"
+import {
+  Ty(..), Row(..), TPat(..), TEnumInfo, InferSt, InferCtx,
+  mkInferSt, freshRowVar, zonkRow
+} from "./types.rowa"
+import { inferPat, checkExhaustiveMatrix } from "./exhaustiveness.rowa"
+
+// packages/rowac/infer/exhaustiveness.spec.rowa — Finite-Domain Model-Checking Specification for `exhaustiveness.rowa`.
+//
+// Verifies Maranget pattern-matrix specialization (`checkExhaustiveMatrix`) and pattern elaboration (`inferPat`)
+// against a self-evident brute-force finite-universe oracle across:
+//   - `Bool`, `(Bool, Bool)`, polymorphic `Opt<Bool>`,
+//   - structural variants `[#a(Bool) | #b | #c((Bool, Bool))]`,
+//   - nested records `{ x: Bool, y: Opt<Bool> }` (including permuted & open `{ .. }` record patterns),
+//   - `(Int, Bool)` via the exact 3-point small model `{ 0, 1, Other }` for `{ 0, 1 }` integer patterns,
+//   - multi-column pattern matrices and nested OR-patterns (`TPOr` / `PatOr`).
+
+pub type FinDom [
+  DBool |
+  DPairBool |
+  DOptBool |
+  DVariant |
+  DRecOpt |
+  DIntBool
+]
+
+pub type PatCode [
+  PCWild |
+  PCVar |
+  PCCase0(PatCode, PatCode) |
+  PCCase1(PatCode, PatCode) |
+  PCCase2(PatCode, PatCode) |
+  PCRecOpen(Bool, PatCode) |
+  PCOr(PatCode, PatCode)
+]
+
+type FinVal [
+  VUnit |
+  VBool(Bool) |
+  VInt(Int) |
+  VRec(Array<{ label: String, val: FinVal }>) |
+  VTag(String, FinVal) |
+  VEnum(String, Array<FinVal>)
+]
+
+fn optEnumInfo() -> TEnumInfo / {} {
+  {
+    isPub: true,
+    name: "Opt",
+    tyVars: [0],
+    hasPhantomSummary: false,
+    phantomIdxs: [],
+    shape: "variant",
+    recordFields: [],
+    ctors: [
+      { name: "None", fields: [] },
+      { name: "Some", fields: [TVar(0)] }
+    ]
+  }
+}
+
+fn stdEnumsMap() -> Map<String, TEnumInfo> / {} {
+  Map.empty().set("Opt", optEnumInfo())
+}
+
+fn mkPatInferCtx() -> InferCtx / {} {
+  {
+    env: Map.empty(),
+    enums: stdEnumsMap(),
+    enumArities: Map.empty().set("Opt", 1),
+    unqualCtors: Map.empty().set("None", "Opt").set("Some", "Opt"),
+    effects: Map.empty(),
+    traits: Map.empty(),
+    impls: Map.empty(),
+    inherents: Map.empty(),
+    staticInhFns: [],
+    typeAliases: Map.empty(),
+    declBounds: [],
+    currEff: REmpty,
+    activeLocals: [],
+    frameId: 0,
+    resumeCtx: None,
+    lamRowTails: None
+  }
+}
+
+fn pairTy(a: Ty, b: Ty) -> Ty / {} {
+  TRecord(RExtend("_0", a, RExtend("_1", b, REmpty)))
+}
+
+fn domTy(d: FinDom) -> Ty / {} {
+  match d {
+    DBool => TBool,
+    DPairBool => pairTy(TBool, TBool),
+    DOptBool => TEnum("Opt", [TBool]),
+    DVariant => TVariant(RExtend("a", TBool, RExtend("b", TUnit, RExtend("c", pairTy(TBool, TBool), REmpty)))),
+    DRecOpt => TRecord(RExtend("x", TBool, RExtend("y", TEnum("Opt", [TBool]), REmpty))),
+    DIntBool => pairTy(TInt, TBool)
+  }
+}
+
+fn pairVal(a: FinVal, b: FinVal) -> FinVal / {} {
+  VRec([{ label: "_0", val: a }, { label: "_1", val: b }])
+}
+
+fn boolUniverse() -> Array<FinVal> / {} {
+  [VBool(false), VBool(true)]
+}
+
+fn optBoolUniverse() -> Array<FinVal> / {} {
+  [VEnum("None", []), VEnum("Some", [VBool(false)]), VEnum("Some", [VBool(true)])]
+}
+
+fn pairUniverse(u1: Array<FinVal>, u2: Array<FinVal>) -> Array<FinVal> / {} {
+  u1.fold([], fn(acc, x) => u2.fold(acc, fn(a2, y) => a2.push(pairVal(x, y))))
+}
+
+fn domUniverse(d: FinDom) -> Array<FinVal> / {} {
+  let bs = boolUniverse()
+  match d {
+    DBool => bs,
+    DPairBool => pairUniverse(bs, bs),
+    DOptBool => optBoolUniverse(),
+    DVariant => {
+      let aVals = bs.map(fn(b) => VTag("a", b))
+      let cVals = pairUniverse(bs, bs).map(fn(p) => VTag("c", p))
+      aVals.push(VTag("b", VUnit)).concat(cVals)
+    },
+    DRecOpt => {
+      let opts = optBoolUniverse()
+      bs.fold([], fn(acc, bx) => {
+          opts.fold(acc, fn(a2, oy) => a2.push(VRec([{ label: "x", val: bx }, { label: "y", val: oy }])))
+      })
+    },
+    DIntBool => pairUniverse([VInt(0), VInt(1), VInt(2)], bs)
+  }
+}
+
+// Self-evident brute-force pattern matcher (~25 lines).
+fn matchesTPat(p: TPat, v: FinVal) -> Bool / {} {
+  match p {
+    TPWild(_) | TPVar(_, _) => true,
+    TPLitUnit => match v { VUnit => true, _ => false },
+    TPLitBool(b) => match v { VBool(vb) => b == vb, _ => false },
+    TPLitInt(n) => match v { VInt(vn) => n == vn, _ => false },
+    TPLitStr(_) => false,
+    TPRecord(_, pfs) => match v {
+      VRec(vfs) => pfs.all(fn(pf) => {
+          match vfs.find(fn(vf) => vf.label == pf.label) {
+            Some(vf) => matchesTPat(pf.pat, vf.val),
+            None => false
+          }
+      }),
+      _ => false
+    },
+    TPVariantTag(_, tag, subPat, _) => match v {
+      VTag(vTag, vPay) => tag == vTag && matchesTPat(subPat, vPay),
+      _ => false
+    },
+    TPEnumCtor(_, _, cName, sps) => match v {
+      VEnum(vcName, vArgs) => {
+        cName == vcName && sps.len() == vArgs.len() &&
+        sps.mapIdx(fn(i, sp) => matchesTPat(sp.pat, vArgs[i])).all(fn(ok) => ok)
+      },
+      _ => false
+    },
+    TPOr(p1, p2, _) => matchesTPat(p1, v) || matchesTPat(p2, v)
+  }
+}
+
+fn oracleExhaustive(univ: Array<FinVal>, pats: Array<TPat>) -> Bool / {} {
+  univ.all(fn(v) => pats.any(fn(p) => matchesTPat(p, v)))
+}
+
+fn decodeTPat(fuel: Int, ty: Ty, code: PatCode) -> TPat / {} {
+  if fuel <= 0 {
+    match code {
+      PCVar => TPVar("v", ty),
+      PCCase0(_, _) => match ty {
+        TBool => TPLitBool(false),
+        TInt => TPLitInt(0),
+        _ => TPWild(ty)
+      },
+      PCCase1(_, _) => match ty {
+        TBool => TPLitBool(true),
+        TInt => TPLitInt(1),
+        _ => TPWild(ty)
+      },
+      _ => TPWild(ty)
+    }
+  } else {
+    match code {
+      PCWild => TPWild(ty),
+      PCVar => TPVar("v", ty),
+      PCOr(c1, c2) => TPOr(decodeTPat(fuel - 1, ty, c1), decodeTPat(fuel - 1, ty, c2), ty),
+      _ => match ty {
+        TUnit => TPLitUnit,
+        TBool => match code {
+          PCCase0(_, _) | PCRecOpen(false, _) => TPLitBool(false),
+          _ => TPLitBool(true)
+        },
+        TInt => match code {
+          PCCase0(_, _) | PCRecOpen(false, _) => TPLitInt(0),
+          PCCase1(_, _) | PCRecOpen(true, _) => TPLitInt(1),
+          _ => TPWild(TInt)
+        },
+        TEnum(en, args) => {
+          let elemTy = if args.len() > 0 { args[0] } else { TUnit }
+          match code {
+            PCCase0(_, _) => TPEnumCtor(ty, en, "None", []),
+            PCCase1(s, _) | PCCase2(s, _) | PCRecOpen(_, s) => {
+              TPEnumCtor(ty, en, "Some", [{ pat: decodeTPat(fuel - 1, elemTy, s), fieldTy: elemTy }])
+            },
+            _ => TPWild(ty)
+          }
+        },
+        TVariant(_) => {
+          let pTy = pairTy(TBool, TBool)
+          match code {
+            PCCase0(s, _) => TPVariantTag(ty, "a", decodeTPat(fuel - 1, TBool, s), TBool),
+            PCCase1(_, _) => TPVariantTag(ty, "b", TPWild(TUnit), TUnit),
+            PCCase2(s1, s2) => TPVariantTag(ty, "c", decodeTPat(fuel - 1, pTy, PCCase0(s1, s2)), pTy),
+            PCRecOpen(flag, s) => {
+              if flag {
+                TPVariantTag(ty, "a", decodeTPat(fuel - 1, TBool, s), TBool)
+              } else {
+                TPVariantTag(ty, "c", TPWild(pTy), pTy)
+              }
+            },
+            _ => TPWild(ty)
+          }
+        },
+        TRecord(r) => {
+          match r {
+            RExtend(l0, t0, RExtend(l1, t1, REmpty)) => {
+              match code {
+                PCCase0(s0, s1) => {
+                  TPRecord(ty, [
+                      { label: l0, pat: decodeTPat(fuel - 1, t0, s0), fieldTy: t0 },
+                      { label: l1, pat: decodeTPat(fuel - 1, t1, s1), fieldTy: t1 }
+                  ])
+                },
+                PCCase1(s0, s1) => {
+                  // Permuted record field order in pattern
+                  TPRecord(ty, [
+                      { label: l1, pat: decodeTPat(fuel - 1, t1, s1), fieldTy: t1 },
+                      { label: l0, pat: decodeTPat(fuel - 1, t0, s0), fieldTy: t0 }
+                  ])
+                },
+                PCRecOpen(keepFirst, s) => {
+                  // Open record pattern omitting the other field
+                  if keepFirst {
+                    TPRecord(ty, [{ label: l0, pat: decodeTPat(fuel - 1, t0, s), fieldTy: t0 }])
+                  } else {
+                    TPRecord(ty, [{ label: l1, pat: decodeTPat(fuel - 1, t1, s), fieldTy: t1 }])
+                  }
+                },
+                PCCase2(s0, s1) => {
+                  TPRecord(ty, [
+                      { label: l0, pat: decodeTPat(fuel - 1, t0, s0), fieldTy: t0 },
+                      { label: l1, pat: decodeTPat(fuel - 1, t1, s1), fieldTy: t1 }
+                  ])
+                },
+                _ => TPWild(ty)
+              }
+            },
+            _ => TPWild(ty)
+          }
+        },
+        _ => TPWild(ty)
+      }
+    }
+  }
+}
+
+fn decodeSurfacePat(fuel: Int, allowVars: Bool, salt: Int, ty: Ty, code: PatCode) -> Pattern / {} {
+  let mkVar = fn() => if allowVars { PatVar(`v${salt}`) } else { PatWild }
+  if fuel <= 0 {
+    match code {
+      PCVar => mkVar(),
+      PCCase0(_, _) => match ty {
+        TBool => PatLitBool(false),
+        TInt => PatLitInt(0),
+        _ => PatWild
+      },
+      PCCase1(_, _) => match ty {
+        TBool => PatLitBool(true),
+        TInt => PatLitInt(1),
+        _ => PatWild
+      },
+      _ => PatWild
+    }
+  } else {
+    match code {
+      PCWild => PatWild,
+      PCVar => mkVar(),
+      PCOr(c1, c2) => {
+        PatOr(
+          decodeSurfacePat(fuel - 1, false, salt * 2 + 1, ty, c1),
+          decodeSurfacePat(fuel - 1, false, salt * 2 + 2, ty, c2)
+        )
+      },
+      _ => match ty {
+        TUnit => PatLitUnit,
+        TBool => match code {
+          PCCase0(_, _) | PCRecOpen(false, _) => PatLitBool(false),
+          _ => PatLitBool(true)
+        },
+        TInt => match code {
+          PCCase0(_, _) | PCRecOpen(false, _) => PatLitInt(0),
+          PCCase1(_, _) | PCRecOpen(true, _) => PatLitInt(1),
+          _ => PatWild
+        },
+        TEnum(_, args) => {
+          let elemTy = if args.len() > 0 { args[0] } else { TUnit }
+          match code {
+            PCCase0(_, _) => PatCtor(None, "None", []),
+            PCCase1(s, _) | PCCase2(s, _) | PCRecOpen(_, s) => {
+              PatCtor(None, "Some", [decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 1, elemTy, s)])
+            },
+            _ => PatWild
+          }
+        },
+        TVariant(_) => {
+          let pTy = pairTy(TBool, TBool)
+          match code {
+            PCCase0(s, _) => PatTag("a", Some(decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 1, TBool, s))),
+            PCCase1(_, _) => PatTag("b", None),
+            PCCase2(s1, s2) => PatTag("c", Some(decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 1, pTy, PCCase0(s1, s2)))),
+            PCRecOpen(flag, s) => {
+              if flag {
+                PatTag("a", Some(decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 1, TBool, s)))
+              } else {
+                PatTag("c", Some(PatWild))
+              }
+            },
+            _ => PatWild
+          }
+        },
+        TRecord(r) => {
+          match r {
+            RExtend(l0, t0, RExtend(l1, t1, REmpty)) => {
+              let p0 = fn(c: PatCode) => decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 1, t0, c)
+              let p1 = fn(c: PatCode) => decodeSurfacePat(fuel - 1, allowVars, salt * 2 + 2, t1, c)
+              match code {
+                PCCase0(s0, s1) | PCCase2(s0, s1) => PatRecord([{ label: l0, pat: p0(s0) }, { label: l1, pat: p1(s1) }], false),
+                PCCase1(s0, s1) => PatRecord([{ label: l1, pat: p1(s1) }, { label: l0, pat: p0(s0) }], false),
+                PCRecOpen(keepFirst, s) => {
+                  if keepFirst {
+                    PatRecord([{ label: l0, pat: p0(s) }], true)
+                  } else {
+                    PatRecord([{ label: l1, pat: p1(s) }], true)
+                  }
+                },
+                _ => PatWild
+              }
+            },
+            _ => PatWild
+          }
+        },
+        _ => PatWild
+      }
+    }
+  }
+}
+
+fn runExhaustiveSingle(ty: Ty, pats: Array<TPat>) -> Opt<Bool> / {} {
+  runSt(fn() => {
+      handle {
+        let st = mkInferSt(10)
+        let matrix = pats.map(fn(p) => [p])
+        Some(checkExhaustiveMatrix(st, stdEnumsMap(), matrix, [ty]).isNone())
+      } with {
+        Diag.raise(_) => None
+      }
+  })
+}
+
+// Law 1: `checkExhaustiveMatrix` succeeds (`None`, no `Diag.raise`) iff every inhabitant in the finite universe
+// matches at least one pattern in the list.
+pub fn law_exhaustive_matrix_iff_finite_oracle(dom: FinDom, codes: Array<PatCode>) -> Bool / {} {
+  let ty = domTy(dom)
+  let pats = codes.take(8).map(fn(c) => decodeTPat(2, ty, c))
+  let expected = oracleExhaustive(domUniverse(dom), pats)
+  runExhaustiveSingle(ty, pats) == Some(expected)
+}
+
+// Law 2: Multi-column pattern-matrix soundness & completeness + end-to-end `inferPat` elaboration + open-variant closing.
+pub fn law_exhaustive_two_col_and_infer_pat(d1: FinDom, d2: FinDom, rows: Array<(PatCode, PatCode)>) -> Bool / {} {
+  let t1 = domTy(d1)
+  let t2 = domTy(d2)
+  let u1 = domUniverse(d1)
+  let u2 = domUniverse(d2)
+  let clipped = rows.take(7)
+
+  // End-to-end surface `Pattern` -> `inferPat` -> 2-column `checkExhaustiveMatrix` vs 2D product-universe oracle
+  let twoColOk = runSt(fn() => {
+      handle {
+        let st = mkInferSt(10)
+        let ctx = mkPatInferCtx()
+        let tRows = clipped.mapIdx(fn(i, pair) => {
+            let sp1 = decodeSurfacePat(2, true, i * 16 + 1, t1, pair.0)
+            let sp2 = decodeSurfacePat(2, true, i * 16 + 9, t2, pair.1)
+            let r1 = inferPat(st, ctx, t1, sp1)
+            let r2 = inferPat(st, ctx, t2, sp2)
+            [r1.tpat, r2.tpat]
+        })
+        let actual = checkExhaustiveMatrix(st, stdEnumsMap(), tRows, [t1, t2]).isNone()
+        let expected = u1.all(fn(v1) => u2.all(fn(v2) => tRows.any(fn(r) => matchesTPat(r[0], v1) && matchesTPat(r[1], v2))))
+        actual == expected
+      } with {
+        Diag.raise(_) => false
+      }
+  })
+
+  // Open structural variant `[#a(Bool) | #b | r]`: matching `#a(true), #a(false), #b` without `_` closes tail `r := REmpty`,
+  // whereas adding `_` leaves `r` open (`RVar`).
+  let openVarOk = runSt(fn() => {
+      handle {
+        let stClosed = mkInferSt(10)
+        let rv1 = freshRowVar(stClosed)
+        let openTy1 = TVariant(RExtend("a", TBool, RExtend("b", TUnit, rv1)))
+        let closedArms = [
+          [TPVariantTag(openTy1, "a", TPLitBool(true), TBool)],
+          [TPVariantTag(openTy1, "a", TPLitBool(false), TBool)],
+          [TPVariantTag(openTy1, "b", TPWild(TUnit), TUnit)]
+        ]
+        let res1 = checkExhaustiveMatrix(stClosed, stdEnumsMap(), closedArms, [openTy1])
+        let tailClosed = match zonkRow(stClosed, rv1) { REmpty => true, _ => false }
+
+        let stOpen = mkInferSt(10)
+        let rv2 = freshRowVar(stOpen)
+        let openTy2 = TVariant(RExtend("a", TBool, RExtend("b", TUnit, rv2)))
+        let wildArms = [[TPVariantTag(openTy2, "a", TPLitBool(true), TBool)], [TPWild(openTy2)]]
+        let res2 = checkExhaustiveMatrix(stOpen, stdEnumsMap(), wildArms, [openTy2])
+        let tailStillOpen = match zonkRow(stOpen, rv2) { RVar(_) => true, _ => false }
+
+        res1.isNone() && tailClosed && res2.isNone() && tailStillOpen
+      } with {
+        Diag.raise(_) => false
+      }
+  })
+
+  twoColOk && openVarOk
+}

@@ -1,0 +1,294 @@
+import { Opt(..), Result(..), Step(..), Display, loop } from "std"
+import { Diag } from "../diag.rowa"
+import {
+  EffItemExpr, ParamAnn, TyParamBound, EffectDecl, EnumDecl, TypeAliasDecl, FnDecl,
+  TraitDecl, ImplDecl, ImportDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..)
+} from "../frontend/syntax.rowa"
+import { parseProgramAt } from "../frontend/parser.rowa"
+import { formatRowaSource } from "./fmt.rowa"
+
+// packages/rowac/tools/fmt.spec.rowa — Idempotence & Span-Stripped AST Preservation Specification for `rowac fmt`.
+//
+// Pure universal law over a recursive expression & declaration grammar `FmtExpr` / `FmtProg`:
+//   1. Idempotence: `formatRowaSource("t.rowa", s1) == Ok(s1)` where `Ok(s1) = formatRowaSource("t.rowa", src)`.
+//   2. Span-Stripped AST Preservation: `eqProgramNoSpan(parseProgramAt("t.rowa", src), parseProgramAt("t.rowa", s1))`.
+
+fn eqArr<t>(xs: Array<t>, ys: Array<t>, eq: (t, t) -> Bool) -> Bool {
+  xs.len() == ys.len() && loop(0, fn(i) => if i >= xs.len() { Done(true) } else if eq(xs[i], ys[i]) { Next(i + 1) } else { Done(false) })
+}
+
+fn eqOpt<t>(a: Opt<t>, b: Opt<t>, eq: (t, t) -> Bool) -> Bool {
+  match (a, b) { (None, None) => true, (Some(x), Some(y)) => eq(x, y), _ => false }
+}
+
+fn eqBinOp(a: BinOp, b: BinOp) -> Bool / {} {
+  match (a, b) {
+    (OpAdd, OpAdd) | (OpSub, OpSub) | (OpMul, OpMul) | (OpDiv, OpDiv) | (OpMod, OpMod) |
+    (OpBitAnd, OpBitAnd) | (OpBitOr, OpBitOr) | (OpBitXor, OpBitXor) | (OpShl, OpShl) | (OpShrS, OpShrS) | (OpShrU, OpShrU) |
+    (OpEq, OpEq) | (OpNeq, OpNeq) | (OpLt, OpLt) | (OpLe, OpLe) | (OpGt, OpGt) | (OpGe, OpGe) |
+    (OpAnd, OpAnd) | (OpOr, OpOr) | (OpStrConcat, OpStrConcat) => true,
+    _ => false
+  }
+}
+
+fn eqEffItem(a: EffItemExpr, b: EffItemExpr) -> Bool / {} { a.name == b.name && eqArr(a.args, b.args, eqTyExpr) }
+
+fn eqEffRow(a: Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }>, b: Opt<{ effs: Array<EffItemExpr>, rest: Opt<String> }>) -> Bool / {} {
+  eqOpt(a, b, fn(x, y) => eqArr(x.effs, y.effs, eqEffItem) && eqOpt(x.rest, y.rest, fn(u, v) => u == v))
+}
+
+fn eqTyExpr(a: TyExpr, b: TyExpr) -> Bool / {} {
+  match (a, b) {
+    (TyCon(x), TyCon(y)) | (TyVar(x), TyVar(y)) => x == y,
+    (TyApp(nx, ax), TyApp(ny, ay)) => nx == ny && eqArr(ax, ay, eqTyExpr),
+    (TyRecord(fx, rx), TyRecord(fy, ry)) => eqOpt(rx, ry, fn(u, v) => u == v) && eqArr(fx, fy, fn(u, v) => u.label == v.label && eqTyExpr(u.ty, v.ty)),
+    (TyVariant(cx, rx), TyVariant(cy, ry)) => eqOpt(rx, ry, fn(u, v) => u == v) && eqArr(cx, cy, fn(u, v) => u.tag == v.tag && eqOpt(u.payload, v.payload, eqTyExpr)),
+    (TyArrow(px, rtx, ex), TyArrow(py, rty, ey)) => eqArr(px, py, eqTyExpr) && eqTyExpr(rtx, rty) && eqEffRow(ex, ey),
+    (TyForall(qx, px, rtx, ex), TyForall(qy, py, rty, ey)) => eqArr(qx, qy, fn(u, v) => u == v) && eqArr(px, py, eqTyExpr) && eqTyExpr(rtx, rty) && eqEffRow(ex, ey),
+    _ => false
+  }
+}
+
+fn eqParamAnn(a: ParamAnn, b: ParamAnn) -> Bool / {} { a.name == b.name && eqOpt(a.ty, b.ty, eqTyExpr) }
+fn eqTyParamBound(a: TyParamBound, b: TyParamBound) -> Bool / {} { a.name == b.name && eqArr(a.bounds, b.bounds, fn(u, v) => u == v) }
+
+fn eqPattern(a: Pattern, b: Pattern) -> Bool / {} {
+  match (a, b) {
+    (PatWild, PatWild) | (PatLitUnit, PatLitUnit) => true,
+    (PatVar(x), PatVar(y)) | (PatLitStr(x), PatLitStr(y)) => x == y,
+    (PatLitInt(x), PatLitInt(y)) => x == y,
+    (PatLitBool(x), PatLitBool(y)) => x == y,
+    (PatRecord(fx, ox), PatRecord(fy, oy)) => ox == oy && eqArr(fx, fy, fn(u, v) => u.label == v.label && eqPattern(u.pat, v.pat)),
+    (PatNominalRec(ex, nx, fx, ox), PatNominalRec(ey, ny, fy, oy)) =>
+    eqOpt(ex, ey, fn(u, v) => u == v) && nx == ny && ox == oy && eqArr(fx, fy, fn(u, v) => u.label == v.label && eqPattern(u.pat, v.pat)),
+    (PatTag(tx, px), PatTag(ty, py)) => tx == ty && eqOpt(px, py, eqPattern),
+    (PatCtor(ex, cx, px), PatCtor(ey, cy, py)) => eqOpt(ex, ey, fn(u, v) => u == v) && cx == cy && eqArr(px, py, eqPattern),
+    (PatOr(ax, bx), PatOr(ay, by)) => eqPattern(ax, ay) && eqPattern(bx, by),
+    _ => false
+  }
+}
+
+fn stripSpanExpr(e: Expr) -> Expr / {} {
+  match e { ESpan(_, inner) => stripSpanExpr(inner), other => other }
+}
+
+fn eqHandlerClause(a: HandlerClause, b: HandlerClause) -> Bool / {} {
+  match (a, b) {
+    (HClause(ex, ox, px, bx), HClause(ey, oy, py, by)) => ex == ey && ox == oy && eqArr(px, py, fn(u, v) => u == v) && eqExprNoSpan(bx, by)
+  }
+}
+
+fn eqExprNoSpan(rawA: Expr, rawB: Expr) -> Bool / {} {
+  match (stripSpanExpr(rawA), stripSpanExpr(rawB)) {
+    (ELitUnit, ELitUnit) => true,
+    (ELitInt(x), ELitInt(y)) => x == y,
+    (ELitInt64(x), ELitInt64(y)) | (ELitFloat(x), ELitFloat(y)) | (ELitStr(x), ELitStr(y)) | (EVar(x), EVar(y)) => x == y,
+    (ELitBool(x), ELitBool(y)) => x == y,
+    (ETemplate(hx, px), ETemplate(hy, py)) => hx == hy && eqArr(px, py, fn(u, v) => u.suffix == v.suffix && eqExprNoSpan(u.expr, v.expr)),
+    (EUnaryNeg(x), EUnaryNeg(y)) | (EUnaryNot(x), EUnaryNot(y)) | (EResume(x), EResume(y)) => eqExprNoSpan(x, y),
+    (EBinOp(ox, lx, rx), EBinOp(oy, ly, ry)) => eqBinOp(ox, oy) && eqExprNoSpan(lx, ly) && eqExprNoSpan(rx, ry),
+    (ELetIn(nx, tx, vx, bx), ELetIn(ny, ty, vy, by)) | (ELetMut(nx, tx, vx, bx), ELetMut(ny, ty, vy, by)) =>
+    nx == ny && eqOpt(tx, ty, eqTyExpr) && eqExprNoSpan(vx, vy) && eqExprNoSpan(bx, by),
+    (EAssign(nx, vx), EAssign(ny, vy)) => nx == ny && eqExprNoSpan(vx, vy),
+    (EIf(cx, tx, ex), EIf(cy, ty, ey)) => eqExprNoSpan(cx, cy) && eqExprNoSpan(tx, ty) && eqExprNoSpan(ex, ey),
+    (ELam(px, bx), ELam(py, by)) => eqArr(px, py, eqParamAnn) && eqExprNoSpan(bx, by),
+    (EApp(fx, ax), EApp(fy, ay)) => eqExprNoSpan(fx, fy) && eqArr(ax, ay, eqExprNoSpan),
+    (EArrLit(ax), EArrLit(ay)) => eqArr(ax, ay, eqExprNoSpan),
+    (EArrIndex(ax, ix), EArrIndex(ay, iy)) => eqExprNoSpan(ax, ay) && eqExprNoSpan(ix, iy),
+    (ERecLit(fx), ERecLit(fy)) => eqArr(fx, fy, fn(u, v) => u.label == v.label && eqExprNoSpan(u.expr, v.expr)),
+    (ENominalRec(bx, nx, fx), ENominalRec(by, ny, fy)) =>
+    eqOpt(bx, by, eqExprNoSpan) && nx == ny && eqArr(fx, fy, fn(u, v) => u.label == v.label && eqExprNoSpan(u.expr, v.expr)),
+    (ERecUpdate(bx, fx), ERecUpdate(by, fy)) =>
+    eqExprNoSpan(bx, by) && eqArr(fx, fy, fn(u, v) => u.label == v.label && eqExprNoSpan(u.expr, v.expr)),
+    (EField(rx, lx), EField(ry, ly)) => lx == ly && eqExprNoSpan(rx, ry),
+    (EMethodCall(rx, mx, ax), EMethodCall(ry, my, ay)) => mx == my && eqExprNoSpan(rx, ry) && eqArr(ax, ay, eqExprNoSpan),
+    (EQualVar(qx, nx), EQualVar(qy, ny)) => qx == qy && nx == ny,
+    (ETag(tx, px), ETag(ty, py)) => tx == ty && eqOpt(px, py, eqExprNoSpan),
+    (ECtor(ex, cx, ax), ECtor(ey, cy, ay)) => eqOpt(ex, ey, fn(u, v) => u == v) && cx == cy && eqArr(ax, ay, eqExprNoSpan),
+    (EMatch(sx, ax), EMatch(sy, ay)) => eqExprNoSpan(sx, sy) && eqArr(ax, ay, fn(u, v) =>
+      eqPattern(u.pat, v.pat) && eqOpt(u.guard, v.guard, eqExprNoSpan) && eqExprNoSpan(u.body, v.body)),
+    (EPerform(ex, ox, ax), EPerform(ey, oy, ay)) => ex == ey && ox == oy && eqArr(ax, ay, eqExprNoSpan),
+    (EHandle(bx, cx), EHandle(by, cy)) => eqExprNoSpan(bx, by) && eqArr(cx, cy, eqHandlerClause),
+    (EMask(mx, bx), EMask(my, by)) => eqArr(mx, my, eqEffItem) && eqExprNoSpan(bx, by),
+    _ => false
+  }
+}
+
+fn eqFnDeclNoSpan(a: FnDecl, b: FnDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.name == b.name && eqArr(a.tyParams, b.tyParams, eqTyParamBound) &&
+  eqArr(a.params, b.params, eqParamAnn) && eqOpt(a.retTy, b.retTy, eqTyExpr) &&
+  eqEffRow(a.effRow, b.effRow) && eqExprNoSpan(a.body, b.body)
+}
+
+fn eqEnumDeclNoSpan(a: EnumDecl, b: EnumDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.name == b.name && eqArr(a.params, b.params, fn(u, v) => u == v) && a.shape == b.shape &&
+  eqArr(a.recordFields, b.recordFields, fn(u, v) => u == v) &&
+  eqArr(a.ctors, b.ctors, fn(u, v) => u.name == v.name && eqArr(u.fields, v.fields, eqTyExpr))
+}
+
+fn eqEffectDeclNoSpan(a: EffectDecl, b: EffectDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.name == b.name && eqArr(a.params, b.params, fn(u, v) => u == v) &&
+  eqArr(a.ops, b.ops, fn(u, v) => u.name == v.name && eqArr(u.params, v.params, eqParamAnn) && eqOpt(u.retTy, v.retTy, eqTyExpr))
+}
+
+fn eqTypeAliasNoSpan(a: TypeAliasDecl, b: TypeAliasDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.name == b.name && eqArr(a.params, b.params, fn(u, v) => u == v) && eqTyExpr(a.body, b.body)
+}
+
+fn eqTraitDeclNoSpan(a: TraitDecl, b: TraitDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.name == b.name && a.param == b.param && eqArr(a.methods, b.methods, fn(u, v) =>
+    u.name == v.name && eqArr(u.tyParams, v.tyParams, eqTyParamBound) &&
+    eqArr(u.params, v.params, eqParamAnn) && eqTyExpr(u.retTy, v.retTy) && eqEffRow(u.effRow, v.effRow))
+}
+
+fn eqImplDeclNoSpan(a: ImplDecl, b: ImplDecl) -> Bool / {} {
+  a.isPub == b.isPub && eqArr(a.tyParams, b.tyParams, eqTyParamBound) && eqOpt(a.traitOpt, b.traitOpt, fn(u, v) => u == v) &&
+  eqTyExpr(a.targetTy, b.targetTy) && eqArr(a.methods, b.methods, eqFnDeclNoSpan)
+}
+
+fn eqImportDeclNoSpan(a: ImportDecl, b: ImportDecl) -> Bool / {} {
+  a.isPub == b.isPub && a.isWildcardLegacy == b.isWildcardLegacy && a.fromSpec == b.fromSpec &&
+  eqArr(a.items, b.items, fn(u, v) => u.remote == v.remote && u.local == v.local && u.allCtors == v.allCtors && eqArr(u.ctors, v.ctors, fn(x, y) => x == y))
+}
+
+fn eqProgramNoSpan(a: Program, b: Program) -> Bool / {} {
+  eqOpt(a.worldOpt, b.worldOpt, fn(u, v) => u.spec == v.spec) && eqArr(a.importDecls, b.importDecls, eqImportDeclNoSpan) &&
+  eqArr(a.imports, b.imports, fn(u, v) => u == v) && eqArr(a.typeAliases, b.typeAliases, eqTypeAliasNoSpan) &&
+  eqArr(a.enums, b.enums, eqEnumDeclNoSpan) && eqArr(a.effects, b.effects, eqEffectDeclNoSpan) &&
+  eqArr(a.traits, b.traits, eqTraitDeclNoSpan) && eqArr(a.impls, b.impls, eqImplDeclNoSpan) &&
+  eqArr(a.fns, b.fns, eqFnDeclNoSpan)
+}
+
+fn tryParseProgram(src: String) -> Opt<Program> / {} {
+  handle { Some(parseProgramAt("t.rowa", src)) } with { Diag.raise(_) => None }
+}
+
+fn checkFmtRoundtrip(src: String) -> Bool / {} {
+  match (tryParseProgram(src), formatRowaSource("t.rowa", src)) {
+    (Some(p0), Ok(s1)) => {
+      if s1 == src { eqProgramNoSpan(p0, p0) } else {
+        match (formatRowaSource("t.rowa", s1), tryParseProgram(s1)) {
+          (Ok(s2), Some(p1)) => s1 == s2 && eqProgramNoSpan(p0, p1),
+          _ => false
+        }
+      }
+    },
+    _ => false
+  }
+}
+
+// --- Recursive Expression & Declaration Grammar ---
+
+pub type FmtOp [MSub | MAdd | MMul | MShl | MShrS | MShrU | MLt | MLe | MGt | MEq | MAnd | MOr | MConcat]
+pub type FmtTy [MTInt | MTNestedGen | MTTuple | MTRec(Bool) | MTVariant(Bool) | MTArrow(Bool) | MTRank2]
+pub type FmtPat [PTagTuple(Bool) | PTagOr | PRecOpen(Bool) | PCtorNeg(Bool)]
+
+pub type FmtExpr [
+  MEVar(Bool) |
+  MEInt(Bool, Int) |
+  MEBool(Bool) |
+  METag(Bool, FmtExpr) |
+  MEUnary(Bool, Bool, FmtExpr) |
+  MEBin(FmtOp, Bool, FmtExpr, FmtExpr) |
+  MEIf(FmtExpr, FmtExpr, FmtExpr) |
+  MELam(FmtTy, Bool, FmtExpr) |
+  MEMatch(FmtExpr, FmtPat, FmtExpr, FmtExpr) |
+  MERecUpd(FmtExpr, FmtExpr) |
+  MEHandle(FmtExpr, FmtExpr)
+]
+
+pub type FmtProg [MPFn(Bool, FmtTy, Bool, FmtExpr, Bool)]
+
+fn renderOp(op: FmtOp) -> String / {} {
+  match op {
+    MSub => "-", MAdd => "+", MMul => "*", MShl => "<<", MShrS => ">>", MShrU => ">>>",
+    MLt => "<", MLe => "<=", MGt => ">", MEq => "==", MAnd => "&&", MOr => "||", MConcat => "++"
+  }
+}
+
+fn renderTy(messy: Bool, ty: FmtTy) -> String / {} {
+  match ty {
+    MTInt => "Int",
+    MTNestedGen => if messy { "Array < Opt < Int > >" } else { "Array<Opt<Int>>" },
+    MTTuple => if messy { "( Int , Bool )" } else { "(Int, Bool)" },
+    MTRec(open) => if open { "{ x: Int | r }" } else { "{ x: Int, y: Bool }" },
+    MTVariant(open) => if open { "[#a(Int) | #b | r]" } else { "[#a(Int) | #b]" },
+    MTArrow(open) => if open { "(Int) -> Bool / { E | r }" } else { "(Int) -> Bool / {}" },
+    MTRank2 => "<h>(Int) -> Int / {}"
+  }
+}
+
+fn renderPat(p: FmtPat) -> String / {} {
+  match p {
+    PTagTuple(b) => if b { "#a((u, true))" } else { "#b" },
+    PTagOr => "#a(0) | #a(-1)",
+    PRecOpen(open) => if open { "{ x: u, .. }" } else { "{ x: u, y: _ }" },
+    PCtorNeg(neg) => if neg { "Some(-1)" } else { "None" }
+  }
+}
+
+fn renderLeaf(messy: Bool, e: FmtExpr) -> String / {} {
+  match e {
+    MEVar(useY) => if useY { "y" } else { "x" },
+    MEInt(neg, k) => {
+      let mag = (if k < 0 { 0 - k } else { k }) % 8
+      if neg { if messy { "- " ++ (mag + 1).display() } else { "-" ++ (mag + 1).display() } } else { mag.display() }
+    },
+    MEBool(b) => if b { "true" } else { "false" },
+    _ => "x"
+  }
+}
+
+fn renderExpr(fuel: Int, messy: Bool, e: FmtExpr) -> String / {} {
+  if fuel <= 0 {
+    renderLeaf(messy, e)
+  } else {
+    let sp = if messy { "  " } else { " " }
+    match e {
+      MEVar(_) | MEInt(_, _) | MEBool(_) => renderLeaf(messy, e),
+      METag(hasPay, pay) => if hasPay { (if messy { "#a (" } else { "#a(" }) ++ renderExpr(fuel - 1, messy, pay) ++ ")" } else { "#b" },
+      MEUnary(isNot, paren, inner) => {
+        let op = if isNot { if messy { "! " } else { "!" } } else { if messy { "- " } else { "-" } }
+        let s = renderExpr(fuel - 1, messy, inner)
+        if paren { op ++ "(" ++ s ++ ")" } else { op ++ s }
+      },
+      MEBin(op, paren, lhs, rhs) => {
+        let body = renderExpr(fuel - 1, messy, lhs) ++ sp ++ renderOp(op) ++ sp ++ renderExpr(fuel - 1, messy, rhs)
+        if paren { "(" ++ body ++ ")" } else { body }
+      },
+      MEIf(c, t, f) =>
+      "if " ++ renderExpr(fuel - 1, messy, c) ++ " {\n  " ++ renderExpr(fuel - 1, messy, t) ++ "\n} else {\n  " ++ renderExpr(fuel - 1, messy, f) ++ "\n}",
+      MELam(ty, arrow, body) => if arrow {
+        "fn(x: " ++ renderTy(messy, ty) ++ ") => " ++ renderExpr(fuel - 1, messy, body)
+      } else {
+        "fn(x: " ++ renderTy(messy, ty) ++ ") {\n  " ++ renderExpr(fuel - 1, messy, body) ++ "\n}"
+      },
+      MEMatch(scrut, pat, a1, a2) =>
+      "match " ++ renderExpr(fuel - 1, messy, scrut) ++ " {\n  " ++ renderPat(pat) ++ " => " ++
+      renderExpr(fuel - 1, messy, a1) ++ ",\n  _ => " ++ renderExpr(fuel - 1, messy, a2) ++ "\n}",
+      MERecUpd(base, val) => {
+        let dots = if messy { "... " } else { "..." }
+        "{" ++ sp ++ dots ++ renderExpr(fuel - 1, messy, base) ++ ", x:" ++ sp ++ renderExpr(fuel - 1, messy, val) ++ " }"
+      },
+      MEHandle(body, res) =>
+      "handle {\n  " ++ renderExpr(fuel - 1, messy, body) ++ "\n} with {\n  E.op(k) => resume(" ++ renderExpr(fuel - 1, messy, res) ++ ")\n}"
+    }
+  }
+}
+
+fn renderProg(p: FmtProg) -> String / {} {
+  match p {
+    MPFn(isPub, ty, openEff, body, messy) => {
+      let pubKw = if isPub { "pub " } else { "" }
+      let eff = if openEff { " / { E | r }" } else { " / {}" }
+      let pad = if messy { "// comment  \n\n  " } else { "" }
+      let cmt = if messy { "  /* body */\n" } else { "" }
+      pad ++ pubKw ++ "fn f<a>(x: " ++ renderTy(messy, ty) ++ ", y: Bool) -> Int" ++ eff ++ " {\n" ++ cmt ++
+      "  " ++ renderExpr(2, messy, body) ++ "\n}\n"
+    }
+  }
+}
+
+pub fn law_fmt_idempotent_and_ast_preserving(prog: FmtProg) -> Bool / {} {
+  checkFmtRoundtrip(renderProg(prog))
+}

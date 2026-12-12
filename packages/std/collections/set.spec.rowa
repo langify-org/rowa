@@ -1,0 +1,272 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+import { runSt, refNew, refGet, refSet } from "../control/st.rowa"
+
+// packages/std/collections/set.spec.rowa — Self-evident reference model of `Set<k>` (set.rowa).
+// A set is an `Array<k>` kept strictly sorted and deduplicated by `Ord`; every operation is a linear scan.
+
+pub type Set<k>(Array<k>)
+
+// The Rank-2 transient builder is just a mutable cell holding a persistent reference set.
+pub type SetBuilder<h, k>(Ref<h, Set<k>>)
+
+fn containsKey<k: Ord>(s: Set<k>, item: k) -> Bool {
+  s.0.any(fn(x) => x.cmp(item) == 0)
+}
+
+fn insertKey<k: Ord>(s: Set<k>, item: k) -> Set<k> {
+  let lt = s.0.filter(fn(x) => x.cmp(item) < 0)
+  let gt = s.0.filter(fn(x) => x.cmp(item) > 0)
+  Set(lt.push(item).concat(gt))
+}
+
+fn withoutKey<k: Ord>(s: Set<k>, item: k) -> Set<k> {
+  Set(s.0.filter(fn(x) => x.cmp(item) != 0))
+}
+
+pub impl<h, k> SetBuilder<h, k> {
+  pub fn isEmpty(self) -> Bool / { St<h> | e } {
+    refGet(self.0).0.isEmpty()
+  }
+
+  pub fn size(self) -> Int / { St<h> | e } {
+    refGet(self.0).0.len()
+  }
+
+  pub fn has<k: Ord>(self, item: k) -> Bool / { St<h> | e } {
+    containsKey(refGet(self.0), item)
+  }
+
+  pub fn add<k: Ord>(self, item: k) -> Unit / { St<h> | e } {
+    refSet(self.0, insertKey(refGet(self.0), item))
+  }
+
+  pub fn remove<k: Ord>(self, item: k) -> Unit / { St<h> | e } {
+    refSet(self.0, withoutKey(refGet(self.0), item))
+  }
+}
+
+pub impl<k> Set<k> {
+  pub fn empty() -> Set<k> {
+    Set([])
+  }
+
+  pub fn build(f: <h>(SetBuilder<h, k>) -> Unit / { St<h> | e }) -> Set<k> / { e } {
+    runSt(fn() => {
+        let cell = refNew(Set([]))
+        f(SetBuilder(cell))
+        refGet(cell)
+    })
+  }
+
+  pub fn edit(self, f: <h>(SetBuilder<h, k>) -> Unit / { St<h> | e }) -> Set<k> / { e } {
+    runSt(fn() => {
+        let cell = refNew(self)
+        f(SetBuilder(cell))
+        refGet(cell)
+    })
+  }
+
+  pub fn fromArray<k: Ord>(xs: Array<k>) -> Set<k> {
+    xs.fold(Set([]), fn(s, x) => insertKey(s, x))
+  }
+
+  pub fn isEmpty(self) -> Bool {
+    self.0.isEmpty()
+  }
+
+  pub fn size(self) -> Int {
+    self.0.len()
+  }
+
+  pub fn has<k: Ord>(self, item: k) -> Bool {
+    containsKey(self, item)
+  }
+
+  pub fn add<k: Ord>(self, item: k) -> Set<k> {
+    insertKey(self, item)
+  }
+
+  pub fn remove<k: Ord>(self, item: k) -> Set<k> {
+    withoutKey(self, item)
+  }
+
+  pub fn union<k: Ord>(self, other: Set<k>) -> Set<k> {
+    if self.0.len() >= other.0.len() {
+      other.0.fold(self, fn(s, x) => insertKey(s, x))
+    } else {
+      self.0.fold(other, fn(s, x) => insertKey(s, x))
+    }
+  }
+
+  pub fn intersect<k: Ord>(self, other: Set<k>) -> Set<k> {
+    Set(self.0.filter(fn(x) => containsKey(other, x)))
+  }
+
+  pub fn diff<k: Ord>(self, other: Set<k>) -> Set<k> {
+    Set(self.0.filter(fn(x) => !containsKey(other, x)))
+  }
+
+  pub fn isSubset<k: Ord>(self, other: Set<k>) -> Bool {
+    self.0.all(fn(x) => containsKey(other, x))
+  }
+
+  pub fn isDisjoint<k: Ord>(self, other: Set<k>) -> Bool {
+    !self.0.any(fn(x) => containsKey(other, x))
+  }
+
+  pub fn toArray(self) -> Array<k> {
+    self.0
+  }
+
+  pub fn fold(self, init, f) {
+    self.0.fold(init, f)
+  }
+
+  pub fn each(self, f) -> Unit {
+    self.0.each(f)
+  }
+}
+
+pub impl<k: Eq> Eq for Set<k> {
+  fn eq(self, other: Set<k>) -> Bool {
+    self.0 == other.0
+  }
+}
+
+pub impl<k: Ord> Ord for Set<k> {
+  fn cmp(self, other: Set<k>) -> Int {
+    self.0.cmp(other.0)
+  }
+}
+
+// --- Laws: Rank-2 CoW transients (`Set.build` / `s.edit`) & set-algebra invariants ---
+// Keys in transient laws are folded into `0..7` so insertions, deletions, and AVL rotations collide constantly.
+
+pub type alias SetOp = [#add(Int) | #del(Int)]
+
+fn opKey(k: Int) -> Int {
+  k & 7
+}
+
+fn algKey(k: Int) -> Int {
+  k & 15
+}
+
+fn applySetOp(s: Set<Int>, op: SetOp) -> Set<Int> {
+  match op {
+    #add(k) => s.add(opKey(k)),
+    #del(k) => s.remove(opKey(k))
+  }
+}
+
+fn persistentSetOf(ops: Array<SetOp>) -> Set<Int> {
+  ops.fold(Set.empty(), applySetOp)
+}
+
+fn isStrictlySorted(xs: Array<Int>) -> Bool {
+  let n = xs.len()
+  loop(1, fn(i) => {
+      if i >= n {
+        Done(true)
+      } else if xs[i - 1] >= xs[i] {
+        Done(false)
+      } else {
+        Next(i + 1)
+      }
+  })
+}
+
+fn sameSet(x: Set<Int>, y: Set<Int>) -> Bool {
+  x.size() == y.size() && x.toArray() == y.toArray() && x == y
+}
+
+// `Set.build` replaying `ops` on a transient equals folding the persistent `add` / `remove`.
+pub fn law_set_build_matches_add(ops: Array<SetOp>) -> Bool / {} {
+  let built = Set.build(fn(b) => {
+      ops.each(fn(op) => match op {
+          #add(k) => b.add(opKey(k)),
+          #del(k) => b.remove(opKey(k))
+      })
+  })
+  isStrictlySorted(built.toArray()) && sameSet(built, persistentSetOf(ops))
+}
+
+// Transient reads (`isEmpty` / `size` / `has`) agree with the persistent set after every single step.
+pub fn law_set_builder_reads_match(ops: Array<SetOp>) -> Bool / {} {
+  let mut ok = true
+  let mut shadow: Set<Int> = Set.empty()
+  let _ = Set.build(fn(b) => {
+      if !b.isEmpty() || b.size() != 0 {
+        ok = false
+      } else { () }
+      ops.each(fn(op) => {
+          match op {
+            #add(k) => b.add(opKey(k)),
+            #del(k) => b.remove(opKey(k))
+          }
+          shadow = applySetOp(shadow, op)
+          let probe = match op { #add(k) => opKey(k), #del(k) => opKey(k) }
+          if b.isEmpty() != shadow.isEmpty() || b.size() != shadow.size() || b.has(probe) != shadow.has(probe) || b.has((probe + 3) & 7) != shadow.has((probe + 3) & 7) {
+            ok = false
+          } else { () }
+      })
+  })
+  ok
+}
+
+// `s.edit` equals the persistent fold of `base ++ ops`, and pre-`edit` sets / shared subtrees stay uncorrupted (CoW).
+pub fn law_set_edit_preserves_original(base: Array<SetOp>, ops: Array<SetOp>) -> Bool / {} {
+  let orig = persistentSetOf(base)
+  let before = orig.toArray()
+  let sibling = orig.add(3)
+  let edited = orig.edit(fn(b) => {
+      ops.each(fn(op) => match op {
+          #add(k) => b.add(opKey(k)),
+          #del(k) => b.remove(opKey(k))
+      })
+  })
+  let toggled = orig.edit(fn(b) => {
+      if b.has(5) { b.remove(5) } else { b.add(5) }
+  })
+  let expToggled = if orig.has(5) { orig.remove(5) } else { orig.add(5) }
+  sameSet(edited, persistentSetOf(base.concat(ops))) &&
+  sameSet(toggled, expToggled) &&
+  sameSet(orig, persistentSetOf(base)) &&
+  orig.toArray() == before &&
+  sibling.has(3) &&
+  sameSet(sibling, orig.add(3))
+}
+
+// Boolean algebra (`union`, `intersect`, `diff`, `isSubset`, `isDisjoint`) and `Ord` total-order laws.
+pub fn law_set_algebra_and_ord(xs: Array<Int>, ys: Array<Int>, zs: Array<Int>) -> Bool / {} {
+  let a = Set.fromArray(xs.map(algKey))
+  let b = Set.fromArray(ys.map(algKey))
+  let c = Set.fromArray(zs.map(algKey))
+  let u = a.union(b)
+  let inter = a.intersect(b)
+  let d = a.diff(b)
+  let sortedOk = isStrictlySorted(a.toArray()) && isStrictlySorted(u.toArray()) && isStrictlySorted(inter.toArray()) && isStrictlySorted(d.toArray()) && a.fold([], fn(acc, k) => acc.push(k)) == a.toArray()
+  let cardOk =
+  u.size() + inter.size() == a.size() + b.size() &&
+  d.size() + inter.size() == a.size()
+  let algOk =
+  d.isDisjoint(b) &&
+  b.isDisjoint(d) &&
+  d.union(inter) == a &&
+  inter.isSubset(a) &&
+  inter.isSubset(b) &&
+  a.isSubset(u) &&
+  b.isSubset(u) &&
+  u == b.union(a) &&
+  inter == b.intersect(a) &&
+  (a == b) == (a.isSubset(b) && b.isSubset(a)) &&
+  a.intersect(b.union(c)) == a.intersect(b).union(a.intersect(c))
+  let ordTrans = if a.cmp(b) <= 0 && b.cmp(c) <= 0 { a.cmp(c) <= 0 } else { true }
+  let ordOk =
+  (a.cmp(b) == 0) == (a == b) &&
+  (a.cmp(b) < 0) == (b.cmp(a) > 0) &&
+  (a.cmp(b) < 0) == (a.toArray().cmp(b.toArray()) < 0) &&
+  ordTrans
+  sortedOk && cardOk && algOk && ordOk
+}

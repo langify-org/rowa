@@ -1,0 +1,367 @@
+import { Opt(..), runSt, refNew, Map } from "std"
+import { emptySpan, Diag } from "../diag.rowa"
+import { Ty(..), Row(..), TImplInfo, flattenRow, collectVarsTy, substVarsTy } from "../infer/types.rowa"
+import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..), CoreFnDecl, CoreProgram, tyKey, rowKey } from "./ir.rowa"
+import { matchTargetTyVars, specializeCoreBody, stripSlackRowVarsCore, insertScopedMasksCore, eraseRank2ForCodegen } from "./lower.rowa"
+
+// packages/rowac/core/lower.spec.rowa — Universal specification for `packages/rowac/core/lower.rowa` (Layer 4).
+// 1. Polymorphic specialization (`matchTargetTyVars`, `specializeCoreBody`):
+//    unification roundtrip on `PolyTy` and structural `Eq` specialization soundness on `PolyValExpr`.
+// 2. Lexical-effect lowering (`stripSlackRowVarsCore` -> `insertScopedMasksCore` -> `eraseRank2ForCodegen`):
+//    slack-row & Rank-2 elimination, pass idempotence, and equivalence between dynamic `CMask`-shifted Core
+//    evaluation and the textbook lexical-handler big-step oracle `evalLex` over arbitrary `LexExpr` trees.
+
+// --- Minimal Core IR Evaluator (Dynamic `CMask`-Shifted Semantics) ---
+
+type CVal [CVInt(Int) | CVBool(Bool) | CVRec(Array<{ label: String, val: CVal }>) | CVVariant(String, CVal) | CVTopFn(String) | CVClos(Array<String>, CoreExpr, Array<{ name: String, val: CVal }>)]
+
+type COut [CODone(CVal) | COPerform(String, Int, (CVal) -> COut / {}) | COErr]
+
+type alias CEnv = { locals: Array<{ name: String, val: CVal }>, resumeOpt: Opt<(CVal) -> COut / {}> }
+
+fn cvalEq(fuel: Int, a: CVal, b: CVal) -> Bool / {} {
+  match (fuel <= 0, a, b) {
+    (false, CVInt(x), CVInt(y)) => x == y,
+    (false, CVBool(x), CVBool(y)) => x == y,
+    (false, CVVariant(t1, p1), CVVariant(t2, p2)) => t1 == t2 && cvalEq(fuel - 1, p1, p2),
+    (false, CVRec(fs1), CVRec(fs2)) => fs1.len() == fs2.len() && fs1.all(fn(f1) => match fs2.find(fn(f2) => f2.label == f1.label) { Some(f2) => cvalEq(fuel - 1, f1.val, f2.val), None => false }),
+    _ => false
+  }
+}
+
+fn bindOut(m: COut, k: (CVal) -> COut / {}) -> COut / {} {
+  match m { CODone(v) => k(v), COErr => COErr, COPerform(ef, d, k0) => COPerform(ef, d, fn(r) => bindOut(k0(r), k)) }
+}
+
+fn maskOut(masked: String, m: COut) -> COut / {} {
+  match m { CODone(v) => CODone(v), COErr => COErr, COPerform(ef, d, k0) => COPerform(ef, if ef == masked { d + 1 } else { d }, fn(r) => maskOut(masked, k0(r))) }
+}
+
+fn evalArgs(fuel: Int, p: CoreProgram, env: CEnv, es: Array<CoreExpr>, i: Int, acc: Array<CVal>, k: (Array<CVal>) -> COut / {}) -> COut / {} {
+  if i >= es.len() { k(acc) } else { bindOut(evalCore(fuel - 1, p, env, es[i]), fn(v) => evalArgs(fuel - 1, p, env, es, i + 1, acc.push(v), k)) }
+}
+
+fn runHandler(fuel: Int, p: CoreProgram, env: CEnv, efs: Array<String>, cs: Array<CoreClause>, inner: COut) -> COut / {} {
+  match (fuel <= 0, inner) {
+    (true, _) | (_, COErr) => COErr,
+    (false, CODone(v)) => CODone(v),
+    (false, COPerform(ef, d, k0)) => {
+      let cnt = efs.fold(0, fn(n, x) => if x == ef { n + 1 } else { n })
+      if cnt == 0 || d >= cnt {
+        COPerform(ef, d - cnt, fn(r) => runHandler(fuel - 1, p, env, efs, cs, k0(r)))
+      } else {
+        match cs.find(fn(cl) => match cl { CClause(ce, _, _, _, _, _, _) => ce == ef }) {
+          Some(CClause(_, _, _, _, _, _, cb)) => evalCore(fuel - 1, p, { locals: env.locals, resumeOpt: Some(fn(rv) => runHandler(fuel - 1, p, env, efs, cs, k0(rv))) }, cb),
+          None => COErr
+        }
+      }
+    }
+  }
+}
+
+fn applyCore(fuel: Int, p: CoreProgram, callee: CVal, args: Array<CVal>) -> COut / {} {
+  match callee {
+    CVClos(ps, body, saved) => if ps.len() != args.len() { COErr } else { evalCore(fuel - 1, p, { locals: ps.mapIdx(fn(i, nm) => { name: nm, val: args[i] }).concat(saved), resumeOpt: None }, body) },
+    CVTopFn(fnName) => {
+      match p.fns.find(fn(f) => f.name == fnName) {
+        Some(d) => if d.params.len() != args.len() { COErr } else { evalCore(fuel - 1, p, { locals: d.params.mapIdx(fn(i, pr) => { name: pr.name, val: args[i] }), resumeOpt: None }, d.body) },
+        None => COErr
+      }
+    },
+    _ => COErr
+  }
+}
+
+fn evalCore(fuel: Int, p: CoreProgram, env: CEnv, expr: CoreExpr) -> COut / {} {
+  if fuel <= 0 { COErr } else {
+    match expr {
+      CLit(CLInt(n)) => CODone(CVInt(n)),
+      CLit(CLBool(b)) => CODone(CVBool(b)),
+      CLit(CLUnit) => CODone(CVInt(0)),
+      CVar(x, _) => match env.locals.find(fn(b) => b.name == x) { Some(b) => CODone(b.val), None => COErr },
+      CTopFn(f, _, _, _) => CODone(CVTopFn(f)),
+      CPrim(op, args, _) => evalArgs(fuel, p, env, args, 0, [], fn(vs) => match (op, vs[0], vs[1]) { (PI32Add, CVInt(a), CVInt(b)) => CODone(CVInt(a + b)), (PI32Sub, CVInt(a), CVInt(b)) => CODone(CVInt(a - b)), (PI32Eq, CVInt(a), CVInt(b)) => CODone(CVBool(a == b)), _ => COErr }),
+      CLet(x, rhs, _, body, _) => bindOut(evalCore(fuel - 1, p, env, rhs), fn(v) => evalCore(fuel - 1, p, { ...env, locals: [{ name: x, val: v }].concat(env.locals) }, body)),
+      CIf(c, tb, eb, _) => bindOut(evalCore(fuel - 1, p, env, c), fn(vc) => match vc { CVBool(true) => evalCore(fuel - 1, p, env, tb), CVBool(false) => evalCore(fuel - 1, p, env, eb), _ => COErr }),
+      CLam(ps, body, _, _) => CODone(CVClos(ps.map(fn(pr) => pr.name), body, env.locals)),
+      CApp(f, args, _, _) => bindOut(evalCore(fuel - 1, p, env, f), fn(vf) => evalArgs(fuel, p, env, args, 0, [], fn(vs) => applyCore(fuel - 1, p, vf, vs))),
+      CRecLit(fs, _) => evalArgs(fuel, p, env, fs.map(fn(f) => f.expr), 0, [], fn(vs) => CODone(CVRec(fs.mapIdx(fn(i, f) => { label: f.label, val: vs[i] })))),
+      CField(tg, lbl, _) => bindOut(evalCore(fuel - 1, p, env, tg), fn(vt) => match vt { CVRec(fs) => match fs.find(fn(f) => f.label == lbl) { Some(f) => CODone(f.val), None => COErr }, _ => COErr }),
+      CVariant(tag, pay, _) => bindOut(evalCore(fuel - 1, p, env, pay), fn(vp) => CODone(CVVariant(tag, vp))),
+      CMatch(scr, arms, _) => {
+        bindOut(evalCore(fuel - 1, p, env, scr), fn(sv) => {
+            match arms.find(fn(a) => match (a.pat, sv) { (CPWild(_), _) => true, (CPVariant(_, t, CPVar(_, _), _), CVVariant(vt, _)) => t == vt, _ => false }) {
+              None => COErr,
+              Some(a) => {
+                let ex = match (a.pat, sv) { (CPVariant(_, _, CPVar(x, _), _), CVVariant(_, vp)) => [{ name: x, val: vp }], _ => [] }
+                evalCore(fuel - 1, p, { ...env, locals: ex.concat(env.locals) }, a.body)
+              }
+            }
+        })
+      },
+      CPerform(ef, _, _, _) => COPerform(ef, 0, fn(r) => CODone(r)),
+      CHandle(efs, body, cs, _, _) => runHandler(fuel - 1, p, env, efs, cs, evalCore(fuel - 1, p, { ...env, resumeOpt: None }, body)),
+      CResume(arg, _) => match env.resumeOpt { Some(rk) => bindOut(evalCore(fuel - 1, p, env, arg), rk), None => COErr },
+      CMask(ef, body, _) => maskOut(ef, evalCore(fuel - 1, p, env, body)),
+      CTyLam(_, body, _) | CTyApp(body, _, _) => evalCore(fuel - 1, p, env, body),
+      _ => COErr
+    }
+  }
+}
+
+fn evalMain(prog: CoreProgram, args: Array<CVal>) -> Opt<CVal> / {} { match applyCore(120, prog, CVTopFn("main"), args) { CODone(v) => Some(v), _ => None } }
+
+// --- Core Construction & Structural Invariant Helpers ---
+
+fn mkFn(name: String, rowVars: Array<Int>, params: Array<{ name: String, ty: Ty }>, retTy: Ty, effRow: Row, body: CoreExpr) -> CoreFnDecl / {} {
+  { isPub: true, name: name, tyVars: [], rowVars: rowVars, constraints: [], params: params, retTy: retTy, effRow: effRow, body: body, filePath: "spec.rowa", src: "", span: emptySpan() }
+}
+
+fn tyNoForall(t: Ty) -> Bool / {} {
+  match t {
+    TForall(_, _, _, _) => false,
+    TArray(e) => tyNoForall(e),
+    TRef(h, i) => tyNoForall(h) && tyNoForall(i),
+    TEnum(_, as) => as.all(tyNoForall),
+    TArrow(ps, r, ef) => ps.all(tyNoForall) && tyNoForall(r) && rowNoForall(ef),
+    TRecord(r) | TVariant(r) => rowNoForall(r),
+    _ => true
+  }
+}
+
+fn rowNoForall(r: Row) -> Bool / {} {
+  match r { REmpty | RVar(_) => true, RExtend(_, t, tl) => tyNoForall(t) && rowNoForall(tl) }
+}
+
+fn exprOk(noVars: Bool, noTraits: Bool, noRank2: Bool, e: CoreExpr) -> Bool / {} {
+  let go = fn(x: CoreExpr) => exprOk(noVars, noTraits, noRank2, x)
+  let tOk = fn(t: Ty) => {
+    let vs = if noVars { collectVarsTy(t, { tvs: [], rvs: [] }) } else { { tvs: [], rvs: [] } }
+    (!noVars || (!vs.tvs.any(fn(id) => id >= 0) && vs.rvs.len() == 0)) && (!noRank2 || tyNoForall(t))
+  }
+  let rOk = fn(r: Row) => tOk(TRecord(r))
+  match e {
+    CLit(_) => true,
+    CVar(_, t) => tOk(t),
+    CTopFn(_, ts, rs, t) => ts.all(tOk) && rs.all(rOk) && tOk(t),
+    CPrim(_, as, t) | CPerform(_, _, as, t) => tOk(t) && as.all(go),
+    CLet(_, l, vt, r, t) => tOk(vt) && tOk(t) && go(l) && go(r),
+    CIf(c, tb, eb, t) => tOk(t) && go(c) && go(tb) && go(eb),
+    CField(x, _, t) | CVariant(_, x, t) | CResume(x, t) | CMask(_, x, t) => tOk(t) && go(x),
+    CLam(ps, b, ef, t) => ps.all(fn(p) => tOk(p.ty)) && rOk(ef) && tOk(t) && go(b),
+    CApp(f, as, ef, t) => rOk(ef) && tOk(t) && go(f) && as.all(go),
+    CRecLit(fs, t) => tOk(t) && fs.all(fn(f) => go(f.expr)),
+    CMatch(s, arms, t) => tOk(t) && go(s) && arms.all(fn(a) => go(a.body)),
+    CHandle(_, b, cs, ef, t) => rOk(ef) && tOk(t) && go(b) && cs.all(fn(cl) => match cl { CClause(_, _, _, _, _, ort, cb) => tOk(ort) && go(cb) }),
+    CTraitCall(_, _, _, _, _, _, _, _) => !noTraits,
+    CTyLam(_, b, t) => !noRank2 && tOk(t) && go(b),
+    CTyApp(b, ts, t) => !noRank2 && ts.all(tOk) && tOk(t) && go(b),
+    _ => true
+  }
+}
+
+// --- 1. Universal Polymorphic Specialization (`matchTargetTyVars` & `specializeCoreBody`) ---
+
+pub type PolyTy [
+  PTVar(Int) | PTInt | PTBool | PTArr(PolyTy) | PTRef(PolyTy, PolyTy) |
+  PTEnum(Bool, PolyTy, PolyTy) | PTArrow(PolyTy, PolyTy) | PTRec(PolyTy, PolyTy) | PTVarSum(PolyTy, PolyTy)
+]
+
+pub type PolyValExpr [
+  PVBool(Bool) | PVRef | PVEq(Bool, Bool) | PVRecEq(Int, Int, Bool, Bool) |
+  PVVarEq(Bool, Bool, Int, Int) | PVLet(PolyValExpr, PolyValExpr) | PVIf(PolyValExpr, PolyValExpr, PolyValExpr)
+]
+
+fn decodePolyTy(fuel: Int, allowVars: Bool, p: PolyTy) -> Ty / {} {
+  match (fuel <= 0, p) {
+    (_, PTVar(k)) => if allowVars { TVar((k & 3) % 3) } else { TInt },
+    (_, PTBool) => TBool,
+    (true, _) | (_, PTInt) => TInt,
+    (false, PTArr(e)) => TArray(decodePolyTy(fuel - 1, allowVars, e)),
+    (false, PTRef(h, v)) => TRef(decodePolyTy(fuel - 1, allowVars, h), decodePolyTy(fuel - 1, allowVars, v)),
+    (false, PTEnum(tg, a, b)) => TEnum(if tg { "Result" } else { "Pair" }, [decodePolyTy(fuel - 1, allowVars, a), decodePolyTy(fuel - 1, allowVars, b)]),
+    (false, PTArrow(a, b)) => TArrow([decodePolyTy(fuel - 1, allowVars, a)], decodePolyTy(fuel - 1, allowVars, b), REmpty),
+    (false, PTRec(a, b)) => TRecord(RExtend("a", decodePolyTy(fuel - 1, false, a), RExtend("b", decodePolyTy(fuel - 1, false, b), REmpty))),
+    (false, PTVarSum(a, b)) => TVariant(RExtend("l", decodePolyTy(fuel - 1, false, a), RExtend("r", decodePolyTy(fuel - 1, false, b), REmpty)))
+  }
+}
+
+pub fn law_match_target_ty_vars_roundtrip(pat: PolyTy, s0: PolyTy, s1: PolyTy, s2: PolyTy) -> Bool / {} {
+  let patTy = decodePolyTy(3, true, pat)
+  let sigma = Map.empty().set(0, decodePolyTy(2, false, s0)).set(1, decodePolyTy(2, false, s1)).set(2, decodePolyTy(2, false, s2))
+  let concrete = substVarsTy(sigma, Map.empty(), patTy)
+  let matched = matchTargetTyVars(patTy, concrete, Map.empty())
+  tyKey(substVarsTy(matched, Map.empty(), patTy)) == tyKey(concrete)
+}
+
+fn decodeEqTyVal(fuel: Int, p: PolyTy, seed: Int) -> { ty: Ty, val: CVal } / {} {
+  match (fuel <= 0, p) {
+    (_, PTBool) => { ty: TBool, val: CVBool((seed & 1) == 0) },
+    (false, PTRec(a, b)) => {
+      let ra = decodeEqTyVal(fuel - 1, a, seed)
+      let rb = decodeEqTyVal(fuel - 1, b, seed + 5)
+      { ty: TRecord(RExtend("a", ra.ty, RExtend("b", rb.ty, REmpty))), val: CVRec([{ label: "a", val: ra.val }, { label: "b", val: rb.val }]) }
+    },
+    (false, PTVarSum(a, b)) => {
+      let ra = decodeEqTyVal(fuel - 1, a, seed + 1)
+      let rb = decodeEqTyVal(fuel - 1, b, seed + 3)
+      { ty: TVariant(RExtend("l", ra.ty, RExtend("r", rb.ty, REmpty))), val: if (seed & 1) == 0 { CVVariant("l", ra.val) } else { CVVariant("r", rb.val) } }
+    },
+    _ => { ty: TInt, val: CVInt((seed & 15) - 8) }
+  }
+}
+
+fn evalPoly(fuel: Int, sameXY: Bool, bVal: Bool, e: PolyValExpr) -> Bool / {} {
+  if fuel <= 0 { bVal } else {
+    match e {
+      PVBool(k) => k,
+      PVRef => bVal,
+      PVEq(p1, p2) => p1 == p2 || sameXY,
+      PVRecEq(n1, n2, p1, p2) => (n1 & 7) == (n2 & 7) && (p1 == p2 || sameXY),
+      PVVarEq(t1, t2, n1, n2) => if t1 != t2 { false } else if t1 { sameXY } else { (n1 & 7) == (n2 & 7) },
+      PVLet(rhs, body) => evalPoly(fuel - 1, sameXY, evalPoly(fuel - 1, sameXY, bVal, rhs), body),
+      PVIf(c, t, f) => evalPoly(fuel - 1, sameXY, bVal, if evalPoly(fuel - 1, sameXY, bVal, c) { t } else { f })
+    }
+  }
+}
+
+fn lowerPoly(fuel: Int, e: PolyValExpr) -> CoreExpr / {} {
+  let pickXY = fn(p: Bool) => CVar(if p { "x" } else { "y" }, TVar(0))
+  let recT = TRecord(RExtend("k", TInt, RExtend("v", TVar(0), REmpty)))
+  let varT = TVariant(RExtend("l", TVar(0), RExtend("r", TInt, REmpty)))
+  if fuel <= 0 { CVar("b", TBool) } else {
+    match e {
+      PVBool(k) => CLit(CLBool(k)),
+      PVRef => CVar("b", TBool),
+      PVEq(p1, p2) => CTraitCall("Eq", "eq", TVar(0), [], [], [pickXY(p1), pickXY(p2)], RVar(0), TBool),
+      PVRecEq(n1, n2, p1, p2) => {
+        let mkR = fn(n: Int, p: Bool) => CRecLit([{ label: "k", expr: CLit(CLInt(n & 7)) }, { label: "v", expr: pickXY(p) }], recT)
+        CTraitCall("Eq", "eq", recT, [], [], [mkR(n1, p1), mkR(n2, p2)], RVar(0), TBool)
+      },
+      PVVarEq(t1, t2, n1, n2) => {
+        let v1 = if t1 { CVariant("l", CVar("x", TVar(0)), varT) } else { CVariant("r", CLit(CLInt(n1 & 7)), varT) }
+        let v2 = if t2 { CVariant("l", CVar("y", TVar(0)), varT) } else { CVariant("r", CLit(CLInt(n2 & 7)), varT) }
+        CTraitCall("Eq", "eq", varT, [], [], [v1, v2], RVar(0), TBool)
+      },
+      PVLet(rhs, body) => CLet("b", lowerPoly(fuel - 1, rhs), TBool, lowerPoly(fuel - 1, body), TBool),
+      PVIf(c, t, f) => CIf(lowerPoly(fuel - 1, c), lowerPoly(fuel - 1, t), lowerPoly(fuel - 1, f), TBool)
+    }
+  }
+}
+
+pub fn law_specialize_core_body_sound(e: PolyValExpr, tyChoice: PolyTy, s1: Int, s2: Int) -> Bool / {} {
+  let eqI = mkFn("__impl$Eq$Int$eq", [], [{ name: "a", ty: TInt }, { name: "b", ty: TInt }], TBool, REmpty, CPrim(PI32Eq, [CVar("a", TInt), CVar("b", TInt)], TBool))
+  let eqB = mkFn("__impl$Eq$Bool$eq", [], [{ name: "a", ty: TBool }, { name: "b", ty: TBool }], TBool, REmpty, CIf(CVar("a", TBool), CVar("b", TBool), CIf(CVar("b", TBool), CLit(CLBool(false)), CLit(CLBool(true)), TBool), TBool))
+  let mkImp = fn(head: String, target: Ty, fnNm: String) => { isPub: true, originMod: "spec.rowa", traitName: "Eq", headKey: head, tyVars: [], constraints: [], targetTy: target, methods: [{ methodName: "eq", implFnName: fnNm }] }
+  let implMap = Map.empty().set("Eq$Int", mkImp("Int", TInt, "__impl$Eq$Int$eq")).set("Eq$Bool", mkImp("Bool", TBool, "__impl$Eq$Bool$eq"))
+  let d1 = decodeEqTyVal(2, tyChoice, s1)
+  let d2 = decodeEqTyVal(2, tyChoice, s2)
+  let specOpt = handle { runSt(fn() => Some(specializeCoreBody(implMap, refNew(0), Map.empty().set(0, d1.ty), Map.empty().set(0, REmpty), lowerPoly(3, e)))) } with { Diag.raise(_) => None }
+  match specOpt {
+    None => false,
+    Some(spec) => {
+      let mainFn = mkFn("main", [], [{ name: "x", ty: d1.ty }, { name: "y", ty: d1.ty }, { name: "b", ty: TBool }], TBool, REmpty, spec)
+      let prog = { enums: [], effects: [], traits: [], impls: [], fns: [eqI, eqB, mainFn] }
+      let expected = evalPoly(3, cvalEq(8, d1.val, d2.val), false, e)
+      exprOk(true, true, false, spec) && (match evalMain(prog, [d1.val, d2.val, CVBool(false)]) { Some(v) => cvalEq(4, v, CVBool(expected)), None => false })
+    }
+  }
+}
+
+// --- 2. Universal Lexical-Effect Lowering (`stripSlackRowVarsCore` -> `insertScopedMasksCore` -> `eraseRank2ForCodegen`) ---
+
+pub type EffTag [Eff1 | Eff2]
+
+pub type LexExpr [
+  LInt(Int) | LVar | LAdd(LexExpr, LexExpr) | LSub(LexExpr, LexExpr) | LLet(LexExpr, LexExpr) |
+  LPerform(EffTag) | LHandle(EffTag, LexExpr, LexExpr) | LCallCb(LexExpr) | LWithCb(LexExpr, LexExpr) | LRank2(LexExpr, LexExpr)
+]
+
+type alias LexEnv = { e1: () -> Int / {}, e2: () -> Int / {} }
+
+fn smallInt(n: Int) -> Int / {} { (n & 31) - 16 }
+fn effName(t: EffTag) -> String / {} { match t { Eff1 => "E1", Eff2 => "E2" } }
+
+// Textbook lexical-handler big-step oracle: every handler clause and callback captures its static `LexEnv`.
+fn evalLex(fuel: Int, lex: LexEnv, xVal: Int, cb: (Int) -> Int / {}, e: LexExpr) -> Int / {} {
+  if fuel <= 0 { xVal } else {
+    match e {
+      LInt(n) => smallInt(n),
+      LVar => xVal,
+      LAdd(a, b) => evalLex(fuel - 1, lex, xVal, cb, a) + evalLex(fuel - 1, lex, xVal, cb, b),
+      LSub(a, b) => evalLex(fuel - 1, lex, xVal, cb, a) - evalLex(fuel - 1, lex, xVal, cb, b),
+      LLet(rhs, body) => evalLex(fuel - 1, lex, evalLex(fuel - 1, lex, xVal, cb, rhs), cb, body),
+      LPerform(Eff1) => (lex.e1)(),
+      LPerform(Eff2) => (lex.e2)(),
+      LHandle(tag, replyE, body) => {
+        let h = fn() => evalLex(fuel - 1, lex, xVal, cb, replyE)
+        evalLex(fuel - 1, match tag { Eff1 => { ...lex, e1: h }, Eff2 => { ...lex, e2: h } }, xVal, cb, body)
+      },
+      LCallCb(arg) => cb(evalLex(fuel - 1, lex, xVal, cb, arg)),
+      LWithCb(cbBody, scopeBody) => evalLex(fuel - 1, lex, xVal, fn(u) => evalLex(fuel - 1, lex, u, cb, cbBody), scopeBody),
+      LRank2(argE, bodyE) => evalLex(fuel - 1, lex, evalLex(fuel - 1, lex, xVal, cb, argE), cb, bodyE)
+    }
+  }
+}
+
+fn lowerLex(fuel: Int, act: Row, e: LexExpr, fns: Array<CoreFnDecl>) -> { expr: CoreExpr, fns: Array<CoreFnDecl> } / {} {
+  if fuel <= 0 { { expr: CVar("x", TInt), fns: fns } } else {
+    match e {
+      LInt(n) => { expr: CLit(CLInt(smallInt(n))), fns: fns },
+      LVar => { expr: CVar("x", TInt), fns: fns },
+      LAdd(a, b) => { let ra = lowerLex(fuel - 1, act, a, fns); let rb = lowerLex(fuel - 1, act, b, ra.fns); { expr: CPrim(PI32Add, [ra.expr, rb.expr], TInt), fns: rb.fns } },
+      LSub(a, b) => { let ra = lowerLex(fuel - 1, act, a, fns); let rb = lowerLex(fuel - 1, act, b, ra.fns); { expr: CPrim(PI32Sub, [ra.expr, rb.expr], TInt), fns: rb.fns } },
+      LLet(rhs, body) => { let r1 = lowerLex(fuel - 1, act, rhs, fns); let r2 = lowerLex(fuel - 1, act, body, r1.fns); { expr: CLet("x", r1.expr, TInt, r2.expr, TInt), fns: r2.fns } },
+      LPerform(tag) => { expr: CPerform(effName(tag), "ask", [], TInt), fns: fns },
+      LHandle(tag, replyE, body) => {
+        let en = effName(tag)
+        let rRep = lowerLex(fuel - 1, act, replyE, fns)
+        let rBody = lowerLex(fuel - 1, RExtend(en, TUnit, act), body, rRep.fns)
+        { expr: CHandle([en], rBody.expr, [CClause(en, "ask", [], [], [], TInt, CResume(rRep.expr, TInt))], act, TInt), fns: rBody.fns }
+      },
+      LCallCb(arg) => { let ra = lowerLex(fuel - 1, act, arg, fns); { expr: CApp(CVar("cb", TArrow([TInt], TInt, RVar(0))), [ra.expr], act, TInt), fns: ra.fns } },
+      LWithCb(cbBody, scopeBody) => {
+        let rCb = lowerLex(fuel - 1, act, cbBody, fns)
+        let rScope = lowerLex(fuel - 1, RVar(0), scopeBody, rCb.fns)
+        let fnNm = `scope$${rScope.fns.len()}`
+        let scopeFn = mkFn(fnNm, [0, 1], [{ name: "cb", ty: TArrow([TInt], TInt, RVar(0)) }, { name: "x", ty: TInt }], TInt, RVar(0), rScope.expr)
+        let cbLam = CLam([{ name: "x", ty: TInt }], rCb.expr, act, TArrow([TInt], TInt, act))
+        { expr: CApp(CTopFn(fnNm, [], [act, act], TArrow([TArrow([TInt], TInt, act), TInt], TInt, act)), [cbLam, CVar("x", TInt)], act, TInt), fns: rScope.fns.push(scopeFn) }
+      },
+      LRank2(argE, bodyE) => {
+        let rArg = lowerLex(fuel - 1, act, argE, fns)
+        let rBody = lowerLex(fuel - 1, act, bodyE, rArg.fns)
+        let r2Ty = TForall([7], [TVar(7), TInt], TInt, act)
+        let poly = CTyLam([7], CLam([{ name: "_h", ty: TVar(7) }, { name: "x", ty: TInt }], rBody.expr, act, TArrow([TVar(7), TInt], TInt, act)), r2Ty)
+        { expr: CApp(CTopFn("runRank2", [], [act, act], TArrow([r2Ty, TInt], TInt, act)), [poly, rArg.expr], act, TInt), fns: rBody.fns }
+      }
+    }
+  }
+}
+
+pub fn law_lexical_effect_lowering_pipeline(e: LexExpr, outer1: Int, outer2: Int, initX: Int) -> Bool / {} {
+  let o1 = smallInt(outer1)
+  let o2 = smallInt(outer2)
+  let x0 = smallInt(initX)
+  let lex0 = { e1: fn() => o1, e2: fn() => o2 }
+  let expected = evalLex(3, lex0, x0, fn(u) => u + (lex0.e1)(), e)
+
+  let topEff = RExtend("E1", TUnit, RExtend("E2", TUnit, REmpty))
+  let leafSlack = mkFn("leafSlack", [10], [{ name: "x", ty: TInt }], TInt, RExtend("E1", TUnit, RVar(10)), CPrim(PI32Add, [CVar("x", TInt), CPerform("E1", "ask", [], TInt)], TInt))
+  let r2ParamTy = TForall([7], [TVar(7), TInt], TInt, RVar(0))
+  let runRank2 = mkFn("runRank2", [0, 1], [{ name: "poly", ty: r2ParamTy }, { name: "x", ty: TInt }], TInt, RVar(0), CApp(CTyApp(CVar("poly", r2ParamTy), [TRegion(0)], TArrow([TRegion(0), TInt], TInt, RVar(0))), [CLit(CLUnit), CVar("x", TInt)], RVar(0), TInt))
+  let built = lowerLex(3, RVar(0), e, [leafSlack, runRank2])
+  let rootFn = mkFn("root", [0, 1], [{ name: "cb", ty: TArrow([TInt], TInt, RVar(0)) }, { name: "x", ty: TInt }], TInt, RVar(0), built.expr)
+  let rootCall = CApp(CTopFn("root", [], [topEff, topEff], TArrow([TArrow([TInt], TInt, topEff), TInt], TInt, topEff)), [CTopFn("leafSlack", [], [RExtend("E2", TUnit, REmpty)], TArrow([TInt], TInt, topEff)), CLit(CLInt(x0))], topEff, TInt)
+  let hE2 = CHandle(["E2"], rootCall, [CClause("E2", "ask", [], [], [], TInt, CResume(CLit(CLInt(o2)), TInt))], RExtend("E1", TUnit, REmpty), TInt)
+  let hE1 = CHandle(["E1"], hE2, [CClause("E1", "ask", [], [], [], TInt, CResume(CLit(CLInt(o1)), TInt))], REmpty, TInt)
+  let rawProg = { enums: [], effects: [], traits: [], impls: [], fns: built.fns.push(rootFn).push(mkFn("main", [20], [], TInt, RVar(20), hE1)) }
+
+  let lowered = eraseRank2ForCodegen(insertScopedMasksCore(stripSlackRowVarsCore(rawProg)))
+  let again = eraseRank2ForCodegen(insertScopedMasksCore(stripSlackRowVarsCore(lowered)))
+  let slackGone = lowered.fns.all(fn(f) => if f.name == "leafSlack" || f.name == "main" { f.rowVars.len() == 0 && flattenRow(f.effRow).tail.isNone() } else { f.rowVars == [0] })
+  let rank2Gone = lowered.fns.all(fn(f) => f.params.all(fn(p) => tyNoForall(p.ty)) && tyNoForall(f.retTy) && rowNoForall(f.effRow) && exprOk(false, false, true, f.body))
+  let idempotent = lowered.fns.len() == again.fns.len() && lowered.fns.all(fn(f1) => match again.fns.find(fn(f2) => f2.name == f1.name) { Some(f2) => f1.rowVars == f2.rowVars && rowKey(f1.effRow) == rowKey(f2.effRow) && tyKey(f1.retTy) == tyKey(f2.retTy), None => false })
+  let semOk = match (evalMain(lowered, []), evalMain(again, [])) { (Some(v1), Some(v2)) => cvalEq(4, v1, CVInt(expected)) && cvalEq(4, v2, CVInt(expected)), _ => false }
+  slackGone && rank2Gone && idempotent && semOk
+}

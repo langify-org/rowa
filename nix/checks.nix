@@ -272,6 +272,172 @@ let
       ${verifyCoreTarget.coreJson} > "$out"
   '';
 
+  extStdOracleSrc = pkgs.writeTextDir "ext_std_oracle.rowa" ''
+    world "wasi:cli/command@0.3.0"
+
+    import { Result(..), Step(..), loop } from "std"
+    import { getArgs, println } from "std/wasi"
+    import { Run } from "wasi:cli@0.3.0"
+    import { hexEncode, hexDecodeLower } from "std/encoding/hex"
+    import { base64Encode, base64UrlEncode, base64Decode, base64UrlDecode } from "std/encoding/base64"
+    import { sha256Hex } from "std/crypto/sha256"
+    import { hmacSha256 } from "std/crypto/hmac"
+    import { hkdfSha256 } from "std/crypto/hkdf"
+    import { chacha20Poly1305Seal, chacha20Poly1305Open } from "std/crypto/chacha20poly1305"
+
+    fn mustUnhex(s: String) -> Bytes / {} {
+      match hexDecodeLower(s) {
+        Ok(b) => b,
+        Err(_) => Bytes.empty()
+      }
+    }
+
+    fn parseNat(s: String) -> Int / {} {
+      let bs = s.toBytes()
+      let mut acc = 0
+      let mut i = 0
+      loop((), fn(_) => {
+          if i >= bs.len() {
+            Done(())
+          } else {
+            acc = acc * 10 + (bs.at(i) - 48)
+            i = i + 1
+            Next(())
+          }
+      })
+      acc
+    }
+
+    pub impl Run {
+      fn run() -> Result<Unit, Unit> {
+        let args = getArgs()
+        let cmd = if args.len() > 1 { args[1] } else { "" }
+        if cmd == "base64" {
+          let b = mustUnhex(args[2])
+          let enc = base64Encode(b)
+          match base64Decode(enc) {
+            Ok(dec) => if dec == b { println(enc); Ok(()) } else { Err(()) },
+            Err(_) => Err(())
+          }
+        } else if cmd == "base64url" {
+          let b = mustUnhex(args[2])
+          let enc = base64UrlEncode(b)
+          match base64UrlDecode(enc) {
+            Ok(dec) => if dec == b { println(enc); Ok(()) } else { Err(()) },
+            Err(_) => Err(())
+          }
+        } else if cmd == "sha256" {
+          println(sha256Hex(mustUnhex(args[2])))
+          Ok(())
+        } else if cmd == "hmac" {
+          println(hexEncode(hmacSha256(mustUnhex(args[2]), mustUnhex(args[3]))))
+          Ok(())
+        } else if cmd == "hkdf" {
+          match hkdfSha256(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), parseNat(args[5])) {
+            Ok(okm) => { println(hexEncode(okm)); Ok(()) },
+            Err(_) => Err(())
+          }
+        } else if cmd == "aead-seal" {
+          match chacha20Poly1305Seal(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), mustUnhex(args[5])) {
+            Ok(ct) => { println(hexEncode(ct)); Ok(()) },
+            Err(_) => Err(())
+          }
+        } else if cmd == "aead-open" {
+          match chacha20Poly1305Open(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), mustUnhex(args[5])) {
+            Ok(pt) => { println(hexEncode(pt)); Ok(()) },
+            Err(_) => Err(())
+          }
+        } else {
+          Err(())
+        }
+      }
+    }
+  '';
+  extStdOracleWasm = stage2Tc.build {
+    name = "ext-std-oracle";
+    src = extStdOracleSrc;
+    entry = "ext_std_oracle.rowa";
+  };
+  extStdOracleCwasm = rowaLib.compileCwasm "ext-std-oracle" extStdOracleWasm;
+  extCryptoOracle =
+    let
+      pyEnv = pkgs.python3.withPackages (ps: [ ps.cryptography ]);
+    in
+    pkgs.runCommand "rowa-check-ext-crypto-oracle" { } ''
+      ${pyEnv}/bin/python3 - <<'PY'
+      import base64
+      import hashlib
+      import hmac
+      import subprocess
+      from cryptography.hazmat.primitives import hashes
+      from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+      from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+      def run_rowa(*args):
+          cmd = [
+              "${wasmtimeBin}", "run", "--allow-precompiled",
+              "-S", "p3=y",
+              *("${rowaLib.wasmFlags}".split()),
+              "${extStdOracleCwasm}",
+              *args,
+          ]
+          return subprocess.check_output(cmd, text=True).strip()
+
+      def gen_bytes(n, seed):
+          return bytes(((i * 73 + seed * 31 + 19) ^ (i >> 1)) & 0xFF for i in range(n))
+
+      lengths = [0, 1, 2, 3, 4, 31, 55, 56, 63, 64, 65, 131]
+      samples = [(f"len={n}", gen_bytes(n, n)) for n in lengths]
+      samples.append(("sweep-00-ff", bytes(range(256))))
+
+      for label, data in samples:
+          hx = data.hex()
+
+          # Base64 & Base64url vs coreutils base64 + Python
+          exp_b64 = subprocess.check_output(["${pkgs.coreutils}/bin/base64", "-w0"], input=data).decode()
+          assert exp_b64 == base64.b64encode(data).decode(), f"base64 ref mismatch ({label})"
+          got_b64 = run_rowa("base64", hx)
+          assert got_b64 == exp_b64, f"base64 mismatch ({label}): {got_b64} != {exp_b64}"
+
+          exp_b64u = base64.urlsafe_b64encode(data).decode().rstrip("=")
+          got_b64u = run_rowa("base64url", hx)
+          assert got_b64u == exp_b64u, f"base64url mismatch ({label}): {got_b64u} != {exp_b64u}"
+
+          # SHA-256 vs coreutils sha256sum + hashlib
+          exp_sha = subprocess.check_output(["${pkgs.coreutils}/bin/sha256sum"], input=data).decode().split()[0]
+          assert exp_sha == hashlib.sha256(data).hexdigest(), f"sha256 ref mismatch ({label})"
+          got_sha = run_rowa("sha256", hx)
+          assert got_sha == exp_sha, f"sha256 mismatch ({label}): {got_sha} != {exp_sha}"
+
+          # HMAC-SHA256 across matching key lengths (short & >64B hashed key)
+          key = gen_bytes(len(data), len(data) + 7)
+          exp_hmac = hmac.new(key, data, hashlib.sha256).hexdigest()
+          got_hmac = run_rowa("hmac", key.hex(), hx)
+          assert got_hmac == exp_hmac, f"hmac mismatch ({label}): {got_hmac} != {exp_hmac}"
+
+          # HKDF-SHA256 (both empty salt and non-empty salt)
+          for salt in (b"", gen_bytes(13, len(data) + 3)):
+              info = gen_bytes(10, len(data) + 11)
+              out_len = 42 if len(data) != 0 else 0
+              exp_hkdf = HKDF(algorithm=hashes.SHA256(), length=out_len, salt=salt or None, info=info).derive(data).hex()
+              got_hkdf = run_rowa("hkdf", salt.hex(), hx, info.hex(), str(out_len))
+              assert got_hkdf == exp_hkdf, f"hkdf mismatch ({label}): {got_hkdf} != {exp_hkdf}"
+
+          # ChaCha20-Poly1305 AEAD seal & open vs OpenSSL-backed cryptography
+          aead_key = gen_bytes(32, len(data) + 17)
+          nonce = gen_bytes(12, len(data) + 23)
+          aad = gen_bytes(12, len(data) + 29)
+          exp_ct = ChaCha20Poly1305(aead_key).encrypt(nonce, data, aad)
+          got_ct_hex = run_rowa("aead-seal", aead_key.hex(), nonce.hex(), aad.hex(), hx)
+          assert got_ct_hex == exp_ct.hex(), f"aead-seal mismatch ({label})"
+          got_pt_hex = run_rowa("aead-open", aead_key.hex(), nonce.hex(), aad.hex(), got_ct_hex)
+          assert got_pt_hex == hx, f"aead-open mismatch ({label})"
+
+      print(f"extCryptoOracle: {len(samples)} dynamic inputs verified against coreutils & OpenSSL/cryptography")
+      PY
+      echo "extCryptoOracle: ok" > "$out"
+    '';
+
   # 6. `http`: Live WASI 0.3 HTTP server & composed middleware verified via external `curl`.
   httpServerWasm = stage2Tc.build {
     name = "http-server";
@@ -443,10 +609,13 @@ in
   verify =
     pkgs.runCommand "rowa-check-verify"
       {
-        deps = [ verifyCoreTarget.wasm ];
+        deps = [
+          verifyCoreTarget.wasm
+          extCryptoOracle
+        ];
       }
       ''
-        cat ${verifyRun} ${verifyCertifyShard} > "$out"
+        cat ${verifyRun} ${verifyCertifyShard} ${extCryptoOracle} > "$out"
       '';
 
   http = pkgs.runCommand "rowa-check-http" { } ''

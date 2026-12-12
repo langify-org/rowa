@@ -1,0 +1,34 @@
+import { ctEq, ctEqStr } from "./subtle.rowa"
+
+// packages/std/crypto/subtle.spec.rowa — Relational laws for constant-time byte & string equality.
+
+fn nonNegMod(x: Int, m: Int) -> Int / {} {
+  if m <= 1 { 0 } else { let r = x % m; if r < 0 { r + m } else { r } }
+}
+
+fn capBytes(b: Bytes, maxLen: Int) -> Bytes / {} {
+  if b.len() > maxLen { b.slice(0, maxLen) } else { b }
+}
+
+fn flipBitAt(b: Bytes, idx: Int, bitHint: Int) -> Bytes / {} {
+  let n = b.len()
+  if n == 0 {
+    b
+  } else {
+    let pos = nonNegMod(idx, n)
+    let bitMask = 1 << (bitHint & 7)
+    Bytes.tabulate(n, fn(i) => if i == pos { b.at(i) ^ bitMask } else { b.at(i) })
+  }
+}
+
+pub fn law_subtle_ct_eq(a: Bytes, b: Bytes, s1: String, s2: String, pos: Int, bit: Int) -> Bool / {} {
+  let aCap = capBytes(a, 65)
+  let bCap = capBytes(b, 65)
+  let bitFlipNeq = aCap.isEmpty() || !ctEq(aCap, flipBitAt(aCap, pos, bit))
+  ctEq(aCap, bCap) == (aCap == bCap) &&
+  ctEq(aCap, aCap) &&
+  !ctEq(aCap, aCap ++ Bytes.one(0)) &&
+  bitFlipNeq &&
+  ctEqStr(s1, s2) == (s1 == s2) &&
+  ctEqStr(s1, s1)
+}

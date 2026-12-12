@@ -36,7 +36,7 @@
 `std/` 内部を非巡回の層に分割し、標準ライブラリの充実が未使用コードのコストにならない構造を保つ。
 
 - `trait -> control -> prim -> collections -> {encoding, verify} -> crypto -> wasi` の単方向 DAG を維持し、逆方向参照を持たない。Layer 5 の `verify.rowa` は組み込みと WASI に依存しない純 Rowa の選択列エンジンであり、`encoding/` と同じく Layer 1–4 のみを参照する。
-- 各モジュールの振る舞い契約は同階層の `*.spec.rowa`（`collections/map.spec.rowa`・`collections/byteseq.spec.rowa`・`encoding/json.spec.rowa`）に素朴参照定義と `law_*` 法則として置き、本番ビルドの import 木には含めない。spec は同じ層規則に従うため、Layer 4 の spec は `verify.rowa` を import せず、生成器と縮小は `rowac verify` が合成する検証ハーネス側が担う。
+- 各モジュールの振る舞い契約は同階層の `*.spec.rowa`（`collections/{byteseq,deque,map,set}.spec.rowa`・`encoding/{hex,base64,json}.spec.rowa`・`crypto/{subtle,sha256,hmac,hkdf,chacha20poly1305}.spec.rowa`）に素朴参照定義と `law_*` 法則として置き、本番ビルドの import 木には含めない。spec は同じ層規則に従うため、Layer 4 の spec は `verify.rowa` を import せず、生成器と縮小は `rowac verify` が合成する検証ハーネス側が担う。
 - `"std"` 入口は普遍的な基本型・制御・並行ファイバ・不透明コレクション（`ByteSeq`・`Deque`・`Map`・`Set` の内部表現は非公開）のみを再エクスポートし、`verify`・`encoding/*`・`crypto/*`・`wasi/*` は明示 `import` 時にのみ読み込まれるオンデマンド構成とする。
 
 ## 公開モジュール一覧

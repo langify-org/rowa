@@ -1,0 +1,265 @@
+import { Opt(..), Step(..), Map, loop, runSt } from "std"
+import { Diag } from "../diag.rowa"
+import {
+  Ty(..), Row(..), InferSt,
+  mkInferSt, freshId, flattenRow, zonkTy, unifyTy, collectVarsTy, substVarsTy
+} from "./types.rowa"
+
+// packages/rowac/infer/types.spec.rowa — Hindley-Milner + Leijen Scoped-Row Unification Specification.
+//
+// Pure universal laws over generated `MiniUTy` / `MiniRow` (zero concrete trap examples):
+//   1. `law_unify_soundness_and_symmetry`: symmetry, scoped-row soundness, `zonkTy` idempotence, `flattenRow` round-trip.
+//   2. `law_unify_substitution_completeness`: `pat` unifies with `permuteDistinctLabels(subst(σ, pat))`;
+//      swapping any non-unifiable duplicate row label pair MUST fail unification.
+//   3. `law_unify_occurs_check`: any proper compound type containing `TVar(id)` fails unification with `TVar(id)`.
+
+pub type TyVarSlot [TV0 | TV1 | TV2]
+pub type RowLabel [LblA | LblB | LblC]
+pub type RowTailSpec [TailClosed | TailOpen0 | TailOpen1]
+
+pub type MiniRow [
+  RClosed |
+  ROpen(Bool) |
+  RExt1(RowLabel, MiniUTy, RowTailSpec) |
+  RExt2(RowLabel, MiniUTy, RowLabel, MiniUTy, RowTailSpec) |
+  RExt3(RowLabel, MiniUTy, RowLabel, MiniUTy, RowLabel, MiniUTy, RowTailSpec)
+]
+
+pub type MiniUTy [
+  UInt |
+  UBool |
+  UVar(TyVarSlot) |
+  UArray(MiniUTy) |
+  UOpt(MiniUTy) |
+  UArrow(MiniUTy, MiniUTy, MiniRow) |
+  URecord(MiniRow) |
+  UVariant(MiniRow)
+]
+
+fn mkPreallocSt() -> InferSt {
+  let st = mkInferSt(0)
+  let _ = freshId(st)
+  let _ = freshId(st)
+  let _ = freshId(st)
+  let _ = freshId(st)
+  let _ = freshId(st)
+  let _ = freshId(st)
+  st
+}
+
+fn decodeLabel(l: RowLabel) -> String / {} {
+  match l { LblA => "A", LblB => "B", LblC => "C" }
+}
+
+fn decodeTail(tl: RowTailSpec) -> Row / {} {
+  match tl { TailClosed => REmpty, TailOpen0 => RVar(3), TailOpen1 => RVar(101) }
+}
+
+fn decodeVarId(v: TyVarSlot) -> Int / {} {
+  match v { TV0 => 0, TV1 => 1, TV2 => 2 }
+}
+
+fn buildRow(fuel: Int, r: MiniRow) -> Row / {} {
+  if fuel <= 0 {
+    match r { ROpen(s) => if s { RVar(101) } else { RVar(3) }, _ => REmpty }
+  } else {
+    match r {
+      RClosed => REmpty,
+      ROpen(s) => if s { RVar(101) } else { RVar(3) },
+      RExt1(l1, t1, tl) => RExtend(decodeLabel(l1), buildTy(fuel - 1, t1), decodeTail(tl)),
+      RExt2(l1, t1, l2, t2, tl) =>
+      RExtend(decodeLabel(l1), buildTy(fuel - 1, t1), RExtend(decodeLabel(l2), buildTy(fuel - 1, t2), decodeTail(tl))),
+      RExt3(l1, t1, l2, t2, l3, t3, tl) =>
+      RExtend(decodeLabel(l1), buildTy(fuel - 1, t1),
+        RExtend(decodeLabel(l2), buildTy(fuel - 1, t2), RExtend(decodeLabel(l3), buildTy(fuel - 1, t3), decodeTail(tl))))
+    }
+  }
+}
+
+fn buildTy(fuel: Int, u: MiniUTy) -> Ty / {} {
+  if fuel <= 0 {
+    match u { UBool => TBool, UVar(v) => TVar(decodeVarId(v)), _ => TInt }
+  } else {
+    match u {
+      UInt => TInt,
+      UBool => TBool,
+      UVar(v) => TVar(decodeVarId(v)),
+      UArray(el) => TArray(buildTy(fuel - 1, el)),
+      UOpt(el) => TEnum("Opt", [buildTy(fuel - 1, el)]),
+      UArrow(p, ret, eff) => TArrow([buildTy(fuel - 1, p)], buildTy(fuel - 1, ret), buildRow(fuel - 1, eff)),
+      URecord(r) => TRecord(buildRow(fuel - 1, r)),
+      UVariant(r) => TVariant(buildRow(fuel - 1, r))
+    }
+  }
+}
+
+fn eqArrBy<t>(xs: Array<t>, ys: Array<t>, eq: (t, t) -> Bool) -> Bool {
+  xs.len() == ys.len() && loop(0, fn(i) => if i >= xs.len() { Done(true) } else if eq(xs[i], ys[i]) { Next(i + 1) } else { Done(false) })
+}
+
+fn eqRowBy(scoped: Bool, r1: Row, r2: Row) -> Bool / {} {
+  if !scoped {
+    match (r1, r2) {
+      (REmpty, REmpty) => true,
+      (RVar(x), RVar(y)) => x == y,
+      (RExtend(lx, tx, tlx), RExtend(ly, ty, tly)) => lx == ly && eqTyBy(false, tx, ty) && eqRowBy(false, tlx, tly),
+      _ => false
+    }
+  } else {
+    let f1 = flattenRow(r1)
+    let f2 = flattenRow(r2)
+    if f1.tail != f2.tail || f1.items.len() != f2.items.len() {
+      false
+    } else {
+      let labels = f1.items.fold([], fn(acc, it) => acc.pushUnique(it.label))
+      let labels2 = f2.items.fold([], fn(acc, it) => acc.pushUnique(it.label))
+      labels.len() == labels2.len() && labels.all(fn(l) => labels2.contains(l)) &&
+      labels.all(fn(lbl) => eqArrBy(
+          f1.items.filter(fn(it) => it.label == lbl).map(fn(it) => it.ty),
+          f2.items.filter(fn(it) => it.label == lbl).map(fn(it) => it.ty),
+          fn(x, y) => eqTyBy(true, x, y)))
+    }
+  }
+}
+
+fn eqTyBy(scoped: Bool, a: Ty, b: Ty) -> Bool / {} {
+  match (a, b) {
+    (TInt, TInt) | (TInt64, TInt64) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => true,
+    (TRegion(x), TRegion(y)) | (TVar(x), TVar(y)) => x == y,
+    (TArray(x), TArray(y)) => eqTyBy(scoped, x, y),
+    (TRef(hx, ix), TRef(hy, iy)) => eqTyBy(scoped, hx, hy) && eqTyBy(scoped, ix, iy),
+    (TEnum(nx, ax), TEnum(ny, ay)) => nx == ny && eqArrBy(ax, ay, fn(x, y) => eqTyBy(scoped, x, y)),
+    (TArrow(px, rx, ex), TArrow(py, ry, ey)) => eqArrBy(px, py, fn(x, y) => eqTyBy(scoped, x, y)) && eqTyBy(scoped, rx, ry) && eqRowBy(scoped, ex, ey),
+    (TRecord(rx), TRecord(ry)) | (TVariant(rx), TVariant(ry)) => eqRowBy(scoped, rx, ry),
+    _ => false
+  }
+}
+
+fn rebuildRowFromFlat(flat: { items: Array<{ label: String, ty: Ty }>, tail: Opt<Int> }) -> Row / {} {
+  let base = match flat.tail { None => REmpty, Some(rv) => RVar(rv) }
+  flat.items.reverse().fold(base, fn(acc, it) => RExtend(it.label, it.ty, acc))
+}
+
+fn checkFlattenRoundtripTy(t: Ty) -> Bool / {} {
+  match t {
+    TArray(el) => checkFlattenRoundtripTy(el),
+    TRef(h, inn) => checkFlattenRoundtripTy(h) && checkFlattenRoundtripTy(inn),
+    TEnum(_, args) => args.all(checkFlattenRoundtripTy),
+    TArrow(ps, ret, eff) => ps.all(checkFlattenRoundtripTy) && checkFlattenRoundtripTy(ret) && checkFlattenRoundtripRow(eff),
+    TRecord(r) | TVariant(r) => checkFlattenRoundtripRow(r),
+    _ => true
+  }
+}
+
+fn checkFlattenRoundtripRow(r: Row) -> Bool / {} {
+  let flat = flattenRow(r)
+  eqRowBy(false, rebuildRowFromFlat(flat), r) && flat.items.all(fn(it) => checkFlattenRoundtripTy(it.ty))
+}
+
+fn tryUnify(st: InferSt, t1: Ty, t2: Ty) -> Bool {
+  handle { unifyTy(st, t1, t2); true } with { Diag.raise(_) => false }
+}
+
+// Permutes distinct row labels while preserving the relative outer-to-inner order of duplicate labels.
+fn permuteDistinctLabelsRow(r: Row) -> Row / {} {
+  let flat = flattenRow(r)
+  let labels = flat.items.fold([], fn(acc, it) => acc.pushUnique(it.label))
+  let items = labels.reverse().fold([], fn(acc, lbl) => acc.concat(
+      flat.items.filter(fn(it) => it.label == lbl).map(fn(it) => { label: it.label, ty: permuteDistinctLabelsTy(it.ty) })))
+  rebuildRowFromFlat({ items: items, tail: flat.tail })
+}
+
+fn permuteDistinctLabelsTy(t: Ty) -> Ty / {} {
+  match t {
+    TArray(el) => TArray(permuteDistinctLabelsTy(el)),
+    TEnum(n, args) => TEnum(n, args.map(permuteDistinctLabelsTy)),
+    TArrow(ps, ret, eff) => TArrow(ps.map(permuteDistinctLabelsTy), permuteDistinctLabelsTy(ret), permuteDistinctLabelsRow(eff)),
+    TRecord(r) => TRecord(permuteDistinctLabelsRow(r)),
+    TVariant(r) => TVariant(permuteDistinctLabelsRow(r)),
+    other => other
+  }
+}
+
+// Finds the first row with a duplicate label whose payloads do not unify, and swaps those two occurrences.
+fn swapFirstNonUnifiableDupRow(r: Row) -> Opt<Row> {
+  let flat = flattenRow(r)
+  let n = flat.items.len()
+  let found = loop(0, fn(i) => if i >= n { Done(None) } else {
+      let li = flat.items[i].label
+      let ti = flat.items[i].ty
+      let hit = loop(i + 1, fn(j) => if j >= n { Done(None) }
+        else if flat.items[j].label == li && !runSt(fn() => tryUnify(mkPreallocSt(), ti, flat.items[j].ty)) { Done(Some(j)) }
+        else { Next(j + 1) })
+      match hit { Some(j) => Done(Some({ i: i, j: j })), None => Next(i + 1) }
+  })
+  match found {
+    Some(p) => Some(rebuildRowFromFlat({
+          items: flat.items.mapIdx(fn(k, it) => if k == p.i { flat.items[p.j] } else if k == p.j { flat.items[p.i] } else { it }),
+          tail: flat.tail
+    })),
+    None => None
+  }
+}
+
+fn swapFirstNonUnifiableDupTy(t: Ty) -> Opt<Ty> {
+  match t {
+    TArray(el) => match swapFirstNonUnifiableDupTy(el) { Some(e1) => Some(TArray(e1)), None => None },
+    TEnum(n, args) => if args.len() == 1 { match swapFirstNonUnifiableDupTy(args[0]) { Some(a1) => Some(TEnum(n, [a1])), None => None } } else { None },
+    TArrow(ps, ret, eff) => match swapFirstNonUnifiableDupRow(eff) {
+      Some(eff1) => Some(TArrow(ps, ret, eff1)),
+      None => match swapFirstNonUnifiableDupTy(ret) {
+        Some(ret1) => Some(TArrow(ps, ret1, eff)),
+        None => if ps.len() == 1 { match swapFirstNonUnifiableDupTy(ps[0]) { Some(p1) => Some(TArrow([p1], ret, eff)), None => None } } else { None }
+      }
+    },
+    TRecord(r) => match swapFirstNonUnifiableDupRow(r) { Some(r1) => Some(TRecord(r1)), None => None },
+    TVariant(r) => match swapFirstNonUnifiableDupRow(r) { Some(r1) => Some(TVariant(r1)), None => None },
+    _ => None
+  }
+}
+
+pub fn law_unify_soundness_and_symmetry(a: MiniUTy, b: MiniUTy) -> Bool / {} {
+  let t1 = buildTy(2, a)
+  let t2 = buildTy(2, b)
+  runSt(fn() => {
+      let st1 = mkPreallocSt()
+      let ok1 = tryUnify(st1, t1, t2)
+      let ok2 = tryUnify(mkPreallocSt(), t2, t1)
+      if ok1 != ok2 { false } else if !ok1 { true } else {
+        let z1 = zonkTy(st1, t1)
+        let z2 = zonkTy(st1, t2)
+        eqTyBy(true, z1, z2) && eqTyBy(false, zonkTy(st1, z1), z1) && eqTyBy(false, zonkTy(st1, z2), z2) &&
+        checkFlattenRoundtripTy(z1) && checkFlattenRoundtripTy(z2) && tryUnify(st1, z1, z2)
+      }
+  })
+}
+
+pub fn law_unify_substitution_completeness(pat: MiniUTy, sub0: MiniUTy, sub1: MiniUTy, permuteRows: Bool) -> Bool / {} {
+  let patTy = buildTy(2, pat)
+  let shiftTm = Map.empty().set(0, TVar(4)).set(1, TVar(5)).set(2, TVar(4))
+  let shiftRm = Map.empty().set(3, RVar(102)).set(101, RVar(103))
+  let tm = Map.empty().set(0, substVarsTy(shiftTm, shiftRm, buildTy(1, sub0))).set(1, substVarsTy(shiftTm, shiftRm, buildTy(1, sub1)))
+  let inst = substVarsTy(tm, Map.empty(), patTy)
+  let rhs = if permuteRows { permuteDistinctLabelsTy(inst) } else { inst }
+  let compOk = runSt(fn() => {
+      let st = mkPreallocSt()
+      tryUnify(st, patTy, rhs) && eqTyBy(true, zonkTy(st, patTy), zonkTy(st, rhs))
+  })
+  let dupSwapRejected = match swapFirstNonUnifiableDupTy(patTy) {
+    Some(swapped) => runSt(fn() => !tryUnify(mkPreallocSt(), patTy, swapped)),
+    None => true
+  }
+  compOk && dupSwapRejected
+}
+
+pub fn law_unify_occurs_check(v: TyVarSlot, ctx: MiniUTy) -> Bool / {} {
+  let id = decodeVarId(v)
+  let tv = TVar(id)
+  let target = buildTy(2, ctx)
+  let vars = collectVarsTy(target, { tvs: [], rvs: [] })
+  if eqTyBy(false, target, tv) || !vars.tvs.contains(id) {
+    true
+  } else {
+    runSt(fn() => !tryUnify(mkPreallocSt(), tv, target) && !tryUnify(mkPreallocSt(), target, tv))
+  }
+}

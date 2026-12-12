@@ -36,7 +36,7 @@ Admits only bit-frozen foundational algorithms and thin 1:1 bindings to vendored
 Organizes `std/` as an acyclic hierarchy where adding standard modules imposes zero cost on programs that do not import them.
 
 - Enforces the strict unidirectional DAG `trait -> control -> prim -> collections -> {encoding, verify} -> crypto -> wasi` with zero upward back-references. Layer 5 `verify.rowa` is an intrinsic-free, WASI-free pure-Rowa choice-stream engine that, like `encoding/`, references Layers 1–4 only.
-- Places each module's behavioral contract beside it as `*.spec.rowa` (`collections/map.spec.rowa`, `collections/byteseq.spec.rowa`, `encoding/json.spec.rowa`) holding naive reference definitions and `law_*` laws, outside every production import tree. Specs obey the same layer rules, so Layer 4 specs never import `verify.rowa`; generators and shrinking live in the harness synthesized by `rowac verify`.
+- Places each module's behavioral contract beside it as `*.spec.rowa` (`collections/{byteseq,deque,map,set}.spec.rowa`, `encoding/{hex,base64,json}.spec.rowa`, `crypto/{subtle,sha256,hmac,hkdf,chacha20poly1305}.spec.rowa`) holding naive reference definitions and `law_*` laws, outside every production import tree. Specs obey the same layer rules, so Layer 4 specs never import `verify.rowa`; generators and shrinking live in the harness synthesized by `rowac verify`.
 - Re-exports only universal primitives, control and structured-concurrency combinators, and opaque core collections (`ByteSeq`, `Deque`, `Map`, and `Set` keep internal node representations private) from `"std"`, loading `verify`, `encoding/*`, `crypto/*`, and `wasi/*` strictly on demand along the explicit `import` graph.
 
 ## Public Module Entrypoints

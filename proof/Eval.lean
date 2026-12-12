@@ -849,7 +849,7 @@ private def driveConts (fuel : Nat) (prog : DumpProgram)
           let (out', conts') ← stepOutcome fuel' prog conts out
           driveConts fuel' prog conts' out'
 
-def evalDumpProgram (prog : DumpProgram) (fnName : String) (fuel : Nat := 100000) : Except String String := do
+def evalDumpProgram (prog : DumpProgram) (fnName : String) (fuel : Nat := 500000) : Except String String := do
   let decl ← match prog.fns.find? (fun f => f.name == fnName) with
     | some d => .ok d
     | none => .error s!"function '{fnName}' not found in CoreProgram"

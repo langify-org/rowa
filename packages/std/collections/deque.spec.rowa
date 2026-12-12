@@ -1,0 +1,259 @@
+import { Eq, Ord } from "../trait/cmp.rowa"
+import { Semigroup } from "../trait/ops.rowa"
+import { Opt(..) } from "../control/option.rowa"
+import { Step(..), loop } from "../control/loop.rowa"
+
+// packages/std/collections/deque.spec.rowa — Self-evident reference model of `Deque<a>` (deque.rowa).
+// A double-ended queue is modeled directly as a flat `Array<a>` in front-to-back order.
+
+pub type Deque<a>(Array<a>)
+
+pub impl<a> Deque<a> {
+  pub fn empty() -> Deque<a> / {} {
+    Deque([])
+  }
+
+  pub fn fromArray(xs: Array<a>) -> Deque<a> / {} {
+    Deque(xs)
+  }
+
+  pub fn len(self) -> Int / {} {
+    self.0.len()
+  }
+
+  pub fn isEmpty(self) -> Bool / {} {
+    self.0.isEmpty()
+  }
+
+  pub fn pushFront(self, item: a) -> Deque<a> / {} {
+    Deque([item].concat(self.0))
+  }
+
+  pub fn pushBack(self, item: a) -> Deque<a> / {} {
+    Deque(self.0.push(item))
+  }
+
+  pub fn peekFront(self) -> Opt<a> / {} {
+    if self.0.isEmpty() {
+      None
+    } else {
+      Some(self.0[0])
+    }
+  }
+
+  pub fn peekBack(self) -> Opt<a> / {} {
+    let n = self.0.len()
+    if n == 0 {
+      None
+    } else {
+      Some(self.0[n - 1])
+    }
+  }
+
+  pub fn popFront(self) -> Opt<(a, Deque<a>)> / {} {
+    if self.0.isEmpty() {
+      None
+    } else {
+      Some((self.0[0], Deque(self.0.drop(1))))
+    }
+  }
+
+  pub fn popBack(self) -> Opt<(a, Deque<a>)> / {} {
+    let n = self.0.len()
+    if n == 0 {
+      None
+    } else {
+      Some((self.0[n - 1], Deque(self.0.take(n - 1))))
+    }
+  }
+
+  pub fn fold(self, init, f) {
+    self.0.fold(init, f)
+  }
+
+  pub fn toArray(self) -> Array<a> / {} {
+    self.0
+  }
+
+  pub fn concat(self, other: Deque<a>) -> Deque<a> / {} {
+    Deque(self.0.concat(other.0))
+  }
+}
+
+pub impl<a> Semigroup for Deque<a> {
+  fn concat(self, other: Deque<a>) -> Deque<a> {
+    self.concat(other)
+  }
+}
+
+pub impl<a: Eq> Eq for Deque<a> {
+  fn eq(self, other: Deque<a>) -> Bool {
+    self.0 == other.0
+  }
+}
+
+pub impl<a: Ord> Ord for Deque<a> {
+  fn cmp(self, other: Deque<a>) -> Int {
+    self.0.cmp(other.0)
+  }
+}
+
+// --- Laws: Bankers two-spine rebalancing, persistent branching reuse, `concat`, and `Eq`/`Ord` ---
+
+pub type alias DequeOp = [#pushF(Int) | #pushB(Int) | #popF | #popB]
+
+fn applyDequeOp(q: Deque<Int>, op: DequeOp) -> Deque<Int> / {} {
+  match op {
+    #pushF(x) => q.pushFront(x),
+    #pushB(x) => q.pushBack(x),
+    #popF => match q.popFront() {
+      Some(p) => p.1,
+      None => q
+    },
+    #popB => match q.popBack() {
+      Some(p) => p.1,
+      None => q
+    }
+  }
+}
+
+fn replayOps(ops: Array<DequeOp>) -> Deque<Int> / {} {
+  ops.fold(Deque.empty(), applyDequeOp)
+}
+
+fn drainFront(q0: Deque<Int>) -> Array<Int> / {} {
+  loop({ q: q0, out: [] }, fn(st) => {
+      match st.q.popFront() {
+        None => Done(st.out),
+        Some(p) => Next({ q: p.1, out: st.out.push(p.0) })
+      }
+  })
+}
+
+fn drainBack(q0: Deque<Int>) -> Array<Int> / {} {
+  loop({ q: q0, out: [] }, fn(st) => {
+      match st.q.popBack() {
+        None => Done(st.out),
+        Some(p) => Next({ q: p.1, out: st.out.push(p.0) })
+      }
+  })
+}
+
+fn reverseArray(xs: Array<Int>) -> Array<Int> / {} {
+  let n = xs.len()
+  loop({ i: n - 1, out: [] }, fn(st) => {
+      if st.i < 0 {
+        Done(st.out)
+      } else {
+        Next({ i: st.i - 1, out: st.out.push(xs[st.i]) })
+      }
+  })
+}
+
+// Mixed front/back ops match a flat array step-by-step, and earlier snapshots + branches remain uncorrupted.
+pub fn law_deque_ops_and_persistence(ops: Array<DequeOp>) -> Bool / {} {
+  let finalSt = ops.fold({ q: Deque.empty(), refArr: [], snaps: [], ok: true }, fn(st, op) => {
+      let nextStep = match op {
+        #pushF(x) => {
+          q: st.q.pushFront(x),
+          refArr: [x].concat(st.refArr),
+          popOk: true
+        },
+        #pushB(x) => {
+          q: st.q.pushBack(x),
+          refArr: st.refArr.push(x),
+          popOk: true
+        },
+        #popF => {
+          match st.q.popFront() {
+            None => { q: st.q, refArr: st.refArr, popOk: st.refArr.isEmpty() },
+            Some(p) => {
+              let okPop = !st.refArr.isEmpty() && p.0 == st.refArr[0]
+              { q: p.1, refArr: st.refArr.drop(1), popOk: okPop }
+            }
+          }
+        },
+        #popB => {
+          let n = st.refArr.len()
+          match st.q.popBack() {
+            None => { q: st.q, refArr: st.refArr, popOk: n == 0 },
+            Some(p) => {
+              let okPop = n > 0 && p.0 == st.refArr[n - 1]
+              { q: p.1, refArr: st.refArr.take(n - 1), popOk: okPop }
+            }
+          }
+        }
+      }
+      let q1 = nextStep.q
+      let r1 = nextStep.refArr
+      let expFront = if r1.isEmpty() { None } else { Some(r1[0]) }
+      let expBack = if r1.isEmpty() { None } else { Some(r1[r1.len() - 1]) }
+      let folded = q1.fold([], fn(acc, x) => acc.push(x))
+      let stepOk = nextStep.popOk &&
+      q1.len() == r1.len() &&
+      q1.isEmpty() == r1.isEmpty() &&
+      q1.peekFront() == expFront &&
+      q1.peekBack() == expBack &&
+      q1.toArray() == r1 &&
+      folded == r1
+      let branchF = q1.pushFront(701)
+      let branchB = q1.pushBack(702)
+      let snaps1 = st.snaps.push({
+          q: q1,
+          arr: r1,
+          bf: branchF,
+          bb: branchB
+      })
+      { q: q1, refArr: r1, snaps: snaps1, ok: st.ok && stepOk }
+  })
+  let persistenceOk = finalSt.snaps.all(fn(s) => {
+      s.q.toArray() == s.arr &&
+      s.bf.toArray() == [701].concat(s.arr) &&
+      s.bb.toArray() == s.arr.push(702)
+  })
+  finalSt.ok && persistenceOk
+}
+
+// Pushing entirely onto one spine and draining from the opposite spine repeatedly triggers split-half rebalancing.
+pub fn law_deque_spine_split_rebalance(xs: Array<Int>) -> Bool / {} {
+  let rev = reverseArray(xs)
+  let allBack = xs.fold(Deque.empty(), fn(q, x) => q.pushBack(x))
+  let allFront = rev.fold(Deque.empty(), fn(q, x) => q.pushFront(x))
+  let fromArr = Deque.fromArray(xs)
+  allBack.toArray() == xs &&
+  allFront.toArray() == xs &&
+  fromArr.toArray() == xs &&
+  drainFront(allBack) == xs &&
+  drainBack(allBack) == rev &&
+  drainBack(allFront) == rev &&
+  drainFront(allFront) == xs &&
+  drainFront(fromArr) == xs &&
+  drainBack(fromArr) == rev
+}
+
+// `concat`, `Semigroup`, `Eq`, and `Ord` are representation-independent across differently split spines.
+pub fn law_deque_concat_and_cmp(aOps: Array<DequeOp>, bOps: Array<DequeOp>, cOps: Array<DequeOp>) -> Bool / {} {
+  let da = replayOps(aOps)
+  let db = replayOps(bOps)
+  let dc = replayOps(cOps)
+  let aa = da.toArray()
+  let ba = db.toArray()
+  let daFromArr = Deque.fromArray(aa)
+  let daPushedBack = aa.fold(Deque.empty(), fn(q, x) => q.pushBack(x))
+  let concatOk =
+  da.concat(db).toArray() == aa.concat(ba) &&
+  (da ++ db) == da.concat(db) &&
+  da.concat(Deque.empty()) == da &&
+  Deque.empty().concat(da) == da &&
+  da.concat(db).concat(dc) == da.concat(db.concat(dc))
+  let eqOrdOk =
+  da == daFromArr &&
+  da == daPushedBack &&
+  da.cmp(daFromArr) == 0 &&
+  da.cmp(daPushedBack) == 0 &&
+  (da == db) == (aa == ba) &&
+  (da.cmp(db) == 0) == (da == db) &&
+  (da.cmp(db) < 0) == (db.cmp(da) > 0) &&
+  (da.cmp(db) < 0) == (aa.cmp(ba) < 0)
+  concatOk && eqOrdOk
+}
