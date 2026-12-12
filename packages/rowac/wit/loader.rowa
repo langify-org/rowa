@@ -492,7 +492,7 @@ fn mangleModuleSymbolsEx(
   let fnMangle = prog.fns.fold({ fnRen: Map.empty(), origPub: Map.empty() }, fn(acc, f) => {
       let existsInUsed = usedFns.any(fn(ex) => ex.name == f.name)
       let collides = !onlyColliding || existsInUsed
-      let shouldManglePub = f.isPub && !keepPubFnNames.contains(f.name) && (mangleAllLocals || (existsInUsed && !onlyColliding))
+      let shouldManglePub = f.isPub && !keepPubFnNames.contains(f.name) && ((mangleAllLocals && collides) || (existsInUsed && !onlyColliding))
       if (!f.isPub && collides) || shouldManglePub {
         let mangled = "__m" ++ idxStr ++ "_" ++ f.name
         let orig1 = if f.isPub { acc.origPub.set(mangled, f.name) } else { acc.origPub }
@@ -983,12 +983,19 @@ fn projectExplicitRowaImport(
         })
     })
     let reachableSigHeads = loop(seedSigHeads, fn(curHeads) => {
-        let expanded = depIface.pubInherents.fold(curHeads, fn(acc, inh) => {
+        let afterInhs = depIface.pubInherents.fold(curHeads, fn(acc, inh) => {
             let active = isPrimitiveHeadKey(inh.headKey) ||
             importedTypeHeads.contains(inh.headKey) ||
             (inh.hasSelf && acc.contains(inh.headKey))
             if active {
               collectTyTypeCons(inh.scheme.ty, acc)
+            } else {
+              acc
+            }
+        })
+        let expanded = depIface.pubEnums.fold(afterInhs, fn(acc, en) => {
+            if acc.contains(en.name) {
+              en.ctors.fold(acc, fn(a1, c) => c.fields.fold(a1, fn(a2, ft) => collectTyTypeCons(ft, a2)))
             } else {
               acc
             }
@@ -1008,10 +1015,10 @@ fn projectExplicitRowaImport(
     {
       modPath: depIface.modPath,
       pubAliases: closedAliases,
-      pubEnums: depIface.pubEnums,
+      pubEnums: depIface.pubEnums.filter(fn(en) => reachableSigHeads.contains(en.name)),
       pubEffects: outEffects,
       pubTraits: outTraits,
-      pubImpls: depIface.pubImpls,
+      pubImpls: depIface.pubImpls.filter(fn(im) => isPrimitiveHeadKey(im.headKey) || reachableSigHeads.contains(im.headKey)),
       pubInherents: keptInhs,
       pubFns: outFns,
       unqualCtors: outUnqualCtors
@@ -1930,10 +1937,11 @@ fn loadAndAnalyzeFullOptsWithCache(
                 }
                 let effModIdx = modIdxBase + idx
                 let inStdMod = isStdModulePath(stdRoot, m.canonPath)
+                let isSpecSingleRoot = isSingleRoot && m.canonPath.endsWith(".spec.rowa")
                 let mangled = mangleModuleSymbolsEx(
                   effModIdx,
                   isSingleRoot,
-                  isMultiLeaf,
+                  isMultiLeaf || isSpecSingleRoot,
                   keepPubFns,
                   allEnums,
                   allEffects,
@@ -2014,7 +2022,10 @@ fn loadAndAnalyzeFullOptsWithCache(
                 } else { () }
 
                 if isSingleRoot {
-                  rootProg = res.tprog
+                  rootProg = {
+                    ...res.tprog,
+                    fns: res.tprog.fns.map(fn(f) => { ...f, name: mangled.origPubFnNames.getOr(f.name, f.name) })
+                  }
                   rootIface = mergedIface
                   rootDepIfaces = directIfaces
                   rootSpans = res.spanTypes

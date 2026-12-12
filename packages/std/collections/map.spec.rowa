@@ -169,16 +169,19 @@ pub fn law_map_builder_reads_match(ops: Array<MapOp>) -> Bool / {} {
   ok
 }
 
-// `m.edit` equals the persistent fold of `base ++ ops`, and the pre-`edit` map is left uncorrupted (CoW).
+// `m.edit` equals the persistent fold of `base ++ ops`, and pre-`edit` maps / shared subtrees stay uncorrupted (CoW).
 pub fn law_map_edit_preserves_original(base: Array<MapOp>, ops: Array<MapOp>) -> Bool / {} {
   let orig = persistentOf(base)
   let before = orig.entries()
+  let sibling = orig.set(3, 333)
   let edited = orig.edit(fn(b) => {
       ops.each(fn(op) => match op {
           #set(e) => b.set(opKey(e.k), e.v),
           #del(k) => b.remove(opKey(k))
       })
   })
-  sameEntries(edited, persistentOf(base.concat(ops))) && sameEntries(orig, persistentOf(base)) &&
-  orig.keys() == before.map(fn(e) => e.k) && orig.values() == before.map(fn(e) => e.v)
+  let again = orig.edit(fn(b) => b.update(5, 0, fn(x) => x + 1))
+  sameEntries(edited, persistentOf(base.concat(ops))) && sameEntries(again, orig.set(5, orig.getOr(5, 0) + 1)) &&
+  sameEntries(orig, persistentOf(base)) && orig.keys() == before.map(fn(e) => e.k) &&
+  orig.values() == before.map(fn(e) => e.v) && sibling.get(3) == Some(333)
 }

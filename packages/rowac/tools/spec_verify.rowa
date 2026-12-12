@@ -1,7 +1,8 @@
 import { Opt(..), Result(..), Step(..), Display, loop, range, Map } from "std"
-import { Diag, fail, demangleIdent } from "../diag.rowa"
+import { Diag, Span, fail, demangleIdent } from "../diag.rowa"
+import { TyExpr(..), Program } from "../frontend/syntax.rowa"
 import { parseProgramAt } from "../frontend/parser.rowa"
-import { Ty(..), Row(..), TFnDecl, TEnumInfo, TEffectInfo, TImplInfo, TProgram, flattenRow } from "../infer/types.rowa"
+import { Ty(..), Row(..), TPat(..), TExpr(..), THandlerClause(..), TFnDecl, TEnumInfo, TEffectInfo, TImplInfo, TProgram, flattenRow, texprTy } from "../infer/types.rowa"
 import { normalizePath, cacheLookupRead, loadAndInferEntryWithStd, loadAndAnalyzeFull, preloadFilesForEntry, Fs } from "../wit/loader.rowa"
 import { lowerToCore } from "../core/lower.rowa"
 import { compileProgramToWasm } from "../codegen/emit.rowa"
@@ -98,6 +99,10 @@ fn svMainPath() -> String / {} {
 
 fn svCopyPath(specPath: String, idx: Int) -> String / {} {
   svJoinPath(svDirOf(specPath), "__rowa_spec_verify_" ++ idx.display() ++ "__.rowa")
+}
+
+fn svImplLawPath(specPath: String, idx: Int) -> String / {} {
+  svJoinPath(svDirOf(specPath), "__rowa_spec_impl_laws_" ++ idx.display() ++ "__.rowa")
 }
 
 pub fn preloadSpecVerifyFiles(
@@ -224,14 +229,23 @@ pub fn renameSpecSource(
 
 // --- Type rendering, generators & trait availability ---
 
+type alias SvAdtInst = {
+  key: String,
+  fnSuffix: String,
+  name: String,
+  args: Array<Ty>,
+  tySrc: String
+}
+
 type alias SvEnv = {
   renames: Array<String>,
   specEnums: Array<TEnumInfo>,
-  nominals: Array<{ info: TEnumInfo, mod: String }>,
+  nominals: Array<{ info: TEnumInfo, mod: String, hasCtors: Bool }>,
   effects: Array<TEffectInfo>,
   effMods: Array<{ name: String, mod: String }>,
   impls: Array<TImplInfo>,
-  adts: Array<String>
+  adts: Array<SvAdtInst>,
+  fmtAdts: Array<SvAdtInst>
 }
 
 fn svStdContainer(n: String) -> Bool / {} {
@@ -353,8 +367,123 @@ fn svHasTrait(env: SvEnv, traitName: String, t: Ty) -> Bool / {} {
   }
 }
 
-fn svHasDebug(env: SvEnv, t: Ty) -> Bool / {} {
-  svHasTrait(env, "Debug", t)
+fn svHasNominalDebug(env: SvEnv, t: Ty) -> Bool / {} {
+  match t {
+    TRecord(_) | TVariant(_) | TUnit | TArrow(_, _, _) | TForall(_, _, _, _) | TRef(_, _) | TRegion(_) => false,
+    TArray(e) => svHasNominalDebug(env, e) && env.impls.any(fn(im) => im.traitName == "Debug" && im.headKey == "Array"),
+    TEnum(n, args) => {
+      if svIsSubjectName(env, n) {
+        false
+      } else {
+        let hasImpl = env.impls.any(fn(im) => {
+            im.traitName == "Debug" &&
+            im.headKey == n &&
+            im.constraints.all(fn(c) => c.traitName == "Debug") &&
+            (match im.targetTy {
+                TEnum(_, iargs) => iargs.len() == args.len() && iargs.all(fn(ia) => match ia { TVar(_) => true, _ => false }),
+                _ => args.len() == 0
+            })
+        })
+        hasImpl && args.all(fn(a) => svHasNominalDebug(env, a))
+      }
+    },
+    other => {
+      let hk = svHeadKey(other)
+      env.impls.any(fn(im) => im.traitName == "Debug" && im.headKey == hk)
+    }
+  }
+}
+
+fn svMonoRow(r: Row) -> Row / {} {
+  let flat = flattenRow(r)
+  let tail = match flat.tail { Some(v) => RVar(v), None => REmpty }
+  flat.items.reverse().fold(tail, fn(acc, it) => RExtend(it.label, svMonoTy(it.ty), acc))
+}
+
+fn svMonoTy(t: Ty) -> Ty / {} {
+  match t {
+    TVar(_) => TInt,
+    TArray(e) => TArray(svMonoTy(e)),
+    TRef(a, b) => TRef(svMonoTy(a), svMonoTy(b)),
+    TEnum(n, args) => TEnum(n, args.map(svMonoTy)),
+    TArrow(ps, r, eff) => TArrow(ps.map(svMonoTy), svMonoTy(r), svMonoRow(eff)),
+    TForall(vs, ps, r, eff) => TForall(vs, ps.map(svMonoTy), svMonoTy(r), svMonoRow(eff)),
+    TRecord(r) => TRecord(svMonoRow(r)),
+    TVariant(r) => TVariant(svMonoRow(r)),
+    other => other
+  }
+}
+
+fn svSubstRowVars(tvs: Array<Int>, args: Array<Ty>, r: Row) -> Row / {} {
+  let flat = flattenRow(r)
+  let tail = match flat.tail { Some(v) => RVar(v), None => REmpty }
+  flat.items.reverse().fold(tail, fn(acc, it) => RExtend(it.label, svSubstTyVars(tvs, args, it.ty), acc))
+}
+
+fn svSubstTyVars(tvs: Array<Int>, args: Array<Ty>, t: Ty) -> Ty / {} {
+  match t {
+    TVar(v) => {
+      let i = tvs.findIdx(fn(x) => x == v)
+      if i >= 0 && i < args.len() { args[i] } else { TInt }
+    },
+    TArray(e) => TArray(svSubstTyVars(tvs, args, e)),
+    TRef(a, b) => TRef(svSubstTyVars(tvs, args, a), svSubstTyVars(tvs, args, b)),
+    TEnum(n, as) => TEnum(n, as.map(fn(a) => svSubstTyVars(tvs, args, a))),
+    TArrow(ps, r, eff) => TArrow(ps.map(fn(p) => svSubstTyVars(tvs, args, p)), svSubstTyVars(tvs, args, r), svSubstRowVars(tvs, args, eff)),
+    TForall(vs, ps, r, eff) => TForall(vs, ps.map(fn(p) => svSubstTyVars(tvs, args, p)), svSubstTyVars(tvs, args, r), svSubstRowVars(tvs, args, eff)),
+    TRecord(r) => TRecord(svSubstRowVars(tvs, args, r)),
+    TVariant(r) => TVariant(svSubstRowVars(tvs, args, r)),
+    other => other
+  }
+}
+
+fn svMangleTy(t: Ty) -> String / {} {
+  match t {
+    TInt | TVar(_) => "Int",
+    TInt64 => "Int64",
+    TFloat => "Float",
+    TBool => "Bool",
+    TStr => "Str",
+    TBytes => "Bytes",
+    TUnit => "Unit",
+    TArray(e) => "Arr_" ++ svMangleTy(e),
+    TEnum(n, args) => if args.len() == 0 { n } else { n ++ "_L_" ++ String.join(args.map(svMangleTy), "_C_") ++ "_R" },
+    TRecord(r) => "Rec_" ++ String.join(svSortedItems(svRowItems(r)).map(fn(it) => it.label ++ "_" ++ svMangleTy(it.ty)), "_") ++ "_End",
+    TVariant(r) => "Var_" ++ String.join(svSortedItems(svRowItems(r)).map(fn(it) => it.label ++ "_" ++ svMangleTy(it.ty)), "_") ++ "_End",
+    _ => "Unk"
+  }
+}
+
+fn svCanFmt(env: SvEnv, rawTy: Ty) -> Bool / {} {
+  let t = svMonoTy(rawTy)
+  match t {
+    TUnit => true,
+    TRecord(r) => flattenRow(r).tail.isNone() && svRowItems(r).all(fn(it) => svCanFmt(env, it.ty)),
+    TVariant(r) => flattenRow(r).tail.isNone() && svRowItems(r).len() > 0 && svRowItems(r).all(fn(it) => svCanFmt(env, it.ty)),
+    TArray(el) => svTySrc(env, el).isSome() && svCanFmt(env, el),
+    TEnum(n, args) => {
+      if svIsSubjectName(env, n) {
+        false
+      } else if svHasNominalDebug(env, t) {
+        true
+      } else if n == "Opt" && args.len() == 1 {
+        svCanFmt(env, args[0])
+      } else if n == "Result" && args.len() == 2 {
+        svCanFmt(env, args[0]) && svCanFmt(env, args[1])
+      } else if n == "Map" && args.len() == 2 {
+        svTySrc(env, args[0]).isSome() && svTySrc(env, args[1]).isSome() && svCanFmt(env, args[0]) && svCanFmt(env, args[1])
+      } else if n == "Set" && args.len() == 1 {
+        svTySrc(env, args[0]).isSome() && svCanFmt(env, args[0])
+      } else {
+        match svTySrc(env, t) {
+          Some(k) => env.fmtAdts.any(fn(inst) => inst.key == k),
+          None => false
+        }
+      }
+    },
+    TArrow(_, _, _) | TForall(_, _, _, _) | TRef(_, _) | TRegion(_) => false,
+    _ => svHasNominalDebug(env, t)
+  }
 }
 
 fn svMentions(t: Ty, pred: (String) -> Bool) -> Bool {
@@ -379,16 +508,20 @@ fn svIsHigherOrder(t: Ty) -> Bool / {} {
   }
 }
 
-fn svFindAdt(env: SvEnv, n: String) -> Opt<{ info: TEnumInfo, mod: String }> / {} {
+fn svFindAdt(env: SvEnv, n: String) -> Opt<{ info: TEnumInfo, mod: String, hasCtors: Bool }> / {} {
   if svIsSubjectName(env, n) || n.startsWith("__") || svStdContainer(n) {
     None
   } else {
-    env.nominals.find(fn(e) => e.info.name == n && e.info.isPub && e.info.ctors.len() > 0 && !e.info.ctors[0].name.startsWith("__"))
+    env.nominals.find(fn(e) => e.info.name == n && e.info.isPub && e.hasCtors && e.info.ctors.len() > 0 && !e.info.ctors[0].name.startsWith("__"))
   }
 }
 
-fn svAdtGenName(n: String) -> String / {} {
-  "svGen_" ++ n
+fn svAdtGenName(fnSuffix: String) -> String / {} {
+  "svGen_" ++ fnSuffix
+}
+
+fn svAdtFmtName(fnSuffix: String) -> String / {} {
+  "__sv_fmt_" ++ fnSuffix
 }
 
 // Generator expression for a type (inside `/ { Gen }`), or `None` when no generator can be synthesized.
@@ -418,10 +551,14 @@ fn svGenSrc(env: SvEnv, t: Ty) -> Opt<String> / {} {
         }
       } else if n == "Set" && args.len() == 1 {
         svGenSrc(env, args[0]).map(fn(g) => "Set.fromArray(genArray(fn() => " ++ g ++ "))")
-      } else if env.adts.contains(n) && args.all(fn(a) => match a { TVar(_) | TInt => true, _ => false }) {
-        Some(svAdtGenName(n) ++ "()")
       } else {
-        None
+        match svTySrc(env, TEnum(n, args)) {
+          Some(k) => match env.adts.find(fn(inst) => inst.key == k) {
+            Some(inst) => Some(svAdtGenName(inst.fnSuffix) ++ "()"),
+            None => None
+          },
+          None => None
+        }
       }
     },
     TRecord(r) => {
@@ -467,28 +604,60 @@ fn svMatchPick(alts: Array<String>) -> String / {} {
   }
 }
 
-// Collect nominal ADT names reachable from `tys` that could get generators (before the fixpoint filter).
-fn svCollectAdtCands(env: SvEnv, tys: Array<Ty>) -> Array<String> {
-  loop({ work: tys, seen: [] }, fn(st) => {
+fn svMentionsInstKey(env: SvEnv, t: Ty, pred: (String) -> Bool) -> Bool {
+  match t {
+    TArray(e) => svMentionsInstKey(env, e, pred),
+    TRef(a, b) => svMentionsInstKey(env, a, pred) || svMentionsInstKey(env, b, pred),
+    TEnum(_, args) => {
+      let selfHit = match svTySrc(env, t) { Some(k) => pred(k), None => false }
+      selfHit || args.any(fn(a) => svMentionsInstKey(env, a, pred))
+    },
+    TArrow(ps, r, _) | TForall(_, ps, r, _) => ps.any(fn(p) => svMentionsInstKey(env, p, pred)) || svMentionsInstKey(env, r, pred),
+    TRecord(r) | TVariant(r) => svRowItems(r).any(fn(it) => svMentionsInstKey(env, it.ty, pred)),
+    _ => false
+  }
+}
+
+// Collect concrete nominal ADT instantiations reachable from `tys` (for generator and formatter synthesis).
+fn svCollectAdtInsts(env: SvEnv, tys: Array<Ty>) -> Array<SvAdtInst> {
+  let initWork = tys.map(fn(t) => { ty: svMonoTy(t), depth: 0 })
+  loop({ work: initWork, seen: [] }, fn(st) => {
       if st.work.len() == 0 {
         Done(st.seen)
       } else {
-        let t = st.work[st.work.len() - 1]
+        let cur = st.work[st.work.len() - 1]
         let rest = st.work.slice(0, st.work.len() - 1)
-        match t {
-          TArray(e) => Next({ work: rest.push(e), seen: st.seen }),
-          TRecord(r) | TVariant(r) => Next({ work: rest.concat(svRowItems(r).map(fn(it) => it.ty)), seen: st.seen }),
+        match cur.ty {
+          TArray(e) => Next({ work: rest.push({ ty: e, depth: cur.depth }), seen: st.seen }),
+          TRecord(r) | TVariant(r) => {
+            let sub = svRowItems(r).map(fn(it) => { ty: it.ty, depth: cur.depth })
+            Next({ work: rest.concat(sub), seen: st.seen })
+          },
           TEnum(n, args) => {
-            let rest1 = rest.concat(args)
-            if st.seen.contains(n) {
+            let rest1 = rest.concat(args.map(fn(a) => { ty: a, depth: cur.depth }))
+            if cur.depth > 6 {
               Next({ work: rest1, seen: st.seen })
             } else {
-              match svFindAdt(env, n) {
-                Some(found) => {
-                  let fieldTys = found.info.ctors.fold([], fn(acc, c) => acc.concat(c.fields))
-                  Next({ work: rest1.concat(fieldTys), seen: st.seen.push(n) })
+              match (svFindAdt(env, n), svTySrc(env, cur.ty)) {
+                (Some(found), Some(tyS)) => {
+                  if args.len() != found.info.tyVars.len() || st.seen.any(fn(x) => x.key == tyS) {
+                    Next({ work: rest1, seen: st.seen })
+                  } else {
+                    let inst = {
+                      key: tyS,
+                      fnSuffix: svMangleTy(cur.ty),
+                      name: n,
+                      args: args,
+                      tySrc: tyS
+                    }
+                    let nextDepth = if args.len() > 0 { cur.depth + 1 } else { cur.depth }
+                    let fieldWork = found.info.ctors.fold([], fn(acc, c) => {
+                        acc.concat(c.fields.map(fn(f) => { ty: svSubstTyVars(found.info.tyVars, args, f), depth: nextDepth }))
+                    })
+                    Next({ work: rest1.concat(fieldWork), seen: st.seen.push(inst) })
+                  }
                 },
-                None => Next({ work: rest1, seen: st.seen })
+                _ => Next({ work: rest1, seen: st.seen })
               }
             }
           },
@@ -498,51 +667,52 @@ fn svCollectAdtCands(env: SvEnv, tys: Array<Ty>) -> Array<String> {
   })
 }
 
-// Compute grounding rank per ADT (`-1` for flat/acyclic ADTs, `0, 1, ...` for well-founded recursive / mutually
-// recursive ADTs; uninhabited cyclic ADTs receive no entry in the returned map).
-fn svAdtRanks(env: SvEnv, cur: Array<String>) -> Map<String, Int> / {} {
+// Compute grounding rank per ADT instantiation (`-1` for flat/acyclic ADTs, `0, 1, ...` for well-founded recursive /
+// mutually recursive ADTs; uninhabited cyclic ADTs receive no entry in the returned map).
+fn svAdtRanks(env: SvEnv, cur: Array<SvAdtInst>) -> Map<String, Int> / {} {
+  let curKeys = cur.map(fn(x) => x.key)
   let acyclic = loop([], fn(ac) => {
-      let next = cur.filter(fn(n) => {
-          ac.contains(n) || (match svFindAdt(env, n) {
+      let next = cur.filter(fn(inst) => {
+          ac.contains(inst.key) || (match svFindAdt(env, inst.name) {
               None => false,
               Some(found) => found.info.ctors.all(fn(c) => {
-                  c.fields.all(fn(f) => !svMentions(f, fn(x) => cur.contains(x) && !ac.contains(x)))
+                  c.fields.all(fn(f) => !svMentionsInstKey(env, svSubstTyVars(found.info.tyVars, inst.args, f), fn(x) => curKeys.contains(x) && !ac.contains(x)))
               })
           })
-      })
+      }).map(fn(inst) => inst.key)
       if next.len() == ac.len() { Done(ac) } else { Next(next) }
   })
-  let initRanks: Map<String, Int> = acyclic.fold(Map.empty(), fn(m, n) => m.set(n, -1))
+  let initRanks: Map<String, Int> = acyclic.fold(Map.empty(), fn(m, k) => m.set(k, -1))
   loop({ m: initRanks, r: 0 }, fn(st) => {
-      let added = cur.filter(fn(n) => {
-          !st.m.has(n) && (match svFindAdt(env, n) {
+      let added = cur.filter(fn(inst) => {
+          !st.m.has(inst.key) && (match svFindAdt(env, inst.name) {
               None => false,
               Some(found) => found.info.ctors.any(fn(c) => {
-                  c.fields.all(fn(f) => !svMentions(f, fn(x) => cur.contains(x) && !st.m.has(x)))
+                  c.fields.all(fn(f) => !svMentionsInstKey(env, svSubstTyVars(found.info.tyVars, inst.args, f), fn(x) => curKeys.contains(x) && !st.m.has(x)))
               })
           })
-      })
+      }).map(fn(inst) => inst.key)
       if added.len() == 0 {
         Done(st.m)
       } else {
-        let m1 = added.fold(st.m, fn(acc, n) => acc.set(n, st.r))
+        let m1 = added.fold(st.m, fn(acc, k) => acc.set(k, st.r))
         Next({ m: m1, r: st.r + 1 })
       }
   })
 }
 
-// Greatest fixpoint: keep ADTs whose every constructor field is generatable and that have a grounded base case
-// (including across mutually recursive ADT families).
-fn svSupportedAdts(env0: SvEnv, cands: Array<String>) -> Array<String> {
+// Greatest fixpoint: keep ADT instantiations whose every constructor field is generatable and that have a grounded
+// base case (including across mutually recursive ADT families).
+fn svSupportedAdts(env0: SvEnv, cands: Array<SvAdtInst>) -> Array<SvAdtInst> {
   loop(cands, fn(cur) => {
       let env = { ...env0, adts: cur }
       let ranks = svAdtRanks(env, cur)
-      let kept = cur.filter(fn(n) => {
-          match svFindAdt(env, n) {
+      let kept = cur.filter(fn(inst) => {
+          match svFindAdt(env, inst.name) {
             None => false,
             Some(found) => {
-              let fieldsOk = found.info.ctors.all(fn(c) => c.fields.all(fn(f) => svGenSrc(env, f).isSome()))
-              fieldsOk && ranks.has(n)
+              let fieldsOk = found.info.ctors.all(fn(c) => c.fields.all(fn(f) => svGenSrc(env, svSubstTyVars(found.info.tyVars, inst.args, f)).isSome()))
+              fieldsOk && ranks.has(inst.key)
             }
           }
       })
@@ -550,45 +720,68 @@ fn svSupportedAdts(env0: SvEnv, cands: Array<String>) -> Array<String> {
   })
 }
 
-fn svCtorExpr(env: SvEnv, info: TEnumInfo, c: { name: String, fields: Array<Ty> }) -> String / {} {
-  let gs = c.fields.map(fn(f) => svGenSrc(env, f).unwrapOr("()"))
+// Greatest fixpoint for zero-`Debug` ADT formatters (`__sv_fmt_*`): keep every reachable transparent ADT instantiation
+// that lacks a pure nominal `Debug` impl and whose constructor fields are recursively formattable.
+fn svSupportedFmtAdts(env0: SvEnv, cands: Array<SvAdtInst>) -> Array<SvAdtInst> {
+  let need = cands.filter(fn(inst) => !svHasNominalDebug(env0, TEnum(inst.name, inst.args)))
+  loop(need, fn(cur) => {
+      let env = { ...env0, fmtAdts: cur }
+      let kept = cur.filter(fn(inst) => {
+          match svFindAdt(env, inst.name) {
+            None => false,
+            Some(found) => {
+              found.info.ctors.all(fn(c) => {
+                  c.fields.all(fn(f) => svCanFmt(env, svSubstTyVars(found.info.tyVars, inst.args, f)))
+              })
+            }
+          }
+      })
+      if kept.len() == cur.len() { Done(kept) } else { Next(kept) }
+  })
+}
+
+fn svCtorExpr(env: SvEnv, info: TEnumInfo, inst: SvAdtInst, c: { name: String, fields: Array<Ty> }) -> String / {} {
+  let gs = c.fields.map(fn(f) => svGenSrc(env, svSubstTyVars(info.tyVars, inst.args, f)).unwrapOr("()"))
   if info.shape == "record" {
     let fs = info.recordFields.mapIdx(fn(i, lbl) => lbl ++ ": " ++ (if i < gs.len() { gs[i] } else { "()" }))
-    c.name ++ " { " ++ String.join(fs, ", ") ++ " }"
-  } else if gs.len() == 0 {
-    c.name
-  } else {
+    if fs.len() == 0 { c.name ++ " {}" } else { c.name ++ " { " ++ String.join(fs, ", ") ++ " }" }
+  } else if info.shape == "tuple" {
     c.name ++ "(" ++ String.join(gs, ", ") ++ ")"
+  } else if gs.len() == 0 {
+    info.name ++ "." ++ c.name
+  } else {
+    info.name ++ "." ++ c.name ++ "(" ++ String.join(gs, ", ") ++ ")"
   }
 }
 
-fn svAdtGenFn(env: SvEnv, n: String) -> String / {} {
-  match svFindAdt(env, n) {
-    None => "",
+fn svAdtGenFn(env: SvEnv, inst: SvAdtInst) -> { name: String, src: String } / {} {
+  let fnName = svAdtGenName(inst.fnSuffix)
+  match svFindAdt(env, inst.name) {
+    None => { name: fnName, src: "" },
     Some(found) => {
       let info = found.info
       let ranks = svAdtRanks(env, env.adts)
-      let myRank = ranks.getOr(n, 0)
-      let tyS = svTySrc(env, TEnum(n, info.tyVars.map(fn(v) => TVar(v)))).unwrapOr(n)
-      if myRank < 0 {
-        let alts = info.ctors.map(fn(c) => svCtorExpr(env, info, c))
+      let adtKeys = env.adts.map(fn(x) => x.key)
+      let myRank = ranks.getOr(inst.key, 0)
+      let src = if myRank < 0 {
+        let alts = info.ctors.map(fn(c) => svCtorExpr(env, info, inst, c))
         String.join([
-            "fn " ++ svAdtGenName(n) ++ "() -> " ++ tyS ++ " / { Gen } {",
+            "fn " ++ fnName ++ "() -> " ++ inst.tySrc ++ " / { Gen } {",
             "  " ++ svMatchPick(alts),
             "}"
           ], "\n")
       } else {
         let isBaseCtor = fn(c: { name: String, fields: Array<Ty> }) => {
-          !c.fields.any(fn(f) => svMentions(f, fn(x) => env.adts.contains(x) && ranks.getOr(x, myRank) >= myRank))
+          !c.fields.any(fn(f) => svMentionsInstKey(env, svSubstTyVars(info.tyVars, inst.args, f), fn(x) => adtKeys.contains(x) && ranks.getOr(x, myRank) >= myRank))
         }
-        let base = info.ctors.filter(isBaseCtor).map(fn(c) => svCtorExpr(env, info, c))
+        let base = info.ctors.filter(isBaseCtor).map(fn(c) => svCtorExpr(env, info, inst, c))
         let all = info.ctors.map(fn(c) => {
-            let e = svCtorExpr(env, info, c)
-            let nRec = c.fields.filter(fn(f) => svMentions(f, fn(x) => env.adts.contains(x) && ranks.getOr(x, -1) >= 0)).len()
+            let e = svCtorExpr(env, info, inst, c)
+            let nRec = c.fields.filter(fn(f) => svMentionsInstKey(env, svSubstTyVars(info.tyVars, inst.args, f), fn(x) => adtKeys.contains(x) && ranks.getOr(x, -1) >= 0)).len()
             if nRec == 0 { e } else if nRec == 1 { "withSize(sz - 1, fn() => " ++ e ++ ")" } else { "withSize(sz / 2, fn() => " ++ e ++ ")" }
         })
         String.join([
-            "fn " ++ svAdtGenName(n) ++ "() -> " ++ tyS ++ " / { Gen } {",
+            "fn " ++ fnName ++ "() -> " ++ inst.tySrc ++ " / { Gen } {",
             "  let sz = Gen.size()",
             "  if sz <= 0 {",
             "    " ++ svMatchPick(base),
@@ -598,6 +791,7 @@ fn svAdtGenFn(env: SvEnv, n: String) -> String / {} {
             "}"
           ], "\n")
       }
+      { name: fnName, src: src }
     }
   }
 }
@@ -668,8 +862,14 @@ type alias SvTarget = {
   specPath: String,
   implPathOpt: Opt<String>,
   copyPathOpt: Opt<String>,
+  implLawPathOpt: Opt<String>,
   renames: Array<String>,
   allRenames: Array<String>,
+  specOnlyNoms: Array<String>,
+  freeContractFnNames: Array<String>,
+  reboundLawNames: Array<String>,
+  keptPrivFnNames: Array<String>,
+  mentionedNoms: Array<String>,
   env: SvEnv,
   specRoot: TProgram,
   implRootOpt: Opt<TProgram>,
@@ -706,7 +906,229 @@ fn svReadOrFail(path: String) -> String / { Fs, Diag } {
   }
 }
 
-fn svAnalyzeTarget(stdRoot: String, idx: Int, specPath: String) -> { target: SvTarget, virtualFile: Opt<{ path: String, src: String }> } / { Fs, Diag } {
+fn svLineStarts(src: String) -> Array<Int> / {} {
+  let n = src.len()
+  loop({ i: 0, acc: [0] }, fn(st) => {
+      if st.i >= n {
+        Done(st.acc)
+      } else if src.byteAt(st.i) == 10 {
+        Next({ i: st.i + 1, acc: st.acc.push(st.i + 1) })
+      } else {
+        Next({ i: st.i + 1, acc: st.acc })
+      }
+  })
+}
+
+fn svSpanByte(lineStarts: Array<Int>, srcLen: Int, sp: Span) -> Int / {} {
+  let li = sp.line - 1
+  if li < 0 || li >= lineStarts.len() {
+    0
+  } else {
+    let pos = lineStarts[li] + (sp.col - 1)
+    if pos < 0 { 0 } else if pos > srcLen { srcLen } else { pos }
+  }
+}
+
+fn svTyExprHead(te: TyExpr) -> String / {} {
+  match te {
+    TyCon(n) => n,
+    TyApp(n, _) => n,
+    _ => ""
+  }
+}
+
+fn svTExprCalls(e: TExpr, acc: Array<String>) -> Array<String> / {} {
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) => acc,
+    TESccFnRef(nm, _) | TETopFnRef(nm, _, _, _) => {
+      let d = demangleIdent(nm)
+      if acc.contains(d) { acc } else { acc.push(d) }
+    },
+    TEBuiltin(_, es, _) | TEArrLit(es, _, _) | TEEnumCtor(_, _, es, _) |
+    TETraitCall(_, _, _, _, _, es, _, _) | TEPerform(_, _, es, _) => es.fold(acc, fn(a, x) => svTExprCalls(x, a)),
+    TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => svTExprCalls(b, svTExprCalls(v, acc)),
+    TEMutAssign(_, x, _) | TEField(x, _, _) | TETag(_, x, _) | TEResume(x, _) |
+    TEMask(_, x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => svTExprCalls(x, acc),
+    TEIf(c, tb, eb, _) => svTExprCalls(eb, svTExprCalls(tb, svTExprCalls(c, acc))),
+    TELam(_, b, _, _) => svTExprCalls(b, acc),
+    TEApp(f, es, _, _) => es.fold(svTExprCalls(f, acc), fn(a, x) => svTExprCalls(x, a)),
+    TERecLit(fs, _) => fs.fold(acc, fn(a, f) => svTExprCalls(f.expr, a)),
+    TERecUpdate(b, fs, _) => fs.fold(svTExprCalls(b, acc), fn(a, f) => svTExprCalls(f.expr, a)),
+    TEMatch(s, arms, _) => arms.fold(svTExprCalls(s, acc), fn(a, arm) => {
+        let a1 = match arm.guard { Some(g) => svTExprCalls(g, a), None => a }
+        svTExprCalls(arm.body, a1)
+    }),
+    TEHandle(_, b, cs, _, _) => cs.fold(svTExprCalls(b, acc), fn(a, cl) => {
+        match cl { THClause(_, _, _, _, _, _, cb) => svTExprCalls(cb, a) }
+    })
+  }
+}
+
+fn svPatTouchesSubjRep(env: SvEnv, p: TPat) -> Bool / {} {
+  match p {
+    TPRecord(ty, fs) => {
+      let selfHit = match ty { TEnum(en, _) => svIsSubjectName(env, en), _ => false }
+      selfHit || fs.any(fn(f) => svPatTouchesSubjRep(env, f.pat))
+    },
+    TPEnumCtor(_, en, _, fs) => svIsSubjectName(env, en) || fs.any(fn(f) => svPatTouchesSubjRep(env, f.pat)),
+    TPVariantTag(_, _, sub, _) => svPatTouchesSubjRep(env, sub),
+    TPOr(a, b, _) => svPatTouchesSubjRep(env, a) || svPatTouchesSubjRep(env, b),
+    _ => false
+  }
+}
+
+fn svExprTouchesSubjRep(env: SvEnv, specPubInh: Array<String>, implImpls: Array<TImplInfo>, e: TExpr) -> Bool / {} {
+  let rec = fn(x: TExpr) => svExprTouchesSubjRep(env, specPubInh, implImpls, x)
+  match e {
+    TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
+    TELocalVar(_, _) | TEMutVarGet(_, _) => false,
+    TESccFnRef(nm, _) | TETopFnRef(nm, _, _, _) => {
+      let d = demangleIdent(nm)
+      d.startsWith("__inh$") && svIsSubjectName(env, svSplitInh(d).head) && !specPubInh.contains(d)
+    },
+    TEEnumCtor(en, _, es, _) => svIsSubjectName(env, en) || es.any(rec),
+    TERecUpdate(b, fs, ty) => {
+      let selfHit = match ty { TEnum(en, _) => svIsSubjectName(env, en), _ => false }
+      selfHit || rec(b) || fs.any(fn(f) => rec(f.expr))
+    },
+    TEField(recv, _, _) => {
+      let selfHit = match texprTy(recv) { TEnum(en, _) => svIsSubjectName(env, en), _ => false }
+      selfHit || rec(recv)
+    },
+    TETraitCall(trName, _, targetTy, _, _, es, _, _) => {
+      let missingTrait = match targetTy {
+        TEnum(en, _) => svIsSubjectName(env, en) && !implImpls.any(fn(im) => im.traitName == trName && im.headKey == svDisplayName(env, en)),
+        _ => false
+      }
+      missingTrait || es.any(rec)
+    },
+    TEBuiltin(_, es, _) | TEArrLit(es, _, _) | TEPerform(_, _, es, _) => es.any(rec),
+    TELetIn(_, v, _, b, _) | TELetMut(_, v, _, b, _) => rec(v) || rec(b),
+    TEMutAssign(_, x, _) | TETag(_, x, _) | TEResume(x, _) |
+    TEMask(_, x, _) | TETyLam(_, x, _) | TETyApp(x, _, _) => rec(x),
+    TEIf(c, tb, eb, _) => rec(c) || rec(tb) || rec(eb),
+    TELam(_, b, _, _) => rec(b),
+    TEApp(f, es, _, _) => rec(f) || es.any(rec),
+    TERecLit(fs, _) => fs.any(fn(f) => rec(f.expr)),
+    TEMatch(s, arms, _) => rec(s) || arms.any(fn(arm) => {
+        svPatTouchesSubjRep(env, arm.pat) || (match arm.guard { Some(g) => rec(g), None => false }) || rec(arm.body)
+    }),
+    TEHandle(_, b, cs, _, _) => rec(b) || cs.any(fn(cl) => match cl { THClause(_, _, _, _, _, _, cb) => rec(cb) })
+  }
+}
+
+fn svReachablePrivFns(privFns: Array<TFnDecl>, seeds: Array<String>) -> Array<String> / {} {
+  loop({ work: seeds, seen: [] }, fn(st) => {
+      if st.work.len() == 0 {
+        Done(st.seen)
+      } else {
+        let nm = st.work[st.work.len() - 1]
+        let rest = st.work.slice(0, st.work.len() - 1)
+        if st.seen.contains(nm) {
+          Next({ work: rest, seen: st.seen })
+        } else {
+          match privFns.find(fn(pf) => pf.name == nm) {
+            None => Next({ work: rest, seen: st.seen }),
+            Some(pf) => {
+              let nextCalls = svTExprCalls(pf.body, []).filter(fn(c) => privFns.any(fn(p2) => p2.name == c))
+              Next({ work: rest.concat(nextCalls), seen: st.seen.push(nm) })
+            }
+          }
+        }
+      }
+  })
+}
+
+// Synthesize a virtual module that strips the spec's local subject definitions / contract functions (and private
+// helpers specific to them), imports the real implementation's subjects and contract functions instead, and keeps
+// `law_*` plus their shared helper aliases and functions so laws directly exercise the real implementation too.
+fn svBuildImplLawSource(
+  specPath: String,
+  specSrc: String,
+  specHdr: Program,
+  renames: Array<String>,
+  specOnlyNoms: Array<String>,
+  freeContractFnNames: Array<String>,
+  reboundLawNames: Array<String>,
+  keptPrivFnNames: Array<String>,
+  implImportSpec: String,
+  specCopyImportOpt: Opt<String>,
+  importPrefixOpt: Opt<String>
+) -> String / {} {
+  let items0: Array<{ span: Span, keep: Bool }> = []
+  let items1 = specHdr.importDecls.fold(items0, fn(acc, d) => acc.push({ span: d.span, keep: true }))
+  let items2 = specHdr.typeAliases.fold(items1, fn(acc, d) => acc.push({ span: d.span, keep: true }))
+  let items3 = specHdr.enums.fold(items2, fn(acc, d) => acc.push({ span: d.span, keep: !renames.contains(d.name) && !specOnlyNoms.contains(d.name) }))
+  let items4 = specHdr.effects.fold(items3, fn(acc, d) => acc.push({ span: d.span, keep: !renames.contains(d.name) && !specOnlyNoms.contains(d.name) }))
+  let items5 = specHdr.traits.fold(items4, fn(acc, d) => acc.push({ span: d.span, keep: !d.isPub }))
+  let items6 = specHdr.impls.fold(items5, fn(acc, d) => {
+      let hk = svTyExprHead(d.targetTy)
+      acc.push({ span: d.span, keep: !renames.contains(hk) && !specOnlyNoms.contains(hk) })
+  })
+  let items = specHdr.fns.fold(items6, fn(acc, d) => {
+      let keep = (d.isPub && reboundLawNames.contains(d.name)) || (!d.isPub && keptPrivFnNames.contains(d.name))
+      acc.push({ span: d.span, keep: keep })
+  }).sortBy(fn(a, b) => a.span.line < b.span.line || (a.span.line == b.span.line && a.span.col < b.span.col))
+  let lineStarts = svLineStarts(specSrc)
+  let nBytes = specSrc.len()
+  let keptPieces = items.mapIdx(fn(i, it) => {
+      if !it.keep {
+        ""
+      } else {
+        let s = svSpanByte(lineStarts, nBytes, it.span)
+        let e = if i + 1 < items.len() { svSpanByte(lineStarts, nBytes, items[i + 1].span) } else { nBytes }
+        specSrc.slice(s, e)
+      }
+  }).filter(fn(s) => s.len() > 0)
+  let renamedBody = renameSpecSource(
+    String.join(keptPieces, "\n"),
+    specOnlyNoms,
+    "Spec_",
+    svDirOf(normalizePath(specPath)),
+    importPrefixOpt
+  )
+  let existingLocals = specHdr.importDecls.fold([], fn(acc, id) => acc.concat(id.items.map(fn(it) => it.local)))
+  let implSyms = renames.concat(freeContractFnNames).fold([], fn(acc, nm) => {
+      if existingLocals.contains(nm) || acc.contains(nm) { acc } else { acc.push(nm) }
+  })
+  let mut headerImports: Array<String> = []
+  if implSyms.len() > 0 {
+    headerImports = headerImports.push("import { " ++ String.join(implSyms, ", ") ++ " } from " ++ svStr(implImportSpec))
+  } else { () }
+  match specCopyImportOpt {
+    Some(scRef) => {
+      if specOnlyNoms.len() > 0 {
+        let specSyms = specOnlyNoms.map(fn(nm) => {
+            if specHdr.enums.any(fn(ed) => ed.isPub && ed.name == nm) { "Spec_" ++ nm ++ "(..)" } else { "Spec_" ++ nm }
+        })
+        headerImports = headerImports.push("import { " ++ String.join(specSyms, ", ") ++ " } from " ++ svStr(scRef))
+      } else { () }
+    },
+    None => ()
+  }
+  if headerImports.len() == 0 {
+    renamedBody
+  } else {
+    String.join(headerImports, "\n") ++ "\n" ++ renamedBody
+  }
+}
+
+fn svCollectTyEnumNames(env: SvEnv, t: Ty, acc: Array<String>) -> Array<String> / {} {
+  match t {
+    TArray(e) => svCollectTyEnumNames(env, e, acc),
+    TRef(a, b) => svCollectTyEnumNames(env, b, svCollectTyEnumNames(env, a, acc)),
+    TEnum(n, args) => {
+      let acc1 = if svIsSubjectName(env, n) || svStdContainer(n) || n.startsWith("__") || acc.contains(n) { acc } else { acc.push(n) }
+      args.fold(acc1, fn(a, x) => svCollectTyEnumNames(env, x, a))
+    },
+    TArrow(ps, r, _) | TForall(_, ps, r, _) => svCollectTyEnumNames(env, r, ps.fold(acc, fn(a, x) => svCollectTyEnumNames(env, x, a))),
+    TRecord(r) | TVariant(r) => svRowItems(r).fold(acc, fn(a, it) => svCollectTyEnumNames(env, it.ty, a)),
+    _ => acc
+  }
+}
+
+fn svAnalyzeTarget(stdRoot: String, idx: Int, specPath: String) -> { target: SvTarget, virtualFiles: Array<{ path: String, src: String }> } / { Fs, Diag } {
   let specSrc = svReadOrFail(specPath)
   let implPath = implPathForSpec(specPath)
   let implSrcOpt = match Fs.tryReadFile(implPath) {
@@ -758,10 +1180,29 @@ fn svAnalyzeTarget(stdRoot: String, idx: Int, specPath: String) -> { target: SvT
       None => []
   })
   let nominals0 = depIfaces.fold([], fn(acc, ifc) => ifc.pubEnums.fold(acc, fn(a2, en) => {
-        if a2.any(fn(x) => x.info.name == en.name) { a2 } else { a2.push({ info: en, mod: normalizePath(ifc.modPath) }) }
+        let hc = en.ctors.len() == 0 || ifc.unqualCtors.any(fn(uc) => uc.enumName == en.name)
+        let pos = a2.findIdx(fn(x) => x.info.name == en.name)
+        if pos < 0 {
+          a2.push({ info: en, mod: normalizePath(ifc.modPath), hasCtors: hc })
+        } else if !a2[pos].hasCtors && hc {
+          a2.set(pos, { info: en, mod: normalizePath(ifc.modPath), hasCtors: true })
+        } else {
+          a2
+        }
   }))
   let nominals = rootDecls.fold(nominals0, fn(acc, rd) => rd.prog.enums.fold(acc, fn(a2, en) => {
-        if !en.isPub || a2.any(fn(x) => x.info.name == en.name) { a2 } else { a2.push({ info: en, mod: rd.mod }) }
+        if !en.isPub {
+          a2
+        } else {
+          let pos = a2.findIdx(fn(x) => x.info.name == en.name)
+          if pos < 0 {
+            a2.push({ info: en, mod: rd.mod, hasCtors: true })
+          } else if !a2[pos].hasCtors {
+            a2.set(pos, { info: en, mod: rd.mod, hasCtors: true })
+          } else {
+            a2
+          }
+        }
   }))
   let effPairs0 = depIfaces.fold([], fn(acc, ifc) => ifc.pubEffects.fold(acc, fn(a2, ef) => {
         if a2.any(fn(x) => x.info.name == ef.name) { a2 } else { a2.push({ info: ef, mod: normalizePath(ifc.modPath) }) }
@@ -776,7 +1217,8 @@ fn svAnalyzeTarget(stdRoot: String, idx: Int, specPath: String) -> { target: SvT
     effects: effPairs.map(fn(x) => x.info),
     effMods: effPairs.map(fn(x) => { name: x.info.name, mod: x.mod }),
     impls: specRes.linked.impls.concat(implImpls),
-    adts: []
+    adts: [],
+    fmtAdts: []
   }
   let specPubInh = specRes.rootIface.pubInherents.filter(fn(ih) => ih.isPub).map(fn(ih) => ih.implFnName)
   let specExported = specRes.root.fns.filter(fn(f) => svIsExportedFn(specPubInh, f))
@@ -844,24 +1286,99 @@ fn svAnalyzeTarget(stdRoot: String, idx: Int, specPath: String) -> { target: SvT
       })
   })
   let allTys = laws.concat(pairs.map(fn(p) => p.specFn)).fold([], fn(acc, f) => acc.concat(f.params.map(fn(p) => p.ty)).push(f.retTy))
-  let effOpTys = env0.effects.fold([], fn(acc, ef) => ef.ops.fold(acc, fn(a2, op) => a2.push(op.retTy)))
-  let cands = svCollectAdtCands(env0, allTys.concat(effOpTys))
+  let effOpTys = env0.effects.fold([], fn(acc, ef) => ef.ops.fold(acc, fn(a2, op) => a2.concat(op.paramTys).push(op.retTy)))
+  let cands = svCollectAdtInsts(env0, allTys.concat(effOpTys))
   let adts = svSupportedAdts(env0, cands)
+  let fmtAdts = svSupportedFmtAdts(env0, cands)
+  let envFinal = { ...env0, adts: adts, fmtAdts: fmtAdts }
+  let helperFieldTys = adts.concat(fmtAdts).fold([], fn(acc, inst) => {
+      match svFindAdt(envFinal, inst.name) {
+        None => acc,
+        Some(found) => found.info.ctors.fold(acc, fn(a2, c) => {
+            a2.concat(c.fields.map(fn(f) => svSubstTyVars(found.info.tyVars, inst.args, f)))
+        })
+      }
+  })
+  let mentionedNoms = allTys.concat(effOpTys).concat(helperFieldTys).fold([], fn(acc, t) => svCollectTyEnumNames(envFinal, t, acc))
+
+  let specOnlyNoms = specNoms.filter(fn(nm) => !renames.contains(nm))
+  let freeContractFnNames = contractFns.filter(fn(f) => !f.name.startsWith("__inh$")).map(fn(f) => f.name)
+  let privTProgFns = specRes.root.fns.filter(fn(f) => !f.isPub && !f.name.startsWith("__"))
+  let reboundPlan = if implRootOpt.isSome() && laws.len() > 0 && (renames.len() > 0 || freeContractFnNames.len() > 0) {
+    laws.fold({ laws: [], privs: [] }, fn(acc, lw) => {
+        let seeds = svTExprCalls(lw.body, []).filter(fn(c) => privTProgFns.any(fn(pf) => pf.name == c))
+        let reach = svReachablePrivFns(privTProgFns, seeds)
+        let touchesRep = svExprTouchesSubjRep(envFinal, specPubInh, implImpls, lw.body) || reach.any(fn(pnm) => {
+            match privTProgFns.find(fn(pf) => pf.name == pnm) {
+              Some(pf) => svExprTouchesSubjRep(envFinal, specPubInh, implImpls, pf.body),
+              None => false
+            }
+        })
+        if touchesRep {
+          acc
+        } else {
+          let privs1 = reach.fold(acc.privs, fn(pa, nm) => if pa.contains(nm) { pa } else { pa.push(nm) })
+          { laws: acc.laws.push(lw.name), privs: privs1 }
+        }
+    })
+  } else {
+    { laws: [], privs: [] }
+  }
+  let mut virtualFiles: Array<{ path: String, src: String }> = match virtualFile { Some(vf) => [vf], None => [] }
+  let implLawPathOpt = if reboundPlan.laws.len() > 0 {
+    let ilPath = svImplLawPath(specPath, idx)
+    let ilSrc = svBuildImplLawSource(
+      specPath,
+      specSrc,
+      specHdr,
+      renames,
+      specOnlyNoms,
+      freeContractFnNames,
+      reboundPlan.laws,
+      reboundPlan.privs,
+      "./" ++ svBaseName(implPath),
+      copyPathOpt.map(fn(cp) => "./" ++ svBaseName(cp)),
+      None
+    )
+    let vfs = virtualFiles.push({ path: ilPath, src: ilSrc })
+    let _ = handle {
+      loadAndAnalyzeFull(stdRoot, ilPath, false)
+    } with {
+      Fs.tryReadFile(p) => {
+        let canon = normalizePath(p)
+        match vfs.find(fn(vf) => normalizePath(vf.path) == canon) {
+          Some(vf) => resume(Ok(vf.src)),
+          None => resume(Fs.tryReadFile(p))
+        }
+      },
+      Fs.tryWriteBytes(p, b) => resume(Fs.tryWriteBytes(p, b))
+    }
+    virtualFiles = vfs
+    Some(ilPath)
+  } else {
+    None
+  }
   {
     target: {
       idx: idx,
       specPath: specPath,
       implPathOpt: implResOpt.map(fn(_) => implPath),
       copyPathOpt: copyPathOpt,
+      implLawPathOpt: implLawPathOpt,
       renames: renames,
       allRenames: allRenames,
-      env: { ...env0, adts: adts },
+      specOnlyNoms: specOnlyNoms,
+      freeContractFnNames: freeContractFnNames,
+      reboundLawNames: reboundPlan.laws,
+      keptPrivFnNames: reboundPlan.privs,
+      mentionedNoms: mentionedNoms,
+      env: envFinal,
       specRoot: specRes.root,
       implRootOpt: implRootOpt,
       laws: laws,
       pairs: pairs
     },
-    virtualFile: virtualFile
+    virtualFiles: virtualFiles
   }
 }
 
@@ -886,68 +1403,129 @@ fn svStr(s: String) -> String / {} {
 }
 
 fn svDbgExpr(env: SvEnv, t: Ty, e: String) -> String / {} {
-  if svHasDebug(env, t) { svFmtExpr(env, t, e, 0) } else { "\"_\"" }
+  if svCanFmt(env, t) { svFmtExpr(env, t, e, 0) } else { "\"_\"" }
 }
 
-fn svHasStructural(t: Ty) -> Bool / {} {
+// Type-directed rendering: structural records / tuples / variants and zero-`Debug` nominal ADTs are formatted
+// directly (`__sv_fmt_*` / inline match / projections) so no dynamic `Debug.debug` call is ever dispatched on a
+// structural value or a nominal ADT lacking `impl Debug` (preserving `Eval.lean` compatibility).
+fn svFmtExpr(env: SvEnv, rawTy: Ty, e: String, d: Int) -> String {
+  let t = svMonoTy(rawTy)
+  let x = "svx" ++ d.display()
+  let y = "svy" ++ d.display()
   match t {
-    TRecord(_) | TVariant(_) => true,
-    TArray(e) => svHasStructural(e),
-    TEnum(_, args) => args.any(svHasStructural),
-    _ => false
+    TUnit => "\"()\"",
+    _ => {
+      if svHasNominalDebug(env, t) {
+        "(" ++ e ++ ").debug()"
+      } else {
+        match t {
+          TRecord(r) => {
+            let items = svSortedItems(svRowItems(r))
+            if items.len() == 0 {
+              "\"{}\""
+            } else if svIsTupleRow(items) {
+              let parts = items.mapIdx(fn(i, it) => svFmtExpr(env, it.ty, "(" ++ e ++ ")." ++ i.display(), d + 1))
+              let tail = if parts.len() == 1 { ",)\"" } else { ")\"" }
+              "(\"(\" ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \"" ++ tail ++ ")"
+            } else {
+              let parts = items.map(fn(it) => svStr(it.label ++ ": ") ++ " ++ " ++ svFmtExpr(env, it.ty, "(" ++ e ++ ")." ++ it.label, d + 1))
+              "(\"{ \" ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \" }\")"
+            }
+          },
+          TVariant(r) => {
+            let arms = svRowItems(r).map(fn(it) => {
+                match it.ty {
+                  TUnit => "#" ++ it.label ++ " => " ++ svStr("#" ++ it.label),
+                  pt => "#" ++ it.label ++ "(" ++ x ++ ") => " ++ svStr("#" ++ it.label ++ "(") ++ " ++ " ++ svFmtExpr(env, pt, x, d + 1) ++ " ++ \")\""
+                }
+            })
+            "(match " ++ e ++ " { " ++ String.join(arms, ", ") ++ " })"
+          },
+          TArray(el) => {
+            let ann = match svTySrc(env, el) { Some(ts) => ": " ++ ts, None => "" }
+            "(\"[\" ++ String.join((" ++ e ++ ").map(fn(" ++ x ++ ann ++ ") => " ++ svFmtExpr(env, el, x, d + 1) ++ "), \", \") ++ \"]\")"
+          },
+          TEnum(n, args) => {
+            if n == "Opt" && args.len() == 1 {
+              "(match " ++ e ++ " { Some(" ++ x ++ ") => \"Some(\" ++ " ++ svFmtExpr(env, args[0], x, d + 1) ++ " ++ \")\", None => \"None\" })"
+            } else if n == "Result" && args.len() == 2 {
+              "(match " ++ e ++ " { Ok(" ++ x ++ ") => \"Ok(\" ++ " ++ svFmtExpr(env, args[0], x, d + 1) ++ " ++ \")\", Err(" ++ y ++ ") => \"Err(\" ++ " ++ svFmtExpr(env, args[1], y, d + 1) ++ " ++ \")\" })"
+            } else if n == "Map" && args.len() == 2 {
+              "(\"Map\" ++ " ++ svFmtExpr(env, TArray(TRecord(RExtend("k", args[0], RExtend("v", args[1], REmpty)))), "(" ++ e ++ ").entries()", d + 1) ++ ")"
+            } else if n == "Set" && args.len() == 1 {
+              "(\"Set\" ++ " ++ svFmtExpr(env, TArray(args[0]), "(" ++ e ++ ").toArray()", d + 1) ++ ")"
+            } else {
+              match svTySrc(env, t) {
+                Some(k) => match env.fmtAdts.find(fn(inst) => inst.key == k) {
+                  Some(inst) => svAdtFmtName(inst.fnSuffix) ++ "(" ++ e ++ ")",
+                  None => "\"_\""
+                },
+                None => "\"_\""
+              }
+            }
+          },
+          _ => "\"_\""
+        }
+      }
+    }
   }
 }
 
-// Type-directed rendering: structural records / tuples / variants are formatted inline so no `Debug.debug` call
-// is ever dispatched on a structural value (keeps the suite inside the nominal-trait fragment of `Eval.lean`).
-fn svFmtExpr(env: SvEnv, t: Ty, e: String, d: Int) -> String {
-  let x = "svx" ++ d.display()
-  let y = "svy" ++ d.display()
-  if !svHasStructural(t) {
-    match t {
-      TUnit => "\"()\"",
-      _ => "(" ++ e ++ ").debug()"
-    }
-  } else {
-    match t {
-      TRecord(r) => {
-        let items = svSortedItems(svRowItems(r))
-        if svIsTupleRow(items) {
-          let parts = items.mapIdx(fn(i, it) => svFmtExpr(env, it.ty, "(" ++ e ++ ")." ++ i.display(), d + 1))
-          let tail = if parts.len() == 1 { ",)\"" } else { ")\"" }
-          "(\"(\" ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \"" ++ tail ++ ")"
+fn svShownTypeName(allRenames: Array<String>, n: String) -> String / {} {
+  if n.startsWith("Spec_") && allRenames.contains(n.slice(5, n.len())) { n.slice(5, n.len()) } else { n }
+}
+
+fn svAdtFmtFn(env: SvEnv, allRenames: Array<String>, inst: SvAdtInst) -> { name: String, src: String } / {} {
+  let fnName = svAdtFmtName(inst.fnSuffix)
+  match svFindAdt(env, inst.name) {
+    None => { name: fnName, src: "" },
+    Some(found) => {
+      let info = found.info
+      let dispTy = svShownTypeName(allRenames, info.name)
+      let body = if info.shape == "record" {
+        let c = info.ctors[0]
+        if info.recordFields.len() == 0 {
+          "  let _ = v\n  " ++ svStr(dispTy ++ " {}")
         } else {
-          let parts = items.map(fn(it) => svStr(it.label ++ ": ") ++ " ++ " ++ svFmtExpr(env, it.ty, "(" ++ e ++ ")." ++ it.label, d + 1))
-          "(\"{ \" ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \" }\")"
+          let parts = info.recordFields.mapIdx(fn(i, lbl) => {
+              let ft = svSubstTyVars(info.tyVars, inst.args, c.fields[i])
+              svStr(lbl ++ ": ") ++ " ++ " ++ svFmtExpr(env, ft, "v." ++ lbl, 1)
+          })
+          "  " ++ svStr(dispTy ++ " { ") ++ " ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \" }\""
         }
-      },
-      TVariant(r) => {
-        let arms = svRowItems(r).map(fn(it) => {
-            match it.ty {
-              TUnit => "#" ++ it.label ++ " => " ++ svStr("#" ++ it.label),
-              pt => "#" ++ it.label ++ "(" ++ x ++ ") => " ++ svStr("#" ++ it.label ++ "(") ++ " ++ " ++ svFmtExpr(env, pt, x, d + 1) ++ " ++ \")\""
+      } else if info.shape == "tuple" {
+        let c = info.ctors[0]
+        if c.fields.len() == 0 {
+          "  let _ = v\n  " ++ svStr(dispTy ++ "()")
+        } else {
+          let parts = c.fields.mapIdx(fn(i, rawFt) => {
+              let ft = svSubstTyVars(info.tyVars, inst.args, rawFt)
+              svFmtExpr(env, ft, "v." ++ i.display(), 1)
+          })
+          "  " ++ svStr(dispTy ++ "(") ++ " ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \")\""
+        }
+      } else {
+        let arms = info.ctors.map(fn(c) => {
+            if c.fields.len() == 0 {
+              "    " ++ info.name ++ "." ++ c.name ++ " => " ++ svStr(c.name)
+            } else {
+              let vars = c.fields.mapIdx(fn(i, _) => "f" ++ i.display())
+              let parts = c.fields.mapIdx(fn(i, rawFt) => {
+                  let ft = svSubstTyVars(info.tyVars, inst.args, rawFt)
+                  svFmtExpr(env, ft, "f" ++ i.display(), 1)
+              })
+              "    " ++ info.name ++ "." ++ c.name ++ "(" ++ String.join(vars, ", ") ++ ") => " ++ svStr(c.name ++ "(") ++ " ++ " ++ String.join(parts, " ++ \", \" ++ ") ++ " ++ \")\""
             }
         })
-        "(match " ++ e ++ " { " ++ String.join(arms, ", ") ++ " })"
-      },
-      TArray(el) => {
-        let ann = match svTySrc(env, el) { Some(ts) => ": " ++ ts, None => "" }
-        "(\"[\" ++ String.join((" ++ e ++ ").map(fn(" ++ x ++ ann ++ ") => " ++ svFmtExpr(env, el, x, d + 1) ++ "), \", \") ++ \"]\")"
-      },
-      TEnum(n, args) => {
-        if n == "Opt" && args.len() == 1 {
-          "(match " ++ e ++ " { Some(" ++ x ++ ") => \"Some(\" ++ " ++ svFmtExpr(env, args[0], x, d + 1) ++ " ++ \")\", None => \"None\" })"
-        } else if n == "Result" && args.len() == 2 {
-          "(match " ++ e ++ " { Ok(" ++ x ++ ") => \"Ok(\" ++ " ++ svFmtExpr(env, args[0], x, d + 1) ++ " ++ \")\", Err(" ++ y ++ ") => \"Err(\" ++ " ++ svFmtExpr(env, args[1], y, d + 1) ++ " ++ \")\" })"
-        } else if n == "Map" && args.len() == 2 {
-          "(\"Map\" ++ " ++ svFmtExpr(env, TArray(TRecord(RExtend("k", args[0], RExtend("v", args[1], REmpty)))), "(" ++ e ++ ").entries()", d + 1) ++ ")"
-        } else if n == "Set" && args.len() == 1 {
-          "(\"Set\" ++ " ++ svFmtExpr(env, TArray(args[0]), "(" ++ e ++ ").toArray()", d + 1) ++ ")"
-        } else {
-          "(" ++ e ++ ").debug()"
-        }
-      },
-      _ => "(" ++ e ++ ").debug()"
+        "  match v {\n" ++ String.join(arms, ",\n") ++ "\n  }"
+      }
+      let src = String.join([
+          "fn " ++ fnName ++ "(v: " ++ inst.tySrc ++ ") -> String / {} {",
+          body,
+          "}"
+        ], "\n")
+      { name: fnName, src: src }
     }
   }
 }
@@ -1085,20 +1663,23 @@ fn svLawCheck(t: SvTarget, k: Int, lw: TFnDecl) -> Result<SvCheck, String> / {} 
       } else {
         let nm = svCheckName(k)
         let args = inp.fields.map(fn(fl) => "a." ++ fl)
-        let call = "s" ++ t.idx.display() ++ "_" ++ lw.name ++ "(" ++ String.join(args, ", ") ++ ")"
+        let hasImplLaw = t.implLawPathOpt.isSome() && t.reboundLawNames.contains(lw.name)
+        let sCall = "s" ++ t.idx.display() ++ "_" ++ lw.name ++ "(" ++ String.join(args, ", ") ++ ")"
+        let iCall = "il" ++ t.idx.display() ++ "_" ++ lw.name ++ "(" ++ String.join(args, ", ") ++ ")"
+        let propCall = if hasImplLaw { "(" ++ sCall ++ " && " ++ iCall ++ ")" } else { sCall }
         let failMsg = svStr("✗ " ++ label ++ " falsified (shrunk ") ++ " ++ f.shrunkSteps.display() ++ \" steps)\\n    input: \" ++ " ++ svInputShow(env, lw, "f.input")
         let body = if eu.effs.len() == 0 {
           [
-            "  match checkProp(trials, seed, fn() => " ++ nm ++ "Gen(), fn(a: " ++ inp.tySrc ++ ") => " ++ call ++ ") {",
+            "  match checkProp(trials, seed, fn() => " ++ nm ++ "Gen(), fn(a: " ++ inp.tySrc ++ ") => " ++ propCall ++ ") {",
             "    Ok(st) => { ok: true, msg: " ++ svStr("✓ " ++ label ++ " — ") ++ " ++ " ++ svStatsExpr() ++ " },",
             "    Err(f) => { ok: false, msg: " ++ failMsg ++ " }",
             "  }"
           ]
-        } else {
+        } else if !hasImplLaw {
           [
             "  let runLaw = fn(a: " ++ inp.tySrc ++ ") => {",
             "    let mut log: Array<String> = []",
-            "    let v = " ++ svWrapEffects(env, "s", eu.effs, call),
+            "    let v = " ++ svWrapEffects(env, "s", eu.effs, sCall),
             "    { value: v, log: log }",
             "  }",
             "  match checkGenEquiv(trials, seed, fn() => " ++ nm ++ "Gen(), fn(a: " ++ inp.tySrc ++ ") => runLaw(a).value, fn(a: " ++ inp.tySrc ++ ") => true) {",
@@ -1106,19 +1687,52 @@ fn svLawCheck(t: SvTarget, k: Int, lw: TFnDecl) -> Result<SvCheck, String> / {} 
             "    Err(f) => { ok: false, msg: " ++ failMsg ++ " ++ \"\\n    trace: \" ++ String.join(runLawTrace" ++ k.display() ++ "(f.input), \"; \") }",
             "  }"
           ]
+        } else {
+          [
+            "  let runLawS = fn(a: " ++ inp.tySrc ++ ") => {",
+            "    let mut log: Array<String> = []",
+            "    let v = " ++ svWrapEffects(env, "s", eu.effs, sCall),
+            "    { value: v, log: log }",
+            "  }",
+            "  let runLawI = fn(a: " ++ inp.tySrc ++ ") => {",
+            "    let mut log: Array<String> = []",
+            "    let v = " ++ svWrapEffects(env, "i", eu.effs, iCall),
+            "    { value: v, log: log }",
+            "  }",
+            "  match checkGenEquiv(trials, seed, fn() => " ++ nm ++ "Gen(), fn(a: " ++ inp.tySrc ++ ") => runLawS(a).value, fn(a: " ++ inp.tySrc ++ ") => true) {",
+            "    Err(f) => { ok: false, msg: " ++ failMsg ++ " ++ \"\\n    trace: \" ++ String.join(runLawTrace" ++ k.display() ++ "(f.input), \"; \") },",
+            "    Ok(_) => match checkGenEquiv(trials, seed, fn() => " ++ nm ++ "Gen(), fn(a: " ++ inp.tySrc ++ ") => runLawI(a).value, fn(a: " ++ inp.tySrc ++ ") => true) {",
+            "      Ok(st) => { ok: true, msg: " ++ svStr("✓ " ++ label ++ " — ") ++ " ++ " ++ svStatsExpr() ++ " },",
+            "      Err(f) => { ok: false, msg: " ++ failMsg ++ " ++ \"\\n    trace: \" ++ String.join(runLawImplTrace" ++ k.display() ++ "(f.input), \"; \") }",
+            "    }",
+            "  }"
+          ]
         }
         let traceFn = if eu.effs.len() == 0 {
           []
         } else {
-          [
+          let sTrace = [
             "fn runLawTrace" ++ k.display() ++ "(a: " ++ inp.tySrc ++ ") -> Array<String> / {} {",
             "  withSeed(0, fn() => {",
             "    let mut log: Array<String> = []",
-            "    let _ = " ++ svWrapEffects(env, "s", eu.effs, call),
+            "    let _ = " ++ svWrapEffects(env, "s", eu.effs, sCall),
             "    log",
             "  })",
             "}"
           ]
+          if !hasImplLaw {
+            sTrace
+          } else {
+            sTrace.concat([
+                "fn runLawImplTrace" ++ k.display() ++ "(a: " ++ inp.tySrc ++ ") -> Array<String> / {} {",
+                "  withSeed(0, fn() => {",
+                "    let mut log: Array<String> = []",
+                "    let _ = " ++ svWrapEffects(env, "i", eu.effs, iCall),
+                "    log",
+                "  })",
+                "}"
+            ])
+          }
         }
         let decls = [
           "fn " ++ nm ++ "Gen() -> " ++ inp.tySrc ++ " / { Gen } {",
@@ -1141,7 +1755,7 @@ fn svDirectCheck(t: SvTarget, k: Int, p: SvFn) -> Opt<SvCheck> / {} {
   let firstOrder = !f.params.any(fn(pp) => svIsHigherOrder(pp.ty)) && !svIsHigherOrder(f.retTy)
   let touchesSubject = f.params.any(fn(pp) => svMentions(pp.ty, fn(n) => svIsSubjectName(env, n))) || svMentions(f.retTy, fn(n) => svIsSubjectName(env, n))
   let eu = svUserEffects(env, f.effRow)
-  if !firstOrder || touchesSubject || !eu.ok || !svHasDebug(env, f.retTy) {
+  if !firstOrder || touchesSubject || !eu.ok || !svCanFmt(env, f.retTy) {
     None
   } else {
     match svInputRecord(env, f) {
@@ -1220,7 +1834,7 @@ fn svClassifyOp(env: SvEnv, subj: String, p: SvFn) -> Opt<SvOp> / {} {
       Some({ kind: "init", fnp: p, slotIdxs: slotIdxs, argIdxs: argIdxs, effs: eu.effs })
     } else if retIsSubj {
       Some({ kind: "trans", fnp: p, slotIdxs: slotIdxs, argIdxs: argIdxs, effs: eu.effs })
-    } else if !retMentions && slotIdxs.len() > 0 && svHasDebug(env, f.retTy) {
+    } else if !retMentions && slotIdxs.len() > 0 && svCanFmt(env, f.retTy) {
       Some({ kind: "obs", fnp: p, slotIdxs: slotIdxs, argIdxs: argIdxs, effs: eu.effs })
     } else {
       None
@@ -1410,7 +2024,7 @@ fn svHarnessPrelude() -> Array<String> / {} {
 type alias SvPlan = {
   checks: Array<SvCheck>,
   staticOnly: Array<String>,
-  adtGens: Array<String>
+  helpers: Array<{ name: String, src: String }>
 }
 
 fn svPlanTarget(t: SvTarget, k0: Int) -> SvPlan / { Diag } {
@@ -1452,13 +2066,16 @@ fn svPlanTarget(t: SvTarget, k0: Int) -> SvPlan / { Diag } {
         }
       }
   })
-  { checks: checks, staticOnly: staticOnly, adtGens: t.env.adts.map(fn(n) => svAdtGenFn(t.env, n)) }
+  let adtGens = t.env.adts.map(fn(inst) => svAdtGenFn(t.env, inst))
+  let adtFmts = t.env.fmtAdts.map(fn(inst) => svAdtFmtFn(t.env, t.allRenames, inst))
+  { checks: checks, staticOnly: staticOnly, helpers: adtGens.concat(adtFmts).filter(fn(h) => h.src.len() > 0) }
 }
 
 fn svTargetImportItems(
   t: SvTarget,
   specRef: String,
   implRefOpt: Opt<String>,
+  implLawRefOpt: Opt<String>,
   importPrefix: String
 ) -> Array<{ ref: String, item: String }> {
   let pathRef = fn(m: String) => svPathRef(importPrefix, m)
@@ -1486,9 +2103,24 @@ fn svTargetImportItems(
     },
     None => []
   }
-  let adtItems = env.adts.fold([], fn(acc, n) => match svFindAdt(env, n) {
+  let implLawSide = match implLawRefOpt {
+    Some(ilr) => t.reboundLawNames.map(fn(nm) => { ref: ilr, item: nm ++ " as il" ++ sfx ++ "_" ++ nm }),
+    None => []
+  }
+  let openAdtNames = env.adts.concat(env.fmtAdts).fold([], fn(acc, inst) => if acc.contains(inst.name) { acc } else { acc.push(inst.name) })
+  let adtItems = openAdtNames.fold([], fn(acc, n) => match svFindAdt(env, n) {
       Some(f) => acc.push({ ref: modRef(f.mod), item: n ++ "(..)" }),
       None => acc
+  })
+  let closedNomItems = t.mentionedNoms.fold([], fn(acc, n) => {
+      if openAdtNames.contains(n) {
+        acc
+      } else {
+        match env.nominals.find(fn(e) => e.info.name == n && e.info.isPub) {
+          Some(f) => acc.push({ ref: modRef(f.mod), item: n }),
+          None => acc
+        }
+      }
   })
   let usedLabels = t.laws.concat(t.pairs.map(fn(p) => p.specFn)).concat(t.pairs.map(fn(p) => p.implFn)).fold([], fn(acc, f) => {
       svRowItems(f.effRow).fold(acc, fn(a2, it) => if a2.contains(it.label) { a2 } else { a2.push(it.label) })
@@ -1497,7 +2129,7 @@ fn svTargetImportItems(
       Some(em) => if svUserEffects(env, RExtend(l, TUnit, REmpty)).ok { acc.push({ ref: modRef(em.mod), item: l }) } else { acc },
       None => acc
   })
-  specTys.concat(specFree).concat(implSide).concat(adtItems).concat(effItems)
+  specTys.concat(specFree).concat(implSide).concat(implLawSide).concat(adtItems).concat(closedNomItems).concat(effItems)
 }
 
 fn svGroupImports(items: Array<{ ref: String, item: String }>) -> Array<String> / {} {
@@ -1516,22 +2148,28 @@ type alias SvHarness = {
 
 fn svBuildHarness(
   targets: Array<SvTarget>,
-  refs: Array<{ spec: String, implRef: Opt<String> }>,
+  refs: Array<{ spec: String, implRef: Opt<String>, implLawRef: Opt<String> }>,
   importPrefix: String,
   opts: SpecVerifyOpts
 ) -> SvHarness / { Diag } {
   let mut k = 0
   let mut checks: Array<SvCheck> = []
   let mut staticOnly: Array<String> = []
-  let mut adtGens: Array<String> = []
+  let mut helperNames: Array<String> = []
+  let mut helperSrcs: Array<String> = []
   targets.each(fn(t) => {
       let plan = svPlanTarget(t, k)
       k = k + plan.checks.len()
       checks = checks.concat(plan.checks)
       staticOnly = staticOnly.concat(plan.staticOnly)
-      adtGens = adtGens.concat(plan.adtGens)
+      plan.helpers.each(fn(h) => {
+          if !helperNames.contains(h.name) {
+            helperNames = helperNames.push(h.name)
+            helperSrcs = helperSrcs.push(h.src)
+          } else { () }
+      })
   })
-  let importItems = targets.mapIdx(fn(i, t) => svTargetImportItems(t, refs[i].spec, refs[i].implRef, importPrefix)).fold([], fn(acc, ls) => acc.concat(ls))
+  let importItems = targets.mapIdx(fn(i, t) => svTargetImportItems(t, refs[i].spec, refs[i].implRef, refs[i].implLawRef, importPrefix)).fold([], fn(acc, ls) => acc.concat(ls))
   let imports = svGroupImports(importItems)
   let boundNames = importItems.map(fn(it) => {
       let a = it.item.indexOf(" as ")
@@ -1561,7 +2199,7 @@ fn svBuildHarness(
       "",
       String.join(svHarnessPrelude(), "\n"),
       "",
-      String.join(adtGens, "\n\n"),
+      String.join(helperSrcs, "\n\n"),
       "",
       String.join(checks.map(fn(c) => String.join(c.decls, "\n")), "\n\n"),
       "",
@@ -1640,16 +2278,17 @@ fn svAnalyzeAll(stdRoot: String, specPaths: Array<String>) -> { targets: Array<S
   specPaths.mapIdx(fn(i, sp) => svAnalyzeTarget(stdRoot, i, sp)).fold({ targets: [], virtuals: [] }, fn(acc, r) => {
       {
         targets: acc.targets.push(r.target),
-        virtuals: match r.virtualFile { Some(vf) => acc.virtuals.push(vf), None => acc.virtuals }
+        virtuals: acc.virtuals.concat(r.virtualFiles)
       }
   })
 }
 
-fn svVirtualRefs(targets: Array<SvTarget>) -> Array<{ spec: String, implRef: Opt<String> }> / {} {
+fn svVirtualRefs(targets: Array<SvTarget>) -> Array<{ spec: String, implRef: Opt<String>, implLawRef: Opt<String> }> / {} {
   targets.map(fn(t) => {
       {
         spec: svImportRef(match t.copyPathOpt { Some(cp) => cp, None => t.specPath }),
-        implRef: t.implPathOpt.map(svImportRef)
+        implRef: t.implPathOpt.map(svImportRef),
+        implLawRef: t.implLawPathOpt.map(svImportRef)
       }
   })
 }
@@ -1717,16 +2356,40 @@ pub fn pureVerifyCoreWithCache(
     let mut files: Array<{ path: String, src: String }> = []
     let refs = an.targets.map(fn(t) => {
         let implRef = t.implPathOpt.map(fn(ip) => svPathRef(importPrefix, normalizePath(ip)))
-        match t.copyPathOpt {
-          None => { spec: svPathRef(importPrefix, normalizePath(t.specPath)), implRef: implRef },
+        let specRef = match t.copyPathOpt {
+          None => svPathRef(importPrefix, normalizePath(t.specPath)),
           Some(_) => {
             let copyName = stem ++ "_spec" ++ t.idx.display() ++ ".rowa"
             let specSrc = match cacheLookupRead(cache, t.specPath) { Ok(s) => s, Err(e) => fail(e) }
             let copySrc = renameSpecSource(specSrc, t.allRenames, "Spec_", svDirOf(normalizePath(t.specPath)), Some(importPrefix))
             files = files.push({ path: svJoinPath(outDir, copyName), src: copySrc })
-            { spec: "./" ++ copyName, implRef: implRef }
+            "./" ++ copyName
           }
         }
+        let implLawRef = match (t.implLawPathOpt, implRef) {
+          (Some(_), Some(ir)) => {
+            let ilName = stem ++ "_impl_laws" ++ t.idx.display() ++ ".rowa"
+            let specSrc = match cacheLookupRead(cache, t.specPath) { Ok(s) => s, Err(e) => fail(e) }
+            let specHdr = parseProgramAt(t.specPath, specSrc)
+            let ilSrc = svBuildImplLawSource(
+              t.specPath,
+              specSrc,
+              specHdr,
+              t.renames,
+              t.specOnlyNoms,
+              t.freeContractFnNames,
+              t.reboundLawNames,
+              t.keptPrivFnNames,
+              ir,
+              Some(specRef),
+              Some(importPrefix)
+            )
+            files = files.push({ path: svJoinPath(outDir, ilName), src: ilSrc })
+            Some("./" ++ ilName)
+          },
+          _ => None
+        }
+        { spec: specRef, implRef: implRef, implLawRef: implLawRef }
     })
     let h = svBuildHarness(an.targets, refs, importPrefix, opts)
     Ok({ files: files.push({ path: outPath, src: h.coreSrc }), summary: h.summary })

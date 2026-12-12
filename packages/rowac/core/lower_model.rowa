@@ -1,8 +1,12 @@
-import { Opt(..), Result(..), Step(..), Display, loop } from "std"
-import { Name(..), BinOp(..), CmpOp(..), IExpr(..), BExpr(..), PExpr(..), SExpr(..), Store, Audit, nameIdx } from "./lower_model_iface.rowa"
+import { Opt(..), Result(..), Step(..), Display, Eq, loop } from "std"
 
 // packages/rowac/core/lower_model.rowa — Miniature Core lowering + transactional effect protocol (refined by
 // `lower_model.spec.rowa` through `rowac verify`).
+//
+// Separating integer (`IExpr`), boolean (`BExpr`), pair (`PExpr`), and sum (`SExpr`) sorts guarantees every
+// generated AST is well-typed by construction (partiality arises only from checked division `Div` / positive-divisor
+// `Divides`, which short-circuit `&&` / `||` guards protect). Shared nominals and effects live here and are imported
+// directly by `lower_model.spec.rowa`; `Scope` is declared independently by spec and impl as an opaque subject.
 //
 // (a) `eval` and `evalCond` do not interpret the surface tree. `lowerI`/`lowerB` compile the multi-sorted AST to a
 //     flat stack/slot instruction stream, mirroring `core/lower.rowa`: lexical names resolve at compile time to
@@ -11,6 +15,58 @@ import { Name(..), BinOp(..), CmpOp(..), IExpr(..), BExpr(..), PExpr(..), SExpr(
 //     guards strip dead branches. `step` executes the stream on an explicit operand stack.
 // (b) `checkout` runs the reserve/rollback protocol as an explicit phase-dispatched state machine.
 // (c) `Scope` keeps one value stack per name plus a binding-order log (O(1) lookup instead of a list scan).
+
+pub type Name [X | Y | Z]
+
+pub type BinOp [Plus | Minus | Times | Div]
+
+pub type CmpOp [Less | Same]
+
+pub type IExpr [
+  Num(Int) |
+  Ref(Name) |
+  Bin(BinOp, IExpr, IExpr) |
+  IfI(BExpr, IExpr, IExpr) |
+  LetI(Name, IExpr, IExpr) |
+  SplitI(PExpr, Name, Name, IExpr) |
+  CaseI(SExpr, Name, IExpr, IExpr)
+]
+
+pub type BExpr [
+  Flag(Bool) |
+  Cmp(CmpOp, IExpr, IExpr) |
+  Divides(IExpr, IExpr) |
+  AndB(BExpr, BExpr) |
+  OrB(BExpr, BExpr) |
+  NotB(BExpr)
+]
+
+pub type PExpr [
+  PairI(IExpr, IExpr) |
+  IfP(BExpr, PExpr, PExpr)
+]
+
+pub type SExpr [
+  Inj(Bool, IExpr) |
+  IfS(BExpr, SExpr, SExpr)
+]
+
+pub effect Store {
+  fn reserve(item: Int, qty: Int) -> Result<Int, String>
+  fn release(token: Int) -> Unit
+}
+
+pub effect Audit {
+  fn log(msg: String) -> Unit
+}
+
+fn nameIdx(n: Name) -> Int / {} {
+  match n { X => 0, Y => 1, Z => 2 }
+}
+
+pub impl Eq for Name {
+  fn eq(self, other: Name) -> Bool / {} { nameIdx(self) == nameIdx(other) }
+}
 
 // --- (a) Lowering to a flat stack/slot instruction stream ---
 

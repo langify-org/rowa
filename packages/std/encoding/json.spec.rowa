@@ -8,9 +8,7 @@ import { ByteSeq } from "../collections/bytes.rowa"
 import { Json(..) } from "./json.rowa"
 
 // packages/std/encoding/json.spec.rowa — Relational laws for the RFC 8259 codec (json.rowa), the `Ord`
-// total orders of std's structural variants / collections, and the optimized collection internals.
-// This standalone Layer 5 spec declares no subject ADT, so (unlike `collections/*.spec.rowa`, whose
-// models shadow `Map` / `ByteSeq`) its laws observe the *real* AVL transients and rope directly.
+// total orders of std's structural variants / collections, and the `ByteSeq` weight-balanced rope.
 
 // --- JSON: `parse` is a left inverse of `stringify` / `pretty` on every finite tree ---
 
@@ -86,50 +84,7 @@ pub fn law_ord_map(xs: Array<Int>, ys: Array<Int>, zs: Array<Int>) -> Bool / {} 
   totalOrder(x, y, z) && (x.cmp(y) == 0) == (x == y)
 }
 
-// --- Real `Map` transients refine the persistent API; real `ByteSeq` rope refines `Bytes` ---
-
-pub type alias KvOp = [#set({ k: Int, v: Int }) | #del(Int)]
-
-fn kvKey(k: Int) -> Int { k & 7 }
-
-fn persistentKv(base: Map<Int, Int>, ops: Array<KvOp>) -> Map<Int, Int> {
-  ops.fold(base, fn(m, op) => match op {
-      #set(e) => m.set(kvKey(e.k), e.v),
-      #del(k) => m.remove(kvKey(k))
-  })
-}
-
-fn sameKv(x: Map<Int, Int>, y: Map<Int, Int>) -> Bool {
-  x.size() == y.size() && x.keys() == y.keys() && x.values() == y.values()
-}
-
-// AVL `Map.build` (Rank-2 CoW transient) equals folding persistent `set` / `remove`.
-pub fn law_fastmap_build_matches_persistent(ops: Array<KvOp>) -> Bool / {} {
-  let built = Map.build(fn(b) => {
-      ops.each(fn(op) => match op {
-          #set(e) => b.set(kvKey(e.k), e.v),
-          #del(k) => b.remove(kvKey(k))
-      })
-  })
-  sameKv(built, persistentKv(Map.empty(), ops))
-}
-
-// `m.edit` equals the persistent fold, and every map sharing subtrees with `m` is left uncorrupted.
-pub fn law_fastmap_edit_preserves_original(base: Array<KvOp>, ops: Array<KvOp>) -> Bool / {} {
-  let orig = persistentKv(Map.empty(), base)
-  let keys0 = orig.keys()
-  let vals0 = orig.values()
-  let sibling = orig.set(3, 333)
-  let edited = orig.edit(fn(b) => {
-      ops.each(fn(op) => match op {
-          #set(e) => b.set(kvKey(e.k), e.v),
-          #del(k) => b.remove(kvKey(k))
-      })
-  })
-  let again = orig.edit(fn(b) => b.update(5, 0, fn(x) => x + 1))
-  sameKv(edited, persistentKv(orig, ops)) && sameKv(again, orig.set(5, orig.getOr(5, 0) + 1)) &&
-  orig.keys() == keys0 && orig.values() == vals0 && sibling.get(3) == Some(333)
-}
+// --- Real `ByteSeq` weight-balanced coalescing rope refines `Bytes` ---
 
 // The weight-balanced coalescing rope flattens exactly like `Bytes` concatenation, past 256-byte leaves.
 pub fn law_rope_concat_matches_bytes(parts: Array<Bytes>) -> Bool / {} {
