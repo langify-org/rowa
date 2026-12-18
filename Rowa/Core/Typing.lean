@@ -1,8 +1,8 @@
-import Rowa.Core.Syntax
+import Rowa.Core.Conversion
 
 /-!
-A first syntax-directed fragment with a predicative universe hierarchy.
-There is no conversion or cumulativity rule yet.
+Syntax-directed rules plus conversion to a well-formed β-equivalent type.
+Universe levels remain non-cumulative.
 -/
 
 namespace Rowa.Core
@@ -30,6 +30,7 @@ mutual
         HasType Γ (.lam a t) (.pi a b)
     | app : HasType Γ f (.pi a b) → HasType Γ x a →
         HasType Γ (.app f x) (b.instantiate x)
+    | conv : HasType Γ t a → Conv a b → HasType Γ b (.univ u) → HasType Γ t b
 end
 
 theorem HasType.valid (h : HasType Γ t a) : Valid Γ := by
@@ -38,26 +39,7 @@ theorem HasType.valid (h : HasType Γ t a) : Valid Γ := by
   | extend ha _ => exact .extend ha
   | var _ _ ih | univ _ _ ih => exact ih
   | pi _ _ ih _ | lam _ _ ih _ | app _ _ ih _ => exact ih
-
-/-- With no conversion rule the syntax determines an exact result type. -/
-theorem HasType.unique (h : HasType Γ t a) (h' : HasType Γ t a') : a = a' := by
-  induction h using HasType.rec (motive_1 := fun _ _ => True) with
-  | empty | extend => trivial
-  | var | univ => cases h'; rfl
-  | pi _ _ iha ihb =>
-    cases h' with
-    | pi ha hb =>
-      cases iha ha
-      cases ihb hb
-      rfl
-  | lam _ _ _ iht =>
-    cases h' with
-    | lam _ ht => rw [iht ht]
-  | app _ _ ihf _ =>
-    cases h' with
-    | app hf _ =>
-      cases ihf hf
-      rfl
+  | conv _ _ _ ih _ => exact ih
 
 /-- At every universe level, `λ A. λ x. x` inhabits `Π A : Type u, A → A`. -/
 theorem identity_typed (u : Nat) :
@@ -66,5 +48,50 @@ theorem identity_typed (u : Nat) :
   have h := HasType.univ u .empty
   have a := HasType.var 0 (.extend h)
   exact .lam h (.lam a (.var 0 (.extend a)))
+
+/-- Inversion retains the result type chosen before any final conversions. -/
+def Generation {n : Nat} (Γ : Context n) (t a : Term n) : Prop :=
+  match t with
+  | .var i => Conv (Γ.lookup i) a
+  | .univ u => Conv (.univ (u + 1)) a
+  | .pi d b => ∃ u v, HasType Γ d (.univ u) ∧ HasType (.extend Γ d) b (.univ v) ∧
+      Conv (.univ (max u v)) a
+  | .lam d t => ∃ u b, HasType Γ d (.univ u) ∧ HasType (.extend Γ d) t b ∧ Conv (.pi d b) a
+  | .app f x => ∃ d b, HasType Γ f (.pi d b) ∧ HasType Γ x d ∧ Conv (b.instantiate x) a
+
+theorem HasType.generation (h : HasType Γ t a) : Generation Γ t a := by
+  induction h using HasType.rec (motive_1 := fun _ _ => True) with
+  | empty | extend => trivial
+  | var | univ => exact Conv.refl
+  | pi hd hb _ _ => exact ⟨_, _, hd, hb, .refl⟩
+  | lam hd ht _ _ => exact ⟨_, _, hd, ht, .refl⟩
+  | app hf hx _ _ => exact ⟨_, _, hf, hx, .refl⟩
+  | @conv _ _ t _ _ _ _ e _ ih _ =>
+    cases t <;> simp only [Generation] at ih ⊢
+    · exact ih.trans e
+    · exact ih.trans e
+    all_goals
+      obtain ⟨_, _, h, k, p⟩ := ih
+      exact ⟨_, _, h, k, p.trans e⟩
+
+/-- Types are unique up to conversion. -/
+theorem HasType.unique {n} {Γ : Context n} {t a a' : Term n}
+    (h : HasType Γ t a) (h' : HasType Γ t a') : Conv a a' := by
+  induction t with
+  | var | univ => exact Conv.trans (Conv.symm h.generation) h'.generation
+  | pi _ _ ihd ihb =>
+    obtain ⟨_, _, d, b, e⟩ := h.generation
+    obtain ⟨_, _, d', b', e'⟩ := h'.generation
+    cases (ihd d d').univ_inj
+    cases (ihb b b').univ_inj
+    exact e.symm.trans e'
+  | lam _ _ _ iht =>
+    obtain ⟨_, _, _, t, e⟩ := h.generation
+    obtain ⟨_, _, _, t', e'⟩ := h'.generation
+    exact e.symm.trans ((Conv.pi .refl (iht t t')).trans e')
+  | app _ _ ihf _ =>
+    obtain ⟨_, _, f, _, e⟩ := h.generation
+    obtain ⟨_, _, f', _, e'⟩ := h'.generation
+    exact e.symm.trans (((ihf f f').pi_inj.2.instantiate .refl).trans e')
 
 end Rowa.Core
