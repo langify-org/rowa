@@ -1,8 +1,14 @@
 # Rowa · genesis
 
-**依存型、代数的エフェクト、スコープ付き行多相を、どこまで少ない概念から構成できるか。**
+**拡張可能なエフェクトを自然に書ける表層と、小さな Core、高速な実行を両立できるか。**
 
-最初の問いは、同じ名前のハンドラが重なっていても、要求ごとに決まる応答の型を保ったまま、意図したハンドラに操作を届けられるか。
+高階型（HKT）で計算の表現 `M` を抽象化し、スコープ付き行で操作がどの層に属するかを表す。この二つを組み合わせて、通常の関数やデータ型を使うライブラリとして操作とハンドラを定義できるかを調べる。依存型は、要求の値に応じて応答の型を変えるために使う。
+
+設計案は同じプログラムを三つの観点から評価する。
+
+- **表層**では、利用者が新しい操作を定義し、`let i = choose(n)`、`let j = choose(i)` と書けるか。計算木や所属の証拠を手で組み立てずに済むか。
+- **Core** では、操作を追加しても型検査と簡約の規則を変えずに済むか。表層からの変換で補う型や証拠を明示する。
+- **実行時**には、同じ結果を直接計算するコードと比較して、操作の抽象化にどれだけのコストが残るか。計算木は意味を定める参照モデルとして使い、実行時の表現は別に選べるようにする。
 
 ## 要求が応答の型を決める
 
@@ -16,19 +22,27 @@ open Rowa Computation
 
 abbrev choice : Signature := ⟨Nat, Fin⟩
 
-def pairs {E : Row String Signature} :
-    Computation (E.extend "choose" choice) (Σ n : Nat, Fin n) :=
-  .call (.here "choose" choice) 3 fun i =>
+def pairs {E : Row String Signature} (n : Nat) :
+    Computation (E.extend "choose" choice) (Σ i : Fin n, Fin i.val) :=
+  .call (.here "choose" choice) n fun i =>
     .call (.here "choose" choice) i.val fun j =>
-      .pure ⟨i.val, j⟩
+      .pure ⟨i, j⟩
 
 def collect (c : Computation (Row.empty.extend "choose" choice) A) : List A :=
   run (handle "choose" choice (fun a => .pure [a])
     (fun n k => .pure ((List.finRange n).flatMap fun i => run (k i))) c)
 
-#eval (collect pairs).map fun ⟨n, j⟩ => (n, j.val)
+example (n : Nat) : collect (pairs n) =
+    (List.finRange n).flatMap (fun i =>
+      (List.finRange i.val).flatMap (fun j => [⟨i, j⟩])) := rfl
+
+#eval (collect (pairs 3)).map fun ⟨i, j⟩ => (i.val, j.val)
 -- [(1, 0), (2, 0), (2, 1)]
 ```
+
+`rfl` が示すのは、任意の人数 `n` について、ハンドラを使う式と直接列挙する式が同じリストに簡約されること。生成コードの速度やメモリ使用量は未測定。
+
+最初の性能実験では、両方を同じ条件で Wasm にコンパイルし、入力サイズを変えて実行時間とメモリの割り当て量を比べる。生成コードで要求ごとに計算木のノードや継続のクロージャを作っているかも調べる。全探索では結果が `n(n−1)/2` 件に増えるので、`choose (n+1)` に毎回一度だけ応答するループも直接呼び出しと比較する。
 
 ## スコープが要求の届け先を決める
 
