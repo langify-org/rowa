@@ -108,6 +108,17 @@ example (n : Nat) : collect (pairs n) =
 
 `fold_bind` は `bind` の結果をすぐに `fold` する式を、元の木を直接たどる式に書き換える根拠になる。
 
+## 代入と bind は何を共有するか
+
+[相対モナド](Rowa/Algebra/RelativeMonad.lean) の拡張演算は、葉を木へ写す関数 `J i → T j` を、木全体に作用する関数 `T i → T j` に延ばす。ここでは添字間の射を `J i → J j` とする場合を扱う。定式化の背景は Altenkirch・Chapman・Uustalu の [Relative Monads Formalised](https://jfr.unibo.it/article/view/4389) を参照。
+
+| [構成](Rowa/Algebra/Instances.lean) | 葉 | 木 | 拡張 | 導出される `map` |
+|---|---|---|---|---|
+| 構文 | `Fin n` | `Term n` | 自由変数への同時代入 | `rename` |
+| 計算 | `A` | `Computation E A` | 返り値への `bind` | 返り値の変換 |
+
+例えば変数を別の変数に置き換えるだけなら、代入は変数の付け替えになる。計算の結果に純粋な関数を適用して `pure` で包めば、同じ構成から計算の `map` が得られる。両者について恒等律と合成則が共通の三法則から従う。Core と Effect は互いを import せず、両者の対応は Algebra 側に置いている。
+
 ## スコープが要求の届け先を決める
 
 [Row](Rowa/Row.lean) はラベルごとにスタックを持つ。[Slot](Rowa/Row/Slot.lean) はラベルと深さに加えて、その位置に必要なシグネチャがあるという証拠を持つ。同名の層を一つ越えると深さが一つ増え、別の名前の層を越えても深さは変わらない。

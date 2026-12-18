@@ -6,7 +6,11 @@ Every source is checked, so a forbidden edge cannot hide behind a local helper. 
 open Lean
 
 def allowed : List (Name × List Name) :=
-  [(`Rowa.Core, []), (`Rowa.Row, []), (`Rowa.Effect, [`Rowa.Row])]
+  [(`Rowa.Core, []),
+   (`Rowa.Row, []),
+   (`Rowa.Effect, [`Rowa.Row]),
+   (`Rowa.Algebra.RelativeMonad, []),
+   (`Rowa.Algebra.Instances, [`Rowa.Algebra.RelativeMonad, `Rowa.Core.Substitution, `Rowa.Effect.Free])]
 
 def main : IO Unit := do
   for file in ← System.FilePath.walkDir "Rowa" do
