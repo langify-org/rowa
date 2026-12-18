@@ -2,7 +2,10 @@ import { Opt(..), Result(..), Step(..), loop, repeat, findRange, findRangeRev, r
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp, TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
 import { parseProgramAt, parseModuleHeaderQuiet } from "../frontend/parser.rowa"
-import { flattenRow, substVarsRow, TraitConstraint, Scheme, TPat, TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, Ty(..), Row(..) } from "../infer/types.rowa"
+import { Ty(..), Row(..) } from "../infer/algebra/term.rowa"
+import { flattenRow } from "../infer/algebra/row.rowa"
+import { Subst(..), substRow } from "../infer/algebra/substitution.rowa"
+import { Scheme, TEnumInfo, TEffectInfo, TFnDecl, TTraitInfo, TImplInfo, TInherentInfo, TProgram, ModuleInterface } from "../infer/typed.rowa"
 import { inferModuleWithSpans, inferModuleBestEffortSpans, inferModule } from "../infer/engine.rowa"
 import { witToPascal, parseWitFile, emptyWitRegistry, registerWitPackages, lookupWitPackage, lookupWitInterface, lookupWitWorld, resolveWitWorld, canonWitTypeName, canonWitResEffectName, witTyToRowaTyExpr, witTyToRowaEffectOpTyExpr, WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "./idl.rowa"
 
@@ -1628,7 +1631,7 @@ fn checkWorldSoundnessOnRoot(
   // Check that every unhandled effect of every exported component function belongs to `wRes.imports` (or `Async`)!
   exportedFns.each(fn(efn) => {
       let rm0 = efn.rowVars.fold(Map.empty(), fn(m, rv) => m.set(rv, REmpty))
-      let closedEff = substVarsRow(Map.empty(), rm0, efn.effRow)
+      let closedEff = substRow(Variables(Map.empty(), rm0), efn.effRow)
       let flat = flattenRow(closedEff)
       flat.items.each(fn(it) => {
           if it.label == "St" {
@@ -1937,11 +1940,10 @@ fn loadAndAnalyzeFullOptsWithCache(
                 }
                 let effModIdx = modIdxBase + idx
                 let inStdMod = isStdModulePath(stdRoot, m.canonPath)
-                let isSpecSingleRoot = isSingleRoot && m.canonPath.endsWith(".spec.rowa")
                 let mangled = mangleModuleSymbolsEx(
                   effModIdx,
                   isSingleRoot,
-                  isMultiLeaf || isSpecSingleRoot,
+                  isMultiLeaf,
                   keepPubFns,
                   allEnums,
                   allEffects,

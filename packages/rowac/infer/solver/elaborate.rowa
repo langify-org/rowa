@@ -1,0 +1,374 @@
+import { Opt(..), Map, refNew, refGet, refSet } from "std"
+import { fail } from "../../diag.rowa"
+import { EffItemExpr, TyExpr(..), TypeAliasDecl } from "../../frontend/syntax.rowa"
+import { Ty(..), Row(..) } from "../algebra/term.rowa"
+import { opSkolemId, TEnumInfo } from "../typed.rowa"
+import { ppTy } from "../display.rowa"
+import { InferSt, freshId, freshTyVar, freshRowVar } from "./state.rowa"
+
+// packages/rowac/infer/solver/elaborate.rowa — Resolve names and elaborate surface types into terms.
+// Inferred effects start open. An explicit closed row rejects unlisted effects.
+
+pub type alias TyNameEnv = {
+  tyNames: Ref<Map<String, Ty>>,
+  rowNames: Ref<Map<String, Row>>
+}
+
+pub fn mkTyNameEnv(initTys: Map<String, Ty>) -> TyNameEnv {
+  { tyNames: refNew(initTys), rowNames: refNew(Map.empty()) }
+}
+
+pub fn resolveNamedRowVar(st: InferSt, nameEnv: TyNameEnv, rv: String) -> Row {
+  let cur = refGet(nameEnv.rowNames)
+  match cur.get(rv) {
+    Some(r) => r,
+    None => {
+      let fr = freshRowVar(st)
+      refSet(nameEnv.rowNames, cur.set(rv, fr))
+      fr
+    }
+  }
+}
+
+pub fn elaborateEffItem(
+  st: InferSt,
+  aliasMap: Map<String, TypeAliasDecl>,
+  enumArityMap: Map<String, Int>,
+  nameEnv: TyNameEnv,
+  it: EffItemExpr,
+  acc: Row
+) -> Row {
+  let canonEff = refGet(st.effAliases).getOr(it.name, it.name)
+  let arities = refGet(st.effArities)
+  if !arities.isEmpty() {
+    let arityOpt = match arities.get(it.name) {
+      Some(k) => Some(k),
+      None => arities.get(canonEff)
+    }
+    match arityOpt {
+      None => fail("unknown effect '" ++ it.name ++ "'"),
+      Some(expArity) => {
+        if it.args.len() != expArity {
+          fail(`effect '${it.name}' expects ${expArity} type argument(s), got ${it.args.len()}`)
+        } else { () }
+      }
+    }
+  } else { () }
+  if (canonEff == "St" || canonEff == "AsyncScope") && it.args.len() == 1 {
+    RExtend(canonEff, elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, it.args[0]), acc)
+  } else if it.args.len() == 0 {
+    RExtend(canonEff, TUnit, acc)
+  } else {
+    let elabArgs = it.args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a))
+    RExtend(canonEff, TEnum("$args", elabArgs), acc)
+  }
+}
+fn bindAliasParamsLoop(m: Map<String, Ty>, ps: Array<String>, args: Array<Ty>, i: Int) -> Map<String, Ty> {
+  if i >= ps.len() {
+    m
+  } else {
+    bindAliasParamsLoop(m.set(ps[i], args[i]), ps, args, i + 1)
+  }
+}
+
+pub fn elaborateTyExpr(
+  st: InferSt,
+  aliasMap: Map<String, TypeAliasDecl>,
+  enumArityMap: Map<String, Int>,
+  nameEnv: TyNameEnv,
+  te: TyExpr
+) -> Ty {
+  match te {
+    TyCon(name) => {
+      if name == "Int" {
+        TInt
+      } else if name == "Int64" {
+        TInt64
+      } else if name == "Float" {
+        TFloat
+      } else if name == "Bool" {
+        TBool
+      } else if name == "String" {
+        TStr
+      } else if name == "Bytes" {
+        TBytes
+      } else if name == "Unit" {
+        TUnit
+      } else {
+        match enumArityMap.get(name) {
+          Some(arity) => {
+            if arity == 1 && name.contains("#") {
+              TEnum(name, [TEnum("__Own", [])])
+            } else if arity != 0 {
+              fail("enum '" ++ name ++ "' expects " ++ `${arity}` ++ " type argument(s)")
+            } else {
+              TEnum(name, [])
+            }
+          },
+          None => {
+            match aliasMap.get(name) {
+              Some(decl) => {
+                if decl.params.len() > 0 {
+                  fail("type alias '" ++ name ++ "' expects " ++ `${decl.params.len()}` ++ " type argument(s)")
+                } else {
+                  let vis = refGet(st.visitingAliases)
+                  if vis.contains(name) {
+                    fail("cyclic type alias '" ++ name ++ "'")
+                  } else {
+                    refSet(st.visitingAliases, vis.push(name))
+                    let res = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, decl.body)
+                    refSet(st.visitingAliases, vis)
+                    res
+                  }
+                }
+              },
+              None => fail("unknown type '" ++ name ++ "'")
+            }
+          }
+        }
+      }
+    },
+    TyApp(name, args) => {
+      if name == "Array" {
+        if args.len() != 1 {
+          fail("'Array<T>' expects 1 type argument, got " ++ `${args.len()}`)
+        } else {
+          TArray(elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0]))
+        }
+      } else if name == "Ref" {
+        if args.len() == 1 {
+          let hTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, TyVar("__h"))
+          let valTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          TRef(hTy, valTy)
+        } else if args.len() == 2 {
+          let hTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          let valTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[1])
+          TRef(hTy, valTy)
+        } else {
+          fail("'Ref<h, T>' (or 'Ref<T>') expects 1 or 2 type arguments, got " ++ `${args.len()}`)
+        }
+      } else if name == "Borrow" {
+        if args.len() == 1 {
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              let isOwnRes = resNm.contains("#") && rArgs.len() == 1 && (match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+              if isOwnRes {
+                let bid = freshId(st)
+                let bVar = TVar(bid)
+                let curNames = refGet(nameEnv.tyNames)
+                refSet(nameEnv.tyNames, curNames.set(`Borrow#${bid}`, bVar))
+                TEnum(resNm, [bVar])
+              } else {
+                fail("'Borrow<R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+              }
+            },
+            _ => fail("'Borrow<R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+          }
+        } else if args.len() == 2 {
+          let hTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[1])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              let isOwnRes = resNm.contains("#") && rArgs.len() == 1 && (match rArgs[0] { TEnum(mn, _) => mn == "__Own", _ => false })
+              if isOwnRes {
+                TEnum(resNm, [TEnum("__Borrow", [hTy])])
+              } else {
+                fail("'Borrow<h, R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+              }
+            },
+            _ => fail("'Borrow<h, R>' expects a WIT resource type, got '" ++ ppTy(innerTy) ++ "'")
+          }
+        } else {
+          fail("'Borrow<R>' (or 'Borrow<h, R>') expects 1 or 2 type arguments, got " ++ `${args.len()}`)
+        }
+      } else if name == "__AnyBorrow" {
+        if args.len() != 1 {
+          fail("'__AnyBorrow<R>' expects 1 type argument")
+        } else {
+          let innerTy = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, args[0])
+          match innerTy {
+            TEnum(resNm, rArgs) => {
+              if rArgs.len() == 1 {
+                TEnum(resNm, [TEnum("__AnyMode", [])])
+              } else {
+                fail("'__AnyBorrow<R>' expects a WIT resource type")
+              }
+            },
+            _ => fail("'__AnyBorrow<R>' expects a WIT resource type")
+          }
+        }
+      } else if name == "Extern" {
+        fail("'Extern<Tag>' has been abolished (Law 2 of PHILOSOPHY.md); declare WIT 'resource' types in '.wit' files instead")
+      } else {
+        match enumArityMap.get(name) {
+          Some(arity) => {
+            if arity != args.len() {
+              fail("enum '" ++ name ++ "' expects " ++ `${arity}` ++ " type argument(s), got " ++ `${args.len()}`)
+            } else {
+              TEnum(name, args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a)))
+            }
+          },
+          None => {
+            match aliasMap.get(name) {
+              Some(decl) => {
+                if decl.params.len() != args.len() {
+                  fail("type alias '" ++ name ++ "' expects " ++ `${decl.params.len()}` ++ " type argument(s), got " ++ `${args.len()}`)
+                } else {
+                  let vis = refGet(st.visitingAliases)
+                  if vis.contains(name) {
+                    fail("cyclic type alias '" ++ name ++ "'")
+                  } else {
+                    let argTys = args.map(fn(a) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, a))
+                    let saved = refGet(nameEnv.tyNames)
+                    refSet(nameEnv.tyNames, bindAliasParamsLoop(saved, decl.params, argTys, 0))
+                    refSet(st.visitingAliases, vis.push(name))
+                    let res = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, decl.body)
+                    refSet(st.visitingAliases, vis)
+                    refSet(nameEnv.tyNames, saved)
+                    res
+                  }
+                }
+              },
+              None => fail("unknown parameterized type '" ++ name ++ "'")
+            }
+          }
+        }
+      }
+    },
+    TyVar(name) => {
+      let cur = refGet(nameEnv.tyNames)
+      match cur.get(name) {
+        Some(t) => t,
+        None => {
+          let ft = freshTyVar(st)
+          refSet(nameEnv.tyNames, cur.set(name, ft))
+          ft
+        }
+      }
+    },
+    TyRecord(fields, restOpt) => {
+      let tail = match restOpt {
+        None => REmpty,
+        Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
+      }
+      let elabFields = fields.map(fn(f) => { label: f.label, ty: elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, f.ty) })
+      let row = elabFields.reverse().fold(tail, fn(acc, f) => RExtend(f.label, f.ty, acc))
+      TRecord(row)
+    },
+    TyVariant(cases, restOpt) => {
+      let tail = match restOpt {
+        None => REmpty,
+        Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
+      }
+      let elabCases = cases.map(fn(c) => {
+          let pt = match c.payload {
+            Some(pte) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, pte),
+            None => TUnit
+          }
+          { tag: c.tag, pt: pt }
+      })
+      let row = elabCases.reverse().fold(tail, fn(acc, c) => RExtend(c.tag, c.pt, acc))
+      TVariant(row)
+    },
+    TyArrow(ps, ret, effOpt) => {
+      let pts = ps.map(fn(p) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, p))
+      let rt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ret)
+      let effRow = match effOpt {
+        None => freshRowVar(st),
+        Some(er) => {
+          let tail = match er.rest {
+            None => REmpty,
+            Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
+          }
+          er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
+        }
+      }
+      TArrow(pts, rt, effRow)
+    },
+    TyForall(qNames, ps, ret, effOpt) => {
+      let _ = qNames.fold([], fn(seen, qn) => {
+          if seen.contains(qn) {
+            fail("duplicate Rank-2 type parameter '" ++ qn ++ "'")
+          } else {
+            seen.push(qn)
+          }
+      })
+      let savedTyNames = refGet(nameEnv.tyNames)
+      let qSetup = qNames.fold({ ids: [], names: savedTyNames }, fn(acc, qn) => {
+          let qid = opSkolemId(freshId(st))
+          { ids: acc.ids.push(qid), names: acc.names.set(qn, TVar(qid)) }
+      })
+      refSet(nameEnv.tyNames, qSetup.names)
+      let pts = ps.map(fn(p) => elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, p))
+      let rt = elaborateTyExpr(st, aliasMap, enumArityMap, nameEnv, ret)
+      let effRow = match effOpt {
+        None => freshRowVar(st),
+        Some(er) => {
+          let tail = match er.rest {
+            None => REmpty,
+            Some(rv) => resolveNamedRowVar(st, nameEnv, rv)
+          }
+          er.effs.reverse().fold(tail, fn(acc, it) => elaborateEffItem(st, aliasMap, enumArityMap, nameEnv, it, acc))
+        }
+      }
+      refSet(nameEnv.tyNames, savedTyNames)
+      TForall(qSetup.ids, pts, rt, effRow)
+    }
+  }
+}
+
+// --- Enum Lookup Helper ---
+
+pub fn findEnumByCtor(
+  enums: Map<String, TEnumInfo>,
+  aliases: Map<String, TypeAliasDecl>,
+  unqualCtors: Map<String, String>,
+  enumOpt: Opt<String>,
+  ctorName: String
+) -> Opt<TEnumInfo> {
+  match enumOpt {
+    Some(eName) => {
+      let resolvedName = match enums.get(eName) {
+        Some(_) => eName,
+        None => {
+          match aliases.get(eName) {
+            Some(ta) => {
+              match ta.body {
+                TyCon(cn) => cn,
+                TyApp(cn, _) => cn,
+                _ => eName
+              }
+            },
+            None => eName
+          }
+        }
+      }
+      match enums.get(resolvedName) {
+        Some(info) => {
+          if info.ctors.any(fn(c) => c.name == ctorName) {
+            Some(info)
+          } else {
+            fail("enum '" ++ eName ++ "' has no constructor '" ++ ctorName ++ "'")
+          }
+        },
+        None => fail("unknown enum '" ++ eName ++ "'")
+      }
+    },
+    None => {
+      match unqualCtors.get(ctorName) {
+        Some(marker) => {
+          if marker.startsWith("$AMBIG$") {
+            let parts = marker.slice(7, marker.len()).split("$")
+            let n1 = if parts.len() > 0 { parts[0] } else { "?" }
+            let n2 = if parts.len() > 1 { parts[1] } else { "?" }
+            fail("ambiguous constructor '" ++ ctorName ++ "' (defined in both '" ++ n1 ++ "' and '" ++ n2 ++ "'; qualify as '" ++ n1 ++ "." ++ ctorName ++ "')")
+          } else {
+            enums.get(marker)
+          }
+        },
+        None => None
+      }
+    }
+  }
+}

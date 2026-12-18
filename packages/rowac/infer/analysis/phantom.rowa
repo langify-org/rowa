@@ -1,0 +1,172 @@
+import { Opt(..), Map } from "std"
+import { Diag, fail } from "../../diag.rowa"
+import { Ty(..), Row } from "../algebra/term.rowa"
+import { flattenRow } from "../algebra/row.rowa"
+import { Occurrence(..), occursInTy } from "../algebra/variables.rowa"
+import { Subst(..), substTy } from "../algebra/substitution.rowa"
+import { TEnumInfo, TEffectInfo } from "../typed.rowa"
+import { ppTy } from "../display.rowa"
+
+// packages/rowac/infer/analysis/phantom.rowa — Rank-2 quantifiers may affect regions and phantom positions only.
+
+fn zipPhantomTyMap(keys: Array<Int>, vals: Array<Ty>) -> Map<Int, Ty> / {} {
+  keys.mapIdx(fn(i, k) => (k, if i < vals.len() { vals[i] } else { TUnit })).fold(Map.empty(), fn(m, kv) => m.set(kv.0, kv.1))
+}
+
+fn findEffectInfoForLabel(effMap: Map<String, TEffectInfo>, lbl: String) -> Opt<TEffectInfo> / {} {
+  match effMap.get(lbl) {
+    Some(ei) => Some(ei),
+    None => effMap.values().find(fn(ei) => ei.name == lbl)
+  }
+}
+
+pub fn isPhantomOnlyInRow(
+  enumMap: Map<String, TEnumInfo>,
+  effMap: Map<String, TEffectInfo>,
+  visitedEnums: Array<String>,
+  visitedEffs: Array<String>,
+  hId: Int,
+  r: Row
+) -> Bool / {} {
+  flattenRow(r).items.all(fn(it) => {
+      if it.label == "St" || it.label == "AsyncScope" {
+        true
+      } else if !occursInTy(FreeType(hId), it.ty) {
+        true
+      } else {
+        match findEffectInfoForLabel(effMap, it.label) {
+          None => false,
+          Some(ei) => {
+            let argTys = match it.ty {
+              TEnum(an, as) => if an == "$args" { as } else { [it.ty] },
+              _ => if ei.tyParams.len() == 1 { [it.ty] } else { [] }
+            }
+            if argTys.len() != ei.tyParams.len() {
+              false
+            } else if visitedEffs.contains(ei.name) {
+              true
+            } else {
+              let tm = zipPhantomTyMap(ei.tyParams, argTys)
+              let nextVisEffs = visitedEffs.push(ei.name)
+              ei.ops.all(fn(op) => {
+                  let tmOp = op.tyVars.fold(tm, fn(m, tv) => m.remove(tv))
+                  op.paramTys.all(fn(pt) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, nextVisEffs, hId, substTy(Variables(tmOp, Map.empty()), pt))) &&
+                  isPhantomOnlyInTy(enumMap, effMap, visitedEnums, nextVisEffs, hId, substTy(Variables(tmOp, Map.empty()), op.retTy))
+              })
+            }
+          }
+        }
+      }
+  })
+}
+
+pub fn isPhantomOnlyInTy(
+  enumMap: Map<String, TEnumInfo>,
+  effMap: Map<String, TEffectInfo>,
+  visitedEnums: Array<String>,
+  visitedEffs: Array<String>,
+  hId: Int,
+  t: Ty
+) -> Bool / {} {
+  match t {
+    TVar(id) => id != hId,
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TRegion(_) => true,
+    TArray(el) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, el),
+    TRef(_, valTy) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, valTy),
+    TArrow(ps, ret, eff) => {
+      ps.all(fn(p) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, p)) &&
+      isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, ret) &&
+      isPhantomOnlyInRow(enumMap, effMap, visitedEnums, visitedEffs, hId, eff)
+    },
+    TForall(qs, ps, ret, eff) => {
+      if qs.contains(hId) {
+        true
+      } else {
+        ps.all(fn(p) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, p)) &&
+        isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, ret) &&
+        isPhantomOnlyInRow(enumMap, effMap, visitedEnums, visitedEffs, hId, eff)
+      }
+    },
+    TRecord(r) | TVariant(r) => {
+      flattenRow(r).items.all(fn(it) => isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, it.ty))
+    },
+    TEnum(enName, tArgs) => {
+      if !tArgs.any(fn(a) => occursInTy(FreeType(hId), a)) {
+        true
+      } else if enName.contains("#") && tArgs.len() == 1 {
+        true
+      } else {
+        match enumMap.get(enName) {
+          None => false,
+          Some(ei) => {
+            if ei.tyVars.len() != tArgs.len() {
+              false
+            } else if ei.hasPhantomSummary {
+              tArgs.fold({ k: 0, ok: true }, fn(acc, argTy) => {
+                  let kOk = acc.ok && (
+                    ei.phantomIdxs.contains(acc.k) ||
+                    isPhantomOnlyInTy(enumMap, effMap, visitedEnums, visitedEffs, hId, argTy)
+                  )
+                  { k: acc.k + 1, ok: kOk }
+              }).ok
+            } else if visitedEnums.contains(enName) {
+              true
+            } else {
+              let tm = zipPhantomTyMap(ei.tyVars, tArgs)
+              let nextVis = visitedEnums.push(enName)
+              ei.ctors.all(fn(c) => {
+                  c.fields.all(fn(ft) => {
+                      isPhantomOnlyInTy(enumMap, effMap, nextVis, visitedEffs, hId, substTy(Variables(tm, Map.empty()), ft))
+                  })
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn validatePhantomRank2InRow(
+  enumMap: Map<String, TEnumInfo>,
+  effMap: Map<String, TEffectInfo>,
+  r: Row
+) -> Unit / { Diag } {
+  flattenRow(r).items.each(fn(it) => validatePhantomRank2InTy(enumMap, effMap, it.ty))
+}
+
+pub fn validatePhantomRank2InTy(
+  enumMap: Map<String, TEnumInfo>,
+  effMap: Map<String, TEffectInfo>,
+  t: Ty
+) -> Unit / { Diag } {
+  match t {
+    TArray(el) => validatePhantomRank2InTy(enumMap, effMap, el),
+    TRef(h, inn) => {
+      validatePhantomRank2InTy(enumMap, effMap, h)
+      validatePhantomRank2InTy(enumMap, effMap, inn)
+    },
+    TEnum(_, as) => as.each(fn(a) => validatePhantomRank2InTy(enumMap, effMap, a)),
+    TRecord(r) | TVariant(r) => validatePhantomRank2InRow(enumMap, effMap, r),
+    TArrow(ps, ret, eff) => {
+      ps.each(fn(p) => validatePhantomRank2InTy(enumMap, effMap, p))
+      validatePhantomRank2InTy(enumMap, effMap, ret)
+      validatePhantomRank2InRow(enumMap, effMap, eff)
+    },
+    TForall(qs, ps, ret, eff) => {
+      qs.each(fn(qv) => {
+          let ok =
+          ps.all(fn(p) => isPhantomOnlyInTy(enumMap, effMap, [], [], qv, p)) &&
+          isPhantomOnlyInTy(enumMap, effMap, [], [], qv, ret) &&
+          isPhantomOnlyInRow(enumMap, effMap, [], [], qv, eff)
+          if !ok {
+            fail("type error: Rank-2 type parameter in '" ++ ppTy(t) ++ "' must be phantom/region-only (cannot be used directly as a runtime value)")
+          } else { () }
+      })
+      ps.each(fn(p) => validatePhantomRank2InTy(enumMap, effMap, p))
+      validatePhantomRank2InTy(enumMap, effMap, ret)
+      validatePhantomRank2InRow(enumMap, effMap, eff)
+    },
+    _ => ()
+  }
+}

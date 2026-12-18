@@ -1,9 +1,18 @@
 import { Opt(..), Step(..), loop, repeat, range, min, runSt, refNew, refGet, refSet, Map } from "std"
 import { formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
 import { collectPatBoundVars, EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl, TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl, WorldDecl, Program, BinOp(..), TyExpr(..), Pattern(..), Expr(..), HandlerClause(..) } from "../frontend/syntax.rowa"
-import { Ty(..), Row(..), TraitConstraint, ForbidSpawnArg, Scheme, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface, EnvEntry(..), WantedConstraint, InferSt, InferCtx, TyNameEnv, opSkolemId, texprTy, flattenRow, ppTy, tyHeadKeyOpt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr, finalizeSccRefs, texprHasSccRef, collectVarsTExpr, occursTyInTy, bindTyVar, bindRowVar, unifyTyListLoop, unifyRow, unifyTy, collectVarsTy, collectVarsRow, substVarsTy, substVarsRow, mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr, isPhantomOnlyInTy, validatePhantomRank2InRow, validatePhantomRank2InTy } from "./types.rowa"
-import { CallableSummary, SpawnSoundnessRes, spawnSchemeMetaEq, analyzeSpawnSoundnessExpr } from "./spawn_check.rowa"
-import { checkFnResourceLinearity } from "./resource_check.rowa"
+import { Ty(..), Row(..), tyHeadKeyOpt } from "./algebra/term.rowa"
+import { flattenRow, rowLabels } from "./algebra/row.rowa"
+import { collectVarsTy, collectVarsRow } from "./algebra/variables.rowa"
+import { Subst(..), substTy, substRow } from "./algebra/substitution.rowa"
+import { TraitConstraint, Scheme, opSkolemId, TTraitMethodInfo, TImplInfo, TProgram, ModuleInterface, texprTy, finalizeSccRefs, texprHasSccRef, collectVarsTExpr } from "./typed.rowa"
+import { ppTy } from "./display.rowa"
+import { EnvEntry(..), InferSt, mkInferStWithSpans, pushUniqueConstraint, freshId, freshTyVar, freshRowVar, zonkTy, zonkRow, zonkTExpr } from "./solver/state.rowa"
+import { mkTyNameEnv, resolveNamedRowVar, elaborateEffItem, elaborateTyExpr } from "./solver/elaborate.rowa"
+import { isPhantomOnlyInTy, validatePhantomRank2InRow, validatePhantomRank2InTy } from "./analysis/phantom.rowa"
+import { bindRowVar, unifyTyListLoop, unifyRow, unifyTy } from "./solver/unify.rowa"
+import { CallableSummary, SpawnSoundnessRes, spawnSchemeMetaEq, analyzeSpawnSoundnessExpr } from "./analysis/spawn.rowa"
+import { checkFnResourceLinearity } from "./analysis/resource.rowa"
 import { MonoIntrinsicSpec, monoIntrinsicSpecs, finalizeLamRowTails, inferOneArgWithHint, inferExpr } from "./expr.rowa"
 
 // packages/rowac/infer/engine.rowa — Tarjan SCCs, Trait Solver, Rigid Contract Validation & Module Inferencer
@@ -522,7 +531,7 @@ fn solveTraitConstraint(
               None => fail("type error: type '" ++ ppTy(zt) ++ "' does not implement trait '" ++ traitName ++ "'"),
               Some(impInfo) => {
                 let tm = impInfo.tyVars.fold(Map.empty(), fn(m, tv) => m.set(tv, freshTyVar(st)))
-                let instTgt = substVarsTy(tm, Map.empty(), impInfo.targetTy)
+                let instTgt = substTy(Variables(tm, Map.empty()), impInfo.targetTy)
                 unifyTy(st, zt, instTgt)
                 impInfo.constraints.fold(acc, fn(a2, subC) => {
                     let subTy = tm.getOr(subC.tyVar, TVar(subC.tyVar))
@@ -1336,9 +1345,9 @@ fn inferModuleBody(
                   let rid = freshId(st)
                   { rm: rAcc.rm.set(rv, RVar(rid)), rIds: rAcc.rIds.push(rid) }
               })
-              let expPs = ims.traitMethod.paramTys.map(fn(pt) => substVarsTy(exBuild.tm, rmBuild.rm, pt))
-              let expRet = substVarsTy(exBuild.tm, rmBuild.rm, ims.traitMethod.retTy)
-              let expEff = substVarsRow(exBuild.tm, rmBuild.rm, ims.traitMethod.effRow)
+              let expPs = ims.traitMethod.paramTys.map(fn(pt) => substTy(Variables(exBuild.tm, rmBuild.rm), pt))
+              let expRet = substTy(Variables(exBuild.tm, rmBuild.rm), ims.traitMethod.retTy)
+              let expEff = substRow(Variables(exBuild.tm, rmBuild.rm), ims.traitMethod.effRow)
               unifyTyListLoop(st, paramPairs.map(fn(p) => p.ty), expPs, 0)
               unifyTy(st, fnRetTy, expRet)
               unifyRow(st, "effect", fnEff, expEff)
@@ -1718,7 +1727,7 @@ fn inferModuleBody(
   let extractArrowParams = fn(t: Ty) => match t { TArrow(ps, _, _) => ps, _ => [] }
   let extractArrowEffs = fn(t: Ty) => {
     match t {
-      TArrow(_, _, er) => flattenRow(er).items.fold([], fn(acc, it) => acc.pushUnique(it.label)),
+      TArrow(_, _, er) => rowLabels(er),
       _ => []
     }
   }
@@ -1736,7 +1745,7 @@ fn inferModuleBody(
       { pTys: acc.pTys.set(inh.implFnName, extractArrowParams(inh.scheme.ty)), eNms: acc.eNms.set(inh.implFnName, efs) }
   })
   let fnTables = zonedFns.fold(fnTables1, fn(acc, zf) => {
-      let rowEffs = flattenRow(zf.effRow).items.fold([], fn(a, it) => a.pushUnique(it.label))
+      let rowEffs = rowLabels(zf.effRow)
       let schEffs = match finalCanonSchemes.get(zf.name) {
         Some(sch) => sch.spawnEffs.fold(rowEffs, fn(a, e) => a.pushUnique(e)),
         None => rowEffs

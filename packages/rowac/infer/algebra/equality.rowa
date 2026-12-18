@@ -1,0 +1,51 @@
+import { Opt(..) } from "std"
+import { Ty(..), Row(..) } from "./term.rowa"
+import { takeField } from "./row.rowa"
+
+// packages/rowac/infer/algebra/equality.rowa — Alpha-equivalence of types modulo scoped row exchange.
+// Compare binder positions on each side. Renaming one side into the other
+// can accidentally identify a free variable with a bound one.
+
+type alias Binders = Array<(Int, Int)>
+
+fn equalVars(bound: Binders, x: Int, y: Int) -> Bool / {} {
+  let i = bound.findIdx(fn(pair) => pair.0 == x)
+  let j = bound.findIdx(fn(pair) => pair.1 == y)
+  i == j && (i >= 0 || x == y)
+}
+
+fn equalRows(bound: Binders, a: Row, b: Row) -> Bool / {} {
+  match a {
+    REmpty => match b { REmpty => true, _ => false },
+    RVar(x) => match b { RVar(y) => x == y, _ => false },
+    RExtend(l, t, rest) => match takeField(l, t, b) {
+      None => false,
+      Some(hit) => equalTypes(bound, t, hit.ty) && equalRows(bound, rest, hit.tail)
+    }
+  }
+}
+
+fn equalArgs(bound: Binders, xs: Array<Ty>, ys: Array<Ty>) -> Bool / {} {
+  xs.len() == ys.len() && xs.zip(ys).all(fn(p) => equalTypes(bound, p.0, p.1))
+}
+
+fn equalTypes(bound: Binders, a: Ty, b: Ty) -> Bool / {} {
+  match (a, b) {
+    (TInt, TInt) | (TInt64, TInt64) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => true,
+    (TRegion(x), TRegion(y)) => x == y,
+    (TVar(x), TVar(y)) => equalVars(bound, x, y),
+    (TArray(x), TArray(y)) => equalTypes(bound, x, y),
+    (TRef(h, x), TRef(k, y)) => equalTypes(bound, h, k) && equalTypes(bound, x, y),
+    (TEnum(n, xs), TEnum(m, ys)) => n == m && equalArgs(bound, xs, ys),
+    (TArrow(xs, x, r), TArrow(ys, y, s)) =>
+    equalArgs(bound, xs, ys) && equalTypes(bound, x, y) && equalRows(bound, r, s),
+    (TForall(qs, xs, x, r), TForall(ps, ys, y, s)) =>
+    qs.len() == ps.len() && equalTypes(qs.zip(ps).concat(bound), TArrow(xs, x, r), TArrow(ys, y, s)),
+    (TRecord(r), TRecord(s)) | (TVariant(r), TVariant(s)) => equalRows(bound, r, s),
+    _ => false
+  }
+}
+
+pub fn alphaEq(a: Ty, b: Ty) -> Bool / {} {
+  equalTypes([], a, b)
+}

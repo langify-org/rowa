@@ -1,0 +1,44 @@
+import { Map } from "std"
+import { Ty(..), Row(..) } from "./term.rowa"
+
+// packages/rowac/infer/algebra/substitution.rowa — Simultaneous substitution on terms.
+// Images are used once. Binders are fresh for the range, so masking the domain
+// suffices under a quantifier. Skolems act on a disjoint sort.
+
+pub type Subst [
+  Variables(Map<Int, Ty>, Map<Int, Row>) |
+  Skolems(Map<Int, Ty>)
+]
+
+pub fn zipBindings<a>(vars: Array<Int>, args: Array<a>) -> Map<Int, a> / {} {
+  Map.fromPairs(vars.zip(args))
+}
+
+pub fn substTy(s: Subst, t: Ty) -> Ty / {} {
+  match t {
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit => t,
+    TRegion(id) => match s { Skolems(m) => m.getOr(id, t), _ => t },
+    TVar(id) => match s { Variables(tm, _) => tm.getOr(id, t), _ => t },
+    TArray(el) => TArray(substTy(s, el)),
+    TRef(h, inn) => TRef(substTy(s, h), substTy(s, inn)),
+    TEnum(n, args) => TEnum(n, args.map(fn(a) => substTy(s, a))),
+    TArrow(ps, ret, eff) => TArrow(ps.map(fn(p) => substTy(s, p)), substTy(s, ret), substRow(s, eff)),
+    TForall(qs, ps, ret, eff) => {
+      let inner = match s {
+        Variables(tm, rm) => Variables(qs.fold(tm, fn(m, v) => m.remove(v)), rm),
+        Skolems(_) => s
+      }
+      TForall(qs, ps.map(fn(p) => substTy(inner, p)), substTy(inner, ret), substRow(inner, eff))
+    },
+    TRecord(r) => TRecord(substRow(s, r)),
+    TVariant(r) => TVariant(substRow(s, r))
+  }
+}
+
+pub fn substRow(s: Subst, r: Row) -> Row / {} {
+  match r {
+    REmpty => REmpty,
+    RVar(rv) => match s { Variables(_, rm) => rm.getOr(rv, r), _ => r },
+    RExtend(l, t, tl) => RExtend(l, substTy(s, t), substRow(s, tl))
+  }
+}

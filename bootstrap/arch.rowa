@@ -29,8 +29,6 @@ import {
 // 4. 1:1 bilingual Markdown pairing, heading-level tree parity (`#`/`##`/`###`, no jumps, no `---`),
 //    bidirectional `proof/Boundary.lean` <-> `docs/verification.{ja.,}md` declaration lock, and
 //    formatted, typechecked, compilable `README.{ja.,}md` ```rowa``` code example parity.
-// 5. Every `foo.spec.rowa` contract is a zero-authority pure module (no `world`, no WASI/WIT imports),
-//    pairs with a sibling `foo.rowa` or declares `pub fn law_*`, and is never imported by a non-spec module.
 
 fn readOrFail(path: String) -> String {
   match readFile(path) {
@@ -210,7 +208,7 @@ fn stdLayerRank(rel: String) -> Int {
     3
   } else if rel.startsWith("collections/") || rel == "mod.rowa" {
     4
-  } else if rel.startsWith("encoding/") || rel == "verify.rowa" {
+  } else if rel.startsWith("encoding/") {
     5
   } else if rel.startsWith("crypto/") {
     6
@@ -243,6 +241,16 @@ fn rowacLayerRank(rel: String) -> Int {
   } else {
     Fail.fail(`unclassified module in packages/rowac/: '${rel}'`)
   }
+}
+
+// Keep type and row operations independent of the typed AST, mutable solver
+// and diagnostics. Analyses may solve constraints but cannot drive inference.
+fn inferenceRank(path: String) -> Int {
+  if path.startsWith("infer/algebra/") { 0 }
+  else if path == "infer/typed.rowa" || path == "infer/display.rowa" { 1 }
+  else if path.startsWith("infer/solver/") { 2 }
+  else if path.startsWith("infer/analysis/") { 3 }
+  else { 4 }
 }
 
 fn verifyUnidirectionalPackageAndLayerDag() -> Unit {
@@ -291,7 +299,11 @@ fn verifyUnidirectionalPackageAndLayerDag() -> Unit {
             } else { () }
             let tgtRel = tgt.slice(15, tgt.len())
             let tgtRank = rowacLayerRank(tgtRel)
-            if tgtRank > srcRank {
+            if rel.startsWith("infer/algebra/") && !tgtRel.startsWith("infer/algebra/") {
+              Fail.fail(`type algebra '${rel}' depends on compiler module '${tgtRel}'`)
+            } else if srcRank == 2 && tgtRank == 2 && inferenceRank(tgtRel) > inferenceRank(rel) {
+              Fail.fail(`inference back-edge: '${rel}' imports '${tgtRel}'`)
+            } else if tgtRank > srcRank {
               Fail.fail(`packages/rowac/ layer back-edge: '${rel}' (Layer ${srcRank}) imports '${tgtRel}' (Layer ${tgtRank})`)
             } else { () }
           } else if sp == "std/wasi" || sp.startsWith("std/wasi/") || isWitSpec(sp) {
@@ -341,48 +353,6 @@ fn verifyUnidirectionalPackageAndLayerDag() -> Unit {
             } else { () }
           } else if sp.startsWith("rowac/") || sp.startsWith("rowa/") {
             Fail.fail(`'${p}' bypasses public package boundary via '${sp}' (use \"rowac\" / \"rowa\" mod.rowa SDK)`)
-          } else { () }
-      })
-  })
-}
-
-fn verifySpecContractDiscipline() -> Unit {
-  let allFiles = enumerateFiles(["packages", "bootstrap", "examples", "templates"], ".rowa")
-  let specFiles = allFiles.filter(fn(p) => p.endsWith(".spec.rowa"))
-  specFiles.each(fn(sp) => {
-      let prog = handle {
-        parseProgramAt(sp, readOrFail(sp))
-      } with {
-        Diag.raise(msg) => Fail.fail(`failed to parse '${sp}':\n${msg}`)
-      }
-      match prog.worldOpt {
-        Some(_) => Fail.fail(`spec contract '${sp}' must be a pure module (no 'world' declaration)`),
-        None => ()
-      }
-      prog.importDecls.each(fn(id) => {
-          let fs = id.fromSpec
-          if fs == "std/wasi" || fs.startsWith("std/wasi/") || isWitSpec(fs) {
-            Fail.fail(`spec contract '${sp}' must have zero authority, found WASI capability import '${fs}'`)
-          } else { () }
-      })
-      let implPath = sp.slice(0, sp.len() - 10) ++ ".rowa"
-      let hasImpl = allFiles.contains(implPath)
-      let hasLaw = prog.fns.any(fn(fd) => fd.isPub && fd.name.startsWith("law_"))
-      if !hasImpl && !hasLaw {
-        Fail.fail(`spec contract '${sp}' has neither a sibling '${implPath}' nor any 'pub fn law_*' declaration`)
-      } else { () }
-      prog.fns.each(fn(fd) => {
-          if fd.isPub && fd.name.startsWith("law_") && fd.params.len() == 0 {
-            Fail.fail(`spec contract '${sp}' declares 0-parameter '${fd.name}': concrete example/vector tests are forbidden in *.spec.rowa (laws must be universally quantified over inputs; judge fixed external standards in Nix)`)
-          } else { () }
-      })
-  })
-  allFiles.filter(fn(p) => !p.endsWith(".spec.rowa")).each(fn(p) => {
-      let hdr = parseModuleHeaderQuiet(readOrFail(p))
-      hdr.importDecls.each(fn(id) => {
-          let fs = id.fromSpec
-          if (fs.startsWith("./") || fs.startsWith("../")) && resolveRelativeRowaPath(p, fs).endsWith(".spec.rowa") {
-            Fail.fail(`'${p}' imports spec contract '${fs}' (specs are leaf judges and must never be depended upon)`)
           } else { () }
       })
   })
@@ -605,13 +575,12 @@ pub impl Run {
     let outcome: Result<Unit, String> = tryResult(fn() => {
         verifyStdIntrinsicSingleUseAndConfinement()
         verifyUnidirectionalPackageAndLayerDag()
-        verifySpecContractDiscipline()
         verifyLeanProofZeroEscapeHatches()
         verifyBilingualDocTreeAndBoundaryLock()
     })
     match outcome {
       Ok(_) => {
-        println("✓ arch: 95 single-use std intrinsics, unidirectional layer DAGs, zero-authority spec contracts, 0 Lean escape hatches & bilingual doc locks verified")
+        println("✓ arch: 95 single-use std intrinsics, unidirectional layer DAGs, 0 Lean escape hatches & bilingual doc locks verified")
         Ok(())
       },
       Err(msg) => {

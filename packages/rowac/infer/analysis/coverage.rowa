@@ -1,22 +1,15 @@
 import { Opt(..), Map } from "std"
-import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../diag.rowa"
-import {
-  EffItemExpr, ParamAnn, TyParamBound, EffectOpDecl, EffectDecl, EnumCtorDecl, EnumDecl,
-  TypeAliasDecl, FnDecl, TraitMethodDecl, TraitDecl, ImplDecl, ImportItem, ImportDecl,
-  WorldDecl, Program, BinOp, TyExpr, Pattern(..), Expr, HandlerClause
-} from "../frontend/syntax.rowa"
-import {
-  Ty(..), Row(..),
-  TraitConstraint, ForbidSpawnArg, Scheme,
-  TPat(..),
-  TExpr, THandlerClause, TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl,
-  TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TInherentInfo, TProgram, ModuleInterface,
-  EnvEntry, WantedConstraint, InferSt, InferCtx,
-  flattenRow, freshTyVar, freshRowVar, zonkTy, zonkRow, bindRowVar, unifyTy, substVarsTy, findEnumByCtor
-} from "./types.rowa"
+import { emptySpan, formatDiagnostic, fail, Span, Diag } from "../../diag.rowa"
+import { Pattern(..) } from "../../frontend/syntax.rowa"
+import { Ty(..), Row(..) } from "../algebra/term.rowa"
+import { flattenRow, visibleFields } from "../algebra/row.rowa"
+import { Subst(..), zipBindings, substTy } from "../algebra/substitution.rowa"
+import { TPat(..), TEnumInfo } from "../typed.rowa"
+import { InferSt, InferCtx, freshTyVar, freshRowVar, zonkTy, zonkRow } from "../solver/state.rowa"
+import { findEnumByCtor } from "../solver/elaborate.rowa"
+import { bindRowVar, unifyTy } from "../solver/unify.rowa"
 
-// packages/rowac/infer/exhaustiveness.rowa — Rich Pattern Type Inference & Maranget Pattern-Matrix Exhaustiveness!
-// --- Rich Pattern Type Inference & Maranget Exhaustiveness Checker ---
+// packages/rowac/infer/analysis/coverage.rowa — Pattern inference and Maranget exhaustiveness.
 
 fn mergeDisjointBinds(
   b1: Array<{ name: String, ty: Ty }>,
@@ -176,7 +169,7 @@ pub fn inferPat(
             let enumTy = TEnum(eInfo.name, inst.instArgs)
             unifyTy(st, expectedTy, enumTy)
             let ctorEntry = eInfo.ctors[0]
-            let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+            let instFields = ctorEntry.fields.map(fn(ft) => substTy(Variables(inst.tm, Map.empty()), ft))
             let subRes = inferSubPatsLoop(st, ctx, orderedPats, instFields, 0, [], [])
             { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorEntry.name, subRes.pats), binds: subRes.binds }
           }
@@ -237,7 +230,7 @@ pub fn inferPat(
               })
               let enumTy = TEnum(eInfo.name, inst.instArgs)
               unifyTy(st, expectedTy, enumTy)
-              let instFields = ctorEntry.fields.map(fn(ft) => substVarsTy(inst.tm, Map.empty(), ft))
+              let instFields = ctorEntry.fields.map(fn(ft) => substTy(Variables(inst.tm, Map.empty()), ft))
               let subRes = inferSubPatsLoop(st, ctx, subPats, instFields, 0, [], [])
               { tpat: TPEnumCtor(zonkTy(st, enumTy), eInfo.name, ctorName, subRes.pats), binds: subRes.binds }
             }
@@ -396,14 +389,6 @@ fn checkStrLiteralsLoop(
   }
 }
 
-fn zipSubstEnumLoop(vars: Array<Int>, args: Array<Ty>, i: Int, acc: Map<Int, Ty>) -> Map<Int, Ty> {
-  if i >= vars.len() || i >= args.len() {
-    acc
-  } else {
-    zipSubstEnumLoop(vars, args, i + 1, acc.set(vars[i], args[i]))
-  }
-}
-
 fn checkEnumCtorsLoop(
   st: InferSt,
   enums: Map<String, TEnumInfo>,
@@ -418,7 +403,7 @@ fn checkEnumCtorsLoop(
     None
   } else {
     let c = ctors[i]
-    let instFields = c.fields.map(fn(ft) => zonkTy(st, substVarsTy(tm, Map.empty(), ft)))
+    let instFields = c.fields.map(fn(ft) => zonkTy(st, substTy(Variables(tm, Map.empty()), ft)))
     let wildSubs = instFields.map(fn(ft) => TPWild(ft))
     let spec = matrix.fold([], fn(acc, row) => {
         let h = row[0]
@@ -483,12 +468,6 @@ fn checkVariantCasesLoop(
   }
 }
 
-fn dedupRowItems(items: Array<{ label: String, ty: Ty }>) -> Array<{ label: String, ty: Ty }> {
-  items.fold([], fn(acc, it) => {
-      if acc.any(fn(ex) => ex.label == it.label) { acc } else { acc.push(it) }
-  })
-}
-
 pub fn checkExhaustiveMatrix(
   st: InferSt,
   enums: Map<String, TEnumInfo>,
@@ -548,7 +527,7 @@ pub fn checkExhaustiveMatrix(
         },
         TRecord(r) => {
           let flat = flattenRow(zonkRow(st, r))
-          let fields = dedupRowItems(flat.items)
+          let fields = visibleFields(flat.items)
           let fTys = fields.map(fn(f) => zonkTy(st, f.ty))
           let spec = matrix.map(fn(row) => {
               let h = row[0]
@@ -579,7 +558,7 @@ pub fn checkExhaustiveMatrix(
                 _ => acc
               }
           })
-          let tm = zipSubstEnumLoop(eInfo.tyVars, tyArgs, 0, Map.empty())
+          let tm = zipBindings(eInfo.tyVars, tyArgs)
           if usedNames.len() < eInfo.ctors.len() {
             match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
               Some(_) => {
@@ -600,7 +579,7 @@ pub fn checkExhaustiveMatrix(
         },
         TVariant(r) => {
           let flat = flattenRow(zonkRow(st, r))
-          let cases = dedupRowItems(flat.items)
+          let cases = visibleFields(flat.items)
           let defUncovered = match checkExhaustiveMatrix(st, enums, defaultMatrix(matrix), restTys) {
             Some(_) => true,
             None => false

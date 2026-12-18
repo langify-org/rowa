@@ -159,6 +159,15 @@ inductive RowEquiv {α : Type} : Row α → Row α → Prop where
       l₁ ≠ l₂ →
       RowEquiv (.extend l₁ v₁ (.extend l₂ v₂ r)) (.extend l₂ v₂ (.extend l₁ v₁ r))
 
+/-- Exchange cannot turn an empty row or a bare tail variable into another row. -/
+theorem RowEquiv.terminal_iff {α : Type} {a b t : Row α} (h : RowEquiv a b)
+    (ht : ∀ l v r, Row.extend l v r ≠ t) : a = t ↔ b = t := by
+  induction h with
+  | refl => exact Iff.rfl
+  | symm _ ih => exact ih.symm
+  | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
+  | cong | swap => exact iff_of_false (ht _ _ _) (ht _ _ _)
+
 def DeleteFirstRel {α : Type} : Option (α × Row α) → Option (α × Row α) → Prop
   | none, none                 => True
   | some (v₁, t₁), some (v₂, t₂) => v₁ = v₂ ∧ RowEquiv t₁ t₂

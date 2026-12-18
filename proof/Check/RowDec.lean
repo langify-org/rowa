@@ -108,6 +108,22 @@ mutual
         rw [h.1.1, coreTyEq_sound h.1.2, rowCoreTyEq_sound h.2]
 end
 
+mutual
+  theorem coreTyEq_refl (t : CoreTy) : coreTyEq t t = true := by
+    cases t with
+    | pair a b => simp [coreTyEq, coreTyEq_refl a, coreTyEq_refl b]
+    | arrow d c e => simp [coreTyEq, coreTyEq_refl d, coreTyEq_refl c, rowCoreTyEq_refl e]
+    | record r | variant r => exact rowCoreTyEq_refl r
+    | array a | chanR a | chanW a | ref _ a | task _ a | forallTy a | forallRow a =>
+      simp [coreTyEq, coreTyEq_refl a]
+    | _ => simp [coreTyEq]
+
+  theorem rowCoreTyEq_refl (r : Row CoreTy) : rowCoreTyEq r r = true := by
+    cases r with
+    | empty | var _ => simp [rowCoreTyEq]
+    | extend _ v tl => simp [rowCoreTyEq, coreTyEq_refl v, rowCoreTyEq_refl tl]
+end
+
 def lookupRowDec (l : String) : Row CoreTy → Option CoreTy
   | .empty => none
   | .var _ => none
@@ -160,6 +176,22 @@ theorem checkRowEquiv_sound {r₁ r₂ : Row CoreTy}
           subst hvEq
           have hRem : RemoveRow l r₂ v r₂' := RemoveRow.iff_deleteFirst.mpr hd
           exact .trans (.cong (ih h.2)) (.symm (RowEquiv.from_remove hRem))
+
+/-- Removing the head from an equivalent row exposes exactly its payload,
+    leaving equivalent tails. No permutation search or backtracking is needed. -/
+theorem checkRowEquiv_iff {a b : Row CoreTy} : checkRowEquiv a b = true ↔ RowEquiv a b := by
+  refine ⟨checkRowEquiv_sound, ?_⟩
+  intro h
+  induction a generalizing b with
+  | empty =>
+    have hb : b = .empty := (h.terminal_iff (fun _ _ _ => by intro e; cases e)).mp rfl
+    rw [hb]; rfl
+  | var v =>
+    have hb : b = .var v := (h.terminal_iff (fun _ _ _ => by intro e; cases e)).mp rfl
+    simp [hb, checkRowEquiv]
+  | extend l v tl ih =>
+    obtain ⟨rest, removed, equiv⟩ := h.remove RemoveRow.here
+    simp [checkRowEquiv, RemoveRow.iff_deleteFirst.mp removed, coreTyEq_refl, ih equiv]
 
 /-- Decidable type equivalence checker (`TyEquiv`) modulo Leijen scoped row permutations. -/
 def checkTyEquiv : CoreTy → CoreTy → Bool

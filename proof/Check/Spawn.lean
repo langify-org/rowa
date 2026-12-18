@@ -4,7 +4,7 @@ import Check.Decl
 # Independent Two-Layer `spawn` Fiber-Isolation Validator (`Check/Spawn.lean`)
 
 Re-verifies 1-shot fiber linearity across `asyncSpawn` and `asyncSpawnBg` on `DumpProgram`
-independently of `src/infer/spawn_check.rowa` (`Boundary.theorem_spawn_isolation`):
+independently of `packages/rowac/infer/analysis/spawn.rowa` (`Boundary.theorem_spawn_isolation`):
 
 1. **Strictly 1-shot tail-resumptive clause check** (`isStrictlyTailResumptiveDumpClause`): every
    control-flow path of a handler clause that intercepts an effect across a `spawn` boundary must

@@ -1,0 +1,73 @@
+import { Ty(..), Row(..) } from "./term.rowa"
+
+// packages/rowac/infer/algebra/variables.rowa — Short-circuit occurrence queries and free variables in first-use order.
+
+// A shared numeric supply does not make type variables, row variables and
+// rigid regions interchangeable. Only the first sort is bound by TForall.
+pub type Occurrence [FreeType(Int) | FreeRow(Int) | RigidRegion(Int) | RowLabel(String)]
+
+pub fn occursInRow(q: Occurrence, r: Row) -> Bool / {} {
+  match r {
+    REmpty => false,
+    RVar(id) => match q { FreeRow(v) => v == id, _ => false },
+    RExtend(l, t, tl) => {
+      let hit = match q { RowLabel(name) => l == name, _ => false }
+      hit || occursInTy(q, t) || occursInRow(q, tl)
+    }
+  }
+}
+
+pub fn occursInTy(q: Occurrence, t: Ty) -> Bool / {} {
+  match t {
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit => false,
+    TVar(id) => match q { FreeType(v) => v == id, _ => false },
+    TRegion(id) => match q { RigidRegion(v) => v == id, _ => false },
+    TArray(el) => occursInTy(q, el),
+    TRef(h, inn) => occursInTy(q, h) || occursInTy(q, inn),
+    TEnum(_, args) => args.any(fn(a) => occursInTy(q, a)),
+    TArrow(ps, ret, eff) => occursInArrow(q, ps, ret, eff),
+    TForall(qs, ps, ret, eff) => {
+      let bound = match q { FreeType(v) => qs.contains(v), _ => false }
+      !bound && occursInArrow(q, ps, ret, eff)
+    },
+    TRecord(row) | TVariant(row) => occursInRow(q, row)
+  }
+}
+
+fn occursInArrow(q: Occurrence, ps: Array<Ty>, ret: Ty, eff: Row) -> Bool / {} {
+  ps.any(fn(p) => occursInTy(q, p)) || occursInTy(q, ret) || occursInRow(q, eff)
+}
+
+pub type alias FreeVars = { tvs: Array<Int>, rvs: Array<Int> }
+
+pub fn collectVarsTy(t: Ty, acc: FreeVars) -> FreeVars {
+  match t {
+    TInt | TInt64 | TFloat | TBool | TStr | TBytes | TUnit | TRegion(_) => acc,
+    TArray(el) => collectVarsTy(el, acc),
+    TRef(h, inn) => collectVarsTy(inn, collectVarsTy(h, acc)),
+    TEnum(_, as) => as.fold(acc, fn(a, x) => collectVarsTy(x, a)),
+    TVar(id) => { tvs: acc.tvs.pushUnique(id), rvs: acc.rvs },
+    TArrow(ps, ret, eff) => {
+      let acc1 = ps.fold(acc, fn(a, p) => collectVarsTy(p, a))
+      let acc2 = collectVarsTy(ret, acc1)
+      collectVarsRow(eff, acc2)
+    },
+    TForall(qs, ps, ret, eff) => {
+      let inner0 = ps.fold({ tvs: [], rvs: [] }, fn(a, p) => collectVarsTy(p, a))
+      let inner1 = collectVarsTy(ret, inner0)
+      let inner = collectVarsRow(eff, inner1)
+      let tvs1 = inner.tvs.fold(acc.tvs, fn(ts, v) => if qs.contains(v) { ts } else { ts.pushUnique(v) })
+      let rvs1 = inner.rvs.fold(acc.rvs, fn(rs, rv) => rs.pushUnique(rv))
+      { tvs: tvs1, rvs: rvs1 }
+    },
+    TRecord(r) | TVariant(r) => collectVarsRow(r, acc)
+  }
+}
+
+pub fn collectVarsRow(r: Row, acc: FreeVars) -> FreeVars {
+  match r {
+    REmpty => acc,
+    RVar(rv) => { tvs: acc.tvs, rvs: acc.rvs.pushUnique(rv) },
+    RExtend(_, t, tl) => collectVarsRow(tl, collectVarsTy(t, acc))
+  }
+}

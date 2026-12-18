@@ -1,12 +1,11 @@
 import { Opt(..), Step(..), loop, max, min, Map } from "std"
-import { fail, Diag } from "../diag.rowa"
-import {
-  Ty(..), Row,
-  Scheme, TPat(..), TExpr(..), THandlerClause(..), TEffectInfo,
-  texprTy, flattenRow, ppTy, collectTPatBoundVars, containsTResume
-} from "./types.rowa"
+import { fail, Diag } from "../../diag.rowa"
+import { Ty(..) } from "../algebra/term.rowa"
+import { flattenRow, rowLabels } from "../algebra/row.rowa"
+import { TPat(..), TExpr(..), THandlerClause(..), TEffectInfo, texprTy, collectTPatBoundVars, containsTResume } from "../typed.rowa"
+import { ppTy } from "../display.rowa"
 
-// packages/rowac/infer/resource_check.rowa — Strict Linear WIT Resource & Multi-Shot Boundary Checker
+// packages/rowac/infer/analysis/resource.rowa — Strict Linear WIT Resource & Multi-Shot Boundary Checker
 //
 // Invariants enforced for every owned WIT `resource` (`TEnum(nm, [__Own])` where `nm` contains `#`):
 // 1. Must-Consume (Zero Handle Leaks): Every owned WIT resource binding (and record/tuple field holding
@@ -413,10 +412,6 @@ fn paramConsumesAtCall(ctx: ResCheckCtx, callee: TExpr, idx: Int, actualArgTy: T
   }
 }
 
-fn rowConcreteEffNames(r: Row) -> Array<String> / {} {
-  flattenRow(r).items.fold([], fn(acc, it) => acc.pushUnique(it.label))
-}
-
 fn checkLinExpr(ctx: ResCheckCtx, st0: LinState, inConsumePos: Bool, expr: TExpr) -> LinState {
   match expr {
     TELitInt(_) | TELitInt64(_) | TELitFloat(_) | TELitBool(_) | TELitStr(_) | TELitUnit |
@@ -508,9 +503,9 @@ fn checkLinExpr(ctx: ResCheckCtx, st0: LinState, inConsumePos: Bool, expr: TExpr
       }).st
       let calleeEffs = match callee {
         TETopFnRef(fnName, _, _, _) | TESccFnRef(fnName, _) => {
-          ctx.fnEffNames.getOr(fnName, rowConcreteEffNames(callEff))
+          ctx.fnEffNames.getOr(fnName, rowLabels(callEff))
         },
-        _ => rowConcreteEffNames(callEff)
+        _ => rowLabels(callEff)
       }
       checkMultiShotCrossing(stArgs, ctx.activeMultiShot, calleeEffs)
       stArgs
@@ -529,7 +524,7 @@ fn checkLinExpr(ctx: ResCheckCtx, st0: LinState, inConsumePos: Bool, expr: TExpr
 
     TETraitCall(_, _, _, _, _, args, callEff, _) => {
       let stArgs = args.fold(st0, fn(s, arg) => checkLinExpr(ctx, s, containsLinearWitRes(texprTy(arg)), arg))
-      checkMultiShotCrossing(stArgs, ctx.activeMultiShot, rowConcreteEffNames(callEff))
+      checkMultiShotCrossing(stArgs, ctx.activeMultiShot, rowLabels(callEff))
       stArgs
     },
 

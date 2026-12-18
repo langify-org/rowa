@@ -1,0 +1,249 @@
+import { Opt(..), Map, refNew, refGet, refSet } from "std"
+import { Span, emptySpan } from "../../diag.rowa"
+import { TypeAliasDecl } from "../../frontend/syntax.rowa"
+import { Ty(..), Row(..) } from "../algebra/term.rowa"
+import { Occurrence, occursInTy } from "../algebra/variables.rowa"
+import { Subst(..), substTy } from "../algebra/substitution.rowa"
+import { TraitConstraint, Scheme, TPat, TExpr, TEnumInfo, TEffectInfo, TTraitInfo, TImplInfo, TInherentInfo, mapTypesTPat, mapChildrenTExpr } from "../typed.rowa"
+
+// packages/rowac/infer/solver/state.rowa — Fresh names, environments and path-compressed inference substitutions.
+// Slots cache solutions for local IDs. Imported IDs use the sparse maps.
+// Unlike simultaneous substitution, zonking follows chains to their normal forms.
+
+pub type EnvEntry [
+  EnvLocal(Ty) |
+  EnvMutLocal(Ty, String, Int) |
+  EnvScc(Ty) |
+  EnvPoly(String, Scheme) |
+  EnvBuiltin(String, Int)
+]
+
+pub type alias WantedConstraint = {
+  traitName: String,
+  ty: Ty,
+  span: Span
+}
+
+pub type alias InferSt = {
+  baseId: Int,
+  nextId: Ref<Int>,
+  tySlots: Ref<Array<Ref<Opt<Ty>>>>,
+  rowSlots: Ref<Array<Ref<Opt<Row>>>>,
+  extraTy: Ref<Map<Int, Ty>>,
+  extraRow: Ref<Map<Int, Row>>,
+  wanted: Ref<Array<WantedConstraint>>,
+  currSpan: Ref<Span>,
+  effAliases: Ref<Map<String, String>>,
+  effArities: Ref<Map<String, Int>>,
+  visitingAliases: Ref<Array<String>>,
+  rigidTyVars: Ref<Map<Int, String>>,
+  rigidRowVars: Ref<Map<Int, String>>,
+  recordSpans: Bool,
+  spanTypes: Ref<Array<{ span: Span, ty: Ty }>>
+}
+
+pub type alias InferCtx = {
+  env: Map<String, EnvEntry>,
+  enums: Map<String, TEnumInfo>,
+  enumArities: Map<String, Int>,
+  unqualCtors: Map<String, String>,
+  effects: Map<String, TEffectInfo>,
+  traits: Map<String, TTraitInfo>,
+  impls: Map<String, TImplInfo>,
+  inherents: Map<String, TInherentInfo>,
+  staticInhFns: Array<String>,
+  typeAliases: Map<String, TypeAliasDecl>,
+  declBounds: Array<TraitConstraint>,
+  currEff: Row,
+  activeLocals: Array<String>,
+  frameId: Int,
+  resumeCtx: Opt<{ opRet: Ty, handleRes: Ty, outerEff: Row, bodyMutEffs: Array<String>, clauseFrame: Int }>,
+  lamRowTails: Opt<Ref<Array<Int>>>
+}
+
+pub fn mkInferStWithSpans(startNextId: Int, recordSpans: Bool) -> InferSt {
+  {
+    baseId: startNextId,
+    nextId: refNew(startNextId),
+    tySlots: refNew([]),
+    rowSlots: refNew([]),
+    extraTy: refNew(Map.empty()),
+    extraRow: refNew(Map.empty()),
+    wanted: refNew([]),
+    currSpan: refNew(emptySpan()),
+    effAliases: refNew(Map.empty()),
+    effArities: refNew(Map.empty()),
+    visitingAliases: refNew([]),
+    rigidTyVars: refNew(Map.empty()),
+    rigidRowVars: refNew(Map.empty()),
+    recordSpans: recordSpans,
+    spanTypes: refNew([])
+  }
+}
+
+pub fn mkInferSt(startNextId: Int) -> InferSt {
+  mkInferStWithSpans(startNextId, false)
+}
+
+pub fn addWanted(st: InferSt, traitName: String, ty: Ty) -> Unit {
+  refSet(st.wanted, refGet(st.wanted).push({ traitName: traitName, ty: ty, span: refGet(st.currSpan) }))
+}
+
+pub fn pushUniqueConstraint(cs: Array<TraitConstraint>, c: TraitConstraint) -> Array<TraitConstraint> {
+  if cs.any(fn(ex) => ex.traitName == c.traitName && ex.tyVar == c.tyVar) {
+    cs
+  } else {
+    cs.push(c)
+  }
+}
+
+pub fn freshId(st: InferSt) -> Int {
+  let id = refGet(st.nextId)
+  refSet(st.nextId, id + 1)
+  refSet(st.tySlots, refGet(st.tySlots).push(refNew(None)))
+  refSet(st.rowSlots, refGet(st.rowSlots).push(refNew(None)))
+  id
+}
+
+pub fn freshTyVar(st: InferSt) -> Ty {
+  TVar(freshId(st))
+}
+
+pub fn freshRowVar(st: InferSt) -> Row {
+  RVar(freshId(st))
+}
+
+pub fn lookupTySubst(st: InferSt, id: Int) -> Opt<Ty> {
+  let off = id - st.baseId
+  let slots = refGet(st.tySlots)
+  if off >= 0 && off < slots.len() {
+    refGet(slots[off])
+  } else {
+    refGet(st.extraTy).get(id)
+  }
+}
+
+pub fn setTySubst(st: InferSt, id: Int, t: Ty) -> Unit {
+  let off = id - st.baseId
+  let slots = refGet(st.tySlots)
+  if off >= 0 && off < slots.len() {
+    refSet(slots[off], Some(t))
+  } else {
+    refSet(st.extraTy, refGet(st.extraTy).set(id, t))
+  }
+}
+
+pub fn lookupRowSubst(st: InferSt, id: Int) -> Opt<Row> {
+  let off = id - st.baseId
+  let slots = refGet(st.rowSlots)
+  if off >= 0 && off < slots.len() {
+    refGet(slots[off])
+  } else {
+    refGet(st.extraRow).get(id)
+  }
+}
+
+pub fn setRowSubst(st: InferSt, id: Int, r: Row) -> Unit {
+  let off = id - st.baseId
+  let slots = refGet(st.rowSlots)
+  if off >= 0 && off < slots.len() {
+    refSet(slots[off], Some(r))
+  } else {
+    refSet(st.extraRow, refGet(st.extraRow).set(id, r))
+  }
+}
+
+pub fn zonkTy(st: InferSt, t: Ty) -> Ty {
+  match t {
+    TInt => TInt,
+    TInt64 => TInt64,
+    TFloat => TFloat,
+    TBool => TBool,
+    TStr => TStr,
+    TBytes => TBytes,
+    TUnit => TUnit,
+    TRegion(id) => TRegion(id),
+    TArray(el) => TArray(zonkTy(st, el)),
+    TRef(h, inn) => TRef(zonkTy(st, h), zonkTy(st, inn)),
+    TEnum(n, as) => TEnum(n, as.map(fn(a) => zonkTy(st, a))),
+    TVar(id) => {
+      match lookupTySubst(st, id) {
+        Some(nextT) => {
+          let res = zonkTy(st, nextT)
+          setTySubst(st, id, res)
+          res
+        },
+        None => TVar(id)
+      }
+    },
+    TArrow(ps, ret, eff) => {
+      TArrow(ps.map(fn(p) => zonkTy(st, p)), zonkTy(st, ret), zonkRow(st, eff))
+    },
+    TForall(qs, ps, ret, eff) => {
+      TForall(qs, ps.map(fn(p) => zonkTy(st, p)), zonkTy(st, ret), zonkRow(st, eff))
+    },
+    TRecord(r) => TRecord(zonkRow(st, r)),
+    TVariant(r) => TVariant(zonkRow(st, r))
+  }
+}
+
+pub fn zonkRow(st: InferSt, r: Row) -> Row {
+  match r {
+    REmpty => REmpty,
+    RVar(id) => {
+      match lookupRowSubst(st, id) {
+        Some(nextR) => {
+          let res = zonkRow(st, nextR)
+          setRowSubst(st, id, res)
+          res
+        },
+        None => RVar(id)
+      }
+    },
+    RExtend(l, t, tl) => RExtend(l, zonkTy(st, t), zonkRow(st, tl))
+  }
+}
+
+pub fn zonkTPat(st: InferSt, pat: TPat) -> TPat {
+  mapTypesTPat(fn(t) => zonkTy(st, t), pat)
+}
+
+pub fn zonkTExpr(st: InferSt, expr: TExpr) -> TExpr {
+  mapChildrenTExpr(
+    fn(x) => zonkTExpr(st, x),
+    fn(p) => zonkTPat(st, p),
+    fn(t) => zonkTy(st, t),
+    fn(r) => zonkRow(st, r),
+    expr
+  )
+}
+
+pub fn instantiateScheme(st: InferSt, sc: Scheme) -> { ty: Ty, tyArgs: Array<Ty>, rowArgs: Array<Row> } {
+  let tBuild = sc.tyVars.fold({ tm: Map.empty(), args: [] }, fn(acc, tv) => {
+      let ft = freshTyVar(st)
+      { tm: acc.tm.set(tv, ft), args: acc.args.push(ft) }
+  })
+  let rBuild = sc.rowVars.fold({ rm: Map.empty(), args: [] }, fn(acc, rv) => {
+      let fr = freshRowVar(st)
+      { rm: acc.rm.set(rv, fr), args: acc.args.push(fr) }
+  })
+  let _ = sc.constraints.fold((), fn(_, c) => {
+      addWanted(st, c.traitName, tBuild.tm.getOr(c.tyVar, TVar(c.tyVar)))
+  })
+  { ty: substTy(Variables(tBuild.tm, rBuild.rm), sc.ty), tyArgs: tBuild.args, rowArgs: rBuild.args }
+}
+
+pub fn occursInEnv(st: InferSt, q: Occurrence, ent: EnvEntry) -> Bool {
+  match ent {
+    EnvLocal(t) | EnvMutLocal(t, _, _) | EnvScc(t) => occursInTy(q, zonkTy(st, t)),
+    EnvPoly(_, _) | EnvBuiltin(_, _) => false
+  }
+}
+
+pub fn escapesContext(st: InferSt, ctx: InferCtx, q: Occurrence) -> Bool {
+  ctx.env.fold(false, fn(hit, _, ent) => hit || occursInEnv(st, q, ent)) ||
+  ctx.effects.fold(false, fn(hit, _, ei) => hit || ei.ops.any(fn(op) => {
+        op.paramTys.any(fn(pt) => occursInTy(q, zonkTy(st, pt))) ||
+        occursInTy(q, zonkTy(st, op.retTy))
+  }))
+}

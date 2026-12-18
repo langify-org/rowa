@@ -1,10 +1,14 @@
 import { Opt(..), refNew, refGet, refSet, ByteSeq, Map } from "std"
 import { fail, Span } from "../diag.rowa"
-import { flattenRow, collectVarsTy, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
+import { Ty(..), Row(..) } from "../infer/algebra/term.rowa"
+import { flattenRow, canonRowFields } from "../infer/algebra/row.rowa"
+import { collectVarsTy } from "../infer/algebra/variables.rowa"
+import { Subst(..), zipBindings, substTy, substRow } from "../infer/algebra/substitution.rowa"
+import { TEnumInfo, TImplInfo } from "../infer/typed.rowa"
 import {
   PrimOp(..), CoreFnDecl, CoreProgram, collectCorePatBoundVars,
-  closeTy, closeRow, canonRowFields, isPhantomLocalEff, canonEffNames, multisetEffNames,
-  tyKey, rowKey, zipSubstTyMap, zipSubstRowMap
+  closeTy, closeRow, isPhantomLocalEff, canonEffNames, multisetEffNames,
+  tyKey, rowKey
 } from "../core/ir.rowa"
 import { LowOp(..), LowExpr(..), LowClause(..) } from "./ir.rowa"
 import { CanonTy } from "./component.rowa"
@@ -592,9 +596,9 @@ pub fn getEnumLayout(cg: CGState, enumName: String, tyArgs: Array<Ty>) -> EnumLa
           bIdx
         }
       }
-      let tm = zipSubstTyMap(eInfo.tyVars, closedArgs)
+      let tm = zipBindings(eInfo.tyVars, closedArgs)
       let ctorLayouts = eInfo.ctors.map(fn(c) => {
-          let instFields = c.fields.map(fn(ft) => normalizeLayoutTy(cg, cpsTy(cg, closeTy(substVarsTy(tm, Map.empty(), ft)))))
+          let instFields = c.fields.map(fn(ft) => normalizeLayoutTy(cg, cpsTy(cg, closeTy(substTy(Variables(tm, Map.empty()), ft)))))
           let subRes = reserveRecSlot(cg)
           let wasmFields = [{ vt: VTI32, isMut: false }].concat(instFields.map(fn(ft) => { vt: toValType(cg, ft), isMut: false }))
           fillRecSlot(cg, subRes.slotPos, STStructSubFinal([baseIdx], wasmFields))
@@ -846,11 +850,11 @@ pub fn ensureMonoFn(cg: CGState, fnName: String, tyArgs: Array<Ty>, rowArgs: Arr
       }
       let closedTAs = tyArgs.map(closeTy)
       let closedRAs = rowArgs.map(closeRow)
-      let tm = zipSubstTyMap(decl.tyVars, closedTAs)
-      let rm = zipSubstRowMap(decl.rowVars, closedRAs)
-      let paramTys = decl.params.map(fn(p) => closeTy(substVarsTy(tm, rm, p.ty)))
-      let retTy = closeTy(substVarsTy(tm, rm, decl.retTy))
-      let effRow = closeRow(substVarsRow(tm, rm, decl.effRow))
+      let tm = zipBindings(decl.tyVars, closedTAs)
+      let rm = zipBindings(decl.rowVars, closedRAs)
+      let paramTys = decl.params.map(fn(p) => closeTy(substTy(Variables(tm, rm), p.ty)))
+      let retTy = closeTy(substTy(Variables(tm, rm), decl.retTy))
+      let effRow = closeRow(substRow(Variables(tm, rm), decl.effRow))
       let effNames = multisetEffNames(effRow)
       let hasDeep = rowHasDeepEff(cg, effRow)
       let fIdx = allocFuncIdx(cg)

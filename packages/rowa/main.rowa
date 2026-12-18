@@ -9,8 +9,7 @@ import {
   readBytes,
   readFile,
   writeBytes,
-  isDirectory,
-  collectFilesWithExt
+  isDirectory
 } from "std/wasi"
 import { Run } from "wasi:cli@0.3.0"
 import {
@@ -18,36 +17,27 @@ import {
   preloadFilesForEntry,
   preloadVirtualHarnessDeps,
   pureBuildWithCache,
-  pureCompileRunWithCache,
-  parseVerifyArgs,
-  stripGlobalPathFlags,
-  selectSpecTargets,
-  preloadSpecVerifyFiles,
-  pureVerifyWithCache
+  pureCompileRunWithCache
 } from "rowac"
 import {
   HostExec,
   encodeExecArgvBytes,
   scheduleComponentRun,
-  scheduleComponentServe,
-  scheduleVerifyRun
+  scheduleComponentServe
 } from "./mod.rowa"
 
-// packages/rowa/main.rowa — Effect-Sandboxed WASI 0.3 Component Runner CLI (`rowa`: `run`, `serve`, `verify`)
+// packages/rowa/main.rowa — Effect-Sandboxed WASI 0.3 Component Runner CLI (`rowa`: `run`, `serve`)
 //
-// Orthogonal to `rowac`: handles only execution commands (`run`, `serve`, `verify`), compiling `.rowa`
+// Orthogonal to `rowac`: handles only execution commands (`run`, `serve`), compiling `.rowa`
 // sources in memory via the `"rowac"` SDK and discharging `HostExec` with unhandled-WIT least privilege.
-// `verify` compiles every `*.spec.rowa` contract into one self-contained component and runs it with zero
-// preopened directories, environment or network (only stdout/stderr remain).
 
 fn printRowaUsage() -> Unit {
   eprintln(String.join([
-        "rowa — Effect-Sandboxed WASI 0.3 Component Runner (`run`, `serve`, `verify`)",
+        "rowa — Effect-Sandboxed WASI 0.3 Component Runner (`run`, `serve`)",
         "",
         "Usage:",
-        "  rowa run    [--dir <dir>...] [--env <K=V>...] <file.rowa | component.wasm> [fnName | args...]",
-        "  rowa serve  [--dir <dir>...] [--env <K=V>...] <entry.rowa | component.wasm> [--addr <host:port>] [-- <wasmtime-args...>]",
-        "  rowa verify [targets...] [-t <trials>] [-s <seed>]   (targets default to '.')",
+        "  rowa run   [--dir <dir>...] [--env <K=V>...] <file.rowa | component.wasm> [fnName | args...]",
+        "  rowa serve [--dir <dir>...] [--env <K=V>...] <entry.rowa | component.wasm> [--addr <host:port>] [-- <wasmtime-args...>]",
         "",
         "Options:",
         "  --path <dir>  Add bare package search directory (or set ROWA_PATH)",
@@ -230,61 +220,6 @@ fn runRowaCli(
                               Err(se) => {
                                 eprintln(`✗ ${se}`)
                                 Err(())
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } else if cmd == "verify" {
-          let vStripped = stripGlobalPathFlags(explicitStdOpt, rawArgs, idx + 1)
-          match parseVerifyArgs(vStripped.args, 0) {
-            Err(e) => {
-              eprintln(`✗ ${e}`)
-              Err(())
-            },
-            Ok(va) => {
-              if va.coreSource || va.outOpt.isSome() {
-                eprintln("✗ 'rowa verify' runs the suite; use 'rowac verify [--core-source] -o <out>' to emit artifacts")
-                Err(())
-              } else {
-                match collectFilesWithExt(va.targets, ".rowa") {
-                  Err(e) => {
-                    eprintln(`✗ ${e}`)
-                    Err(())
-                  },
-                  Ok(files) => {
-                    let specs = selectSpecTargets(files, fn(p) => match readFile(p) { Ok(_) => true, Err(_) => false })
-                    if specs.len() == 0 {
-                      eprintln(`✗ no '*.spec.rowa' contracts found in ${String.join(va.targets, ", ")}`)
-                      Err(())
-                    } else {
-                      let stdRoot = resolveStdRoot(vStripped.explicitStdOpt, cliPkgDirs.concat(vStripped.cliPkgDirs), envPkgDirs, hasDir)
-                      let cache = preloadSpecVerifyFiles(stdRoot, specs, readFile, Map.empty())
-                      match pureVerifyWithCache(stdRoot, specs, va.opts, cache) {
-                        Err(ce) => {
-                          eprintln(`✗ ${ce}`)
-                          Err(())
-                        },
-                        Ok(built) => {
-                          let outWasm = `${execDir}/verify.wasm`
-                          match writeBytes(outWasm, built.bytes) {
-                            Err(we) => {
-                              eprintln(`✗ ${we}`)
-                              Err(())
-                            },
-                            Ok(_) => {
-                              match scheduleVerifyRun(built.bytes, outWasm) {
-                                Ok(_) => Ok(()),
-                                Err(se) => {
-                                  eprintln(`✗ ${se}`)
-                                  Err(())
-                                }
                               }
                             }
                           }

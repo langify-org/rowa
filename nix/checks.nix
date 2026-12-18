@@ -7,8 +7,8 @@
 # - `fmt`:         Idempotent formatting across all `.rowa` sources (`rowac fmt --check`)
 # - `proof`:       Lean 4 mechanized soundness metatheory (`0 sorry`), `Boundary.lean` type lock, and `rowa-certify`
 # - `certify`:     100% repository-wide Lean 4 kernel translation validation (`rowa-certify check --max-gap 0`)
-# - `conformance`: Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0) across `examples/` and the pure verification core
-# - `verify`:      `*.spec.rowa` observational refinement (`rowac verify`, zero authority) + Lean certification of contracts & verification core
+# - `conformance`: Differential conformance (`Eval.lean` oracle == Wasmtime Core Wasm 3.0) across `examples/`
+# - `std`:         Codec and cryptography agreement with coreutils, hashlib, cryptography and libsodium
 # - `http`:        Live Wasmtime WASI 0.3 HTTP server & `rowac compose` middleware verified via external `curl`
 # - `downstream`:  External Flake consumer (`ROWA_PATH` + custom `.wit`), starter templates (`checkFmt` + `certify`), and live `rowa run`
 {
@@ -50,14 +50,13 @@ let
     );
 
   # 2. `proof`: Lean 4 soundness metatheory, type-locked TCB manifest (`Boundary`), and `rowa-certify` binary.
-  proofPkg =
-    pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
-      export HOME="$TMPDIR"
-      cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
-      lake build Soundness Boundary rowa-certify
-      mkdir -p "$out/bin"
-      cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
-    '';
+  proofPkg = pkgs.runCommandCC "rowa-check-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+    export HOME="$TMPDIR"
+    cp -r ${sources.proofSrc} work && chmod -R u+w work && cd work
+    lake build Soundness Boundary rowa-certify
+    mkdir -p "$out/bin"
+    cp .lake/build/bin/rowa-certify "$out/bin/rowa-certify"
+  '';
 
   # 3. `seed`: Bootstrap judge compiled by the existing seed (never by the stage under judgement).
   seedJudgeWasm = seedTc.build {
@@ -97,7 +96,6 @@ let
     import { hmacSha256 } from "std/crypto/hmac"
     import { hkdfSha256 } from "std/crypto/hkdf"
     import { xchacha20Poly1305Seal } from "std/crypto/chacha20poly1305"
-    import { Gen, assume, withSize, withSeed, genBool, genRange, genIntRange, genSmallKey, genInt, genInt64, genFloat, genAsciiString, genBytes, genOpt, genResult, genArray, checkGenEquiv, checkProp, checkDiff } from "std/verify"
     import { println } from "std/wasi"
     import { specText } from "std/wasi/http"
     import { ipv4 } from "std/wasi/sockets"
@@ -106,19 +104,18 @@ let
     pub fn stdSurfaceAnchor() -> Int / {} { 0 }
   '';
 
-  buildConformanceTarget =
-    name: entry: {
+  buildConformanceTarget = name: entry: {
+    inherit name entry;
+    src = sources.conformanceSrc;
+    wasm = stage2Tc.build {
       inherit name entry;
       src = sources.conformanceSrc;
-      wasm = stage2Tc.build {
-        inherit name entry;
-        src = sources.conformanceSrc;
-      };
-      coreJson = stage2Tc.dumpCore {
-        inherit name entry;
-        src = sources.conformanceSrc;
-      };
     };
+    coreJson = stage2Tc.dumpCore {
+      inherit name entry;
+      src = sources.conformanceSrc;
+    };
+  };
 
   cfShowcase = buildConformanceTarget "showcase" "examples/showcase.rowa";
   cfPatterns = buildConformanceTarget "effect-patterns" "examples/effect_patterns.rowa";
@@ -191,7 +188,6 @@ let
     baseCertifyShard
     compilerSdkCertifyShard
     userCertifyShard
-    verifyCertifyShard
   ];
 
   # `Eval.lean` reference oracle == Wasmtime (`rowa run`) over every 0-argument public export.
@@ -216,66 +212,11 @@ let
         touch "$out"
       '';
 
-  # 8. `verify`: `*.spec.rowa` observational refinement (`spec.rowa ⊒ impl.rowa`) closing the chain
-  # `spec.rowa ⊒ impl.rowa ⊒ Eval.lean ⊒ Wasmtime`. The contracts and their impls share one tree with
-  # the std root (`--std packages/std`) so std contracts never load a second copy of their own module.
-  specVerifySrc = sources.compilerSrc;
-  specVerifyStd = "packages/std";
-  specVerifyTargets = [
-    "packages/std"
-    "packages/rowac"
-  ];
-  # (a) Zero-authority WASI 0.3 verification component (`rowac verify`), full trial budget.
-  verifyRun = stage2Tc.verify {
-    name = "rowa-check-verify-run";
-    src = specVerifySrc;
-    std = specVerifyStd;
-    targets = specVerifyTargets;
-  };
-  # (b)+(c) Pure verification core (`rowac verify --core-source`): Lean-certified and differentially
-  # executed by `Eval.lean` vs Wasmtime on a reduced, fixed-seed trial budget.
-  verifyCoreDir = stage2Tc.verifyCoreSource {
-    name = "rowa-verify-core-src";
-    src = specVerifySrc;
-    std = specVerifyStd;
-    targets = specVerifyTargets;
-    trials = 4;
-    seed = 42;
-  };
-  verifyCoreTarget = {
-    name = "verify-core";
-    entry = "verify_core.rowa";
-    src = verifyCoreDir;
-    wasm = stage2Tc.build {
-      name = "verify-core";
-      src = verifyCoreDir;
-      entry = "verify_core.rowa";
-    };
-    coreJson = stage2Tc.dumpCore {
-      name = "verify-core";
-      src = verifyCoreDir;
-      entry = "verify_core.rowa";
-    };
-  };
-  specContractCoreJsons = map (
-    p:
-    stage2Tc.dumpCore {
-      name = "spec-${lib.replaceStrings [ "/" "." ] [ "-" "-" ] p}";
-      src = specVerifySrc;
-      std = specVerifyStd;
-      entry = p;
-    }
-  ) sources.specContracts;
-  verifyCertifyShard = pkgs.runCommand "rowa-check-certify-verify" { } ''
-    ${proofPkg}/bin/rowa-certify check --max-gap ${toString certifyMaxGap} \
-      ${lib.escapeShellArgs specContractCoreJsons} \
-      ${verifyCoreTarget.coreJson} > "$out"
-  '';
-
+  # Standard-library conformance against independent implementations.
   extStdOracleSrc = pkgs.writeTextDir "ext_std_oracle.rowa" ''
     world "wasi:cli/command@0.3.0"
 
-    import { Result(..), Step(..), loop } from "std"
+    import { Result(..), Fail, tryResult } from "std"
     import { getArgs, println } from "std/wasi"
     import { Run } from "wasi:cli@0.3.0"
     import { hexEncode, hexDecodeLower } from "std/encoding/hex"
@@ -283,72 +224,53 @@ let
     import { sha256Hex } from "std/crypto/sha256"
     import { hmacSha256 } from "std/crypto/hmac"
     import { hkdfSha256 } from "std/crypto/hkdf"
-    import { chacha20Poly1305Seal, chacha20Poly1305Open } from "std/crypto/chacha20poly1305"
+    import {
+      chacha20Poly1305Seal, chacha20Poly1305Open,
+      xchacha20Poly1305Seal, xchacha20Poly1305Open
+    } from "std/crypto/chacha20poly1305"
 
-    fn mustUnhex(s: String) -> Bytes / {} {
-      match hexDecodeLower(s) {
-        Ok(b) => b,
-        Err(_) => Bytes.empty()
-      }
-    }
-
-    fn parseNat(s: String) -> Int / {} {
-      let bs = s.toBytes()
-      let mut acc = 0
-      let mut i = 0
-      loop((), fn(_) => {
-          if i >= bs.len() {
-            Done(())
-          } else {
-            acc = acc * 10 + (bs.at(i) - 48)
-            i = i + 1
-            Next(())
+    fn query(args: Array<String>) -> String / { Fail<Unit> } {
+      let cmd = args[1]
+      let input = hexDecodeLower(args[2]).orAbort()
+      match cmd {
+        "base64" => {
+          let encoded = base64Encode(input)
+          if base64Decode(encoded) == Ok(input) { encoded } else { Fail.fail(()) }
+        },
+        "base64url" => {
+          let encoded = base64UrlEncode(input)
+          if base64UrlDecode(encoded) == Ok(input) { encoded } else { Fail.fail(()) }
+        },
+        "sha256" => sha256Hex(input),
+        "hmac" => hexEncode(hmacSha256(input, hexDecodeLower(args[3]).orAbort())),
+        "hkdf" => {
+          let ikm = hexDecodeLower(args[3]).orAbort()
+          let info = hexDecodeLower(args[4]).orAbort()
+          hexEncode(hkdfSha256(input, ikm, info, Int.parseDecimal(args[5])).orAbort())
+        },
+        _ => {
+          let nonce = hexDecodeLower(args[3]).orAbort()
+          let aad = hexDecodeLower(args[4]).orAbort()
+          let body = hexDecodeLower(args[5]).orAbort()
+          let result = match cmd {
+            "seal" => chacha20Poly1305Seal(input, nonce, aad, body),
+            "open" => chacha20Poly1305Open(input, nonce, aad, body),
+            "xseal" => xchacha20Poly1305Seal(input, nonce, aad, body),
+            "xopen" => xchacha20Poly1305Open(input, nonce, aad, body),
+            _ => Fail.fail(())
           }
-      })
-      acc
+          // Only a rejection from the AEAD operation counts as a negative result.
+          match result { Ok(bytes) => hexEncode(bytes), Err(_) => "rejected" }
+        }
+      }
     }
 
     pub impl Run {
       fn run() -> Result<Unit, Unit> {
         let args = getArgs()
-        let cmd = if args.len() > 1 { args[1] } else { "" }
-        if cmd == "base64" {
-          let b = mustUnhex(args[2])
-          let enc = base64Encode(b)
-          match base64Decode(enc) {
-            Ok(dec) => if dec == b { println(enc); Ok(()) } else { Err(()) },
-            Err(_) => Err(())
-          }
-        } else if cmd == "base64url" {
-          let b = mustUnhex(args[2])
-          let enc = base64UrlEncode(b)
-          match base64UrlDecode(enc) {
-            Ok(dec) => if dec == b { println(enc); Ok(()) } else { Err(()) },
-            Err(_) => Err(())
-          }
-        } else if cmd == "sha256" {
-          println(sha256Hex(mustUnhex(args[2])))
-          Ok(())
-        } else if cmd == "hmac" {
-          println(hexEncode(hmacSha256(mustUnhex(args[2]), mustUnhex(args[3]))))
-          Ok(())
-        } else if cmd == "hkdf" {
-          match hkdfSha256(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), parseNat(args[5])) {
-            Ok(okm) => { println(hexEncode(okm)); Ok(()) },
-            Err(_) => Err(())
-          }
-        } else if cmd == "aead-seal" {
-          match chacha20Poly1305Seal(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), mustUnhex(args[5])) {
-            Ok(ct) => { println(hexEncode(ct)); Ok(()) },
-            Err(_) => Err(())
-          }
-        } else if cmd == "aead-open" {
-          match chacha20Poly1305Open(mustUnhex(args[2]), mustUnhex(args[3]), mustUnhex(args[4]), mustUnhex(args[5])) {
-            Ok(pt) => { println(hexEncode(pt)); Ok(()) },
-            Err(_) => Err(())
-          }
-        } else {
-          Err(())
+        match tryResult(fn() => query(args)) {
+          Ok(answer) => { println(answer); Ok(()) },
+          Err(_) => Err(())
         }
       }
     }
@@ -359,16 +281,23 @@ let
     entry = "ext_std_oracle.rowa";
   };
   extStdOracleCwasm = rowaLib.compileCwasm "ext-std-oracle" extStdOracleWasm;
-  extCryptoOracle =
+  extStdOracle =
     let
-      pyEnv = pkgs.python3.withPackages (ps: [ ps.cryptography ]);
+      pyEnv = pkgs.python3.withPackages (ps: [
+        ps.cryptography
+        ps.pynacl
+      ]);
     in
-    pkgs.runCommand "rowa-check-ext-crypto-oracle" { } ''
+    pkgs.runCommand "rowa-check-std" { } ''
       ${pyEnv}/bin/python3 - <<'PY'
       import base64
       import hashlib
       import hmac
       import subprocess
+      from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt as xseal
+      from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_decrypt as xopen
+      from nacl.exceptions import CryptoError
+      from cryptography.exceptions import InvalidTag
       from cryptography.hazmat.primitives import hashes
       from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
       from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -385,6 +314,23 @@ let
 
       def gen_bytes(n, seed):
           return bytes(((i * 73 + seed * 31 + 19) ^ (i >> 1)) & 0xFF for i in range(n))
+
+      def check_aead(op, key, nonce, aad, body):
+          try:
+              if op == "xseal":
+                  expected = xseal(body, aad, nonce, key)
+              elif op == "xopen":
+                  expected = xopen(body, aad, nonce, key)
+              else:
+                  cipher = ChaCha20Poly1305(key)
+                  apply = cipher.encrypt if op == "seal" else cipher.decrypt
+                  expected = apply(nonce, body, aad)
+          except (InvalidTag, CryptoError, ValueError):
+              expected = None
+          answer = "rejected" if expected is None else expected.hex()
+          actual = run_rowa(op, key.hex(), nonce.hex(), aad.hex(), body.hex())
+          assert actual == answer, f"{op} mismatch ({len(body)} bytes): {actual} != {answer}"
+          return expected
 
       lengths = [0, 1, 2, 3, 4, 31, 55, 56, 63, 64, 65, 131]
       samples = [(f"len={n}", gen_bytes(n, n)) for n in lengths]
@@ -423,19 +369,28 @@ let
               got_hkdf = run_rowa("hkdf", salt.hex(), hx, info.hex(), str(out_len))
               assert got_hkdf == exp_hkdf, f"hkdf mismatch ({label}): {got_hkdf} != {exp_hkdf}"
 
-          # ChaCha20-Poly1305 AEAD seal & open vs OpenSSL-backed cryptography
-          aead_key = gen_bytes(32, len(data) + 17)
-          nonce = gen_bytes(12, len(data) + 23)
+          # Both variants share the same observations, including authentication failure.
+          key = gen_bytes(32, len(data) + 17)
           aad = gen_bytes(12, len(data) + 29)
-          exp_ct = ChaCha20Poly1305(aead_key).encrypt(nonce, data, aad)
-          got_ct_hex = run_rowa("aead-seal", aead_key.hex(), nonce.hex(), aad.hex(), hx)
-          assert got_ct_hex == exp_ct.hex(), f"aead-seal mismatch ({label})"
-          got_pt_hex = run_rowa("aead-open", aead_key.hex(), nonce.hex(), aad.hex(), got_ct_hex)
-          assert got_pt_hex == hx, f"aead-open mismatch ({label})"
+          for prefix, size in [("", 12), ("x", 24)]:
+              nonce = gen_bytes(size, len(data) + 23)
+              seal, unseal = prefix + "seal", prefix + "open"
+              ct = check_aead(seal, key, nonce, aad, data)
+              check_aead(unseal, key, nonce, aad, ct)
+              check_aead(unseal, key, nonce, aad, ct[:-1] + bytes([ct[-1] ^ 1]))
+              check_aead(unseal, key, nonce, aad + b"!", ct)
+              if data:
+                  check_aead(unseal, key, nonce, aad, bytes([ct[0] ^ 1]) + ct[1:])
+              else:
+                  # An empty message leaves just the tag. Check each size boundary once.
+                  check_aead(unseal, key, nonce, aad, ct[:-1])
+                  for op, body in [(seal, data), (unseal, ct)]:
+                      check_aead(op, key[:-1], nonce, aad, body)
+                      check_aead(op, key, nonce[:-1], aad, body)
 
-      print(f"extCryptoOracle: {len(samples)} dynamic inputs verified against coreutils & OpenSSL/cryptography")
+      print(f"extStdOracle: {len(samples)} dynamic inputs verified against coreutils, cryptography and libsodium")
       PY
-      echo "extCryptoOracle: ok" > "$out"
+      echo "extStdOracle: ok" > "$out"
     '';
 
   # 6. `http`: Live WASI 0.3 HTTP server & composed middleware verified via external `curl`.
@@ -604,19 +559,9 @@ in
     cat ${lib.escapeShellArgs allCertifyChecks} > "$out"
   '';
 
-  conformance = mkConformance "rowa-check-conformance" (differentialTargets ++ [ verifyCoreTarget ]);
+  conformance = mkConformance "rowa-check-conformance" differentialTargets;
 
-  verify =
-    pkgs.runCommand "rowa-check-verify"
-      {
-        deps = [
-          verifyCoreTarget.wasm
-          extCryptoOracle
-        ];
-      }
-      ''
-        cat ${verifyRun} ${verifyCertifyShard} ${extCryptoOracle} > "$out"
-      '';
+  std = extStdOracle;
 
   http = pkgs.runCommand "rowa-check-http" { } ''
     ${wasmtimeBin} serve --allow-precompiled -S p3=y -S cli=y ${rowaLib.wasmFlags} --addr 127.0.0.1:18080 ${httpServerCwasm} >/dev/null 2>&1 &

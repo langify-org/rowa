@@ -5,18 +5,17 @@ import {
 } from "std"
 import { Json } from "std/encoding/json"
 import { demangleIdent, fail, Span, Diag } from "../diag.rowa"
-import {
-  Ty(..), Row(..),
-  TPat(..), TExpr(..), THandlerClause(..),
-  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TFnDecl, TProgram,
-  flattenRow, ppTy, tyHeadKeyOpt,
-  collectVarsTy, substVarsTy, substVarsRow
-} from "../infer/types.rowa"
+import { Ty(..), Row(..), tyHeadKeyOpt } from "../infer/algebra/term.rowa"
+import { flattenRow, canonRowFields } from "../infer/algebra/row.rowa"
+import { collectVarsTy } from "../infer/algebra/variables.rowa"
+import { Subst(..), zipBindings, substTy, substRow } from "../infer/algebra/substitution.rowa"
+import { TraitConstraint, TPat(..), TExpr(..), THandlerClause(..), TEnumInfo, TEffectOpInfo, TEffectInfo, TFnDecl, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, TProgram } from "../infer/typed.rowa"
+import { ppTy } from "../infer/display.rowa"
 import {
   PrimOp(..), CoreLit(..), CorePat(..), CoreExpr(..), CoreClause(..),
   CoreFnDecl, CoreProgram,
-  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr, substVarsCoreExpr,
-  closeTy, closeRow, canonRowFields, isPhantomLocalEff, zipSubstTyMap, zipSubstRowMap
+  primOpName, primOpFromBuiltinName, coreExprTy, mapTypesCorePat, mapChildrenCoreExpr, substCoreExpr,
+  closeTy, closeRow, isPhantomLocalEff
 } from "./ir.rowa"
 
 // packages/rowac/core/lower.rowa — Surface-to-Core Elaboration, Trait & Structural Row Synthesis, Slack Elimination & JSON Export
@@ -328,15 +327,14 @@ fn resolveClosedTraitCallInEnv(
 }
 
 fn specializeCoreBodyInEnv(
-  tm: Map<Int, Ty>,
-  rm: Map<Int, Row>,
+  sigma: Subst,
   expr: CoreExpr
 ) -> CoreExpr / { State<Int>, Reader<ElabEnv>, Diag } {
-  let mapTy = fn(t: Ty) => closeTy(substVarsTy(tm, rm, t))
-  let mapRow = fn(r: Row) => closeRow(substVarsRow(tm, rm, r))
+  let mapTy = fn(t: Ty) => closeTy(substTy(sigma, t))
+  let mapRow = fn(r: Row) => closeRow(substRow(sigma, r))
   match expr {
     CTraitCall(trName, mName, selfTy, extraTys, rowArgs, args, eff, resTy) => {
-      let args1 = args.map(fn(a) => specializeCoreBodyInEnv(tm, rm, a))
+      let args1 = args.map(fn(a) => specializeCoreBodyInEnv(sigma, a))
       resolveClosedTraitCallInEnv(
         trName,
         mName,
@@ -350,7 +348,7 @@ fn specializeCoreBodyInEnv(
     },
     other => {
       mapChildrenCoreExpr(
-        fn(sub) => specializeCoreBodyInEnv(tm, rm, sub),
+        fn(sub) => specializeCoreBodyInEnv(sigma, sub),
         fn(p) => mapTypesCorePat(mapTy, p),
         mapTy,
         mapRow,
@@ -368,7 +366,7 @@ pub fn specializeCoreBody(
   expr: CoreExpr
 ) -> CoreExpr {
   let (specialized, nextId) = withReader(ElabEnv(implMap), fn() => {
-      runState(refGet(counter), fn() => specializeCoreBodyInEnv(tm, rm, expr))
+      runState(refGet(counter), fn() => specializeCoreBodyInEnv(Variables(tm, rm), expr))
   })
   refSet(counter, nextId)
   specialized
@@ -578,15 +576,15 @@ type alias FnSlackInfo = {
 
 fn rewriteDirectCoreTopFn(
   infoMap: Map<String, FnSlackInfo>,
-  rm: Map<Int, Row>,
+  slack: Subst,
   f: String,
   ts: Array<Ty>,
   rs: Array<Row>,
   t: Ty
 ) -> CoreExpr {
-  let ts1 = ts.map(fn(x) => substVarsTy(Map.empty(), rm, x))
-  let rs1 = rs.map(fn(r) => substVarsRow(Map.empty(), rm, r))
-  let t1 = substVarsTy(Map.empty(), rm, t)
+  let ts1 = ts.map(fn(x) => substTy(slack, x))
+  let rs1 = rs.map(fn(r) => substRow(slack, r))
+  let t1 = substTy(slack, t)
   match infoMap.get(f) {
     Some(inf) => {
       if rs1.len() == inf.keepMask.len() {
@@ -596,9 +594,9 @@ fn rewriteDirectCoreTopFn(
         })
         let t2 = match t1 {
           TArrow(ps, ret, _) => {
-            let tmCall = zipSubstTyMap(inf.origTyVars, ts1)
-            let rmCall = zipSubstRowMap(inf.keptRowVars, keptRs)
-            TArrow(ps, ret, substVarsRow(tmCall, rmCall, inf.newEffRow))
+            let tmCall = zipBindings(inf.origTyVars, ts1)
+            let rmCall = zipBindings(inf.keptRowVars, keptRs)
+            TArrow(ps, ret, substRow(Variables(tmCall, rmCall), inf.newEffRow))
           },
           other => other
         }
@@ -626,31 +624,31 @@ fn etaWrapCoreIfEffChanged(innerRef: CoreExpr, outerArrow: Ty) -> CoreExpr {
   }
 }
 
-fn substSlackInCoreExpr(infoMap: Map<String, FnSlackInfo>, rm: Map<Int, Row>, expr: CoreExpr) -> CoreExpr {
+fn substSlackInCoreExpr(infoMap: Map<String, FnSlackInfo>, slack: Subst, expr: CoreExpr) -> CoreExpr {
   match expr {
     CTopFn(f, ts, rs, t) => {
-      let outerArrow = substVarsTy(Map.empty(), rm, t)
-      let innerRef = rewriteDirectCoreTopFn(infoMap, rm, f, ts, rs, t)
+      let outerArrow = substTy(slack, t)
+      let innerRef = rewriteDirectCoreTopFn(infoMap, slack, f, ts, rs, t)
       etaWrapCoreIfEffChanged(innerRef, outerArrow)
     },
     CApp(f, args, eff, t) => {
       let f1 = match f {
-        CTopFn(fnNm, ts, rs, ft) => rewriteDirectCoreTopFn(infoMap, rm, fnNm, ts, rs, ft),
-        other => substSlackInCoreExpr(infoMap, rm, other)
+        CTopFn(fnNm, ts, rs, ft) => rewriteDirectCoreTopFn(infoMap, slack, fnNm, ts, rs, ft),
+        other => substSlackInCoreExpr(infoMap, slack, other)
       }
-      let args1 = args.map(fn(a) => substSlackInCoreExpr(infoMap, rm, a))
+      let args1 = args.map(fn(a) => substSlackInCoreExpr(infoMap, slack, a))
       let eff1 = match f1 {
         CTopFn(_, _, _, TArrow(_, _, exactEff)) => exactEff,
-        _ => substVarsRow(Map.empty(), rm, eff)
+        _ => substRow(slack, eff)
       }
-      CApp(f1, args1, eff1, substVarsTy(Map.empty(), rm, t))
+      CApp(f1, args1, eff1, substTy(slack, t))
     },
     other => {
       mapChildrenCoreExpr(
-        fn(x) => substSlackInCoreExpr(infoMap, rm, x),
-        fn(p) => mapTypesCorePat(fn(t) => substVarsTy(Map.empty(), rm, t), p),
-        fn(t) => substVarsTy(Map.empty(), rm, t),
-        fn(r) => substVarsRow(Map.empty(), rm, r),
+        fn(x) => substSlackInCoreExpr(infoMap, slack, x),
+        fn(p) => mapTypesCorePat(fn(t) => substTy(slack, t), p),
+        fn(t) => substTy(slack, t),
+        fn(r) => substRow(slack, r),
         other
       )
     }
@@ -671,7 +669,7 @@ pub fn stripSlackRowVarsCore(cprog: CoreProgram) -> CoreProgram {
       let slackRm = decl.rowVars.fold(Map.empty(), fn(rmAcc, rv) => {
           if keepAll || ioVars.rvs.contains(rv) { rmAcc } else { rmAcc.set(rv, REmpty) }
       })
-      let newEff = substVarsRow(Map.empty(), slackRm, decl.effRow)
+      let newEff = substRow(Variables(Map.empty(), slackRm), decl.effRow)
       m.set(decl.name, {
           origTyVars: decl.tyVars,
           origRowVars: decl.rowVars,
@@ -690,7 +688,7 @@ pub fn stripSlackRowVarsCore(cprog: CoreProgram) -> CoreProgram {
             ...decl,
             rowVars: inf.keptRowVars,
             effRow: inf.newEffRow,
-            body: substSlackInCoreExpr(infoMap, inf.slackRm, decl.body)
+            body: substSlackInCoreExpr(infoMap, Variables(Map.empty(), inf.slackRm), decl.body)
           }
         }
       }
@@ -699,10 +697,6 @@ pub fn stripSlackRowVarsCore(cprog: CoreProgram) -> CoreProgram {
 }
 
 // --- Scoped Row-Polymorphic `CMask` Insertion on `CoreProgram` ---
-
-fn countUserEffInItems(items: Array<{ label: String, ty: Ty }>, target: String) -> Int {
-  items.fold(0, fn(n, it) => if it.label == target { n + 1 } else { n })
-}
 
 fn dropFirstEffFromRow(target: String, r: Row) -> Row {
   match r {
@@ -720,20 +714,19 @@ fn computeOpenCallMasks(activeEff: Row, calleeEff: Row) -> Array<String> {
     []
   } else {
     let flatAct = flattenRow(activeEff)
-    let built = flatAct.items.fold({ masks: [], seen: [] }, fn(st, it) => {
+    // A mask removes one occurrence. Compute the positive multiplicity
+    // difference, then emit it in ambient order for nested handlers.
+    let active = flatAct.items.fold(Map.empty(), fn(m, it) => m.set(it.label, m.getOr(it.label, 0) + 1))
+    let excess = flatCal.items.fold(active, fn(m, it) => m.set(it.label, m.getOr(it.label, 0) - 1))
+    flatAct.items.fold({ masks: [], remaining: excess }, fn(st, it) => {
         let l = it.label
-        if isPhantomLocalEff(l) {
+        let n = st.remaining.getOr(l, 0)
+        if n <= 0 || isPhantomLocalEff(l) {
           st
         } else {
-          let actCnt = countUserEffInItems(flatAct.items, l)
-          let calCnt = countUserEffInItems(flatCal.items, l)
-          let need = if actCnt > calCnt { actCnt - calCnt } else { 0 }
-          let seenCnt = st.seen.fold(0, fn(n, s) => if s == l { n + 1 } else { n })
-          let nextMasks = if seenCnt < need { st.masks.push(l) } else { st.masks }
-          { masks: nextMasks, seen: st.seen.push(l) }
+          { masks: st.masks.push(l), remaining: st.remaining.set(l, n - 1) }
         }
-    })
-    built.masks
+    }).masks
   }
 }
 
@@ -1514,11 +1507,7 @@ fn eraseRank2CodegenTy(t: Ty) -> Ty / {} {
     TArrow(ps, ret, eff) => TArrow(ps.map(eraseRank2CodegenTy), eraseRank2CodegenTy(ret), eraseRank2CodegenRow(eff)),
     TForall(qs, ps, ret, eff) => {
       let tm = qs.fold(Map.empty(), fn(m, qv) => m.set(qv, TUnit))
-      TArrow(
-        ps.map(fn(p) => eraseRank2CodegenTy(substVarsTy(tm, Map.empty(), p))),
-        eraseRank2CodegenTy(substVarsTy(tm, Map.empty(), ret)),
-        eraseRank2CodegenRow(substVarsRow(tm, Map.empty(), eff))
-      )
+      eraseRank2CodegenTy(substTy(Variables(tm, Map.empty()), TArrow(ps, ret, eff)))
     },
     TRecord(r) => TRecord(eraseRank2CodegenRow(r)),
     TVariant(r) => TVariant(eraseRank2CodegenRow(r)),
@@ -1530,7 +1519,7 @@ fn eraseRank2CodegenExpr(expr: CoreExpr) -> CoreExpr / {} {
   match expr {
     CTyLam(qs, b, _) => {
       let tm = qs.fold(Map.empty(), fn(m, qv) => m.set(qv, TUnit))
-      eraseRank2CodegenExpr(substVarsCoreExpr(tm, Map.empty(), b))
+      eraseRank2CodegenExpr(substCoreExpr(Variables(tm, Map.empty()), b))
     },
     CTyApp(poly, _, _) => eraseRank2CodegenExpr(poly),
     other => {

@@ -1,0 +1,193 @@
+import { Opt(..), Map, refGet } from "std"
+import { demangleIdent, fail } from "../../diag.rowa"
+import { Ty(..), Row(..) } from "../algebra/term.rowa"
+import { rowTailVar, takeField } from "../algebra/row.rowa"
+import { Occurrence(..), occursInRow, occursInTy } from "../algebra/variables.rowa"
+import { Subst(..), zipBindings, substTy } from "../algebra/substitution.rowa"
+import { ppTy } from "../display.rowa"
+import { InferSt, freshId, freshTyVar, freshRowVar, setTySubst, setRowSubst, zonkTy, zonkRow } from "./state.rowa"
+
+// packages/rowac/infer/solver/unify.rowa — Solve type and scoped row constraints.
+// Both operands are zonked at entry. Only a missing label permits extending
+// an open tail, and the opposite tail must never be extended through itself.
+
+pub fn bindTyVar(st: InferSt, v: Int, t: Ty) -> Unit {
+  let zt = zonkTy(st, t)
+  let same = match zt {
+    TVar(id) => id == v,
+    _ => false
+  }
+  if same {
+    ()
+  } else {
+    let rigMap = refGet(st.rigidTyVars)
+    match rigMap.get(v) {
+      Some(vName) => {
+        match zt {
+          TVar(id) => {
+            match rigMap.get(id) {
+              Some(otherName) => {
+                fail("type error: cannot unify rigid type variable '" ++ vName ++ "' with '" ++ otherName ++ "'")
+              },
+              None => setTySubst(st, id, TVar(v))
+            }
+          },
+          _ => fail("type error: cannot unify rigid type variable '" ++ vName ++ "' with '" ++ ppTy(zt) ++ "'")
+        }
+      },
+      None => {
+        if occursInTy(FreeType(v), zt) {
+          fail("type error: infinite type t" ++ `${v}` ++ " = " ++ ppTy(zt))
+        } else {
+          setTySubst(st, v, zt)
+        }
+      }
+    }
+  }
+}
+
+pub fn bindRowVar(st: InferSt, rv: Int, r: Row) -> Unit {
+  let zr = zonkRow(st, r)
+  let same = match zr {
+    RVar(id) => id == rv,
+    _ => false
+  }
+  if same {
+    ()
+  } else {
+    let rigMap = refGet(st.rigidRowVars)
+    match rigMap.get(rv) {
+      Some(rName) => {
+        match zr {
+          RVar(id) => {
+            match rigMap.get(id) {
+              Some(otherName) => {
+                fail("type error: cannot unify rigid row variable '" ++ rName ++ "' with '" ++ otherName ++ "'")
+              },
+              None => setRowSubst(st, id, RVar(rv))
+            }
+          },
+          REmpty => fail("type error: cannot close rigid row variable '" ++ rName ++ "'"),
+          RExtend(lbl, _, _) => {
+            fail("type error: undeclared '" ++ demangleIdent(lbl) ++ "' (cannot extend rigid row variable '" ++ rName ++ "')")
+          }
+        }
+      },
+      None => {
+        if occursInRow(FreeRow(rv), zr) {
+          fail("type error: infinite row r" ++ `${rv}`)
+        } else {
+          setRowSubst(st, rv, zr)
+        }
+      }
+    }
+  }
+}
+
+fn extractRowLabel(st: InferSt, ctxDesc: String, forbidTail: Opt<Int>, lbl: String, reqTy: Ty, r: Row) -> { ty: Ty, tail: Row } {
+  match takeField(lbl, reqTy, r) {
+    Some(hit) => hit,
+    None => match rowTailVar(r) {
+      None => fail("type error: missing " ++ ctxDesc ++ " '" ++ lbl ++ "'"),
+      Some(rv) => match refGet(st.rigidRowVars).get(rv) {
+        Some(rName) => fail("type error: undeclared " ++ ctxDesc ++ " '" ++ demangleIdent(lbl) ++ "' (cannot extend rigid row variable '" ++ rName ++ "')"),
+        None => {
+          if forbidTail == Some(rv) {
+            fail("type error: cannot unify distinct row extensions on shared row variable r" ++ `${rv}` ++ " (missing '" ++ lbl ++ "')")
+          } else {
+            let ft = freshTyVar(st)
+            let fr = freshRowVar(st)
+            bindRowVar(st, rv, RExtend(lbl, ft, fr))
+            { ty: ft, tail: replaceTail(r, fr) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn replaceTail(r: Row, tail: Row) -> Row / {} {
+  match r {
+    RExtend(l, t, rest) => RExtend(l, t, replaceTail(rest, tail)),
+    _ => tail
+  }
+}
+
+pub fn unifyTyListLoop(st: InferSt, xs: Array<Ty>, ys: Array<Ty>, i: Int) -> Unit {
+  if i >= xs.len() {
+    ()
+  } else {
+    unifyTy(st, xs[i], ys[i])
+    unifyTyListLoop(st, xs, ys, i + 1)
+  }
+}
+
+pub fn unifyRow(st: InferSt, ctxDesc: String, r1Raw: Row, r2Raw: Row) -> Unit {
+  let r1 = zonkRow(st, r1Raw)
+  let r2 = zonkRow(st, r2Raw)
+  match (r1, r2) {
+    (RVar(v), _) => bindRowVar(st, v, r2),
+    (_, RVar(v)) => bindRowVar(st, v, r1),
+    (REmpty, REmpty) => (),
+    (REmpty, RExtend(l, _, _)) => fail("type error: unexpected " ++ ctxDesc ++ " '" ++ l ++ "'"),
+    (RExtend(l, t, rest), _) => {
+      let hit = extractRowLabel(st, ctxDesc, rowTailVar(rest), l, t, r2)
+      unifyTy(st, t, hit.ty)
+      unifyRow(st, ctxDesc, rest, hit.tail)
+    }
+  }
+}
+
+fn mismatch(a: Ty, b: Ty) -> Unit {
+  fail("type error: cannot unify " ++ ppTy(a) ++ " with " ++ ppTy(b))
+}
+
+pub fn unifyTy(st: InferSt, t1Raw: Ty, t2Raw: Ty) -> Unit {
+  let t1 = zonkTy(st, t1Raw)
+  let t2 = zonkTy(st, t2Raw)
+  match (t1, t2) {
+    (TVar(v), _) => bindTyVar(st, v, t2),
+    (_, TVar(v)) => bindTyVar(st, v, t1),
+    (TInt, TInt) | (TInt64, TInt64) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (),
+    (TRegion(id1), TRegion(id2)) => {
+      if id1 == id2 { () } else { fail("type error: cannot unify distinct state regions h" ++ `${id1}` ++ " and h" ++ `${id2}`) }
+    },
+    (TRegion(_), _) => fail("type error: cannot unify state region " ++ ppTy(t1) ++ " with " ++ ppTy(t2)),
+    (TArray(x), TArray(y)) => unifyTy(st, x, y),
+    (TRef(h, x), TRef(k, y)) => {
+      unifyTy(st, h, k)
+      unifyTy(st, x, y)
+    },
+    (TEnum(n, xs), TEnum(m, ys)) => {
+      if n == m && xs.len() == ys.len() { unifyTyListLoop(st, xs, ys, 0) } else { mismatch(t1, t2) }
+    },
+    (TArrow(xs, x, r), TArrow(ys, y, s)) => {
+      if xs.len() != ys.len() {
+        fail("type error: function arity mismatch (" ++ `${xs.len()}` ++ " vs " ++ `${ys.len()}` ++ ")")
+      } else {
+        unifyTyListLoop(st, xs, ys, 0)
+        unifyTy(st, x, y)
+        unifyRow(st, "effect", r, s)
+      }
+    },
+    (TForall(q1, ps1, ret1, eff1), TForall(q2, ps2, ret2, eff2)) => {
+      if q1.len() != q2.len() || ps1.len() != ps2.len() {
+        mismatch(t1, t2)
+      } else {
+        let ids = q1.map(fn(_) => freshId(st))
+        let rigid = ids.map(fn(id) => TRegion(id))
+        let left = Variables(zipBindings(q1, rigid), Map.empty())
+        let right = Variables(zipBindings(q2, rigid), Map.empty())
+        unifyTy(st, substTy(left, TArrow(ps1, ret1, eff1)), substTy(right, TArrow(ps2, ret2, eff2)))
+        let z1 = zonkTy(st, t1)
+        let z2 = zonkTy(st, t2)
+        if ids.any(fn(id) => occursInTy(RigidRegion(id), z1) || occursInTy(RigidRegion(id), z2)) {
+          fail("type error: Rank-2 type parameter cannot escape when unifying " ++ ppTy(t1) ++ " with " ++ ppTy(t2))
+        } else { () }
+      }
+    },
+    (TRecord(r), TRecord(s)) => unifyRow(st, "record field", r, s),
+    (TVariant(r), TVariant(s)) => unifyRow(st, "variant case", r, s),
+    _ => mismatch(t1, t2)
+  }
+}

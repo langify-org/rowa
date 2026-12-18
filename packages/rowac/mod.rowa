@@ -1,10 +1,6 @@
 import { Opt(..), Result(..), Step(..), loop, repeat, Map } from "std"
-import {
-  formatTFnSignature,
-  formatTEnumSignature,
-  formatTEffectSignature,
-  TProgram
-} from "./infer/types.rowa"
+import { TProgram } from "./infer/typed.rowa"
+import { formatTFnSignature, formatTEnumSignature, formatTEffectSignature } from "./infer/display.rowa"
 import {
   ensureWitFileInRegistry,
   loadAndInferEntryWithStdCache,
@@ -63,20 +59,8 @@ pub import {
   pureLspStepWithCache
 } from "./tools/lsp.rowa"
 pub import { pureCompileRunWithCache } from "./tools/harness.rowa"
-pub import {
-  SpecVerifyOpts,
-  defaultSpecVerifyOpts,
-  isSpecRowaPath,
-  implPathForSpec,
-  selectSpecTargets,
-  preloadSpecVerifyFiles,
-  renameSpecSource,
-  specVerifyHarnessPath,
-  pureVerifyWithCache,
-  pureVerifyCoreWithCache
-} from "./tools/spec_verify.rowa"
 
-// packages/rowac/mod.rowa — Pure Rowa Compiler, Component Linker, Formatter, LSP & Spec-Verification SDK
+// packages/rowac/mod.rowa — Pure Rowa Compiler, Component Linker, Formatter & LSP SDK
 //
 // Zero `std/wasi` imports and zero `HostExec` authority: every entrypoint operates purely over
 // in-memory caches (`/ {}`) or algebraic effects (`/ { Fs, Diag }`), shared identically by the
@@ -112,80 +96,6 @@ pub fn discoverProjectTargets(
           }
       })
     }
-  }
-}
-
-// Parse `verify` flags shared by `rowac verify` and `rowa verify`; targets default to `.`.
-pub fn parseVerifyArgs(
-  args: Array<String>,
-  startIdx: Int
-) -> Result<{ targets: Array<String>, opts: SpecVerifyOpts, outOpt: Opt<String>, coreSource: Bool }, String> / {} {
-  let mut targets: Array<String> = []
-  let mut opts = defaultSpecVerifyOpts()
-  let mut outOpt: Opt<String> = None
-  let mut coreSource = false
-  let mut errOpt: Opt<String> = None
-  let mut i = startIdx
-  repeat(fn() => {
-      if i >= args.len() || errOpt.isSome() {
-        Done(())
-      } else {
-        let a = args[i]
-        if (a == "-t" || a == "--trials" || a == "-s" || a == "--seed" || a == "-o") && i + 1 >= args.len() {
-          errOpt = Some("missing value after '" ++ a ++ "'")
-          Done(())
-        } else if a == "-t" || a == "--trials" || a == "-s" || a == "--seed" {
-          match Int.tryParse(args[i + 1]) {
-            Some(n) => {
-              if a == "-t" || a == "--trials" {
-                opts = { ...opts, trials: n }
-              } else {
-                opts = { ...opts, seed: n }
-              }
-            },
-            None => { errOpt = Some("expected an integer after '" ++ a ++ "'") }
-          }
-          i = i + 2
-          Next(())
-        } else if a == "-o" {
-          outOpt = Some(args[i + 1])
-          i = i + 2
-          Next(())
-        } else if a == "--core-source" {
-          coreSource = true
-          i = i + 1
-          Next(())
-        } else if a.startsWith("-") {
-          errOpt = Some("unknown option '" ++ a ++ "' for 'verify'")
-          Done(())
-        } else {
-          targets = targets.push(a)
-          i = i + 1
-          Next(())
-        }
-      }
-  })
-  match errOpt {
-    Some(e) => Err(e),
-    None => Ok({ targets: if targets.len() == 0 { ["."] } else { targets }, opts: opts, outOpt: outOpt, coreSource: coreSource })
-  }
-}
-
-// Import prefix making cwd-relative paths importable from the directory of `outPath` (for `--core-source`).
-pub fn verifyImportPrefixFor(outPath: String, cwdOpt: Opt<String>) -> String / {} {
-  let slash = outPath.lastIndexOf("/")
-  let outDir = if slash < 0 { "." } else { outPath.slice(0, slash) }
-  let segs = outDir.split("/").filter(fn(s) => s != "." && !s.isEmpty())
-  let absCwd = match cwdOpt {
-    Some(c) => if c.endsWith("/") { c } else { c ++ "/" },
-    None => "/"
-  }
-  if outPath.startsWith("/") || segs.any(fn(s) => s == "..") {
-    absCwd
-  } else if segs.len() == 0 {
-    "./"
-  } else {
-    segs.fold("", fn(acc, _) => acc ++ "../")
   }
 }
 

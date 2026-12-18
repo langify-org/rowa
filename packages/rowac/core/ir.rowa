@@ -1,10 +1,9 @@
 import { Opt(..), Step(..), loop, Map, Ord } from "std"
 import { fail, Span } from "../diag.rowa"
-import {
-  Ty(..), Row(..),
-  TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo,
-  flattenRow, substVarsTy, substVarsRow
-} from "../infer/types.rowa"
+import { Ty(..), Row(..) } from "../infer/algebra/term.rowa"
+import { canonRowFields, scopedFields } from "../infer/algebra/row.rowa"
+import { Subst, substTy, substRow } from "../infer/algebra/substitution.rowa"
+import { TraitConstraint, TEnumInfo, TEffectInfo, TTraitInfo, TImplInfo } from "../infer/typed.rowa"
 
 // packages/rowac/core/ir.rowa — Pure Core IR (`CoreProgram`, `CoreExpr`, `PrimOp`) & Canonical Scoped-Row Type Algebra
 //
@@ -547,12 +546,12 @@ pub fn mapChildrenCoreExpr(
   }
 }
 
-pub fn substVarsCoreExpr(tm: Map<Int, Ty>, rm: Map<Int, Row>, e: CoreExpr) -> CoreExpr {
+pub fn substCoreExpr(s: Subst, e: CoreExpr) -> CoreExpr {
   mapChildrenCoreExpr(
-    fn(sub) => substVarsCoreExpr(tm, rm, sub),
-    fn(p) => mapTypesCorePat(fn(t) => substVarsTy(tm, rm, t), p),
-    fn(t) => substVarsTy(tm, rm, t),
-    fn(r) => substVarsRow(tm, rm, r),
+    fn(sub) => substCoreExpr(s, sub),
+    fn(p) => mapTypesCorePat(fn(t) => substTy(s, t), p),
+    fn(t) => substTy(s, t),
+    fn(r) => substRow(s, r),
     e
   )
 }
@@ -629,14 +628,6 @@ pub fn closeRow(r: Row) -> Row {
   }
 }
 
-pub fn canonRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
-  let flat = flattenRow(r)
-  let dedup = flat.items.fold([], fn(acc, it) => {
-      if acc.any(fn(ex) => ex.label == it.label) { acc } else { acc.push(it) }
-  })
-  dedup.sortBy(fn(a, b) => a.label.cmp(b.label) < 0)
-}
-
 pub fn isPhantomLocalEff(name: String) -> Bool {
   name == "St" || name == "AsyncScope" || name.startsWith("Local(")
 }
@@ -645,25 +636,8 @@ pub fn canonEffNames(r: Row) -> Array<String> {
   canonRowFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
 }
 
-pub fn multisetRowFields(r: Row) -> Array<{ label: String, ty: Ty }> {
-  let items = flattenRow(r).items
-  items.fold([], fn(acc, it) => {
-      let n = acc.len()
-      let insPos = loop(0, fn(i) => {
-          if i >= n {
-            Done(n)
-          } else if it.label.cmp(acc[i].label) < 0 {
-            Done(i)
-          } else {
-            Next(i + 1)
-          }
-      })
-      acc.slice(0, insPos).push(it).concat(acc.slice(insPos, n))
-  })
-}
-
 pub fn multisetEffNames(r: Row) -> Array<String> {
-  multisetRowFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
+  scopedFields(r).map(fn(it) => it.label).filter(fn(n) => !isPhantomLocalEff(n))
 }
 
 pub fn tyKey(t: Ty) -> String {
@@ -695,30 +669,6 @@ pub fn tyKey(t: Ty) -> String {
 }
 
 pub fn rowKey(r: Row) -> String {
-  let fs = multisetRowFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
+  let fs = scopedFields(r).map(fn(f) => `${f.label}:${tyKey(f.ty)}`)
   `{${String.join(fs, ",")}}`
-}
-
-pub fn zipSubstTyMap(vars: Array<Int>, args: Array<Ty>) -> Map<Int, Ty> {
-  let n = vars.len()
-  let m = args.len()
-  loop({ i: 0, acc: Map.empty() }, fn(st) => {
-      if st.i >= n || st.i >= m {
-        Done(st.acc)
-      } else {
-        Next({ i: st.i + 1, acc: st.acc.set(vars[st.i], args[st.i]) })
-      }
-  })
-}
-
-pub fn zipSubstRowMap(vars: Array<Int>, args: Array<Row>) -> Map<Int, Row> {
-  let n = vars.len()
-  let m = args.len()
-  loop({ i: 0, acc: Map.empty() }, fn(st) => {
-      if st.i >= n || st.i >= m {
-        Done(st.acc)
-      } else {
-        Next({ i: st.i + 1, acc: st.acc.set(vars[st.i], args[st.i]) })
-      }
-  })
 }

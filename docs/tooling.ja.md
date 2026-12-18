@@ -18,17 +18,16 @@
 
 WebAssembly Component のコンパイルと、実行ホストの選択およびデプロイ時の運用設定を厳格に分離する。
 
-- Nix ビルド系（`rowa.lib`: `build`, `compose`, `certify`, `checkFmt`, `verify`）の責務を、移植可能な Core WebAssembly 3.0 モジュールおよび標準 WASI 0.3 Component（`.wasm`）の生成・形式翻訳検証・仕様詳細化検査のみに限定する。
+- Nix ビルド系（`rowa.lib`: `build`, `compose`, `certify`, `checkFmt`）の責務を、移植可能な Core WebAssembly 3.0 モジュールおよび標準 WASI 0.3 Component（`.wasm`）の生成・形式翻訳検証のみに限定する。
 - リッスンアドレス・環境変数・マウント先ディレクトリ・特定ランタイムの起動ラッパをビルド成果物に焼き込まず、運用権限の付与は実行ホストまたはデプロイ層に委ねる。
 
 ### コンパイラとランナーの分離および未処理エフェクト最小権限
 
 CLI ツールの権限境界を、Rowa のエフェクト行および出力バイナリの WIT import と 1 対 1 に一致させる。
 
-- 純粋な変換・解析パッケージおよび CLI（`packages/rowac`: `check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`, `verify`）と、コンポーネントを実行する開発ランナーパッケージおよび CLI（`packages/rowa`: `run`, `serve`, `verify`）を直交する別バイナリへと分離する。
+- 純粋な変換・解析パッケージおよび CLI（`packages/rowac`: `check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`）と、コンポーネントを実行する開発ランナーパッケージおよび CLI（`packages/rowa`: `run`, `serve`）を直交する別バイナリへと分離する。
 - 次プロセスの起動を `packages/rowa` 内の代数的エフェクト `HostExec` として表現し、`rowa` の極小 `exec` ホストランタイムのみで解釈する。`rowac`（およびシード `bootstrap/rowac.wasm`）は `HostExec` の宣言・ハンドラのいずれも含まず、コンパイルやエディタ LSP セッション中にユーザー Wasm や外部プロセスが実行される経路を型・バイナリ・ホスト境界のすべてで遮断する。
 - `rowa` が Wasmtime に付与するホスト権限を、対象 `.wasm` に残存する未処理 WIT import（`scanComponentBinary`）から機械的に導出する。`handle ... with` で閉じたエフェクトや `rowac compose` でリンク時に仮想化されたエフェクトはバイナリの import から消滅するため自動的にホスト権限ゼロ（default-deny）となり、`wasi:filesystem/*` が未処理で残る場合も `/` ではなくカレント `.` のみを公開する。
-- 仕様詳細化検査も同じ分離に従う。`rowac verify` は `*.spec.rowa` と同名 `*.rowa` の公開契約（引数・型・エフェクト行）を静的に照合したうえで、生成器・状態機械双模倣・トレース故障注入ハンドラを合成した検証コンポーネントをコンパイルするだけの `HostExec` ゼロの純粋変換である。`rowa verify` はそのコンポーネントをホスト権限ゼロの Wasmtime で実行し、Nix の `tc.verify`（`rowa.lib.<system>`）は同じ検証をサンドボックス内の外部審判として実行する。合成された純粋検証コア自体も通常の Rowa プログラムとして翻訳検証と差分適合検査の対象になる。
 
 ## 進化させる表層
 

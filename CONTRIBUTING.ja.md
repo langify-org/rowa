@@ -20,24 +20,30 @@
 │   │   ├── trait/                #     Layer 1: 基本・演算子トレイト契約 (`cmp.rowa`, `fmt.rowa`, `ops.rowa`)
 │   │   ├── control/              #     Layer 2: 制御・リージョン状態・並行ファイバ (`fail`, `option`, `result`, `loop`, `st`, `state`, `reader`, `async`)
 │   │   ├── prim/                 #     Layer 3: プリミティブ・単一利用スカラー演算実装 (`ops`, `unit`, `bool`, `bytes`, `string`, `int`, `float`, `char`)
-│   │   ├── collections/          #     Layer 4: 永続コレクション (`array`, `bytes`, `string`, `deque`, `map`, `set`) と振る舞い契約 (`{byteseq,deque,map,set}.spec.rowa`)
-│   │   ├── encoding/             #     Layer 5: RFC データ形式 (`hex.rowa`, `base64.rowa`, `json.rowa`) と法則契約 (`{hex,base64,json}.spec.rowa`)
-│   │   ├── verify.rowa           #     Layer 5: 選択列検証エンジン (`"std/verify"`: `Gen`, 小規模網羅 + SplitMix64 乱択 + shortlex 縮小)
-│   │   ├── crypto/               #     Layer 6: 純 Rowa ARX 暗号・ハッシュ (`subtle`, `sha256`, `hmac`, `hkdf`, `chacha20poly1305`) と法則契約 (`{subtle,sha256,hmac,hkdf,chacha20poly1305}.spec.rowa`)
+│   │   ├── collections/          #     Layer 4: 永続コレクション (`array`, `bytes`, `string`, `deque`, `map`, `set`)
+│   │   ├── encoding/             #     Layer 5: RFC データ形式 (`hex.rowa`, `base64.rowa`, `json.rowa`)
+│   │   ├── crypto/               #     Layer 6: 純 Rowa ARX 暗号・ハッシュ (`subtle`, `sha256`, `hmac`, `hkdf`, `chacha20poly1305`)
 │   │   └── wasi/                 #     Layer 7: WASI 0.3 薄い境界と純粋仮想化木 (`cli`, `clocks`, `random`, `fs`, `http`, `sockets`, `mock/*`, `wit/*.wit`)
 │   ├── rowac/                    #   パッケージ 1: 純コンパイラ・リンカ・AST ツール (`HostExec` ゼロ・シード対象, Layer 0 -> 7 単方向 DAG)
 │   │   ├── diag.rowa             #     Layer 0: Span, Diag エフェクト, デマングラ
 │   │   ├── frontend/             #     Layer 1: 表面 AST (`syntax.rowa`) と構文解析 (`parser.rowa`)
-│   │   ├── infer/                #     Layer 2: 行多相推論・網羅性・`spawn` 線形性・線形 WIT `resource` 検査 (`types`, `exhaustiveness`, `spawn_check`, `resource_check`, `expr`, `engine`, `{types,exhaustiveness}.spec.rowa`)
+│   │   ├── infer/                #     Layer 2: 行多相型推論
+│   │   │   ├── algebra/          #       型と行の純粋な演算（term, row, variables, substitution, equality）
+│   │   │   ├── typed.rowa        #       型付き構文木と走査
+│   │   │   ├── display.rowa      #       型とシグネチャの表示
+│   │   │   ├── solver/           #       推論状態、表層型の解決、単一化（state, elaborate, unify）
+│   │   │   ├── analysis/         #       網羅性、ファントム型、線形性（coverage, phantom, spawn, resource）
+│   │   │   ├── expr.rowa         #       式とハンドラの推論
+│   │   │   └── engine.rowa       #       宣言の依存解析、制約解決、モジュール推論
 │   │   ├── wit/                  #     Layer 3: `.wit` パーサ (`idl.rowa`) とオンデマンド `ROWA_PATH` モジュール DAG ローダ (`loader.rowa`)
-│   │   ├── core/                 #     Layer 4: 正規最小 Core IR (`ir.rowa`) とトレイト脱糖・Lean JSON ブリッジ (`lower.rowa`)、降下・エフェクトプロトコル契約 (`{lower,lower_model}.spec.rowa`)
-│   │   ├── codegen/              #     Layer 5: Low IR・最適化・選択的 CPS・WasmGC・Canonical ABI・Component 合成 (`ir`, `wasm`, `component`, `compose`, `cps`, `layout`, `inline`, `runtime`, `abi`, `wasi`, `emit`, `world`, `{cps,inline}.spec.rowa`)
-│   │   ├── tools/                #     Layer 6: フォーマッタ (`fmt.rowa`, `fmt.spec.rowa`), LSP 3.17 (`lsp.rowa`), `rowa run` ハーネス合成 (`harness.rowa`), 仕様詳細化検証ハーネス合成 (`spec_verify.rowa`)
+│   │   ├── core/                 #     Layer 4: 正規最小 Core IR (`ir.rowa`) とトレイト脱糖・Lean JSON ブリッジ (`lower.rowa`)
+│   │   ├── codegen/              #     Layer 5: Low IR・最適化・選択的 CPS・WasmGC・Canonical ABI・Component 合成 (`ir`, `wasm`, `component`, `compose`, `cps`, `layout`, `inline`, `runtime`, `abi`, `wasi`, `emit`, `world`)
+│   │   ├── tools/                #     Layer 6: フォーマッタ (`fmt.rowa`), LSP 3.17 (`lsp.rowa`), `rowa run` ハーネス合成 (`harness.rowa`)
 │   │   ├── mod.rowa              #     Layer 7a: `"rowac"` Compiler SDK 公開境界 (`std/wasi`・`HostExec` 非依存)
-│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`, `verify`)
+│   │   └── main.rowa             #     Layer 7b: `rowac` WASI 0.3 CLI (`check`, `build`, `compose`, `dump-core`, `fmt`, `lsp`)
 │   └── rowa/                     #   パッケージ 2: 最小権限コンポーネントランナー (`"rowac"` SDK に依存・`rowac` でビルド)
 │       ├── mod.rowa              #     `"rowa"` Runner SDK 公開境界 (`HostExec` エフェクトと未処理 WIT import 権限プランナ)
-│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve`, `verify` 専用)
+│       └── main.rowa             #     `rowa` WASI 0.3 CLI (`run`, `serve` 専用)
 └── examples/                     # ショーケース, 代数的エフェクト応用・モデル検査パターン, WASI 0.3 HTTP サービス + ミドルウェア, Web アプリ例
 ```
 
@@ -72,11 +78,10 @@
 - `rowac dump-core <entry.rowa> [...more.rowa] [-o <out.json>]`: 正規 Core IR の決定論的 JSON 出力（複数指定時は共有モジュール DAG を 1 回のみ展開）
 - `rowa run bootstrap/arch.rowa`: 構造規約・95 命令隔離・レイヤー DAG・日英文書ロックの即時検査
 - `rowac fmt`: リポジトリ内全 `.rowa` ソースの冪等整形
-- `rowa verify [targets...]`: `*.spec.rowa` と同名実装の観測的詳細化検査（既定対象 `.`、失敗時は縮小済み反例を表示）
 
 ### 変更時の通し確認
 
 シード判定の意味は `bootstrap/seed.rowa` の先頭コメント、宣言的ビルドと並列チェックの依存関係は `nix/` に定義されている。`nix develop` / `direnv` 入室時に `.git/hooks/pre-commit`（`nix flake check`）が自動リンクされ、上流 Wasmtime 更新時の WIT 同期は `nix run .#sync-wit` で行う。
 
 1. `nix run .#promote`: `packages/rowac/`・`packages/std/` 変更時のシード昇格。stage2 による並列検証通過と 3 ステージ不動点（`stage2.wasm == stage3.wasm`）を確認したうえで `bootstrap/rowac.wasm` と `SEED_SHA256` を更新
-2. `nix flake check`: `seed`・`arch`・`wit`・`fmt`・`proof`・`certify`・`conformance`・`verify`・`http`・`downstream` の全 10 外部審判・境界チェックを並列検証（未変更入力は Nix ストアから即座に返る）
+2. `nix flake check`: `seed`・`arch`・`wit`・`fmt`・`proof`・`certify`・`conformance`・`std`・`http`・`downstream` の全 10 外部審判・境界チェックを並列検証（未変更入力は Nix ストアから即座に返る）

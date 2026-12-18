@@ -1,0 +1,214 @@
+import { Opt(..), Step(..), Map, loop } from "std"
+import { demangleIdent } from "../diag.rowa"
+import { Ty(..), Row(..) } from "./algebra/term.rowa"
+import { flattenRow } from "./algebra/row.rowa"
+import { Occurrence(..), occursInTy } from "./algebra/variables.rowa"
+import { Subst(..), zipBindings, substTy } from "./algebra/substitution.rowa"
+import { TEnumInfo, TEffectInfo, TFnDecl } from "./typed.rowa"
+
+// packages/rowac/infer/display.rowa — Type and signature rendering shared by diagnostics, check and LSP.
+
+pub fn ppEffRow(r: Row) -> String {
+  let flat = flattenRow(r)
+  let names = flat.items.map(fn(it) => {
+      let lbl = demangleIdent(it.label)
+      match it.ty {
+        TUnit => lbl,
+        TEnum(en, as) => {
+          if en == "$args" {
+            `${lbl}<${String.join(as.map(ppTy), ", ")}>`
+          } else {
+            `${lbl}<${ppTy(it.ty)}>`
+          }
+        },
+        t => `${lbl}<${ppTy(t)}>`
+      }
+  })
+  let empty = names.len() == 0
+  match flat.tail {
+    None => {
+      if empty { "" } else { ` / { ${String.join(names, ", ")} }` }
+    },
+    Some(rv) => {
+      if empty {
+        ` / {r${rv}}`
+      } else {
+        ` / { ${String.join(names, ", ")} | r${rv} }`
+      }
+    }
+  }
+}
+
+pub fn ppTy(t: Ty) -> String {
+  match t {
+    TInt => "Int",
+    TInt64 => "Int64",
+    TFloat => "Float",
+    TBool => "Bool",
+    TStr => "String",
+    TBytes => "Bytes",
+    TUnit => "Unit",
+    TRegion(id) => `h${id}`,
+    TArray(elem) => `Array<${ppTy(elem)}>`,
+    TRef(h, inner) => `Ref<${ppTy(h)}, ${ppTy(inner)}>`,
+    TEnum(name, args) => {
+      let dispName = demangleIdent(name)
+      if name == "$args" {
+        `<${String.join(args.map(ppTy), ", ")}>`
+      } else if name == "__Own" {
+        "Own"
+      } else if name == "__AnyMode" {
+        "Borrow"
+      } else if name == "__Borrow" && args.len() == 1 {
+        `Borrow<${ppTy(args[0])}>`
+      } else if name.contains("#") && args.len() == 1 {
+        match args[0] {
+          TEnum(mn, _) => if mn == "__Own" { dispName } else { `Borrow<${dispName}>` },
+          _ => `Borrow<${dispName}>`
+        }
+      } else if args.len() == 0 {
+        dispName
+      } else {
+        `${dispName}<${String.join(args.map(ppTy), ", ")}>`
+      }
+    },
+    TVar(id) => `t${id}`,
+    TArrow(ps, ret, eff) => {
+      `(${String.join(ps.map(ppTy), ", ")}) -> ${ppTy(ret)}${ppEffRow(eff)}`
+    },
+    TForall(qs, ps, ret, eff) => {
+      let qStrs = qs.mapIdx(fn(i, _) => if i == 0 { "h" } else { `h${i}` })
+      let names = qStrs.map(fn(n) => TEnum(n, []))
+      let display = Variables(zipBindings(qs, names), Map.empty())
+      "<" ++ String.join(qStrs, ", ") ++ ">" ++ ppTy(substTy(display, TArrow(ps, ret, eff)))
+    },
+    TRecord(r) => {
+      let flat = flattenRow(r)
+      let n = flat.items.len()
+      let isTuple = match flat.tail {
+        Some(_) => false,
+        None => {
+          if n == 0 {
+            false
+          } else {
+            loop(0, fn(idx) => {
+                if idx >= n {
+                  Done(true)
+                } else {
+                  let want = `_${idx}`
+                  if flat.items.any(fn(it) => it.label == want) {
+                    Next(idx + 1)
+                  } else {
+                    Done(false)
+                  }
+                }
+            })
+          }
+        }
+      }
+      if isTuple {
+        let elemStrs = loop({ idx: 0, acc: [] }, fn(s) => {
+            if s.idx >= n {
+              Done(s.acc)
+            } else {
+              let want = `_${s.idx}`
+              let nextAcc = match flat.items.find(fn(it) => it.label == want) {
+                Some(it) => s.acc.push(ppTy(it.ty)),
+                None => s.acc
+              }
+              Next({ idx: s.idx + 1, acc: nextAcc })
+            }
+        })
+        if n == 1 {
+          `(${elemStrs[0]},)`
+        } else {
+          `(${String.join(elemStrs, ", ")})`
+        }
+      } else {
+        let fs = flat.items.map(fn(it) => `${it.label}: ${ppTy(it.ty)}`)
+        let tailStr = match flat.tail {
+          None => "",
+          Some(rv) => if fs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
+        }
+        `{ ${String.join(fs, ", ")}${tailStr} }`
+      }
+    },
+    TVariant(r) => {
+      let flat = flattenRow(r)
+      let cs = flat.items.map(fn(it) => {
+          match it.ty {
+            TUnit => `#${it.label}`,
+            _ => `#${it.label}(${ppTy(it.ty)})`
+          }
+      })
+      let tailStr = match flat.tail {
+        None => "",
+        Some(rv) => if cs.len() == 0 { `r${rv}` } else { ` | r${rv}` }
+      }
+      `[ ${String.join(cs, " | ")}${tailStr} ]`
+    }
+  }
+}
+
+pub fn formatTFnSignature(f: TFnDecl) -> String / {} {
+  let paramTys = f.params.map(fn(p) => p.ty)
+  let displayEff = match f.effRow {
+    RVar(rv) => {
+      let used = paramTys.any(fn(pt) => occursInTy(FreeRow(rv), pt)) || occursInTy(FreeRow(rv), f.retTy)
+      if used { f.effRow } else { REmpty }
+    },
+    other => other
+  }
+  let cParts = f.constraints.map(fn(c) => "t" ++ `${c.tyVar}` ++ ": " ++ demangleIdent(c.traitName))
+  let cPfx = if cParts.len() > 0 { "<" ++ String.join(cParts, ", ") ++ ">" } else { "" }
+  let psStr = String.join(f.params.map(fn(p) => p.name ++ ": " ++ ppTy(p.ty)), ", ")
+  let pubPfx = if f.isPub { "pub " } else { "" }
+  let effSuffix = match displayEff {
+    REmpty => " / {}",
+    r => ppEffRow(r)
+  }
+  pubPfx ++ "fn " ++ demangleIdent(f.name) ++ cPfx ++ "(" ++ psStr ++ ") -> " ++ ppTy(f.retTy) ++ effSuffix
+}
+
+pub fn formatTEnumSignature(en: TEnumInfo) -> String / {} {
+  let pfx = if en.isPub { "pub " } else { "" }
+  let tps = if en.tyVars.len() > 0 {
+    "<" ++ String.join(en.tyVars.map(fn(v) => "t" ++ `${v}`), ", ") ++ ">"
+  } else { "" }
+  let head = pfx ++ "type " ++ demangleIdent(en.name) ++ tps
+  if en.shape == "tuple" && en.ctors.len() == 1 {
+    head ++ "(" ++ String.join(en.ctors[0].fields.map(ppTy), ", ") ++ ")"
+  } else if en.shape == "record" && en.ctors.len() == 1 {
+    let fs = en.recordFields.mapIdx(fn(i, lbl) => "  " ++ lbl ++ ": " ++ ppTy(en.ctors[0].fields[i]))
+    if fs.len() == 0 {
+      head ++ " {}"
+    } else {
+      head ++ " {\n" ++ String.join(fs, ",\n") ++ "\n}"
+    }
+  } else {
+    let cs = en.ctors.map(fn(c) => {
+        let cNm = demangleIdent(c.name)
+        if c.fields.len() == 0 {
+          "  " ++ cNm
+        } else {
+          "  " ++ cNm ++ "(" ++ String.join(c.fields.map(ppTy), ", ") ++ ")"
+        }
+    })
+    if cs.len() == 0 {
+      head ++ " []"
+    } else {
+      head ++ " [\n" ++ String.join(cs, " |\n") ++ "\n]"
+    }
+  }
+}
+
+pub fn formatTEffectSignature(ef: TEffectInfo) -> String / {} {
+  let pfx = if ef.isPub { "pub " } else { "" }
+  let tps = if ef.tyParams.len() > 0 {
+    "<" ++ String.join(ef.tyParams.map(fn(v) => "t" ++ `${v}`), ", ") ++ ">"
+  } else { "" }
+  let ops = ef.ops.map(fn(op) => {
+      "  fn " ++ op.name ++ "(" ++ String.join(op.paramTys.map(ppTy), ", ") ++ ") -> " ++ ppTy(op.retTy)
+  })
+  pfx ++ "effect " ++ demangleIdent(ef.name) ++ tps ++ " {\n" ++ String.join(ops, "\n") ++ "\n}"
+}

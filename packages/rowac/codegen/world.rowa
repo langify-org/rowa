@@ -1,9 +1,11 @@
 import { Opt(..), Step(..), loop, runSt, refNew, refGet, refSet, ByteSeq, Map } from "std"
 import { fail, Span, Diag } from "../diag.rowa"
 import { BinOp(..) } from "../frontend/syntax.rowa"
-import { flattenRow, substVarsTy, substVarsRow, TraitConstraint, TEnumInfo, TEffectOpInfo, TEffectInfo, TTraitMethodInfo, TTraitInfo, TImplMethodMap, TImplInfo, Ty(..), Row(..) } from "../infer/types.rowa"
+import { Ty(..), Row(..) } from "../infer/algebra/term.rowa"
+import { flattenRow } from "../infer/algebra/row.rowa"
+import { Subst(..), zipBindings, substTy, substRow } from "../infer/algebra/substitution.rowa"
 import { eraseRank2ForCodegen } from "../core/lower.rowa"
-import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, closeTy, closeRow, canonEffNames, tyKey, zipSubstTyMap, zipSubstRowMap } from "../core/ir.rowa"
+import { PrimOp(..), CoreLit(..), CorePat(..), CoreExpr, CoreFnDecl, CoreProgram, closeTy, closeRow, canonEffNames, tyKey } from "../core/ir.rowa"
 import { LowRtOp(..), LowOp(..), LowExpr(..), LowClause(..) } from "./ir.rowa"
 import { encodeModuleWithMemAndGlobals, insUnreachable, insDrop, insI32Const, insI32Eqz, insI32Ne, insI32Or, insI32Shl, insLocalGet, insLocalSet, insLocalTee, insGlobalGet, insGlobalSet, insRefNullAny, insRefIsNull, insCall, insRefFunc, insStructNew, insRefI31, insIfElse, ImportEntry, ExportEntry, FuncBody, GlobalEntry, WasmModule, ValType(..), StorageType(..), FieldType, BlockType(..), SubTypeDef(..), TypeGroup(..) } from "./wasm.rowa"
 import { WitTy, WitFuncKind(..), WitFunc, WitResource, WitTypeDefKind(..), WitTypeDef, WitInterface, WitWorldItem, WitWorld, WitPackage, WitResolvedWorld, WitRegistry } from "../wit/idl.rowa"
@@ -142,7 +144,7 @@ fn scanBoundaryCanonTy(
           match cprog.enums.find(fn(e) => e.name == en) {
             None => acc0,
             Some(eInfo) => {
-              let tm = zipSubstTyMap(eInfo.tyVars, targs)
+              let tm = zipBindings(eInfo.tyVars, targs)
               loop({ ci: 0, acc: acc0 }, fn(st) => {
                   if st.ci >= cs.len() {
                     Done(st.acc)
@@ -151,7 +153,7 @@ fn scanBoundaryCanonTy(
                       None => st.acc,
                       Some(pCt) => {
                         if st.ci < eInfo.ctors.len() && eInfo.ctors[st.ci].fields.len() > 0 {
-                          let fTy = closeTy(substVarsTy(tm, Map.empty(), eInfo.ctors[st.ci].fields[0]))
+                          let fTy = closeTy(substTy(Variables(tm, Map.empty()), eInfo.ctors[st.ci].fields[0]))
                           scanBoundaryCanonTy(cprog, pCt, fTy, dirOutToHost, st.acc)
                         } else {
                           st.acc
@@ -202,8 +204,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, cprog0:
       match fnMap0.get(rfn) {
         Some(fDecl) => {
           let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
-          let rm0 = zipSubstRowMap(fDecl.rowVars, defaultRAs)
-          let closedEff = closeRow(substVarsRow(Map.empty(), rm0, fDecl.effRow))
+          let rm0 = zipBindings(fDecl.rowVars, defaultRAs)
+          let closedEff = closeRow(substRow(Variables(Map.empty(), rm0), fDecl.effRow))
           canonEffNames(closedEff).each(fn(en) => { rootUnhandledEffs = rootUnhandledEffs.pushUnique(en) })
         },
         None => ()
@@ -280,10 +282,10 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, cprog0:
             Some(fDecl) => {
               let defaultTAs = fDecl.tyVars.map(fn(_) => TUnit)
               let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
-              let tm0 = zipSubstTyMap(fDecl.tyVars, defaultTAs)
-              let rm0 = zipSubstRowMap(fDecl.rowVars, defaultRAs)
-              let closedParams = fDecl.params.map(fn(p) => closeTy(substVarsTy(tm0, rm0, p.ty)))
-              let closedRet = closeTy(substVarsTy(tm0, rm0, fDecl.retTy))
+              let tm0 = zipBindings(fDecl.tyVars, defaultTAs)
+              let rm0 = zipBindings(fDecl.rowVars, defaultRAs)
+              let closedParams = fDecl.params.map(fn(p) => closeTy(substTy(Variables(tm0, rm0), p.ty)))
+              let closedRet = closeTy(substTy(Variables(tm0, rm0), fDecl.retTy))
               let liftSig = resolveWitFuncCanon(reg, eIfc, wf, false)
               let accP = loop({ pi: 0, a: a2 }, fn(st) => {
                   if st.pi >= liftSig.paramTys.len() {
@@ -710,8 +712,8 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, cprog0:
                     None => fail(`component codegen error: missing implementation function '${pf.rowaFnName}'`)
                   }
                   let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
-                  let rm0 = zipSubstRowMap(fDecl.rowVars, defaultRAs)
-                  let closedEff = closeRow(substVarsRow(Map.empty(), rm0, fDecl.effRow))
+                  let rm0 = zipBindings(fDecl.rowVars, defaultRAs)
+                  let closedEff = closeRow(substRow(Variables(Map.empty(), rm0), fDecl.effRow))
                   Next({ pfi: ist.pfi + 1, acc: canonEffNames(closedEff).fold(ist.acc, fn(a, s) => a.pushUnique(s)) })
                 }
             })
@@ -784,10 +786,10 @@ pub fn compileComponentToWasm(reg: WitRegistry, world: WitResolvedWorld, cprog0:
                   let defaultTAs = fDecl.tyVars.map(fn(_) => TUnit)
                   let defaultRAs = fDecl.rowVars.map(fn(_) => REmpty)
                   let mono = ensureMonoFn(cg, fp.rowaFnName, defaultTAs, defaultRAs)
-                  let tm0 = zipSubstTyMap(fDecl.tyVars, defaultTAs)
-                  let rm0 = zipSubstRowMap(fDecl.rowVars, defaultRAs)
-                  let closedParams = fDecl.params.map(fn(p) => closeTy(substVarsTy(tm0, rm0, p.ty)))
-                  let closedRet = closeTy(substVarsTy(tm0, rm0, fDecl.retTy))
+                  let tm0 = zipBindings(fDecl.tyVars, defaultTAs)
+                  let rm0 = zipBindings(fDecl.rowVars, defaultRAs)
+                  let closedParams = fDecl.params.map(fn(p) => closeTy(substTy(Variables(tm0, rm0), p.ty)))
+                  let closedRet = closeTy(substTy(Variables(tm0, rm0), fDecl.retTy))
                   let isDeepMono = mono.hasDeepEff
 
                   let entryFuncIdx = allocFuncIdx(cg)

@@ -1,0 +1,77 @@
+import { Opt(..), Ord } from "std"
+import { Ty(..), Row(..) } from "./term.rowa"
+
+// packages/rowac/infer/algebra/row.rowa — Ordered extensions over an optional open tail.
+// Distinct labels commute. The first occurrence of a label shadows its successors.
+// Scope order, visible fields and sorted layout are three different observations.
+
+pub type alias Field = { label: String, ty: Ty }
+pub type alias FlatRow = { items: Array<Field>, tail: Opt<Int> }
+
+fn foldRow<a>(r: Row, acc: a, step: (a, String, Ty) -> a / {}) -> { value: a, tail: Opt<Int> } / {} {
+  match r {
+    REmpty => { value: acc, tail: None },
+    RVar(rv) => { value: acc, tail: Some(rv) },
+    RExtend(l, t, rest) => foldRow(rest, step(acc, l, t), step)
+  }
+}
+
+pub fn flattenRow(r: Row) -> FlatRow / {} {
+  let flat = foldRow(r, [], fn(xs, l, t) => xs.push({ label: l, ty: t }))
+  { items: flat.value, tail: flat.tail }
+}
+
+// First-use order determines diagnostic and evidence order.
+pub fn rowLabels(r: Row) -> Array<String> / {} {
+  foldRow(r, [], fn(xs, l, _) => xs.pushUnique(l)).value
+}
+
+pub fn visibleFields(items: Array<Field>) -> Array<Field> / {} {
+  items.fold([], fn(acc, it) => {
+      if acc.any(fn(ex) => ex.label == it.label) { acc } else { acc.push(it) }
+  })
+}
+
+pub fn canonRowFields(r: Row) -> Array<Field> / {} {
+  visibleFields(flattenRow(r).items).sortBy(fn(a, b) => a.label.cmp(b.label) < 0)
+}
+
+// Stable sort preserves the entire stack for each label, including hidden payloads.
+pub fn scopedFields(r: Row) -> Array<Field> / {} {
+  flattenRow(r).items.sortBy(fn(a, b) => a.label.cmp(b.label) < 0)
+}
+
+pub fn rowTailVar(r: Row) -> Opt<Int> {
+  match r {
+    REmpty => None,
+    RVar(rv) => Some(rv),
+    RExtend(_, _, tl) => rowTailVar(tl)
+  }
+}
+
+// St and AsyncScope are indexed by a rigid region. An unresolved index must
+// still meet the nearest candidate, so unification can solve it.
+fn distinctRegions(label: String, a: Ty, b: Ty) -> Bool / {} {
+  match (a, b) {
+    (TRegion(x), TRegion(y)) => (label == "St" || label == "AsyncScope") && x != y,
+    _ => false
+  }
+}
+
+// deleteFirst in proof/Row.lean, with region indices represented in the payload.
+// Select the occurrence before comparing its type. Never search past a shadow.
+pub fn takeField(label: String, requested: Ty, r: Row) -> Opt<{ ty: Ty, tail: Row }> / {} {
+  match r {
+    REmpty | RVar(_) => None,
+    RExtend(l, t, rest) => {
+      if l == label && !distinctRegions(l, requested, t) {
+        Some({ ty: t, tail: rest })
+      } else {
+        match takeField(label, requested, rest) {
+          None => None,
+          Some(hit) => Some({ ty: hit.ty, tail: RExtend(l, t, hit.tail) })
+        }
+      }
+    }
+  }
+}
