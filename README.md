@@ -10,6 +10,18 @@
 - **Core** では、操作を追加しても型検査と簡約の規則を変えずに済むか。表層からの変換で補う型や証拠を明示する。
 - **実行時**には、同じ結果を直接計算するコードと比較して、操作の抽象化にどれだけのコストが残るか。計算木は意味を定める参照モデルとして使い、実行時の表現は別に選べるようにする。
 
+## 最小 Core の仮説
+
+純粋で停止する部分から始める。型を作る仕組みの候補を、役割の異なる三つに絞る。
+
+| 概念 | 役割 | 構成したいもの |
+|---|---|---|
+| 宇宙の階層 `Type u` | 型自身の型を定める | 型を引数や結果として扱うための階層 |
+| 依存関数型 `Π (x : A), B x` | 束縛と適用を表す | 通常の関数、多相性、高階型を使う抽象化 |
+| 添字付き帰納型と依存消去 | データの構成と、その形に沿った計算を表す | 依存対、等式型、`Fin`、計算木 |
+
+この候補には、文脈・代入・定義的等しさの規則と、許す帰納的定義の条件も必要になる。最小性は未証明。現在は Lean を使っており、例えば関数の等しさの証明に `funext` を使う。証明で使う原理のうち、どれを Rowa 自身の型検査に必要とするかは未決定。
+
 ## 要求が応答の型を決める
 
 [Signature](Rowa/Effect.lean) は要求の型と、要求ごとの応答型からなる。複数の操作を持つ場合は、操作名と引数を依存対 `Σ op, Param op` にまとめて一つの要求にする。
@@ -17,16 +29,20 @@
 例えば `choose n` の継続は `Fin n` を受け取る。次の例では最初に選んだ数が、二度目の応答の型を決める。`collect` は可能な応答をすべて試すので、最初に 0 を選んだ枝では一度も継続を再開しない。
 
 ```lean
-import Rowa.Effect
+import Rowa.Effect.Free
 open Rowa Computation
 
 abbrev choice : Signature := ⟨Nat, Fin⟩
 
+def choose {E : Row String Signature} (n : Nat) :
+    Computation (E.extend "choose" choice) (Fin n) :=
+  request (.here "choose" choice) n
+
 def pairs {E : Row String Signature} (n : Nat) :
-    Computation (E.extend "choose" choice) (Σ i : Fin n, Fin i.val) :=
-  .call (.here "choose" choice) n fun i =>
-    .call (.here "choose" choice) i.val fun j =>
-      .pure ⟨i, j⟩
+    Computation (E.extend "choose" choice) (Σ i : Fin n, Fin i.val) := do
+  let i ← choose n
+  let j ← choose i.val
+  return ⟨i, j⟩
 
 def collect (c : Computation (Row.empty.extend "choose" choice) A) : List A :=
   run (handle "choose" choice (fun a => .pure [a])
@@ -43,6 +59,14 @@ example (n : Nat) : collect (pairs n) =
 `rfl` が示すのは、任意の人数 `n` について、ハンドラを使う式と直接列挙する式が同じリストに簡約されること。生成コードの速度やメモリ使用量は未測定。
 
 最初の性能実験では、両方を同じ条件で Wasm にコンパイルし、入力サイズを変えて実行時間とメモリの割り当て量を比べる。生成コードで要求ごとに計算木のノードや継続のクロージャを作っているかも調べる。全探索では結果が `n(n−1)/2` 件に増えるので、`choose (n+1)` に毎回一度だけ応答するループも直接呼び出しと比較する。
+
+## 個々の要求から計算全体の解釈へ
+
+[自由モナドの証明](Rowa/Effect/Free.lean) では行 `E` を固定し、操作間に追加の等式を課さない。`bind` は計算木の各葉を次の計算に置き換える `fold` として定義できる。`LawfulMonad` の証明により、左単位律・右単位律・結合律が成り立つ。
+
+各スコープの要求を、モナド則を満たす `M` の計算にどう写すかを決める。`interpret` はこれを計算木全体に拡張し、`pure` と `bind` を保つ。`interpret_unique` は、この条件を満たす拡張が一意であることを示す。継続を直接受け取る一般のハンドラには、この条件を仮定していない。
+
+`fold_bind` は `bind` の結果をすぐに `fold` する式を、元の木を直接たどる式に書き換える根拠になる。
 
 ## スコープが要求の届け先を決める
 
