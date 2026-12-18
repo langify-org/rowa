@@ -37,17 +37,25 @@ def extend (l : Label) (a : α) (r : Row Label α) : Row Label α where
     (extend l a r).stack k = r.stack k := by
   simp [extend, h]
 
+@[simp] theorem extend_inj {l : Label} {a b : α} {s : Row Label α} :
+    extend l a r = extend l b s ↔ a = b ∧ r = s := by
+  constructor
+  · intro h
+    have hl := congrArg (fun t => t.stack l) h
+    simp at hl
+    refine ⟨hl.1, Row.ext (funext fun k => ?_)⟩
+    by_cases e : k = l
+    · exact e.symm ▸ hl.2
+    · simpa [e] using congrArg (fun t => t.stack k) h
+  · rintro ⟨rfl, rfl⟩
+    rfl
+
 /-- Exactly when two adjacent extensions can trade places. -/
 theorem extend_comm_iff {l k : Label} {a b : α} :
     extend l a (extend k b r) = extend k b (extend l a r) ↔ l ≠ k ∨ a = b := by
   by_cases h : l = k
   · subst k
-    simp
-    constructor
-    · intro e
-      simpa using congrArg (fun t => (t.stack l).head?) e
-    · rintro rfl
-      rfl
+    simp [eq_comm (a := b) (b := a)]
   · simp [h]
     ext i
     by_cases hi : i = l
