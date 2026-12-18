@@ -12,34 +12,40 @@ inductive Term : Nat → Type where
   | lam (domain : Term n) (body : Term (n + 1)) : Term n
   | app (fn arg : Term n) : Term n
 
-namespace Term
+abbrev Ren (n m : Nat) := Fin n → Fin m
+abbrev Subst (n m : Nat) := Fin n → Term m
 
 variable {n m : Nat}
 
-/-- Renaming and substitution traverse exactly the same binding sites.
-The image of a variable is either an index or a term. -/
-private def replace {V : Nat → Type}
-    (embed : ∀ {m}, V m → Term m) (zero : ∀ {m}, V (m + 1))
-    (shift : ∀ {m}, V m → V (m + 1)) {n m : Nat}
-    (σ : Fin n → V m) : Term n → Term m
+/-- Crossing a binder fixes its new variable and shifts the others. -/
+def Ren.lift (ρ : Ren n m) : Ren (n + 1) (m + 1) :=
+  Fin.cases 0 (Fin.succ ∘ ρ)
+
+/-- Renaming and substitution traverse the same binding sites. -/
+def Term.replace {V : Nat → Type} (embed : ∀ {m}, V m → Term m)
+    (lift : ∀ {n m}, (Fin n → V m) → Fin (n + 1) → V (m + 1))
+    {n m : Nat} (σ : Fin n → V m) : Term n → Term m
   | .var i => embed (σ i)
   | .univ u => .univ u
-  | .pi a b => .pi (replace embed zero shift σ a)
-      (replace embed zero shift (Fin.cases zero (shift ∘ σ)) b)
-  | .lam a t => .lam (replace embed zero shift σ a)
-      (replace embed zero shift (Fin.cases zero (shift ∘ σ)) t)
-  | .app f x => .app (replace embed zero shift σ f) (replace embed zero shift σ x)
+  | .pi a b => .pi (replace embed lift σ a) (replace embed lift (lift σ) b)
+  | .lam a t => .lam (replace embed lift σ a) (replace embed lift (lift σ) t)
+  | .app f x => .app (replace embed lift σ f) (replace embed lift σ x)
 
-def rename (ρ : Fin n → Fin m) : Term n → Term m :=
-  replace (V := Fin) var 0 Fin.succ ρ
+def Term.rename (ρ : Ren n m) : Term n → Term m :=
+  replace (V := Fin) var Ren.lift ρ
 
-def weaken (t : Term n) : Term (n + 1) := t.rename Fin.succ
+def Term.weaken (t : Term n) : Term (n + 1) := t.rename Fin.succ
 
-def subst (σ : Fin n → Term m) : Term n → Term m :=
-  replace (V := Term) id (.var 0) weaken σ
+def Subst.lift (σ : Subst n m) : Subst (n + 1) (m + 1) :=
+  Fin.cases (.var 0) (Term.weaken ∘ σ)
 
-def instantiate (body : Term (n + 1)) (arg : Term n) : Term n :=
-  body.subst (Fin.cases arg var)
+def Term.subst (σ : Subst n m) : Term n → Term m :=
+  replace (V := Term) id Subst.lift σ
 
-end Term
+def Subst.single (arg : Term n) : Subst (n + 1) n :=
+  Fin.cases arg Term.var
+
+def Term.instantiate (body : Term (n + 1)) (arg : Term n) : Term n :=
+  body.subst (Subst.single arg)
+
 end Rowa.Core

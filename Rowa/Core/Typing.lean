@@ -39,6 +39,26 @@ theorem HasType.valid (h : HasType Γ t a) : Valid Γ := by
   | var _ _ ih | univ _ _ ih => exact ih
   | pi _ _ ih _ | lam _ _ ih _ | app _ _ ih _ => exact ih
 
+/-- With no conversion rule the syntax determines an exact result type. -/
+theorem HasType.unique (h : HasType Γ t a) (h' : HasType Γ t a') : a = a' := by
+  induction h using HasType.rec (motive_1 := fun _ _ => True) with
+  | empty | extend => trivial
+  | var | univ => cases h'; rfl
+  | pi _ _ iha ihb =>
+    cases h' with
+    | pi ha hb =>
+      cases iha ha
+      cases ihb hb
+      rfl
+  | lam _ _ _ iht =>
+    cases h' with
+    | lam _ ht => rw [iht ht]
+  | app _ _ ihf _ =>
+    cases h' with
+    | app hf _ =>
+      cases ihf hf
+      rfl
+
 /-- At every universe level, `λ A. λ x. x` inhabits `Π A : Type u, A → A`. -/
 theorem identity_typed (u : Nat) :
     HasType .empty (.lam (.univ u) (.lam (.var 0) (.var 0)))
